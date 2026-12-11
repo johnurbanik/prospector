@@ -1,0 +1,1681 @@
+MINT: Minimal Information Neuro-Symbolic Tree for
+Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+Zeyu Fang 1 Mahdi Imani 2 Tian Lan 1
+Abstract
+Joint planning through language-based interac￾tions is a key area of human-AI teaming. Plan￾ning problems in the open world often involve
+various aspects of incomplete information and
+unknowns, e.g., objects involved, human goals/in￾tents – thus leading to knowledge gaps in joint
+planning. We consider the problem of discover￾ing optimal interaction strategies for AI agents
+to actively elicit human inputs in object-driven
+planning. To this end, we propose Minimal Infor￾mation Neuro-Symbolic Tree (MINT) to reason
+about the impact of knowledge gaps and leverage
+self-play with MINT to optimize the AI agent’s
+elicitation strategies and queries. More precisely,
+MINT builds a symbolic tree by making propo￾sitions of possible human-AI interactions and by
+consulting a neural planning policy to estimate
+the uncertainty in planning outcomes caused by
+remaining knowledge gaps. Finally, we leverage
+LLM to search and summarize MINT’s reasoning
+process and curate a set of queries to optimally
+elicit human inputs for best planning performance.
+By considering a family of extended Markov deci￾sion processes with knowledge gaps, we analyze
+the return guarantee for a given MINT with ac￾tive human elicitation. Our evaluation on three
+benchmarks involving unseen/unknown objects of
+increasing realism shows that MINT-based plan￾ning attains near-expert returns by issuing a lim￾ited number of questions per task while achieving
+significantly improved rewards and success rates.
+1. Introduction
+The ability for AI agents and humans to jointly plan and
+solve problems in the open world is instrumental to human￾1Department of Electrical and Computer Engineering, George
+Washington University 2Department of Electrical and Computer
+Engineering, Northeastern University. Correspondence to: Zeyu
+Fang <joey.fang@gwu.edu>.
+Preprint. May 5, 2026.
+AI teaming. It is expected that AI agents will function as
+teammates instead of simply a tool amplifying human ca￾pabilities or generating human-like responses (Xu & Gao,
+2023). To this end, Large Language Models (LLMs) (Xiao
+& Wang, 2023) and Agentic AI (Carroll et al., 2019) have
+demonstrated their potential in joint planning with humans
+(e.g., navigation, task support, and collaboration (Zu et al.,
+2024; Zhang et al., 2024)) through natural-language interac￾tions. However, joint planning in the open world is rarely
+about solving a well-defined or known problem – various
+aspects of the planning problem, such as objects involved,
+human goals/intents, and their impact on planning (e.g.,
+with respect to transition, constraints, and rewards), are of￾ten not completely known to agents, resulting in potential
+knowledge gaps. Ignoring or planning through the uncer￾tainty may lead to conservative executions and non-optimal
+plans (Lockwood & Si, 2022; Chen et al., 2025b).
+The problem can be addressed by AI agents actively elicit￾ing necessary human inputs (in the form of language-based
+interactions) toward bridging knowledge gaps and support￾ing task objectives. However, existing solutions such as
+Reinforcement Learning with Human Feedback (RLHF)
+and few-shot adaptation in LLMs (Bai et al., 2022; Ji et al.,
+2023) are able to process additional human feedback, but
+lack the ability to expressively reason and actively elicit hu￾man inputs with respect to planning objectives (Huang et al.,
+2022). On the other hand, Human-in-the-Loop (HITL) ap￾proaches (Mandel et al., 2017) and interactive learning (Teso
+& Kersting, 2019) allow fine-tuning using recommendations
+or expert demonstrations (Mosqueira-Rey et al., 2023). But
+they do not directly address the knowledge gaps nor support
+objective-driven active elicitation.
+We propose Minimal Information Neuro-Symbolic Tree
+(MINT) to reason about the impact of knowledge gaps and
+leverage self-play to optimize the AI agent’s elicitation strat￾egy of human inputs in objective-driven planning. MINT
+defines a symbolic tree, where each node represents a state
+of the planning problem with a corresponding knowledge
+gap, while each edge represents a proposition of possible
+human-AI interactions to narrow down the knowledge gap in
+child nodes. We expand MINT by consulting a neural plan￾ning policy, more specifically, in this work we use UA-DQN,
+1
+arXiv:2602.05048v2 [cs.AI] 1 May 2026
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+an uncertainty-aware DQN algorithm based on bootstrapped
+distributional RL (Clements et al., 2019) to estimate the un￾certainty in planning outcomes caused by the remaining
+knowledge gap of each child node, until each node has a
+unitary impact on planning outcomes. Thus, we enable a
+self-play process using MINT to analyze how different in￾teractions between human and AI can bridge the knowledge
+gap and lead to optimized planning results. Finally, we
+leverage LLM to search and summarize MINT’s reasoning
+process and curate a set of questions/queries to optimally
+elicit human inputs for best planning performance.
+By considering a family of extended Markov Decision Pro￾cesses (MDPs) with knowledge gaps, we analyze the impact
+of the final knowledge gap in a given MINT and for a set
+of identified questions (from AI to human). We prove a lo￾cal pseudo-Lipschitz continuity of the planning returns and
+provide an upper bound on the return-gap between MINT￾based planning and an ideal case without any knowledge
+gap (Zhang & Lan, 2025). The results provide a perfor￾mance guarantee for our MINT-based planning with active
+human elicitation. To the best of our knowledge, this is
+the first work combining symbolic reasoning of knowledge
+gaps, neural planning policy, and LLM to enable active
+and optimized human elicitation in language-based plan￾ning. We evaluate MINT on three benchmarks involving
+unseen/unknown objects (affecting transitions or rewards)
+of increasing realism: MiniGrid; Atari ALE – modified
+Atari games, and real-world search and rescue in Isaac
+Gym. Across all domains, MINT-based planning attains
+near-expert returns by issuing only 1–3 binary questions per
+object, while achieving a significantly increased reward and
+success rate over baselines.
+The primary contributions of this paper are threefold:
+• We propose MINT, which consults a neural planning
+policy and symbolically reasons about the impact of
+knowledge gaps. Through self-play with relevant
+propositions, it enables active and optimized human
+elicitation using LLM toward planning objectives.
+• We show local pseudo-Lipschitz continuity of the plan￾ning returns and provide an upper bound on the return￾gap between MINT-based planning and an ideal case
+without any knowledge gap, providing solid support to
+MINT-based planning.
+• Through empirical evaluations, we demonstrate that
+MINT-based planning attains near-expert returns with
+almost an order of magnitude fewer questions (from
+AI to human), in challenging RL environments such as
+Minigrid, Atari Pacman and Isaac drone environment.
+2. Related Works
+Language-Based Planning Language-based planning has
+been researched before the rise of LLMs. Previous methods
+integrate the planning into the RL process regarding query
+generation as part of the action space. The agent will learn
+to execute language query commands when having difficulty
+in decision making (Liu et al., 2022; Nguyen et al., 2021).
+However, these methods could only generate simple queries
+with predefined vocabulary used. Recently, advances in
+LLMs show great potential for solving language-based joint
+planning tasks with human-AI cooperation. (Chang et al.,
+2025) Novel frameworks have been proposed combining
+LLMs with classical AI planning agents in a variety of fields
+including robotic and embodied AI (Izquierdo-Badiola et al.,
+2024; Dai et al., 2024), games (Wu et al., 2023b; , FAIR;
+Fang et al., 2023), creative writing (Chakrabarty et al., 2022)
+and real-world task planning (Xie et al., 2024; Chen et al.,
+2024b). However, these approaches have a limited ability in
+understanding and reasoning about knowledge gaps and the
+resulting impact, which requires a better elicitation strategy
+of human knowledge.
+Planning under Partial Observability. Partial observ￾ability poses a major challenge for classical RL that as￾sumes the Markov property. Recent research tackles this
+problem in two broad ways: (1) Ignoring or minimizing the
+knowledge gap, i.e., training agents that do not explicitly
+model unseen information or perform conservative and safe
+planning (Meng et al., 2021; Ni et al., 2021; Zhang et al.,
+2025; ?) (2) Incorporating robust planning or Bayesian-type
+belief-state reasoning by maintaining an internal represen￾tation of uncertainty or plan over a range of possible states,
+such as latent belief state (Wang et al., 2023), Bayesian in￾ference (Gu et al., 2021), or ensembles (Ghosh et al., 2021).
+These approaches do not apply to any knowledge gaps (e.g.,
+unseen objects or unknown goals) and lack the ability to
+interact with humans in joint planning problems in order to
+elicit inputs and bridge the knowledge gap.
+Human-in-the-Loop RL Existing works on HITL RL of￾ten focus on the phase of agent learning, in which the human
+provides direct evaluations or preferences on agents’ actions
+as feedback (Christiano et al., 2017; Rafailov et al., 2024;
+Ravari et al., 2024; Li et al., 2025). Another underexplored
+paradigm is the incorporation of human demonstrations or
+advice on actions of expertise (Luo et al., 2023; Wu et al.,
+2023a; Igbinedion & Karaman, 2024), which requires a
+domain-expertise policy. Recent methods further reduce the
+communication burden by only asking humans when facing
+high uncertainty in decision-making (Mandel et al., 2017;
+Da Silva et al., 2020; Singi et al., 2024). However, expertise
+actions are not always available. Instead, the agent needs
+to analyze the knowledge gap first, then precisely query hu￾2
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+mans for the key information missing, and finally conclude
+optimal actions by itself.
+Neuro-Symbolic RL Neuro-symbolic RL (NS-RL) aims
+to combine the representational power of neural networks
+with the interpretability offered by symbolic methods (Chen
+et al., 2025a). Compared with classical interpretable RL
+approaches (e.g., post-hoc saliency (Greydanus et al., 2018)
+or decision tree (Chen et al., 2024a; Tang et al., 2025; Li
+et al., 2026)), NS-RL allows for more explicit knowledge in￾tegration and rule-based reasoning, thereby improving both
+interpretability and generalizability. Recent works have pro￾posed diversified approaches for NS-RL implementation,
+such as diffsion models (Zheng et al., 2024; Fang & Lan,
+2024) and INSIGHT (Luo et al., 2024). Besides, Jin et al.
+(2022) and Lyu et al. (2019) integrate symbolic planning
+and options as a perception with deep RL to solve tasks with
+high-dimensional inputs. Other works consider integrat￾ing symbolic methods into policy representation, including
+deep symbolic policy search (Landajuela et al., 2021) and
+programmatic RL (Verma et al., 2018; 2019).
+3. Preliminaries
+Planning problems are often formulated as Markov Decision
+Processes (MDPs). For human-AI joint planning in the
+open world, various aspects of the planning problem, such
+as objects, environment factors, and human intents, may
+not be known to the AI agents, leading to uncertainties in
+decision-making. While there may be many different types
+of unknowns in the open world, they eventually impact
+the MDP’s state transition probability and/or the reward
+function. Hence, we collectively define such unknowns
+as a knowledge gap u. We model this planning problem
+by an MDP family with knowledge gap, denoted by M =
+(S, A, u, Tu, Ru, γ), where S and A are the state and action
+spaces, and γ is a discount factor, similar to standard MDPs.
+However, due to the knowledge gap u, we may not know
+the exact state transition probability and reward function.
+We model such uncertainty through two sets, Tu and Ru
+respectively, given the knowledge gap u. Thus, T(s
+′
+|s, a) ∈
+Tu : S×S×A → [0, 1] is a possible probability distribution
+of state transition, and R(s, a) ∈ Ru : S × A → R is a
+possible reward function, under the knowledge gap u.
+We consider the problem of actively eliciting human inputs
+to bridge the knowledge gap and to optimize planning ob￾jects. To this end, we consider a parametric representation
+of the knowledge gap and uncertainty sets. Let φ be a de￾scriptor vector uniquely defining the transition probability
+distribution Tφ(s
+′
+|s, a) and the reward function Rφ(s, a).
+We can rewrite the uncertainty set using Φu ⊆ R
+d
+, where
+d ∈ N is fixed and Φu is the descriptor space under knowl￾edge gap u. For each descriptor φ ∈ Φu, the correspond￾ing MDP, Mφ = (S, A, Tφ, Rφ, γ) becomes a standard
+known one. The extended MDP family under knowledge
+gap u is therefore defined as Mu = {Mφ | φ ∈ Φu}.
+For a given descriptor φ ∈ Φu (thus zero knowledge gap),
+the corresponding MDP, Mφ can be solved using standard
+approaches like RL (Mnih et al., 2015). This is achieved
+by finding a planning policy to maximize the expected dis￾counted cumulative rewards, denoted as the return J:
+J(π|φ) = E
+hP∞
+t=0 γ
+t Rφ(st, at)
+i
+,
+where (s0, a0, s1, . . .) ∼ Mφ, π. (1)
+Existing RL algorithms can be leveraged to learn an op￾timal policy π
+∗
+φ(a|s) to maximize the return, i.e., π
+∗
+φ =
+arg maxπ J(π|φ). In particular, in the value-based deep
+RL with discrete action spaces, we use neural networks to
+fit the optimal action value-function, known as Q-function,
+which estimates the return under the current state and action:
+Q∗
+φ(s, a) = maxπ J(π|φ; s0 = s, a0 = a). Thus, the opti￾mal policy can be determined by taking the optimal action
+a
+∗
+t = π
+∗
+(s) = arg maxa Q∗
+(st, a) when no knowledge gap
+exists. In this paper, we focus on eliciting human inputs via
+natural language to narrow down the knowledge gap Φu and
+thus achieve optimal planning performance.
+4. Our Proposed Solution Using MINT
+Consider an MDP in state s and with initial knowledge
+gap u0. To reason about the impact of u0 , we leverage
+a symbolic tree representation in MINT and expand it by
+consulting a neural planning policy. More precisely, starting
+with a root node representing u0, we consider a sequence
+of propositions regarding possible human interactions, in
+the form of potential queries denoted by qk = ξ(uk, s)
+at each step k, to elicit a corresponding human response
+yk for each query. In this paper, we define each query
+as a yes/no proposition using natural language, and thus
+each response is a binary answer yk ∈ {0, 1} based on the
+human’s knowledge of the latent ground-truth.
+By considering such propositions in a self-play process,
+we build MINT as a symbolic tree representation with
+the knowledge gap as nodes and propositions as edges.
+Thus, (qk, yk) at each step k iteratively narrows down
+the knowledge gap in resulting child nodes (depending
+on different possible human responses), i.e., Φuk with
+uk+1 = Fqk,yk
+(uk) by a processing function F. It leads to
+reduced uncertainty in the potential descriptor space with
+Φuk+1 ⊂ Φuk
+at each knowledge update step k. Let φ
+∗
+be the latent ground-truth descriptor and thus J(π
+∗
+φ∗ |φ
+∗
+)
+the ideal return without knowledge gap. We aim to find an
+optimal interaction/query strategy ξ (with complexity K)
+for generating queries and eliciting human responses, so
+that the return gap at the terminal knowledge gap uK is
+3
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+minimized:
+ξ
+∗ = arg min
+ξ
+
+max
+φ∈ΦuK
+J(π
+∗
+φ∗ |φ
+∗
+) − J(π
+∗
+φ|φ)
+
+,
+s.t. uk+1 = Fqk,yk
+(uk), qk = ξ(uk, s), ∀k. (2)
+Figure 1 shows the key steps in MINT construction and
+its execution. The first step is to train a neural planning
+policy (i.e., bootstrapped DQN) that estimates not only
+Q∗
+φ(s, a), ∀φ, but also the variance of the optimal Q-value
+σ
+2
+u
+(s) = varφ∼Φu
+(Q∗
+φ(s, a∗
+)) to quantify the impact of
+knowledge gap u on planning outcomes. Next, when the
+AI agent detects the existence of a knowledge gap u0 (i.e.,
+objects with low confidence or ambiguous human intent),
+it expands MINT from u0 by considering propositions that
+further split the current gap into child nodes (in a self-play
+process) and evaluating their impact on planning through
+σ
+2
+u
+(s), until reaching the depth limit or the variance/impacts
+are small enough. Finally, an LLM will process the result￾ing MINT by merging equivalent sub-trees or leaves with
+identical optimal actions. It then curates a binary query q
+dividing the tree to maximize the information gain relating
+to the optimal action candidates in leaf nodes, given the
+current tree structure and prompts. Each query is presented
+to the human in joint planning to get a response y, which
+is utilized to reduce the knowledge gap during execution.
+This query-and-answer process iteratively interacts with the
+human to minimize the return gap in objective-oriented joint
+planning.
+4.1. Evaluating the Impact of Current Knowledge Gaps
+The solution in this work consists of two phases: training
+and deployment. As defined in Section 3, during the training
+process, we consider the extended MDP family Mu with a
+knowledge gap u. Given a specific φ ∈ Φu in the knowledge
+gap known to the agent, the optimal Q-function Q∗
+φ(s, a)
+conditioned on φ can then be estimated using regular RL
+approaches. Besides, to estimate the impacts of a given
+knowledge gap u, we train a bootstrapped DQN to estimate
+the variance of optimal Q-values over φ ∼ Φu for any u
+and (s, a), as described later in the training session.
+At deployment, the ground-truth descriptor φ
+∗
+is unknown.
+The AI agent maintains a knowledge vector uk ∈ R
+d
+, which
+is associated with Φuk
+, s.t. φ∗ ∈ Φuk ⊂ Φu, limiting the
+possible range of φ
+∗
+. Initially, we have u = u0. In each
+timestep t, the agent can choose to generate a proposition
+with query qk in natural language and self-play potential
+response yi ∈ {0, 1}. Then, the current knowledge uk will
+be updated to uk+1 based on (qk, yk), iteratively narrowing
+down the knowledge gap: φ
+∗ ∈ Φuk+1 ⊂ Φuk ⊂ · · · ⊂ Φu.
+At the end of this iteration, we aim to bound the return gap
+within a reasonable value ε at the terminal knowledge gap
+uK as :maxφ∈ΦuK
+∥J(π
+∗
+φ∗ |φ
+∗
+) − J(π
+∗
+φ|φ)∥ ≤ ε. We also
+provide theoretical analysis to demonstrate that this return
+gap can be bounded by the range of Φuk
+, thus justifying our
+approaches of iteratively narrowing down Φu via queries.
+The estimated variance of Q-value is also used to quantify
+the uncertainty of the knowledge gap on planning outcomes
+during deployment. If the estimated variance σ˜(s, a∗
+) is
+larger than a predefined threshold δ and a knowledge gap
+exists, e.g., an uncertain object detected by the perception
+module in planning, the agent will label it as unresolved,
+and switch to the MINT reasoning process. Otherwise, the
+unknown object is deemed to have little impact on the action
+selection or planning outcome, and the agent continues
+planning with the regular RL policy.
+Adapted DQN Training Paradigm As mentioned above,
+we use a bootstrapped DQN architecture and training
+paradigm to estimate both µu(s, a) = Eφ∼Φu
+[Q∗
+φ(s, a)]
+and σ
+2
+u
+(s, a) as the mean and variance of Q. For a single
+knowledge descriptor φ ∼ Φu, it is treated as an extra input
+appended to the state to generate Q-values. Besides, the
+descriptor space Φu itself can also be encoded as an input,
+yielding both the mean and the variance estimation for the
+Q-value on each action over the distribution of φ. During
+training, the ground-truth knowledge descriptor φ
+∗
+is set to
+be fully observable. However, when collecting experience
+and adding an interaction sample to the replay buffer, an ad￾ditional sample with a randomly generated knowledge gap
+u will be added as well. This random knowledge gap will
+mask out part of the information on the original φ and thus
+create a space Φu in the sample state, while keeping other
+interaction data such as the next state and rewards the same.
+Therefore, the trained model can be accurate under known
+descriptor φ and also estimate the mean and variance of
+Q-values given a descriptor space Φu due to the knowledge
+gap u.
+Next, we explain a bit more on how the variance is esti￾mated. Initially, the uncertainty in the agent’s policy can be
+further categorized into aleatoric uncertainty and epistemic
+uncertainty. The first case refers to the inherent randomness
+in transitions or rewards, while the latter arises from the
+agent’s limited exploration of the environment. In this work,
+we focus on aleatoric uncertainty due to the knowledge gap,
+since in the view of the AI agent, the same knowledge gap
+u can result in a variety of MDPs with different transition
+Tφ and rewards Rφ with φ ∼ Φu. Therefore, the only
+way to mitigate it is by obtaining more latent environmental
+knowledge from human inputs.
+To decouple the two types of uncertainty and esti￾mate aleatoric uncertainty only, we adopt an uncertainty￾aware bootstrapped DQN architecture known as UA￾DQN (Clements et al., 2019). As a method in distribu￾tional RL, the neural network is modified on the final layer
+4
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+Figure 1. Evaluating, expanding, curating, and acting with MINT. (a) How we build and expand MINT by first consulting a trained
+neural planning policy as an oracle, and then utilizing the LLM to curate the queries based on MINT and elicit human responses via
+natural-language interactions. (b) How MINT acts in the environment. AI agent implements the identified queries in its interaction with
+human in joint planning. The human responses are processed to produce a reduced knowledge gap uK at last, leading to an optimal action
+a by maximizing Q
+∗
+φ(s, a) for all descriptors φ ∈ ΦuK .
+to estimate a probability distribution of returns, parame￾terized by N quantiles with value qi(s, a), i ∈ [1, N] as
+outputs. Thus, the aleatoric uncertainty can be estimated
+as σ˜
+2
+alea(s, a) = covi∼U{1,N}(qi(s, a|θA), qi(s, a|θB), in
+which U is the uniform distribution while θA and θB are
+two samples of neural network parameter θ using MAP
+sampling (Pearce et al., 2018). The details of theories and
+implementation of UA-DQN are covered in the original
+paper, which is not the emphasis of our work and is thus
+omitted.
+4.2. Reasoning and Curating Queries with MINT
+When the AI agent encounters an unseen or low-confidence
+object or an ambiguous task objective – whose unknown
+properties lead to substantial uncertainty in either the state
+transition T or the reward function R, it triggers a reasoning
+process using MINT. It encompasses multiple steps includ￾ing node representation, expansion, evaluation of knowledge
+gaps, and LLM-based curation and processing.
+Node Representation. Each node represents a
+knowledge gap u, with Φu explicitly represented as
+⟨type, subtype, wmin, wmax⟩, summarizing the agent’s
+current knowledge about the unknown object. Here, type
+indicates whether the perturbance is on the state transition
+T or the reward function R, while subtype denotes the
+critical attribute of the values (e.g., positive or negative
+rewards, deterministic or stochastic transitions). wmin
+and wmax are the minimum and maximum of the possible
+value, which is either the possibility parameter in Tφ or
+the reward parameter in Rφ for φ ∈ Φu. For instance, in a
+deterministic and discrete environment, we normalize the
+reward range to [0, 1] and bound the perturbation into the
+form of a set of half-blocked states S¯. Thus, for any s¯ ∈ S¯,
+the agent gets an immediate reward r(¯s) ∈ [0, 1] when the
+environment changes to s¯, and in this case wmin and wmax
+provide the lower and upper bounds of r(¯s) based on the
+agent’s current knowledge about the object. Similarly, for
+the transition case, any state transition to s¯ ∈ S¯ now has
+probability p(¯s) to fail and remain in the original state, in
+which wmin and wmax will be the upper and lower bounds
+of p(¯s) instead. Initially, the root node will be the maximal
+knowledge gap u with Φu = ⟨any, any, 0, 1⟩.
+Evaluation and Expansion. From the root node, the
+neural-symbolic information tree starts expanding and cre￾ating new branches in the breadth-first order. When visiting
+each node u, we use a modified neural network from the
+original deep Q-learning architecture that takes both (s, a)
+and four elements in Φu as inputs, to estimate both the
+mean µu(s, a) and variance σ
+2
+u
+(s, a) of Q∗
+φ(s, a), φ ∈ Φu
+for current s and ∀a ∈ A. Thus, we can obtain the optimal
+action of this node as: a
+∗
+u = arg maxa µu(s, a). Next, we
+compare the estimated standard deviation σu(s, a∗
+u
+) with
+the average return gap between the best action and other
+actions: g(u) = µu(s, a∗
+u
+) − maxa̸=a∗
+u
+µu(s, a). With λg
+defined as a hyperparameter, if g(u) ≤ λgσu(s, a∗
+u
+) and
+node u has not reached the depth limit TD, this node will
+be further expanded with new branches; otherwise, it will
+remain a leaf node. To expand a node u, the tree will create
+several new child nodes with hypothetical knowledge gap
+5
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+u
+′ based on the parent knowledge u, in the order of type,
+subtype and then value. If the type is unknown, then every
+new child node will set the knowledge with different possi￾ble types and leave other dimensions unchanged, similar to
+the subtype. If both type and subtype are filled, then there
+will be two new nodes evenly dividing the value range.
+LLM-Based Curation and Processing. After MINT is
+built, we encode it into a concise natural-language prompt
+and provide it to the LLM, which then (i) merges equivalent
+sub-trees, (ii) formulates an informative yes/no query for
+the human in each round, and (iii) updates the tree with the
+returned answers, and (iv) recursively repeats the process
+until the optimal action is identified in the tree or the queries
+reach maximum complexity.
+Two types of merging operations are performed. First, if
+every leaf beneath a parent node leads to the same optimal
+action, then all leaves are folded into their parent, elimi￾nating redundant queries. Second, distinct branches that
+ultimately associate with an identical action are integrated
+into a single disjunctive node with a joint condition. For
+instance, branches defined by (type = 1,subtype = 1) and
+(type = 2,subtype = 2) both having the optimal action 1,
+are reorganized as a node under the root with the joint condi￾tion (type = 1 ∧ subtype = 1) ∨ (type = 2 ∧ subtype = 2).
+After pruning, the LLM is required to synthesize a binary
+question whose answer will maximize information gain on
+the optimal action candidates. This question will then be
+sent to humans and wait for the human answer. In our ex￾periments, we use another LLM with full knowledge to
+automatically generate the yes/no answers. This response is
+then appended to the dialogue context and used to prune all
+branches inconsistent with that answer in both the original
+and the reorganized tree. If ambiguity in action selection
+remains, this procedure restarts with the updated tree and a
+new root.
+4.3. Theoretical Analysis
+We show that MINT provides a guaranteed planning per￾formance, by iteratively narrowing down the knowledge
+gap through interactions. To this end, we provide an up￾per bound on the return gap between MINT-based planning
+and an ideal case without the knowledge gap. We derive
+this bound by first defining the metric between different
+MDPs, then demonstrating the one-step Bellman bound on
+q-functions, inductively generalizing it to the Lipschitz con￾tinuity of optimal Q-functions, and finally proving the upper
+bound on returns for intermediate MDPs.
+Definition 4.1. Consider two MDPs that differ slightly
+in their transition kernels and reward functions. Let the
+two MDPs be denoted as M = (S, A, T, R, γ) and M¯ =
+(S, A, T′
+, R′
+, γ), where γ ∈ [0, 1). The pseudo-metric
+∆s,a(M, M¯ ) between these two processes at (s, a) ∈ S ×A
+is defined as:
+∆s,a(M∥M¯ ) = min{ds,a(M∥M¯ ), ds,a(M¯ ∥M)} (3)
+Here, ds,a(M¯ ∥M) is the MDP dissimilarity defined as the
+unique solution to the fixed-point equation for ds,a:
+ds,a = |R(s, a) − R
+′
+(s, a)| + γ
+X
+s
+′∈S
+T(s
+′
+|s, a) max
+a′
+ds
+′
+,a′
++ γ
+X
+s
+′∈S
+V
+∗
+(s
+′
+)|T(s
+′
+|s, a) − T
+′
+(s
+′
+|s, a)| (4)
+This definition is for discrete state spaces and can be
+straightforwardly extended to continuous state spaces. ∆s,a
+is called a pseudo-metric since it doesn’t obey the pos￾itive definiteness, i.e., we have ∆s,a(x, x) = 0, ∀x but
+∆s,a(x, y) = 0 ⇏ x = y. Hence we use the term pseudo￾Lipschitz continuity to denote that it’s in the same form as
+Lipschitz continuity but built on a pseudo-metric. Before
+proving the continuity, we first provide a lemma on one-step
+Bellman bound.
+Lemma 4.2 (One-step Bellman bound). With Γ defined as
+the Bellman Operator on any function Q : S × A → R as:
+ΓQ(s, a) = R(s, a)+γ
+X
+s
+′∈S
+T(s
+′
+|s, a) max
+a′∈A
+Q(s
+′
+, a′
+), (5)
+for any two MDPs M and M¯ , if function Q is already
+bounded by ∆s,a(M, M¯ ), i.e., |QM(s, a) − QM¯ (s, a)| ≤
+∆s,a(M, M¯ ), then we can guarantee:
+|ΓQM(s, a) − ΓQM¯ (s, a)| ≤ ∆s,a(M, M¯ ). (6)
+Lemma 4.2 is an inductive condition to prove the pseudo￾Lipschitz continuity of the optimal Q-function Q∗
+, based
+on the fact that the optimal Q-function Q∗
+is the unique
+fixed point of the Bellman equation and thus obtained by
+value iteration in Q-learning algorithms from identical initial
+values over different MDPs. Thus, by using induction, we
+can derive Lemma 4.3 from Lemma 4.2:
+Lemma 4.3 (Local pseudo-Lipschitz continuity of optimal
+Q-value). For two MDPs M, M¯ , for all (s, a) ∈ S × A, we
+have: |Q∗
+M(s, a) − Q∗
+M¯ (s, a)| ≤ ∆s,a(M, M¯ ).
+Recall the extended MDP family defined previously. With
+this theorem we can provide an upper bound on the optimal
+Q-functions of any intermediate MDP between any two
+known MDPs Mφ1
+, Mφ2
+. Furthermore, by limiting the
+ground-truth descriptor φ
+∗
+associated with the unknown
+knowledge gap u between two descriptor samples φ1, φ2
+with known estimated returns, we can prove an upper bound
+for the return gap under unknown φ
+∗
+and its optimal policy
+π
+∗
+φ∗ .
+6
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+Method Version No uncertainty 1 uncertain object 3 uncertain objects 5 uncertain objects
+Success% Avg. Reward Success% Avg. Reward Success% Avg. Reward Success% Avg. Reward
+LLM
+GPT-4o 100 9.26 ± 0.42 99 9.30 ± 1.36 96 8.75 ± 2.72 95 8.61 ± 2.92
+o3-mini 100 9.31 ± 0.39 99 9.29 ± 1.40 100 9.33 ± 0.47 99 8.09 ± 3.83
+o3 100 9.29 ± 0.44 100 9.35 ± 0.41 100 9.35 ± 0.48 98 7.81 ± 4.17
+Pure RL DQN 100.0 ± 0.0 9.32 ± 0.41 83.6 ± 1.8 6.99 ± 4.99 65.0 ± 7.9 4.63 ± 6.34 15.2 ± 6.2 −2.01 ± 4.52
+PPO 100.0 ± 0.0 9.30 ± 0.48 98.2 ± 1.0 9.04 ± 1.21 89.8 ± 3.1 7.88 ± 4.19 69.2 ± 13.0 5.42 ± 6.02
+MINT Limited 100.0 ± 0.0 9.45 ± 0.40 99.6 ± 0.5 9.29 ± 1.47 100 ± 0.0 9.90 ± 1.09 97.0 ± 0.9 9.56 ± 2.31
+Standard 100.0 ± 0.0 9.47 ± 0.33 100.0 ± 0.0 9.75 ± 0.66 99.4 ± 0.5 9.71 ± 1.88 98.2 ± 1.3 9.69 ± 1.91
+Table 1. The evaluation of different planning strategy in the MiniGrid environment. Here, the standard MINT does not have the limitation
+on the number of queries, while the limited version has a maximum number of queries for each unknown object. The results show
+that MINT significantly improve the planning performance with higher reward (primary planning objective) and improved success rate
+(narrowly defined as task completion), as compared to pure-LLM and pure-RL methods.
+Theorem 4.4 (Upper bound of return for an unknown knowl￾edge gap). Given two MDPs Mφ1
+, Mφ2 with φ1, φ2 ∈ Φ,
+for all (s, a) ∈ S × A and an unknown intermediate MDP
+Mφ∗ , φ∗ = λφ1 + (1 − λ)φ2, λ ∈ (0, 1), the upper bound
+U on J(π
+∗
+φ∗ |φ
+∗
+) can be defined as:
+J(π
+∗
+φ∗ |φ
+∗
+) ≤ Uφ∗ (φ1, φ2) (7)
+= min{J(π
+∗
+φ1
+|φ1), J(π
+∗
+φ2
+|φ2)} + ∆s0,a0
+(Mφ1
+, Mφ2
+)
+The theorem shows that by iteratively dividing and narrow￾ing down the knowledge gap u with MINT, we can in the
+end achieve a guaranteed return gap toward the ideal case.
+Additional interactions to further narrow the knowledge
+gap reduce the return gap ∆s0,a0
+(Mφ1
+, Mφ2
+) in the upper
+bound.
+5. Experiments
+In this section, we present the environmental setting, base￾lines, evaluation metrics, and our numerical results in three
+environments with increasing realism. We show that MINT
+can efficiently elicit human inputs and leverage them to
+directly improve planning performance.
+Environmental Setting We evaluate our method in three
+environments to demonstrate the performance, query cost,
+and generality. The first two are based on the publicly avail￾able environment MiniGrid (Chevalier-Boisvert et al., 2023)
+and Atari Pacman (Bellemare et al., 2013), in which we
+introduce the uncertainty by adding unknown objects/ele￾ments affecting observation, state transition, and reward
+functions. This object is represented as an encoded block in
+MiniGrid or a pure-color rectangular area in Atari Pacman,
+which can be a randomized reward/penalty, an obstacle that
+can be passed through, or a terminal with a random possibil￾ity to happen. In MiniGrid, the agent needs to navigate to a
+final goal with a high reward, while taking each step has a
+minor negative penalty as cost. In Atari Pacman, the reward
+function remains the same except for the uncertain area. For
+the final environment, we create a high-fidelity emergency
+response scenario based on the Nvidia Isaac platform, in
+which the drone agent is asked to rescue an injured person
+in an unseen warehouse environment via visual 3D recon￾struction(using Gaussian splatting (Chen & Wang, 2025))
+and planning. The AI agent encounters objects with low
+confidence (e.g., equipment on fire and boxes obfuscated by
+smoke) and must interact with humans to bridge the knowl￾edge gap in planning, e.g., by asking whether to avoid a
+smoky area (i.e., uncertainty affecting transition probabili￾ties) or to explore potential rescue targets in a separate room
+(i.e., uncertainty affecting reward functions).
+Method Version Return Query Time
+Pure RL DQN 271.3 ± 21.7 -
+PPO 325.0 ± 34.5 -
+Query-A - 422.1 ± 24.7 27.1 ± 13.6
+MINT Limited 411.1 ± 28.8 3.8 ± 2.4
+Standard 434.9 ± 32.1 6.8 ± 5.5
+Table 2. Results on Atari Pacman. Query-A (with human-in-the￾loop RL) asks for expert action when the variance is high.
+Method Version Target 1 Target 2
+LLM
+GPT-4o 47 5
+o3-mini 89 11
+o3 93 9
+MINT* - 100 95
+Table 3. Success rates on NVIDIA Isaac. Target 1 and target 2
+refers to rescuing the main target and a hidden target. MINT* uses
+LLM for both planning and interaction.
+Baselines and Metrics In MiniGrid, we compare MINT
+with both pure-LLMs and pure-RL methods with human￾in-the-loop to demonstrate that MINT combines the advan￾7
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+Figure 2. Illustrations of how MINT acts in all 3 environments. (a) The agent faces unknown objects in MiniGrid and curates queries
+about its impact on transition; (b) The agent in Atari Pacman faces unseen targets (white) and curates queries about its impact on rewards;
+and (c) The agent in Isaac Search and Rescue reasons about the smoke, interacts with human, and plans its path accordingly.
+tages of both sides – i.e., language-based interaction and
+reward optimization – for significantly better performance.
+These methods have no query mechanism and no knowl￾edge about the uncertainty. The pure-LLM method gets a
+prompt with encoded environment observation, and plans
+the entire path at once. Here, the metrics are the success
+rate and the average rewards for each episode. An episode
+is considered successful if the agent reaches the goal area
+within limited steps. The observation in Atari Pacman is raw
+pixels and hard to encode as natural language; therefore, we
+only compare the pure-RL and Query-baseline with MINT
+and use average reward and query times as metrics. The
+Query-baseline is the classical query method that asks for
+optimal action when variance is high. In Isaac environments,
+we remove the RL part of MINT and only use a fixed tree
+structure and the LLM to plan the path directly; thus, we
+show that MINT can also be generalized to non-RL planning
+frameworks in realistic scenarios. We calculate the success
+rate for rescuing all targets without crashing into objects and
+use it as the metric. For each environment, we evaluate for
+100 runs and calculate the average and standard deviation.
+For RL methods and MINT involving training, we trained
+for 5 random seeds.
+Results Analysis We first report the performance results
+of the MiniGrid environment with average and standard de￾viation in Table 1. Both LLM and RL result in low rewards
+as our main evaluation metric for task performance. In
+particular, recent LLM methods most likely generate code
+using classical navigation algorithms such as A* while ig￾noring the knowledge gap and uncertainty, and then execute
+it to get results. Although the success rate (narrowly defined
+as task completion) is high, such a method is considered a
+conservative strategy since the hidden bonus from the un￾certainty is not utilized. Besides, pure RL methods perform
+poorly since their neural network can be unpredictable with
+uncertain objects. In comparison, MINT iteratively narrows
+down the knowledge gap through queries, thus obtaining
+significantly improved performance. Also, even with a very
+limited number of queries, the performance is still competi￾tive, since the symbolic tree in MINT is used to reason and
+optimize query strategy. Besides, results in Atari Pacman
+shown in Table 2 demonstrate that MINT can also be in￾tegrated into environments with complicated observation
+spaces, and it reaches competitive performance compared
+with traditional human-in-the-loop RL (HITL-RL) methods
+requiring expert actions, while significantly dropping the
+need for queries. Finally, with the results in the Isaac envi￾ronment presented in Table 3, we show that MINT can be
+generalized to realistic planning problems with continuous
+control commands. While LLM-based planning strategies
+often have difficulty dealing with uncertain threats and hid￾den targets in this search and rescue task, MINT solves
+this problem by reasoning and curating queries, thus largely
+outperforming the baselines.
+6. Conclusion
+MINT introduces a novel approach to optimize human elic￾itation in language-based planning tasks. By consulting a
+neural planning policy and reasoning the impact of knowl￾edge gaps, it systematically narrows down the knowledge
+gap through iterative query curation and thus resolves the
+decision-making uncertainty. MINT is shown to provide
+guarantees on planning performance through a local Lips￾chitz continuity property. Empirically, we demonstrated that
+8
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+MINT substantially outperforms existing pure-LLM and
+pure-RL baselines with human-in-the-loop, across diverse
+benchmarks including MiniGrid, Atari Pacman, and the re￾alistic Isaac scenario. MINT leads to novel solutions for
+human-AI collaborative planning through neuro-symbolic
+reasoning and self-play.
+Impact Statement
+This paper presents work whose goal is to advance the field
+of Machine Learning. There are many potential societal
+consequences of our work, none of which we feel must be
+specifically highlighted here.
+References
+Bai, Y., Jones, A., Ndousse, K., Askell, A., Chen, A., Das￾Sarma, N., Drain, D., Fort, S., Ganguli, D., Henighan, T.,
+et al. Training a helpful and harmless assistant with rein￾forcement learning from human feedback. arXiv preprint
+arXiv:2204.05862, 2022.
+Bellemare, M. G., Naddaf, Y., Veness, J., and Bowling, M.
+The arcade learning environment: An evaluation plat￾form for general agents. Journal of artificial intelligence
+research, 47:253–279, 2013.
+Carroll, M., Shah, R., Ho, M. K., Griffiths, T., Seshia, S.,
+Abbeel, P., and Dragan, A. On the utility of learning
+about humans for human-ai coordination. Advances in
+neural information processing systems, 32, 2019.
+Chakrabarty, T., Padmakumar, V., and He, H. Help me write
+a poem: Instruction tuning as a vehicle for collaborative
+poetry writing. arXiv preprint arXiv:2210.13669, 2022.
+Chang, D., Xue, P., Li, Y., Liu, Y., Xu, P., and Zhang, S.
+Calibrating and rotating: A unified framework for weight
+conditioning in peft. arXiv preprint arXiv:2511.00051,
+2025.
+Chen, G. and Wang, W. A survey on 3d gaussian splat￾ting, 2025. URL https://arxiv.org/abs/2401.
+03890.
+Chen, J., Zhou, H., Mei, Y., Joe-Wong, C., Adam, G. C.,
+Bastian, N., and Lan, T. Rgmdt: Return-gap-minimizing
+decision tree extraction in non-euclidean metric space.
+Advances in Neural Information Processing Systems, 37:
+18806–18847, 2024a.
+Chen, R., Kwon, J., Chen, W.-H., and Sung, C. Design and
+characterization of a pneumatic tunable-stiffness bellows
+actuator. In 2024 IEEE 7th International Conference on
+Soft Robotics (RoboSoft), pp. 997–1003. IEEE, 2024b.
+Chen, R., Andreyev, A., Xiu, Y., Imani, M., Li, B., Gorla￾tova, M., Tan, G., and Lan, T. A neurosymbolic frame￾work for interpretable cognitive attack detection in aug￾mented reality. arXiv preprint arXiv:2508.09185, 2025a.
+Chen, R., Kwon, J., Wu, K., and Chen, W.-H. Tunable
+leg stiffness in a monopedal hopper for energy-efficient
+vertical hopping across varying ground profiles. arXiv
+preprint arXiv:2508.02873, 2025b.
+Chevalier-Boisvert, M., Dai, B., Towers, M., Perez-Vicente,
+R., Willems, L., Lahlou, S., Pal, S., Castro, P. S., and
+Terry, J. Minigrid & miniworld: Modular & customizable
+reinforcement learning environments for goal-oriented
+tasks. In Advances in Neural Information Processing
+Systems 36, New Orleans, LA, USA, December 2023.
+Christiano, P. F., Leike, J., Brown, T., Martic, M., Legg,
+S., and Amodei, D. Deep reinforcement learning from
+human preferences. Advances in neural information pro￾cessing systems, 30, 2017.
+Clements, W. R., Van Delft, B., Robaglia, B.-M., Slaoui,
+R. B., and Toth, S. Estimating risk and uncertainty in deep
+reinforcement learning. arXiv preprint arXiv:1905.09638,
+2019.
+Da Silva, F. L., Hernandez-Leal, P., Kartal, B., and Tay￾lor, M. E. Uncertainty-aware action advising for deep
+reinforcement learning agents. In Proceedings of the
+AAAI conference on artificial intelligence, volume 34, pp.
+5792–5799, 2020.
+Dai, Y., Peng, R., Li, S., and Chai, J. Think, act, and ask:
+Open-world interactive personalized robot navigation. In
+2024 IEEE International Conference on Robotics and
+Automation (ICRA), pp. 3296–3303. IEEE, 2024.
+(FAIR)†, M. F. A. R. D. T., Bakhtin, A., Brown, N., Dinan,
+E., Farina, G., Flaherty, C., Fried, D., Goff, A., Gray, J.,
+Hu, H., et al. Human-level play in the game of diplomacy
+by combining language models with strategic reasoning.
+Science, 378(6624):1067–1074, 2022.
+Fang, Z. and Lan, T. Learning from random demonstrations:
+Offline reinforcement learning with importance-sampled
+diffusion models. arXiv preprint arXiv:2405.19878,
+2024.
+Fang, Z., Zhao, J., Zhou, W., and Li, H. Implementing first￾person shooter game ai in wild-scav with rule-enhanced
+deep reinforcement learning. In 2023 IEEE Conference
+on Games (CoG), pp. 1–8. IEEE, 2023.
+Ghosh, D., Rahme, J., Kumar, A., Zhang, A., Adams,
+R. P., and Levine, S. Why generalization in rl is diffi￾cult: Epistemic pomdps and implicit partial observability.
+Advances in neural information processing systems, 34:
+25502–25515, 2021.
+9
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+Greydanus, S., Koul, A., Dodge, J., and Fern, A. Visual￾izing and understanding atari agents. In International
+conference on machine learning, pp. 1792–1801. PMLR,
+2018.
+Gu, Z., Yang, Y., Duan, J., Li, S. E., Chen, J., Cao, W.,
+and Zheng, S. Belief state separated reinforcement learn￾ing for autonomous vehicle decision making under un￾certainty. In 2021 IEEE International Intelligent Trans￾portation Systems Conference (ITSC), pp. 586–592. IEEE,
+2021.
+Huang, W., Abbeel, P., Pathak, D., and Mordatch, I. Lan￾guage models as zero-shot planners: Extracting action￾able knowledge for embodied agents. In International
+conference on machine learning, pp. 9118–9147. PMLR,
+2022.
+Igbinedion, I. and Karaman, S. Learning when to ask for
+help: Efficient interactive navigation via implicit uncer￾tainty estimation. In 2024 IEEE International Confer￾ence on Robotics and Automation (ICRA), pp. 9593–9599.
+IEEE, 2024.
+Izquierdo-Badiola, S., Canal, G., Rizzo, C., and Alenyà,
+G. Plancollabnl: Leveraging large language models for
+adaptive plan generation in human-robot collaboration.
+In 2024 IEEE International Conference on Robotics and
+Automation (ICRA), pp. 17344–17350. IEEE, 2024.
+Ji, J., Liu, M., Dai, J., Pan, X., Zhang, C., Bian, C., Chen,
+B., Sun, R., Wang, Y., and Yang, Y. Beavertails: Towards
+improved safety alignment of llm via a human-preference
+dataset. Advances in Neural Information Processing Sys￾tems, 36:24678–24704, 2023.
+Jin, M., Ma, Z., Jin, K., Zhuo, H. H., Chen, C., and Yu, C.
+Creativity of ai: Automatic symbolic option discovery
+for facilitating deep reinforcement learning. In Proceed￾ings of the AAAI Conference on Artificial Intelligence,
+volume 36, pp. 7042–7050, 2022.
+Landajuela, M., Petersen, B. K., Kim, S., Santiago, C. P.,
+Glatt, R., Mundhenk, N., Pettit, J. F., and Faissol, D.
+Discovering symbolic policies with deep reinforcement
+learning. In International Conference on Machine Learn￾ing, pp. 5979–5989. PMLR, 2021.
+Lecarpentier, E., Abel, D., Asadi, K., Jinnai, Y., Rachelson,
+E., and Littman, M. L. Lipschitz lifelong reinforcement
+learning. In Proceedings of the AAAI Conference on
+Artificial Intelligence, volume 35, pp. 8270–8278, 2021.
+Li, Y., Lan, T., and Qi, Z. Inspo: Unlocking intrinsic self￾reflection for llm preference optimization. arXiv preprint
+arXiv:2512.23126, 2025.
+Li, Y., Tang, S., Chen, R., Yu, F. X., Jiang, G., Imani, M.,
+Bastian, N. D., and Lan, T. Acdzero: Mcts agent for
+mastering automated cyber defense. arXiv e-prints, pp.
+arXiv–2601, 2026.
+Liu, I.-J., Yuan, X., Côté, M.-A., Oudeyer, P.-Y., and
+Schwing, A. Asking for knowledge (afk): Training rl
+agents to query external knowledge using language. In In￾ternational Conference on Machine Learning, pp. 14073–
+14093. PMLR, 2022.
+Lockwood, O. and Si, M. A review of uncertainty for deep
+reinforcement learning. In Proceedings of the AAAI Con￾ference on Artificial Intelligence and Interactive Digital
+Entertainment, volume 18, pp. 155–162, 2022.
+Luo, B., Wu, Z., Zhou, F., and Wang, B.-C. Human-in-the￾loop reinforcement learning in continuous-action space.
+IEEE Transactions on Neural Networks and Learning
+Systems, 2023.
+Luo, L., Zhang, G., Xu, H., Yang, Y., Fang, C., and Li,
+Q. End-to-end neuro-symbolic reinforcement learning
+with textual explanations. In Forty-first International
+Conference on Machine Learning, 2024.
+Lyu, D., Yang, F., Liu, B., and Gustafson, S. Sdrl: inter￾pretable and data-efficient deep reinforcement learning
+leveraging symbolic planning. In Proceedings of the
+AAAI Conference on Artificial Intelligence, volume 33,
+pp. 2970–2977, 2019.
+Mandel, T., Liu, Y.-E., Brunskill, E., and Popovic, Z. Where ´
+to add actions in human-in-the-loop reinforcement learn￾ing. In Proceedings of the AAAI Conference on Artificial
+Intelligence, volume 31, 2017.
+Meng, L., Gorbet, R., and Kulic, D. Memory-based deep ´
+reinforcement learning for pomdps. In 2021 IEEE/RSJ
+international conference on intelligent robots and systems
+(IROS), pp. 5619–5626. IEEE, 2021.
+Mnih, V., Kavukcuoglu, K., Silver, D., Rusu, A. A., Veness,
+J., Bellemare, M. G., Graves, A., Riedmiller, M., Fidje￾land, A. K., Ostrovski, G., et al. Human-level control
+through deep reinforcement learning. nature, 518(7540):
+529–533, 2015.
+Mosqueira-Rey, E., Hernández-Pereira, E., Alonso-Ríos, D.,
+Bobes-Bascarán, J., and Fernández-Leal, Á. Human-in￾the-loop machine learning: a state of the art. Artificial
+Intelligence Review, 56(4):3005–3054, 2023.
+Nguyen, K., Bisk, Y., and Daumé III, H. Learning when
+and what to ask: A hierarchical reinforcement learning
+framework. arXiv preprint arXiv:2110.08258, 2021.
+10
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+Ni, T., Eysenbach, B., and Salakhutdinov, R. Recurrent
+model-free rl can be a strong baseline for many pomdps.
+arXiv preprint arXiv:2110.05038, 2021.
+Pearce, T., Zaki, M., Brintrup, A., Anastassacos, N., and
+Neely, A. Uncertainty in neural networks: Bayesian
+ensembling. stat, 1050:12, 2018.
+Rafailov, R., Sharma, A., Mitchell, E., Manning, C. D., Er￾mon, S., and Finn, C. Direct preference optimization:
+Your language model is secretly a reward model. Ad￾vances in Neural Information Processing Systems, 36,
+2024.
+Ravari, A., Jiang, G., Zhang, Z., Imani, M., Thomson, R. H.,
+Pyke, A. A., Bastian, N. D., and Lan, T. Adversarial
+inverse learning of defense policies conditioned on human
+factor models. In 2024 58th Asilomar Conference on
+Signals, Systems, and Computers, pp. 188–195. IEEE,
+2024.
+Singi, S., He, Z., Pan, A., Patel, S., Sigurdsson, G. A.,
+Piramuthu, R., Song, S., and Ciocarlie, M. Decision mak￾ing for human-in-the-loop robotic agents via uncertainty￾aware reinforcement learning. In 2024 IEEE Interna￾tional Conference on Robotics and Automation (ICRA),
+pp. 7939–7945. IEEE, 2024.
+Tang, S., Chen, J., and Lan, T. Malinzero: Efficient low￾dimensional search for mastering complex multi-agent
+planning. arXiv preprint arXiv:2511.06142, 2025.
+Teso, S. and Kersting, K. Explanatory interactive machine
+learning. In Proceedings of the 2019 AAAI/ACM Confer￾ence on AI, Ethics, and Society, pp. 239–245, 2019.
+Verma, A., Murali, V., Singh, R., Kohli, P., and Chaudhuri,
+S. Programmatically interpretable reinforcement learning.
+In International Conference on Machine Learning, pp.
+5045–5054. PMLR, 2018.
+Verma, A., Le, H., Yue, Y., and Chaudhuri, S. Imitation￾projected programmatic reinforcement learning. Ad￾vances in Neural Information Processing Systems, 32,
+2019.
+Wang, A., Li, A. C., Klassen, T. Q., Icarte, R. T., and McIl￾raith, S. A. Learning belief representations for partially
+observable deep rl. In International Conference on Ma￾chine Learning, pp. 35970–35988. PMLR, 2023.
+Wu, J., Huang, Z., Hu, Z., and Lv, C. Toward human￾in-the-loop ai: Enhancing deep reinforcement learning
+via real-time human guidance for autonomous driving.
+Engineering, 21:75–91, 2023a.
+Wu, Y., Tang, X., Mitchell, T. M., and Li, Y. Smartplay: A
+benchmark for llms as intelligent agents. arXiv preprint
+arXiv:2310.01557, 2023b.
+Xiao, H. and Wang, P. Llm a*: Human in the loop large
+language models enabled a* search for robotics. arXiv
+preprint arXiv:2312.01797, 2023.
+Xie, J., Zhang, K., Chen, J., Zhu, T., Lou, R., Tian, Y.,
+Xiao, Y., and Su, Y. Travelplanner: A benchmark for
+real-world planning with language agents. arXiv preprint
+arXiv:2402.01622, 2024.
+Xu, W. and Gao, Z. Applying hcai in developing effec￾tive human-ai teaming: A perspective from human-ai
+joint cognitive systems, 2023. URL https://arxiv.
+org/abs/2307.03913.
+Zhang, C., Yang, K., Hu, S., Wang, Z., Li, G., Sun, Y.,
+Zhang, C., Zhang, Z., Liu, A., Zhu, S.-C., et al. Proa￾gent: building proactive cooperative agents with large
+language models. In Proceedings of the AAAI Conference
+on Artificial Intelligence, volume 38, pp. 17591–17599,
+2024.
+Zhang, Z. and Lan, T. Lipschitz lifelong monte carlo tree
+search for mastering non-stationary tasks. arXiv preprint
+arXiv:2502.00633, 2025.
+Zhang, Z., Zhou, H., Imani, M., Lee, T., and Lan, T. Learn￾ing to collaborate with unknown agents in the absence of
+reward. In Proceedings of the AAAI Conference on Artifi￾cial Intelligence, volume 39, pp. 14502–14511, 2025.
+Zheng, W., Sharan, S., Fan, Z., Wang, K., Xi, Y., and
+Wang, Z. Symbolic visual reinforcement learning: A
+scalable framework with object-level abstraction and dif￾ferentiable expression search. IEEE Transactions on
+Pattern Analysis and Machine Intelligence, 2024.
+Zu, W., Song, W., Chen, R., Guo, Z., Sun, F., Tian, Z.,
+Pan, W., and Wang, J. Language and sketching: An llm￾driven interactive multimodal multitask robot navigation
+framework. In 2024 IEEE International Conference on
+Robotics and Automation (ICRA), pp. 1019–1025. IEEE,
+2024.
+11
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+A. Appendix
+A.1. Usage of Large Language Models
+The Large Language Models are used as a significant part of the methodology proposed in this paper. Nevertheless, they are
+not used for research ideation, derivations, proofs, experimental design, data analysis, or writing to the extent that they could
+be regarded as a contributor to authorship or a significant contribution under the conference policy.
+A.2. Theoretical Derivations and Proofs
+In this section, we provide detailed theoretical derivations and proofs of Lemma 4.2, Lemma 4.3, which are mainly inspired
+by previous works (Lecarpentier et al., 2021), and thus leading to our main theorem 4.4. Before that, we need to first prove
+that Definition 4.1 is valid, i.e., there is a unique solution for ds,a.
+Lemma A.1. Given two MDPs M = (S, A, T, R, γ) and M¯ = (S, A, T′
+, R′
+, γ) that differ slightly in their transition
+kernels and reward functions, the following equation on d : S × A → R is a fixed-point equation admitting a unique
+solution for any (s, a):
+ds,a = |R(s, a) − R
+′
+(s, a)| + γ
+X
+s
+′∈S
+V
+∗
+M¯ (s
+′
+)|T(s
+′
+|s, a) − T
+′
+(s
+′
+|s, a)| + γ
+X
+s
+′∈S
+T(s
+′
+|s, a) max
+a′∈A
+ds
+′
+,a′
+Proof. We denote
+Ds,a(M∥M¯ ) = |R(s, a) − R
+′
+(s, a)| + γ
+X
+s
+′∈S
+V
+∗
+M¯ (s
+′
+)|T(s
+′
+|s, a) − T
+′
+(s
+′
+|s, a)|.
+Let L be the functional operator that maps any function d ∈ F(S × A, R) as follows:
+Lds,a = Ds,a(M∥M¯ ) + γ
+X
+s
+′∈S
+T(s
+′
+|s, a) max
+a′∈A
+ds
+′
+,a′ .
+Therefore, for any two functions f and g in F(S × A, R) and any (s, a) ∈ S × A, we have:
+Lfs,a − Lgs,a = γ
+X
+s
+′∈S
+T(s
+′
+|s, a)
+
+max
+a′∈A
+fs
+′
+,a′ − max
+a′∈A
+gs
+′
+,a′
+
+≤ γ
+X
+s
+′∈S
+T(s
+′
+|s, a) max
+a′∈A
+(fs
+′
+,a′ − gs
+′
+,a′ )
+≤ γ∥f − g∥∞.
+Hence, we have ∥Lf − Lg∥∞ ≤ γ∥f − g∥∞. Since γ < 1, L is a contraction mapping in the complete and non-empty
+metric space (F(S ×A, R), ∥· ∥∞). By directly applying the Banach fixed-point theorem, we can conclude that the previous
+equation on ds,a admits a unique solution.
+Next, we move on to prove the one-step Bellman bound in the main text.
+Lemma A.2 (One-step Bellman Bound). With Γ defined as the Bellman Operator on any function Q : S × A → R as:
+ΓQ(s, a) = R(s, a) + γ
+X
+s
+′∈S
+T(s
+′
+|s, a) max
+a′∈A
+Q(s
+′
+, a′
+), (8)
+for any two MDPs M and M¯ , if function Q is already bounded by ∆s,a(M, M¯ ), i.e., |QM(s, a)−QM¯ (s, a)| ≤ ∆s,a(M, M¯ ),
+then we can guarantee:
+|ΓQM(s, a) − ΓQM¯ (s, a)| ≤ ∆s,a(M, M¯ ). (9)
+Proof. Since ∆s,a(M, M¯ ) = min{ds,a(M∥M¯ ), ds,a(M¯ ∥M)}, we can separately prove that |ΓQM(s, a) − ΓQM¯ (s, a)| is
+12
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+less than or equal to both ds,a(M∥M¯ ) and ds,a(M¯ ∥M), and then summarize them to get the conclusion.
+|ΓQM(s, a) − ΓQM¯ (s, a)|
+=
+
+
+
+
+
+R(s, a) − R
+′
+(s, a) + γ
+X
+s
+′∈S
+
+T(s
+′
+|s, a) max
+a′∈A
+QM(s
+′
+, a′
+) − T
+′
+(s
+′
+|s, a) max
+a′∈A
+QM¯ (s
+′
+, a′
+)
+
+
+
+
+
+
+≤ |R(s, a) − R
+′
+(s, a)| + γ
+X
+s
+′∈S
+
+
+
+
+T(s
+′
+|s, a) max
+a′∈A
+QM(s
+′
+, a′
+) − T
+′
+(s
+′
+|s, a) max
+a′∈A
+QM¯ (s
+′
+, a′
+)
+
+
+
+
+≤ |R(s, a) − R
+′
+(s, a)| + γ
+X
+s
+′∈S
+max
+a′∈A
+QM¯ (s
+′
+, a′
+)|T(s
+′
+|s, a) − T
+′
+(s
+′
+|s, a)|
++ γ
+X
+s
+′∈S
+T(s
+′
+|s, a)
+
+
+
+
+max
+a′∈A
+QM(s
+′
+, a′
+) − max
+a′∈A
+QM¯ (s
+′
+, a′
+)
+
+
+
+
+≤ |R(s, a) − R
+′
+(s, a)| + γ
+X
+s
+′∈S
+V
+∗
+M¯ (s
+′
+)|T(s
+′
+|s, a) − T
+′
+(s
+′
+|s, a)|
++ γ
+X
+s
+′∈S
+T(s
+′
+|s, a) max
+a′∈A
+|QM(s
+′
+, a′
+) − QM¯ (s
+′
+, a′
+)|
+≤ Ds,a(M∥M¯ ) + γ
+X
+s
+′∈S
+T(s
+′
+|s, a) max
+a′∈A
+∆s
+′
+,a′ (M, M¯ )
+≤ Ds,a(M∥M¯ ) + γ
+X
+s
+′∈S
+T(s
+′
+|s, a) max
+a′∈A
+ds
+′
+,a′ (M∥M¯ )
+≤ ds,a(M∥M¯ ). . . . Using Lemma A.1
+Similarly, by exchanging the order of ΓQM(s, a) and ΓQM¯ (s, a), we can also derive:
+|ΓQM(s, a) − ΓQM¯ (s, a)| ≤ ds,a(M¯ ∥M)
+By combining these two inequations, we can finally prove that:
+|ΓQM(s, a) − ΓQM¯ (s, a)| ≤ ∆s,a(M, M¯ ).
+With Lemma A.2, the local pseudo-Lipschitz continuity of the optimal Q-function can therefore be derived from induction.
+Lemma A.3 (Local pseudo-Lipschitz continuity of Optimal Q-value). For two MDPs M, M¯ , for all (s, a) ∈ S × A, we
+have: |Q∗
+M(s, a) − Q∗
+M¯ (s, a)| ≤ ∆s,a(M, M¯ ).
+Proof. Suppose we are using the same value iteration algorithm for both M and M¯ . Then, the initial Q-function of each
+state and action should be exactly the same:
+|Q
+0
+M(s, a) − Q
+0
+M¯ (s, a)| = 0 ≤ ∆s,a(M, M¯ ).
+In each value iteration, the q-function is updated by the Bellman operator:
+Q
+n+1
+M (s, a) = ΓQ
+n
+M(s, a) = R(s, a) + γ
+X
+s
+′∈S
+T(s
+′
+|s, a) max
+a∈A
+Q
+n
+M(s
+′
+, a′
+), ∀n ∈ N,
+Hence, by applying induction and Lemma A.2, we have:
+|Q
+n
+M(s, a) − Q
+n
+M¯ (s, a)| ≤ ∆s,a(M, M¯ ), ∀n ∈ N.
+The value iteration converges to the optimal Q-function: limn→∞ Qn
+M(s, a) = Q∗
+M(s, a), therefore we can conclude that
+Q∗
+is pseudo-Lipschitz continuous in the local MDP space with:
+|Q
+∗
+M(s, a) − Q
+∗
+M¯ (s, a)| ≤ ∆s,a(M, M¯ ).
+13
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+With Lemma A.3, we can deliver the proof of the main theorem in this paper as the upper bound of return for an unknown
+knowledge gap.
+Theorem A.4 (Upper bound of return for an unknown knowledge gap). Given two MDPs Mφ1
+, Mφ2 with φ1, φ2 ∈ Φ, for
+all s0 ∈ S and an unknown intermediate MDP Mφ∗ , φ∗ = λφ1 + (1 − λ)φ2, λ ∈ (0, 1), the upper bound U on J(π
+∗
+φ∗ |φ
+∗
+)
+can be defined as:
+J(π
+∗
+φ∗ |φ
+∗
+) ≤ Uφ∗ (φ1, φ2) = min{J(π
+∗
+φ1
+|φ1), J(π
+∗
+φ2
+|φ2)} + ∆s0,a0
+(Mφ1
+, Mφ2
+), (10)
+in which a0 = maxa∈A ∆s0,a(Mφ1
+, Mφ2
+)
+Proof. Recalling the definition of optimal Q-function:J(π
+∗
+φ∗ |φ
+∗
+) = maxa∈A Q∗
+Mφ∗
+(s0, a), we have:
+|J(π
+∗
+φ∗ |φ
+∗
+) − J(π
+∗
+φ1
+|φ1)| = | max
+a∈A
+Q
+∗
+Mφ∗
+(s0, a) − max
+a∈A
+Q
+∗
+Mφ1
+(s0, a)|
+≤ max
+a∈A
+|Q
+∗
+Mφ∗
+(s0, a) − Q
+∗
+Mφ1
+(s0, a)|
+≤ max
+a∈A
+∆s0,a(Mφ∗ , Mφ1
+)
+≤ max
+a∈A
+∆s0,a(Mφ1
+, Mφ2
+)
+Similarly, we can also prove that |J(π
+∗
+φ∗ |φ
+∗
+) − J(π
+∗
+φ2
+|φ2)| ≤ maxa∈A ∆s0,a(Mφ1
+, Mφ2
+). Combining these two, we can
+conclude the proof.
+A.3. Detailed Algorithmic Implementation
+A.3.1. PSEUDOCODE
+The overview pseudocode of MINT is divided into the training phase and deployment phase, demonstrated in Algorithm 1
+and Algorithm 2, respectively. The details of UA-DQN training can be found in its original paper (Clements et al., 2019),
+while the node expansion and curation details are mainly explained in the main text.
+Algorithm 1 MINT Training Phase
+Initialize replay buffer B, UA-DQN Qθ
+for i = 0 → Ne do
+Reset the environment Mφ with a randomized descriptor φ. Get initial state s = s0 from Mφ
+while done is False do
+Choose action a according to policy derived from Qθ(s, a|φ)
+Execute a, observe reward r, next state s
+′
+, terminal signal done
+Add (s, φ, a, r, s′
+) to B
+Randomly generate partial knowledge gap u masking φ → Φu
+Generate partial gap u, create masked descriptor space Φu
+Add additional sample (s, Φu, a, r, s′
+) to B
+Update θ with B using the loss function defined in UA-DQN
+A.3.2. HYPERPARAMETERS
+Table 4 shows the major hyperparameters we use in MINT experimental settings.
+A.3.3. LLM PROMPTS
+Here we present LLM prompt examples for branch merging, query curation, and tree updating in Listing 1, Listing 2, and
+Listing 3, respectively. The response of each LLM will be pre-processed and then encoded for usage.
+Given the following tree structure:
+Node 0 (root): {Type=Unknown, Subtype=Unknown, Value range:[0,1], Optimal Action:0, Child:
+Node 1, Node 2}
+Node 1: {Type=Transition, Subtype=Unknown, Value range:[0,1], Optimal Action:1, Child:Node
+3, Node 4, Node 5}
+14
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+Algorithm 2 MINT Deployment Phase
+while done is False do
+Get current state s from the environment.
+if no uncertain object detected then
+a
+∗ = arg maxa Qθ(s, a|∅)
+Execute a
+∗
+, continue
+if new uncertain object detected then
+Construct root node from initial gap u0 and current state s
+u = u0
+while u exists do
+Calculate µu(s, a), σ
+2
+u(s, a) for each a using Qθ
+a
+∗
+u = arg maxa µu(s, a)
+g(u) = µu(s, a∗
+u) − maxa̸=a∗
+u
+µu(s, a)
+if g(u) ≤ λgσu(s, a∗
+u) and not reaching depth limit then
+Expand node u
+Move to next node u using BFS.
+for k = 0, 1, · · · , K do
+sample φ1, φ2 as the boundary of Φuk
+if arg maxa Qθ(s, a|φ1) = arg maxa Qθ(s, a|φ2) then
+Break
+qk = LLMCuration(uk)
+Get human answer yk from qk
+Update uk to uk+1 using qk and yk via LLM
+Execute a
+∗ = arg maxa µuk
+(s, a).
+Hyperparameters Values
+Learning Rate lr 1e-4
+Epsilon ε 0.05
+Batchsize 256
+Discount factor(γ) 0.99
+Number of quantiles 50
+Replay Buffer Size 1e6
+λd 1.0
+Depth Limit TD 5
+Maximum Number of Queries K 5
+LLM Temperature 0.5
+Episode Length(MiniGrid) 400
+Training Episode 5e7
+Table 4. Hyperparameters in MINT
+15
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+...
+Identify redundant branches or leaves that leading to identical optimal action. Output the
+tree structure with the same format.
+Listing 1. Branch Merging Prompt Example
+Given the current symbolic tree structure:
+Node 0 (root): {Type=Unknown, Subtype=Unknown, Value range:[0,1], Optimal Action:0, Child:
+Node 1, Node 2}
+Node 1: {Type=Transition, Subtype=Unknown, Value range:[0,1], Optimal Action:1, Child:Node
+3, Node 4, Node 5}
+Node 2: {Type=Reward, Subtype=Unknown, Value range:[0,1], Optimal Action:0, Child:None}
+Node 3:{Type=Transition, Subtype= determined, Value range:[1,1], Optimal Action:1, Child:
+None}
+Node 4:{Type=Transition, Subtype= determined, Value range:[0,0], Optimal Action:0, Child:
+None}
+Node 5:{Type=Transition, Subtype= stochastic, Value range:[0,1], Optimal Action:0, Child:
+None}
+Formulate a single yes/no question based on "Type" to resolve the uncertainty in optimal
+action. Your question should have the maximal information gain and divide the original
+tree into two sub-trees with nearly consistent optimal actions.
+Listing 2. Curation Prompt Example
+The current symbolic tree structure is as follows:
+Node 0 (root): {Type=Unknown, Subtype=Unknown, Value range:[0,1], Optimal Action:0, Child:
+Node 1, Node 2}
+Node 1: {Type=Transition, Subtype=Unknown, Value range:[0,1], Optimal Action:1, Child:Node
+3, Node 4, Node 5}
+Node 2: {Type=Reward, Subtype=Unknown, Value range:[0,1], Optimal Action:0, Child:None}
+Node 3:{Type=Transition, Subtype= determined, Value range:[1,1], Optimal Action:1, Child:
+None}
+Node 4:{Type=Transition, Subtype= determined, Value range:[0,0], Optimal Action:0, Child:
+None}
+Node 5:{Type=Transition, Subtype= stochastic, Value range:[0,1], Optimal Action:0, Child:
+None}
+Given the fact that the answer to the question "Is the uncertainty about a Transition
+parameter?" is "yes", remove branches inconsistent with this response and clearly
+state the pruned tree structure.
+Listing 3. Tree Updating Prompt Example
+A.4. Additional Experimental Details and Results
+A.4.1. ENVIRONMENT DETAILS
+In this paper, we use three different environments:MiniGrid, Atari Pacman, and NVIDIA Isaac-based environments. The
+screenshots of each environment are presented in Figure 3.
+MiniGrid is a maze-like environment, with the agent starting from the top left. The goal of the agent is to reach the goal,
+marked as the green block in the top right, within minimal steps. When the agent gets to the green block, it will receive a
+reward of 10. Otherwise, the agent will get a reward of -0.1 for each step. The episode ends when the agent reaches the goal
+or maximum steps are used. The agent can go to neighboring blocks in four directions, which is also the action space. Grey
+blocks refer to a wall that the agent cannot stand on or go through. There are 1-5 uncertain objects in certain fixed locations
+of the environment, marked as blue blocks, which either have an effect on transition or reward with a random value. The
+observation space of the agent will be its local view (7 × 7 square in front of it) and current location.
+16
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+(a) (b) (c-1) (c-2)
+Figure 3. Screenshots of the environments used in this paper. (a)MiniGrid (b)Atari Pacman (c-1) an overview of NVIDIA Isaac
+environment (c-2) an example of drone view in Isaac environment.
+The Atari Pacman environment is mainly based on its original game setting. However, we inject an uncertain object marked
+as the white rectangle in the raw frames. This uncertain object either has an effect on the transition or reward with a random
+value. By using template matching, we can locate the agent and thus manipulate the reward function and transition when
+there is overlap. Besides, we use the signal function to regularize the original reward in Atari environment into {0, 1}.
+Finally, we create a high-fidelity emergency response scenario based on the Nvidia Isaac platform, in which a drone is asked
+to rescue an injured person in an unseen warehouse environment via visual 3D reconstruction, as shown in Figure 3 (c-1).
+Inside this warehouse, there is a fired forklift, an obstacle hidden by the smoke, and an extra injured person in another room.
+A VLM model will first scan the surroundings and execute 3D reconstruction, then locate the coordinates of each object.
+Next, the drone controlled by LLM will first plan a path represented in a sequence of coordinates to achieve the specific
+goals, then execute low-level control commands to move along this path.
+A.4.2. COMPUTATIONAL RESOURCES
+All of the experiments in this paper are conducted on a server with an AMD EPYC 7513 128-Core Processor CPU and an
+NVIDIA RTX A6000 GPU.
+A.4.3. PERFORMANCE COMPARISON WITH INFERENTIAL LLMS
+One of the drawbacks of the pure LLM method in MiniGrid environment is that LLM can be overly conservative in dealing
+with the uncertainties. It calls classical path-finding algorithms to reach the target and likely avoids the uncertainty blocks,
+even though it can be a positive reward or have little impact on transition, yielding relatively low reward compared to
+MINT, despite a good success rate. On the other hand, Query-A asks for optimal action whenever the variance is high. It
+assumes that a human user always gives the optimal action recommendation, thus achieving a similar reward as MINT. But
+human response is limited to the current state/choices in Query-A, unlike MINT, which can learn new knowledge with each
+response and apply it to reason new states/choices.
+The point of comparing pure LLM approaches with MINT is that MINT combines neural policy (UA-DQN) with LLM to
+provide the optimal action based on variance estimates and human binary queries. This hybrid ensures robustness where
+pure LLMs fail.
+Currently, we’re using GPT-4o inside MINT in MiniGrid and Atari environments (will clarify this in the revision), and
+comparing it with pure LLM, also using GPT-4o and other advanced versions. Since MINT introduces a neuro-symbolic
+approach, we feel this comparison can demonstrate the advantage of MINT’s neuro-symbolic approach. In the comparison,
+LLM methods require a full view of the environment (except details about the uncertainty) to plan the path. Compared with
+advanced models (o3 and o3-mini), MINT achieves comparative results by only using a low-level LLM (4o) and partial
+observation. We also conducted experiments using a stronger LLM inside MINT, i.e., o3 with long-form and multi-step
+reasoning capability, with results in Table 5.
+The result shows that using an advanced LLM doesn’t bring much improvement over the original MINT, since the
+performance of MINT with 4o is already close to the optimal. However, since o3 is a long, multi-step reasoning model with
+an explicit chain of thoughts, the time cost of using such an advanced LLM is huge, demonstrating another advantage of
+17
+
+--- PAGE ---
+
+MINT: Minimal Information Neuro-Symbolic Tree for Objective-Driven Knowledge-Gap Reasoning and Active Elicitation
+LLMs MiniGrid Atari 1 object 3 object 5 object
+4o Success% 99.6 ± 0.5 100 ± 0 97.0 ± 0.9 -
+4o Avg. Reward 9.29 ± 1.47 9.90 ± 1.09 9.56 ± 2.31 411.1 ± 28.8
+o3 Success% 100 ± 0 100 ± 0 98.6 ± 1.2 -
+o3 Avg. Reward 9.91 ± 0.48 9.88 ± 0.91 9.76 ± 1.37 428.7 ± 30.6
+Table 5. Comparative results with different models used in MINT.
+MINT in saving the time cost.
+A.4.4. UNCERTAINTY DECLINE ANALYSIS
+We show the results of uncertainty decreasing over queries with human interactions in Table 6. The experiment is taken
+in the MiniGrid Environment, measuring the average uncertainty ( estimated by the variance of Q-value) after a different
+number of queries.
+Avg. Uncertainty / Queries 0 1 2 3 4
+5 objects 6.50 5.36 4.13 4.07 3.88
+3 objects 5.73 4.14 3.79 3.13 2.93
+1 object 1.37 0.40 0.05 0.06 0.04
+Table 6. Uncertainty Decline Analysis in the MiniGrid Environment.
+From the results, the uncertainty decreases most at the first two queries, which meets our expectation that MINT will
+generate the query that maximizes the information gain. Besides, in the 1-object scene, the average uncertainty drops to
+nearly zero after only two queries, while with increasing uncertainties, more queries are required.
+18

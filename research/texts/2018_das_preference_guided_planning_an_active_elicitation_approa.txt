@@ -1,0 +1,871 @@
+Preference-Guided Planning: An Active Elicitation Approach
+Mayukh Das
+University of Texas, Dallas
+mayukh.das1@utdallas.edu
+Phillip Odom
+Indiana University, Bloomington
+phodom@indiana.edu
+Md. Rakibul Islam
+Washington State University
+mislam@eecs.wsu.edu
+Janardhan Rao (Jana) Doppa
+Washington State University
+jana@eecs.wsu.edu
+Dan Roth
+University of Pennsylvania
+danroth@seas.upenn.edu
+Sriraam Natarajan
+University of Texas, Dallas
+sriraam.natarajan@utdallas.edu
+ABSTRACT
+Planning with preferences has been employed extensively to quickly
+generate high-quality plans. However, it may be difficult for the
+human expert to supply this information without knowledge of the
+reasoning employed by the planner and the distribution of planning
+problems. We consider the problem of actively eliciting preferences
+from a human expert during the planning process. Specifically, we
+study this problem in the context of the Hierarchical Task Network
+(HTN) planning framework as it allows easy interaction with the hu￾man. Our experimental results on several diverse planning domains
+show that the preferences gathered using the proposed approach
+improve the quality and speed of the planner, while reducing the
+burden on the human expert.
+KEYWORDS
+Active Preference Elicitation; Human-in-the-loop; Planning; Human￾Agent Interaction
+1 INTRODUCTION
+Planning under uncertainty has exploited human (domain) expertise
+in several different directions [2, 6, 7, 9, 15, 23, 31, 33]. This con￾trasts with traditional learning techniques that require large amount
+of labeled data and treat the human as a “mere labeler". One key
+research thrust in this direction is that of specifying preferences as
+advice to the planner in order to reduce the search over the space
+of plans. While successful, most of the preference specification ap￾proaches require that the human input be provided in advance before
+planning commences. There are at least two main issues with this
+approach: (1) the human sometimes provides the most “obvious"
+advice that can be potentially inferred by calculating the uncertainty
+in the plan space, and (2) the planner may not reach the plan space
+where the preferences apply.
+We propose a framework in which the planner actively solicits
+preferences as needed. More specifically, our proposed planning
+approach computes the uncertainty in the plan explicitly and then
+queries the human expert for advice as needed. This approach not
+only removes the burden on the human expert to provide all the
+advice upfront but also allows the learning algorithm to focus on
+the most uncertain regions of the plan space and query accordingly.
+Thus, it avoids human effort on trivial regions and improves the
+relevance of the preferences.
+We present an algorithm for active preference elicitation in plan￾ning called the preference-guided planner (PGPLANNER) to denote
+that the agent treats the human advice as soft preferences and solicits
+these preferences as needed. We consider a Hierarchical Task Net￾work (HTN) planner for this task as it allows for seamless natural
+interaction with humans who solve problems by decomposing them
+into smaller problems. Hence, HTN planners can facilitate humans
+in providing knowledge at varying levels of generality. We evaluate
+our algorithm on several standard domains and a novel blocksworld
+domain where we compare against several baselines. Our results
+show that this collaborative approach allows for more efficient and
+effective problem solving compared to the standard planning as well
+as providing all the preferences in advance.
+Contributions: Our key contributions include: (1) We introduce
+active preference elicitation for HTN planning; (2) Our framework
+treats the human input as soft preferences and allows to trade-off
+between potentially a sub-optimal expert and a complex plan space;
+and (3) We evaluate our algorithm on several tasks and demonstrate
+its efficacy against other baselines.
+2 BACKGROUND AND RELATED WORK
+Given an initial state and a goal specification as a specific instance
+of a planning task, automated planners produce a sequence of ac￾tions (aka. plan) to satisfy the goal specification. The most basic
+form of automated planning is computationally hard (specifically,
+PSPACE-complete [8]). However, real-world applications require
+fast planners to satisfy time constrains. Consequently, there is a large
+body of work to address this challenge [13]. Some representative
+approaches include reduction to SAT solving [4, 17, 18]; forward
+state space search with human-designed heuristics [14, 38], learned
+heuristics from solved planning problems [35–37]; planning with
+human-written control knowledge [3, 10]; and solving probabilistic
+planning via reduction to deterministic planning [39]. Learning￾based and knowledge-based approaches have seen great success, but
+they assume a fixed knowledge representation and can be brittle.
+Our PGPLANNER relates closely to mixed-initiative planning [1,
+11, 32], which interleaves planning by the expert with automated
+planning. However, they are conceptually different in the expert’s
+role and intervention in the planning process. Mixed-initiative plan￾ning is a negotiation between an agent and human on mutable
+goals/sub-goals, and partial plans and intervention can be initiated
+by either party. On the other hand, PGPLANNER is responsible for
+only acquiring expert knowledge wherever it is expected to be most
+useful. PGPLANNER builds on the HTN planning framework since
+it allows the human to encode coarse knowledge and subsequently
+learn fine-grained knowledge via interaction.
+HTN Planning: An HTN planner [13], one of the well-known neo￾classical planners, searches for valid plans in the space of tasks and
+arXiv:1804.07404v1 [cs.AI] 19 Apr 2018
+
+--- PAGE ---
+
+sub-tasks by recursively decomposing the current task into sub-tasks
+based on pre-defined control knowledge, called methods, and adding
+the sub-tasks into the current set. If a primitive task is solvable by an
+atomic action, it is removed from the set of tasks, the action is added
+to the plan, and the state is changed. Other non-primitive tasks are
+then decomposed further. The resultant network of decompositions
+is a task network. Formally,
+DEFINITION 1. A task network is directed acyclic graph W =
+(N, E). A directed edge e = ⟨τ , τ
+(sub)
+⟩, where τ , τ
+(sub) ∈ N and
+e ∈ E, is always from a task τ to one of its sub-tasks τ
+(sub)
+( i.e.
+τ
+(sub) ∈ subtasks(τ )).
+DEFINITION 2. A method is a tuple mτ = (τ , F (a,s), {τj }
+k
+j=1
+)
+where τ is the task for which mτ is applicable, F (a,s) ensures
+mτ is admissible (when s satisfies a) in current state s (a is some
+admissibility criteria) and {τj }
+k
+j=1
+is the set of sub-tasks to which
+the task τ will be decomposed on application of mτ .
+Note that the above definition formalizes admissibility in a gen￾eralized fashion, independent of representational syntax. In HTN
+domain descriptions, however, admissibility of methods is repre￾sented as preconditions or a first order conjunctive formula that the
+current state s must satisfy.
+DEFINITION 3. A hierarchical task network problem is defined
+as P = (s0,w0,O, M) where s0 is the initial state, w0 is the initial
+task network, O is the set of operators (atomic actions) and M is the
+set of decomposition methods.
+As an intuitive example of how HTNs facilitate human experts
+in providing knowledge/feedback, consider building a house. The
+primary task is “Build House” which can be decomposed into
+subtasks: “Build House” → [“Build Foundation”, “Build Walls”,
+“Build Roof”]1
+. Again the subtask “Build Foundation” can be de￾composed further: “Build Foundation” → [“Dig x ft”, “Lay Rein￾forcement Bars”, “Pour Concrete”]2
+(superscripts indicate levels
+of decomposition). Methods guide how such tasks need to be de￾composed. Clearly, the varying levels of task abstraction allow for
+a human to provide feedback at different levels of generality. For
+instance, a human could say “Base needs to be deeper than 10 ft” at
+“Dig x ft” level (level 2) or (s)he could also say “Foundation must
+be 1/3
+r d the height of the house” at the higher “Build Foundation”
+task level (level 1).
+Preference Elicitation: There has been a surge in the interest for
+using human experts to improve decision-making [16, 20, 26, 30, 31].
+While distinct methods differ in the form of knowledge that can be
+specified, preference elicitation has been explored inside automated
+planning [5, 7, 15, 23, 31], in reinforcement learning (RL) [21, 22,
+24, 34] and inverse reinforcement learning (IRL) [20, 26].
+The most similar preferences to those used in our approach are
+IF-THEN statements where the IF defines the conditions (without
+negation) under which the preferences should apply and the THEN
+represents the preference. In RL or IRL, preferences could represent
+sets of preferred/non-preferred actions in a given set of states [19, 34].
+In HTN planning, preferences could correspond to preferred/non￾preferred methods for decomposing certain tasks [30]. Across these
+approaches, preferences have shown to be a good choice for specify￾ing expert knowledge.
+However, many of these approaches require all of the prefer￾ences/advice upfront. This requires the domain expert who may not
+be a machine learning expert to provide the knowledge that would
+be useful for the learner. Alternatively, our approach solicits pref￾erences during planning only as needed. This allows for effective
+interaction by reducing the number of uninformative queries.
+Recent work on active advice-seeking [26] introduces a frame￾work to allow the learning algorithm to request preferences over
+interesting areas of the feature or state space. To the best of our
+knowledge, our approach is the first to actively solicit preferences in
+the planning setting.
+Key contributions: Unlike active advice-seeking, planning does
+not have training examples from which to generalize. Instead, we
+select points to query during the planning process where the prefer￾ences may have the most impact. We show that even when learning
+without examples, an active learning framework can guide the learner
+towards effective and efficient communication with domain experts.
+3 ACTIVE PREFERENCE-GUIDED
+PLANNING
+Preference-guided planning employs preferences to guide the search
+through the space of possible plans, a list of primitive actions. We
+make use of HTNs to search through these plans by recursively
+breaking a higher-level task into sub-tasks until every task can be
+solved using primitive actions. Our work differs from prior research
+on preference-based planning [31] in two distinct ways: 1) Our
+preferences are not used to define the best plan. Instead, they guide
+the decomposition of the network to efficiently find high-quality
+plans; and 2) We aim to actively acquire preferences as needed
+during the search process as opposed to requiring the preferences
+upfront. Our preferences are defined as:
+DEFINITION 4. A user-defined preference is defined as a tuple
+P = (∧fi
+, τj
+, M+
+τj
+, M−
+τj
+), where ∧fi corresponds to conditions of the
+current state under which the preference should be applied1
+, τj
+is
+the relevant task, M+
+τj
+is the set of methods which are in the user’s
+preferred set and M−
+τj
+is the set of methods which are in the user’s
+non-preferred set.
+A preference can be considered an IF-THEN rule where ∧fi cor￾responds to the conditions of the current state under which the pref￾erence should apply to a particular task, τj
+, and M+
+τj
+/M−
+τj
+represents
+the method(s) preferred/non-preferred by the user for decomposition.
+It is important to note that a preference may be defined for (1) all
+instances of a particular task (∧fi = true), (2) only a single instance
+of a task or, (3) any level of abstraction in-between.
+Our approach uses these preferences to guide the search through
+the space of possible decompositions in the HTN. Consider the
+network shown in Figure 1. Each node in the network is labeled by
+the current state - the current configuration of the blocks - and task.
+For example, the root node represents the task τ1 of clearing block B
+in the state where block F is on A, A is on B, etc. Note that we use
+predicate notation internally to represent the states. The edges in the
+network represent decompositions and are labeled with the method
+name. Method m1 breaks task τ1 into the operator PutOnTable(F )
+and, recursively, the task clear(B).
+1We use ∧fi
+to denote that this could be a set of multiple conditions
+2
+
+--- PAGE ---
+
+EXAMPLE 1. Figure 1 represents a preference
+P = (Space(Table),Clear(B), {PutOnTable}, {StackonE})
+in Blocks World. Shaded green areas represent preferred decomposi￾tion while shaded red areas represent non-preferred decompositions.
+Figure 1: Preference guided search in a Blocks world problem. Rectan￾gular nodes signify a task or a set of tasks to be solved. The admissible
+methods for decomposing the task τ1 are m1, m2 and m3. Note how in
+the lower sub-tree we have an additional admissible method m4. Block
+configuration diagrams signify the current state at every step. The green
+and red shaded areas denote preferred and non-preferred decomposi￾tions (best viewed in color).
+The preference represents the intuition that it is beneficial to build
+towers of blocks when all the blocks are on the table as they can be
+positioned quickly. As specified, this single preference can apply
+at multiple points during the search. The effect of the preferences
+is to update the distribution that increases the probability of the
+methods M+ and decreases the probability of the methods M−. The
+subtree for M+ is highlighted in green while the subtree for M−
+is shown in red. While a similar preference can be given upfront,
+our active approach evaluates whether this preference is necessary
+by estimating the quality of each method. Therefore, our approach
+increases the value of each preferences by reducing redundancy that
+may be present in upfront preferences.
+In the context of acquiring preferences from the expert, although
+we may assume availability of the expert throughout the planning
+process, we aim to rely on him/her only when necessary. This setting
+is similar to stream-based active learning [12] where examples are
+shown online and the algorithm must decide whether to query for a
+label for the example or ignore it. Instead of acquiring a label, our
+preferences are more general allowing the expert to prefer/non-prefer
+methods for decomposition. A query is solicited over the current
+state sn and the current task tn,
+DEFINITION 5. A query is defined over an HTN node n as a tuple
+qn = (sn, τn).
+An expert’s response to a query is a preference. As HTNs are
+hierarchical, the expert is not restricted to providing preferences
+only over the current state/task. It could also be defined over any
+subset of the state space that contains sn. The expert selects the
+proper generality of the preference. When the space is factored, this
+involves removing features or introducing variables in description of
+sn.
+EXAMPLE 2. In Figure 1, Clear(B) at the root node has 3 differ￾ent decomposition choices all of which may seem equally valuable
+to PGPlanner. The following query would be generated:
+q = (< Space(Table),On(A, B) ∧ On(F,A), ... >, τ = Clear(B))
+The expert may provide the preference specified in Example 1. Note
+that in that case, the expert gives a general advice that applies to
+any state in which there is space on the table.
+3.1 Problem Overview
+PGPLANNER finds a plan given an HTN defining the initial state/goal
+task(s), and access to an expert. The goal of PGPLANNER is to find
+the policy π, a distribution over the methods for each HTN node n,
+such that the best plan is reached:
+arg min
+π
+
+J(π) = TEn∼dπ
+Cπ (n)
+
+(1)
+J(π) is the total expected cost of finding a plan. If π is used to se￾lect decompositions, dπ represents the distribution of HTN nodes
+reached. T is the depth of the decomposition. Cπ (n) is the expected
+cost at node n. Cπ (n) = Em∼πnC(n,m) where C(n,m) is the im￾mediate cost of selecting m at node n. If the planner aims to find
+the shortest plan, then the immediate cost C will be the number of
+actions added to the current plan.
+PGPLANNER, Algorithm 1, recursively searches through the
+space of possible HTN decompositions to reach a valid plan. Each
+node n in the HTN with task τn could potentially decompose in
+several ways according to the available methods (Mτn
+). The cost of
+selecting a method m ∈ Mτn
+(Cπ (n) for π(n) = m) is estimated by
+rolling out the current plan and then approximating the distance to
+the goal. The methods are also scored according to the current set
+of preferences. The overall cost estimate (Cˆ(m)) is a combination of
+this preference score and the estimated cost function. Finally, this is
+converted into a probability distribution (π) over the methods Mτn
+.
+If this distribution has a high-level of uncertainty (entropy in our
+case), the expert is queried about the current set of possible methods.
+3.2 The algorithm
+The PGPLANNER maintains a Frontier, the set of all HTN nodes
+that have to be explored. It is initialized with 1 or more nodes
+containing the goal task(s). PGPLANNER proceeds by recursively
+decomposing the task τn of the node n at the head of the frontier and
+inserting new nodes for the sub-tasks of τn. The methods of non￾primitive tasks are recursively selected based on Cˆ(m) (lines 21-30).
+Primitive tasks are solved by adding the operator to the current plan
+(line 32). This apply step updates the plan for all ancestors of the
+current node.
+When evaluating a node n of the HTN (EVALNODE), the methods
+m ∈ Mτn
+represent the set of possible choices. We estimate the cost
+Cˆ(m) for each method by rolling out for d steps. Lm represents the
+estimated cost of the roll-out on methodm. In our case it corresponds
+to the plan length. Dm approximates cost to reach the goal state from
+the state after the roll-out is completed (line 43). This distance,
+denoted as δ, is the number of unsatisfied goal atoms in the current
+state. Along with the estimated cost, methods are also evaluated
+with respect to the set of preferences by the adherence score (Am).
+This score (line 45) is determined by the number of preferences
+3
+
+--- PAGE ---
+
+Algorithm 1 Preference-Guided Planning
+1: procedure PGPLANNER(s0, w0, O, M)
+2: F ront ier ← all nodes in w0, Pl ans = ∅, P = ∅
+▷ P denotes preference set
+3: while Pl ans == ∅ and F ront ier , ∅ do
+4: cur r Pl an ← RECURSRCH(∅, F ront ier)
+5: if cur r Pl an , ∅ and cur r Pl an , NU LL then
+6: Pl ans ← Pl ans ∪ cur r Pl an
+7: end if
+8: end while
+9: return Pl ans
+10: end procedure
+11: procedure RECURSRCH(cur r Pl an, F ront ier)
+12: if F ront ier , ∅ then
+13: n = POP(F ront ier)
+14: if τn is non-primitive then
+15: π (Mτn
+), U (Mτn
+) ← EVALNODE(n, P)
+16: if Not ACCEPTABLEUNCERTAINTY(U ,n) then
+17: P ← P ∪ QUERYEXPERT(m, s)
+▷ Generate query and acquire preference
+18: π (Mτn
+), U (Mτn
+) ← EVALNODE(n, P)
+19: end if
+20: Mcur = Mτn
+21: while Mcur , ∅ do
+22: M∗ ← arg maxm π (Mcur ) ▷ m ∈ Mcur r
+23: {n
+′
+} ← DECOMPOSE(τn, M∗
+)
+24: N ew F ront ier ←PUSH(F ront ier, {n
+′
+})
+▷ Temporary frontier stack
+25: r etV al ← RECURSRCH(cur r Pl an, N ew F ront ier)
+▷ Recursive call
+26: if r etV al , NU LL then
+27: return retVal ▷ Backtracking
+28: end if
+29: Mcur ← Mcur − M∗
+30: end while
+31: else
+32: if Success 
+apply(cur r Pl an, sn, aτn
+)
+
+then
+▷ Applying primitive action to current plan
+33: return cur r Pl an
+34: end if
+35: end if
+36: end if
+37: return NULL ▷ Backtracking
+38: end procedure
+39: procedure EVALNODE(HTN node n, Preference P)
+40: Cˆ = ∅ ▷ Set of scores ∀m : m ∈ Mτn
+41: for each m ∈ Mτn do
+42: Node rm ← ROLLOUT(m, n, d)
+▷ rollout depth d is set to a constant
+43: Lm ← cost(pl anrm ), Dm ← δ (srm , дoal)
+44: P(sn) ← ∀p∈P (∧f
+j
+i
+∧ sn = t rue) ∧ (τp = τn)
+45: Am ← N
++
+m(P(sn)) − N
+−
+m(P(sn))
+46: Cˆ ← Cˆ ∪ ⟨m, ((D)
+−1 + (L)
+−1 + A)⟩
+▷ Maximize adherence & minimize cost
+47: end for
+48: Compute π (Mτn
+)
+49: Compute U (Mτn
+) ← Í
+m∈Mτn
+p(m). log(1/p(m))
+▷ Entropy from π
+50: return π (Mτn
+), U (Mτn
+)
+51: end procedure
+applying to the current node n (P(sn)). The number of preferences
+which prefer method m is represented by N
++
+m while N
+−
+m represents
+the number of preferences which non-prefer it. Notice that this
+formulation could allow conflicting preferences on a single method
+and task. The final score (Cˆ(m)) is a combination of the estimated
+cost (Lm,Dm) and the adherence score (line 46). We convert this
+score into a distribution (π(n)) over the methods using a Boltzmann
+distribution, p(m) = e
+Cˆ(m)
+/
+Í
+x ∈Mτn
+e
+Cˆ(x) where m ∈ Mτn
+and
+p(m) = π(n,m). This distribution is used in two ways: to select the
+exploration order of the methods and to decide whether a query is
+necessary.
+The query decision is based on the uncertainty over the set of
+possible methods (lines 16-19). Inspired by the success of Active
+Learning[29], we use the uncertainty measure to query the expert.
+However, one could replace this with any function that needs to be
+optimized - cost to goal, depth from the start state or a domain spe￾cific utility function etc. to name a few. PGPLANNER uses entropy
+computed from π(n) as the measure of uncertainty. Our framework
+uses a threshold on the entropy as the Not ACCEPTABLEUNCER￾TAINTY to initiate a query. The expert can provide decomposition
+preferences over all tasks of a given type, specify preferences over a
+single instance of a task, or even provide a plan to solve a particular
+subtask. This provides an expressive framework for the expert to
+interact with the planner. The interaction is driven by the planner,
+allowing it to only ask as needed.
+Overall, PGPLANNER interacts with the expert to guide the search
+through the space of possible plans. This allows our algorithm to
+learn potentially better plans in a more efficient manner. We now
+briefly analyze some of the properties of PGPLANNER.
+Difference in obtaining preference at various steps: First, we aim
+to quantify getting preference in earlier steps when compared to
+getting preference at later steps. Let us denote the probability of
+choosing a method according to the optimal plan as p
+o
+(m) given by
+the Boltzmann distribution. Recall that the cost of selecting method
+m at HTN node n as C(n,m) and the cost of a policy π is Cπ (n) =
+Em∼πnC(n,m). Now if we use a boolean error function that is set
+when the method at node n is not chosen according to the policy
+(e(n,m) = I(m , π
+∗
+(n)), then the error of the policy is eπ (n) =
+Em∼πn
+e(n,m).
+Our goal is to minimize the total expected cost of a policy π,
+J(π) = TEn∼dπ
+Cπ (n). Ross and Bagnell [28] have shown for any
+policy π, J(π) ≤ J(π
+∗
+)+kTϵ¯, where π
+∗
+is the optimal policy,T is the
+task horizon, k is the number of steps to the goal, and ϵ¯ =
+1
+T
+Í
+i
+ϵi
+,
+where ϵi = En∼dπ ∗
+eπ (ni) is the expected error at node i.
+A natural question is, does it benefit to ask the query early or
+should the planning algorithm wait to query the expert. This can be
+analyzed using the regret framework. Let πi and πj denote the policy
+π when asking the query at steps i and j respectively (j > i). Now,
+rearranging terms, we can show that Jπi − Jπj = ∆(j − i), where ∆
+denotes the expected change in error, if assumed to be the same in
+both the steps i and j. Thus, the difference between the two choices
+to solicit preference is linear in the time difference between the two
+steps, and linear in the change in error in the two steps. Here it is
+clear that soliciting advice early can reduce the expected total cost.
+4
+
+--- PAGE ---
+
+Benefit of Preference over rollout: We now consider briefly ana￾lyzing the value of PGPlanner vs a simple rollout based planning. Let
+us denote the distribution over methods of optimal policy, PGPlanner,
+and rollout as π
+o
+, π
+A and π
+R respectively, where p
+i
+(m) = π
+i
+(n,m)
+where m ∈ Mτn
+is the posterior of choosing a particular method
+according to the policy. Suppose we compute the KL divergence
+between the probability distribution of methods of PGPlanner and
+rollout with the optimal distribution,
+DR = DK L(π
+o
+||π
+R
+) =
+Õ
+m∈M(T )
+p
+o
+(m). ln 
+p
+o
+(m)
+p
+R(m)
+
+DA = DK L(π
+o
+||π
+A) =
+Õ
+m∈M(T )
+p
+o
+(m). ln 
+p
+o
+(m)
+p
+A(m)
+
+This gives us the difference between DR and DA. DR − DA =
+Í
+m∈M(T ) p
+o
+(m).loд
+p
+A(m)
+p
+R (m)
+, which is simply a weighted sum of the
+log odds of the probability of choosing a method. It is possible to find
+the best π
+A that maximizes this difference by setting Í
+m p
+A(m) = 1
+as a constraint, but this requires having access to the optimal distri￾bution. Since that is unknown in many cases, one can simply observe
+that when the preferences drive the distribution over methods to￾wards the optimal one, i.e., choose a method that is close to the
+optimal, the difference is ≥ 0 indicating that the preference is more
+useful than the simple rollout. We next show empirically, this is
+indeed the case in many planning problems.
+Figure 2: Blocks World Apparatus
+4 EXPERIMENTS
+Our PGPLANNER is built on top of the SHOP2 [25] architecture
+(called JSHOP), an HTN planner. We have extended the base planner
+to: (1) perform a roll-out to evaluate all admissible methods for
+decomposing the task, (2) elicit human feedback/preferences based
+on our evaluation, and (3) utilize the preferences to guide the search.
+Empirical Research Questions. Our experiments aim to answer
+the following questions, [Q1:] Does PGPLANNER generate plans
+efficiently? [Q2:] How effective are the generated plans? [Q3:] Does
+active preference elicitation improve the interaction with the expert?
+Baselines. We compared PGPLANNER against several alternate ap￾proaches for preference elicitation including (1) Upfront Preferences
+- where all the preferences are specified before planning, similar
+to [30], (2) Random Query - selecting whether to query randomly
+Domains #[Relations] #[Objects] #[Problems]
+Freecell 5 52 20
+Rovers 27 50 20
+Trucks 10 32 20
+Depots 6 45 20
+Satellite 8 69 20
+TidyBot 24 100 10
+Towers of Hanoi 10 9 20
+Barman 8 50 10
+Mystery 12 35 10
+Assembly 10 15 10
+Rockets 6 15 10
+Blocks World 3 40 20
+Table 1: Experimental domains and their properties
+(for each step), and (3) No Preferences - planning without prefer￾ences. In all of the experiments, we perform the role of the experts
+in providing preferences. Performing user studies is an interesting
+future direction.
+We evaluate PGPLANNER on several standard planning domains
+as well as a novel Blocks World domain, listed in Table 1 (Number
+of relations, maximum number of objects and number of problems
+considered in each domain). There is no straightforward way to
+succinctly describe the complexity of the domains. However, the
+maximum number of objects and relations in each of them should
+provide a fair idea of its complexity. Experiments for the Blocks
+World were performed using a surrogate real-world environment,
+an apparatus (Figure 2) that can detect block configurations of ac￾tual named blocks via sensors. State encoding is then generated by
+processing the sensor data.
+For all experiments, we set ACCEPTABLEUNCERTAINTY to
+entropy ≤ 0.5. We also performed line search on the value space,
+however, a threshold of 0.5 worked well throughout and we report
+results with that. Preferences were provided by the person designing
+and conducting the experiments. We avoid experimental bias in
+the quality of preferences given across all the preference-based
+approaches. We verify this experimentally by storing all the actively
+elicited preference statements in a log file and using those as the set
+of input preferences in the Upfront approach and observing how they
+affect the decision making process in both cases (see Discussion).
+We have developed an interface that facilitates the interaction
+between the expert and the planner. The interface has three main
+components: the state module, the partial plan module and the in￾teraction module to visually render the current state, to expose the
+presently selected set of primitives and to provide a console for the
+human-agent interaction respectively. The interaction module allows
+the planner to query the user and the user to respond to the query
+with a preference.
+4.1 Experimental Results
+In each domain, the planners were executed for 10 minutes. This
+allows for validating the ability of the expert to guide the algorithm
+to efficient solutions (as well as accommodating the limited time and
+attention of the expert). Figure 3 shows the percentage of problems
+5
+
+--- PAGE ---
+
+Figure 3: Efficiency comparison of all approaches across 12 domains. Percent problems solved in 10 minutes, higher is better. (best viewed in color)
+Figure 4: Performance comparison of all approaches across 12 domains. Compares the ratio of average plan lengths for every approach to the longest
+average plan length, lower implies better (best viewed in color)
+where a plan was found. We evaluate the quality of the learned plans
+separately.
+In most domains, every planner using preferences is able to outper￾form standard planning (no preferences). This indicates that prefer￾ences have a positive impact during planning. Planning with upfront
+preference outperforms randomly querying for preferences in 9 out
+of 12 domains. A disadvantage of random querying is that it may
+not query at points in planning where the preferences could have
+the most impact. Specifying preference upfront can take advantage
+of preferences at these crucial decisions at the cost of placing addi￾tional responsibility on the expert to give useful preferences. Across
+all domains, PGPLANNER outperforms all of the baselines. This
+answers Q1 affirmatively in that actively eliciting preferences guides
+the planner to solutions more efficiently
+Next, we investigate the generated plans. In every domain, we
+only compare problems where all planning methods are able to gen￾erate a plan (in the given time constraint). Figure 4 illustrates the
+ratio of the average plan length of each planning method compared
+to the average of plans generated without preferences2
+. Planning
+with preferences generates shorter plans in all the domains. Since, as
+evident, no preference always results in higher average plan lengths.
+The ratios for all methods with preferences are less than 1. How￾ever, PGPLANNER has the lowest ratio across all domains. Thus,
+2The value for No Preference case is always 1, since the ratio is taken with itself.
+6
+
+--- PAGE ---
+
+(a) Freecell (b) Blocks World (c) Barman
+Figure 5: Learning Curves in 3 construction domains (performance, % of problems solved, vs. the number of queries.). The vertical lines denote the
+points where the number of preferences given upfront equals the number of queries by PGPLANNER (best viewed in color).
+(a) Rovers (b) Depots (c) Mystery
+Figure 6: Learning Curves in 3 domains which focus on route finding and multi-location task solving (performance, % of problems solved, vs. the
+number of queries.) (best viewed in color).
+PGPLANNER is able to produce shorter plans on an average than all
+of the baselines, thus answering Q2 affirmatively as well.
+Finally, we investigate how our method performs relative to the
+number of queries solicited. Figure 5 and 6 show learning curves, in
+3 construction oriented domains (Freecell, Blocks World and Bar￾man) and 3 route-finding and multi-location task oriented domains
+(Rovers, Depots & Mystery), respectively. Note that learning with
+no preferences and learning with upfront preferences are constant
+as the number of preferences never changes. In each domain, the
+x-axis represents the number of preferences given by the expert. The
+vertical line denotes the point in the curve where the number of
+preferences given upfront equals the number of queries. Our method
+outperforms learning with upfront preferences using the same num￾ber of preferences in all domains. This suggests that actively eliciting
+preferences succeeds in generating queries at important stages dur￾ing the search process, improving the interaction with the expert
+(affirmatively answering Q3).
+4.2 Discussion
+PGPLANNER is effective as the framework elicits preferences when
+and where they are necessary as well as relevant. Hence, the expert
+can provide informative preferences to steer the search process to￾wards more useful parts of the search space. Alternatively, upfront
+preferences may not always be relevant, because the preferences
+might be about unreachable regions, or may not alter the decision
+that the planner would have taken. We verify this by measuring the
+number of times the preferences were used during the search and
+how many of those alter the decision of the planner. We observe
+that on an average across all domains, upfront preferences are used
+at least 20% fewer times (corresponding to 2.04 fewer uses) than
+preferences elicited by PGPLANNER. We evaluated how PGPLAN￾NER queries for (uses) preference across different stages/depths of
+plan search. Figure 7 shows how total average preferences used
+varies with relative depth. Since planning depth is different for every
+problem in every domain, ’depth ratio’ denotes a standardized scale
+constructed by considering equidistant fractions of the total planing
+depth. Similarly, as total number of preferences used varies across
+domains, they were normalized and averaged over all domains, and
+their cumulative values were plotted. We observe how PGPLANNER
+acquires 80% of the preferences by 60% of the planning depth as
+compared to the upfront case which uses preferences uniformly till
+completion. This empirical result corroborates the earlier theoretical
+contribution that showed the relationship between impact of the
+preference and the relative depth.
+Furthermore, actively acquired preferences influence the deci￾sions in 86.88% of the cases where the preference applies, compared
+7
+
+--- PAGE ---
+
+Figure 7: Preference used (cumulative) against relative depth (best
+viewed in color)
+Domains PGPLANNER Upfront Preference
+Freecell 91.875 70.625
+Rovers 88.125 72.5
+Trucks 89 73
+Depots 86.25 75.625
+Satellite 95.5 84
+TidyBot 89 80
+Blocks World 89.1 74.28
+Towers of Hanoi 84.74 74
+Barman 84 80
+Mystery 87 86
+Assembly 84 83
+Rockets 74 73
+Average 86.88 77.17
+Table 2: Average percentage of applicable preferences that influence de￾cisions for every domain.
+to 77.17% for upfront preferences. Table 2 shows the the statis￾tics of every domain. Notice that, while the measures for planning
+with upfront preferences are almost always less than PGPLANNER
+across all domains, the difference is negligible in the ‘Mystery’ and
+‘Rockets’ domains which aligns with what we observe in terms of
+performance and efficiency. In the ‘Depots’ domain, however, the
+difference in percentage of decision impacting preference is around
+11% (row 4) but the difference in average plan length is substantially
+high (Figure 4). On closer inspection we observed that in 2 partic￾ular problems in the Depots domain, upfront preferences, though
+applicable, lead to sub-optimal plans, particularly with substantially
+high plan length.
+We observe exactly the opposite scenario in the ‘Towers of Hanoi’
+domain. Here the difference is around 10%, but we observe that
+difference in performance (average plan length) is not significantly
+large. This suggests that we have not compromised on the quality of
+preferences provided upfront. Particularly the upfront preference, “If
+possible then avoid empty pegs”, seemed to be effective in influenc￾ing the planner towards that part of the search space which mostly
+resulted in better (shorter) plans. A similar, more prominent case, is
+the ‘Freecell’ card game domain. The upfront preference “If possible
+Then prefer decompositions that allow for immediately finishing a
+card compared to other choices” led to shorter plans, even though
+this preference altered the decisions at only a few points. Clearly,
+both Towers of Hanoi and Freecell are intuitive domains and a little
+practice allows us to formulate high quality upfront preferences. But
+other domains are more challenging and it is difficult for an expert
+to imagine all possible scenarios and formulate useful preferences
+without knowing the current stage and task. Also, planning with
+upfront preferences performs better than random querying in most
+domains, indicating that the preferences provided were reasonable.
+However, PGPLANNER is able to elicit more relevant preferences
+and use them to find more effective plans efficiently.
+One natural question that arises is that the planner assumes that
+the human preferences are close to optimal (or at least non sub￾optimal). This is indeed a correct observation that is true in many
+human-in-the-loop systems. In systems such as inverse RL [26] and
+probabilistic learning [27], the expert’s preferences can be explicitly
+traded-off with trajectories or labeled data respectively. In such cases,
+the expert’s preferences serve to reduce the effect of targeted noise.
+However, in planning we do not assume access to such trajectories
+and instead rely on rollout. Thus, an explicit trade-off is not quite
+sufficient and warrants a deeper investigation which is beyond the
+scope of the current work. We note that querying a set of different
+experts based on their expertise level on certain sub-tasks remains
+an interesting and challenging future direction.
+5 CONCLUSION
+We present a novel method for preference-guided planning where
+preferences are actively elicited from human experts. PGPLANNER
+allows for the planner to query only as needed and reduces the burden
+on the expert to understand the planning process to suggest useful
+advice. We empirically validate the efficiency and effectiveness
+of PGPLANNER across several domains and demonstrate that it
+outperforms the baselines even with fewer preferences. Currently,
+our planner does not validate the preferences, but rather assumes
+the user is an expert. We will extend to the planner to recommend
+improvements to the set of preferences. We will investigate other
+avenues to obtain preferences including from crowds, transferring
+across subtasks as well as other domains.
+REFERENCES
+[1] Mitchell Ai-Chang, John Bresina, Len Charest, Adam Chase, JC-J Hsu, Ari
+Jonsson, Bob Kanefsky, Paul Morris, Kanna Rajan, Jeffrey Yglesias, et al. 2004.
+Mapgen: Mixed-initiative planning and scheduling for the mars exploration rover
+mission. IEEE Intelligent Systems 19, 1 (2004), 8–12.
+[2] James Allen and George Ferguson. 2002. Human-machine collaborative planning.
+In International NASA Workshop on Planning and Scheduling for Space.
+[3] Fahiem Bacchus and Froduald Kabanza. 2000. Using temporal logics to express
+search control knowledge for planning. Artificial Intelligence 116 (2000).
+[4] Avrim L Blum and Merrick L Furst. 1997. Fast planning through planning graph
+analysis. Artificial intelligence 90, 1 (1997), 281–300.
+[5] Craig Boutilier, Ronen Brafman, Chris Geib, and David Poole. 1997. A constraint￾based approach to preference elicitation and decision making. In AAAI Spring
+Symposium on qualitative decision theory.
+[6] Craig Boutilier, Thomas Dean, and Steve Hanks. 1995. Planning under uncertainty:
+Structural assumptions and computational leverage. In European Workshop on
+Planning.
+[7] Ronen I Brafman and Yuri Chernyavsky. 2005. Planning with Goal Preferences
+and Constraints.. In ICAPS. 182–191.
+[8] Tom Bylander. 1991. Complexity Results for Planning.. In IJCAI.
+[9] Thomas Dean, Leslie Pack Kaelbling, Jak Kirman, and Ann Nicholson. 1995.
+Planning under time constraints in stochastic domains. Artificial Intelligence 76, 1
+8
+
+--- PAGE ---
+
+(1995), 35–74.
+[10] Kutluhan Erol, James Hendler, and Dana S Nau. 1994. HTN planning: Complexity
+and expressivity. In AAAI.
+[11] George Ferguson, James F Allen, and Bradford W Miller. 1996. TRAINS-95:
+Towards a Mixed-Initiative Planning Assistant.. In AIPS.
+[12] Yoav Freund, H. Sebastian Seung, Eli Shamir, and Naftali Tishby. 1997. Selective
+Sampling Using the Query by Committee. Machine Learning 28 (1997), 133–168.
+[13] Malik Ghallab, Dana Nau, and Paolo Traverso. 2004. Automated planning: theory
+& practice. Elsevier.
+[14] Jörg Hoffmann and Bernhard Nebel. 2001. The FF planning system: Fast plan
+generation through heuristic search. JAIR 14 (2001), 253–302.
+[15] Yi-Cheng Huang, Bart Selman, Henry Kautz, et al. 1999. Control knowledge in
+planning: benefits and tradeoffs. In AAAI/IAAI. 511–517.
+[16] Kshitij Judah, Alan Fern, Prasad Tadepalli, and Robby Goetschalckx. 2014. Imita￾tion learning with demonstrations and shaping rewards. In AAAI.
+[17] Henry Kautz and Bart Selman. 1996. Pushing the envelope: Planning, proposi￾tional logic, and stochastic search. In AAAI.
+[18] Henry A Kautz and Bart Selman. 1992. Planning as Satisfiability.. In ECAI.
+[19] Gautam Kunapuli, Kristin Bennett, Maclin Shabbeer, and Jude Shavlik. 2010.
+Online Knowledge-Based Support Vector Machines. In ECML PKDD.
+[20] Gautam Kunapuli, Phillip Odom, Jude Shavlik, and Sriraam Natarajan. 2013.
+Guiding Autonomous Agents to Better Behaviors through Human Advice. In
+ICDM.
+[21] Richard Maclin and Jude W Shavlik. 1994. Incorporating advice into agents that
+learn from reinforcements. In AAAI.
+[22] Richard Maclin and Jude W. Shavlik. 1996. Creating Advice-Taking Reinforce￾ment Learners. Machine Learning 22, 1 (1996), 251–281.
+[23] Karen L Myers. 1996. Advisable planning systems. Advanced Planning Technol￾ogy (1996), 206–209.
+[24] S. Natarajan and P. Tadepalli. 2005. Dynamic Preferences in Multi-Criteria
+Reinforcement Learning. In ICML.
+[25] Dana S. Nau, Tsz-Chiu Au, Okhtay Ilghami, Ugur Kuter, J. William Murdock,
+Dan Wu, and Fusun Yaman. 2003. SHOP2: An HTN Planning System. J. Artif.
+Intell. Res. (JAIR) 20 (2003), 379–404.
+[26] Phillip Odom and Sriraam Natarajan. 2016. Active advice seeking for inverse
+reinforcement learning. In AAMAS.
+[27] Phillip Odom and Sriraam Natarajan. 2016. Actively Interacting with Experts: A
+Probabilistic Logic Approach. In ECML.
+[28] Stéphane Ross and Drew Bagnell. 2010. Efficient Reductions for Imitation Learn￾ing.. In AISTATS.
+[29] B. Settles. 2010. Active learning literature survey. Technical Report. University
+of Wisconsin.
+[30] Shirin Sohrabi, Jorge A Baier, and Sheila A McIlraith. 2009. HTN planning with
+preferences. In IJCAI.
+[31] Shirin Sohrabi and Sheila A McIlraith. 2008. On planning with preferences in
+HTN. In (NMR).
+[32] Kartik Talamadupula, Gordon Briggs, Matthias Scheutz, and Subbarao Kamb￾hampati. 2013. Architectural mechanisms for handling human instructions in
+open-world mixed-initiative team tasks. Advances in Cognitive Systems (ACS) 6
+(2013).
+[33] Sek-Wah Tan and Judea Pearl. 1994. Specification and evaluation of preferences
+for planning under uncertainty. In KR.
+[34] Lisa Torrey, Trevor Walker, Jude Shavlik, and Richard Maclin. 2005. Using advice
+to transfer knowledge acquired in one reinforcement learning task to another. In
+ECML. 412–424.
+[35] Yuehua Xu, Alan Fern, and Sungwook Yoon. 2009. Learning linear ranking
+functions for beam search with application to planning. JMLR (2009), 1571–
+1610.
+[36] Yuehua Xu, Alan Fern, and Sung Wook Yoon. 2010. Iterative Learning of
+Weighted Rule Sets for Greedy Search.. In ICAPS.
+[37] Sungwook Yoon, Alan Fern, and Robert Givan. 2008. Learning control knowledge
+for forward search planning. JMLR 9, Apr (2008), 683–718.
+[38] Sung Wook Yoon, Alan Fern, and Robert Givan. 2007. FF-Replan: A Baseline for
+Probabilistic Planning.. In ICAPS.
+[39] Sung Wook Yoon, Alan Fern, Robert Givan, and Subbarao Kambhampati. 2008.
+Probabilistic Planning via Determinization in Hindsight.. In AAAI.
+9

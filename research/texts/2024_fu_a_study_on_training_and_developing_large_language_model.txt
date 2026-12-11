@@ -1,0 +1,2429 @@
+A Study on Training and Developing Large Language Models for Behavior Tree
+Generation
+Fu Li1,2
+, Xueying Wang1,2
+, Bin Li1,2
+, Yunlong Wu1,2,*, Yanzhen Wang1,2
+, and Xiaodong Yi1
+1
+Intelligent Game and Decision Lab (IGDL), Beijing 100091, China
+2Tianjin Artificial Intelligence Innovation Center (TAIIC), Tianjin 300457, China
+Abstract
+This paper presents an innovative exploration of the ap￾plication potential of large language models (LLM) in ad￾dressing the challenging task of automatically generating
+behavior trees (BTs) for complex tasks. The conventional
+manual BT generation method is inefficient and heavily re￾liant on domain expertise. On the other hand, existing auto￾matic BT generation technologies encounter bottlenecks re￾lated to task complexity, model adaptability, and reliability.
+In order to overcome these challenges, we propose a novel
+methodology that leverages the robust representation and
+reasoning abilities of LLMs. The core contribution of this
+paper lies in the design of a BT generation framework based
+on LLM, which encompasses the entire process, from data
+synthesis and model training to application developing and
+data verification. Synthetic data is introduced to train the
+BT generation model (BTGen model), enhancing its under￾standing and adaptability to various complex tasks, thereby
+significantly improving its overall performance. In order to
+ensure the effectiveness and executability of the generated
+BTs, we emphasize the importance of data verification and
+introduce a multilevel verification strategy. Additionally, we
+explore a range of agent design and development schemes
+with LLM as the central element. We hope that the work in
+this paper may provide a reference for the researchers who
+are interested in BT generation based on LLMs.
+1. Introduction
+Behavior tree is a typical control architecture (CA) that
+is widely used in computer games and robotics to describe
+the behaviors of AI and robots [1]. It can flexibly control
+task switching between different autonomic agents, such as
+robots or virtual entities in computer games, and has explicit
+support for task hierarchy, action sequencing, and reactivity
+[2]. BT provides a structured and systematic approach to
+*Corresponding author: yunlong.wu@vip.163.com
+model the behaviors of agents and bridges the gap between
+abstract goals and concrete implementation of those goals.
+One of the key advantages of BT is its flexibility in con￾trolling the actions of agents. It offers a modular and hi￾erarchical representation, where each task or behavior can
+be encapsulated as a separate node in the tree. This allows
+for feasible modification and extension of the behaviors of
+agents without disrupting the overall architecture of the sys￾tem. Compared with other control architectures, BT has the
+advantages of modularity, hierarchy, reactivity, readability,
+and reusability [3].
+The researches on BT have been rapidly growing due
+to its potential in improving complex decision-making pro￾cesses and enabling more efficient planning and execution
+of tasks [4]. Existing research can be categorized into sev￾eral areas. One area focuses on enhancing the implemen￾tation of BT itself, such as improving node efficiency [5]
+and robustness [6]. Another area explores methods for ef￾ficient BT generation, including learning-based approaches
+[7, 8, 9, 10] and planning-based approaches [11, 12, 13, 14].
+Additionally, there are studies aiming to expand the appli￾cation scope of BT in various fields [15, 16, 17, 18, 19].
+In this paper, we mainly focus on the problem of BT gen￾eration. Currently, the vast majority of BTs applied to the
+real world are manually designed by human experts, which
+requires rich experience and domain knowledge. How￾ever, with the increasing complexity and variety of tasks,
+designing BTs by hand will be a very complex and time￾consuming task, which has led to research on automatic
+BT generation [7, 20, 3]. Typical automatic BT generation
+methods include planning-based methods [21, 22, 23, 13]
+and learning-based methods [24, 25, 26, 27, 28]. However,
+the above methods still have limitations in understanding
+tasks, especially the ability to generate BTs according to
+complex task descriptions is still insufficient.
+To meet the challenges faced by traditional BT gener￾ation methods, we need a method with strong adaptabil￾ity, generality, and interpretability. LLMs represented by
+ChatGPT [29] and LLaMA [30] are developing explosively,
+1
+arXiv:2401.08089v1 [cs.CL] 16 Jan 2024
+
+--- PAGE ---
+
+showing strong complex reasoning ability, intelligent emer￾gence ability, and interpretability. The advancement of
+LLMs presents a promising avenue for streamlining the
+generation of practical BTs. By harnessing the abilities of
+these models, it becomes possible to minimize the knowl￾edge requirements associated with this process. Leveraging
+the power of LLMs can potentially alleviate the burden of
+extensive task knowledge and intricate sensor coding details
+that have traditionally been mandatory in the generation of
+practical BTs. Research on BT generation based on LLM is
+still in the early stages. In [31], a BT embedded approach
+was proposed to solve the task-level knowledge representa￾tion problem. Based on this, a BT generation method based
+on LLM was proposed, which realizes BT generation ac￾cording to target task descriptions and few-shot examples
+through phase-step prompt design [28]. In [32], 8.5k self￾instruct BT instructor-following data was generated by text￾davinchi-003 and used to fine-tune another LLM (Stanford
+Alpaca 7B) for BT generation.
+In general, training and developing LLMs for BT gener￾ation is very important. However, it is still in its infancy.
+Therefore, in this paper, we aim to examine the key tech￾nologies involved in various steps. The main contributions
+are summarized as follows:
+• To the best of our knowledge, limited works focus on
+training and developing LLMs for BT generation. This
+paper delves into this area to efficiently obtain high￾quality BTs.
+• We introduce a new BT data generation method using
+Monte Carlo tree search (MCTS) with state representa￾tion and operator libraries, improved with a knowledge
+base and node library constraints, and optimized with
+verification feedback for reliable the BT generation.
+• We propose a training pipeline based on the foundation
+LLM and collected BT data set, including pretrain￾ing and supervised fine-tuning training, to enhance the
+abilities of BTGen model in the specialized BT appli￾cations.
+• We propose a BT generation framework, named BT￾Gen Agent, to deploy the trained BTGen model in real￾world scenarios, which aims to mitigate common is￾sues such as hallucination, data bias, limited out-of￾domain knowledge, and issues with less explainabil￾ity and transparency. It comprises four main modules:
+memory module, action module, planning module, and
+profile module. In addition to these modules, it also in￾corporates a refinement mechanism to ensure usability.
+• We propose a verification and validation (V&V) driven
+pipeline to generate high-quality BTs, which runs
+through all steps in training and developing the BT￾Gen model. It ensures that the functions correctly and
+meets the specified requirements, as well as provides
+feedback to improve the quality of the BT generation
+further.
+The rest of the paper is organized as follows. First, Sec￾tion 2 summarizes the methodology of this paper. Then,
+Section 3 introduces existing foundation models and the re￾quired abilities for LLMs. Section 4 shows the basic infor￾mation of collected BTs for training. Section 5 and Section
+6 show the pipelines for training BTGen model and devel￾oping it, respectively. Section 7 analyzes the V&V on BT￾Gen model and the generated BTs. Last, Section 8 summa￾rizes the open questions. Section 9 makes conclusions.
+2. Methodology
+Generating BTs from task descriptions is a fundamental
+objective in the domain of automated planning and execu￾tion for robotics applications. The primary goal is to trans￾form a given task description into an executable action plan
+structured as BTs. This enables robots to perform complex
+tasks autonomously by following the logical flow dictated
+by the BTs.
+BT = G(task) (1)
+As shown in Eq 1, the BT generation task is defined as a
+function G that maps a task description task onto a corre￾sponding BT. The BT generation task requires the following
+abilities: task understanding, task planning, specific behav￾ior generation, as well as verification and validation of the
+generated BTs.
+Task Understanding is significant for the BT genera￾tion since it is the first step in structuring the task into a BT.
+Without a clear understanding, it is impossible to create BTs
+to successfully complete the specified tasks and meet the
+requirements of users. Extracting relevant information for
+generation, such as task objectives, robot hardware capabili￾ties, and environmental constraints, is particularly challeng￾ing when the task description is provided in unconstrained
+natural language form.
+Task Planning decomposes the complex task into mul￾tiple subtasks and organizes them in BT generation. Task
+planning requires converting abstract semantic instructions
+into detailed actionable sub-tasks and organizing them in
+the correct order. Specifically, it decomposes high-level
+goals into simpler manageable sub-tasks and organizes their
+control and information flows into the structure of a BT.
+Specific Behavior Generation lays the groundwork for
+creating a BT by defining the actions and decision rules that
+the system will use to interact with its environment. It is a
+critical step that influences the functionality, reliability, and
+effectiveness of the resulting BT. Without properly gener￾2
+
+--- PAGE ---
+
+ated behaviors, a BT would lack the necessary elements to
+operate or achieve its intended goals.
+V&V in the BT generation is critical for creating sys￾tems that are dependable, safe, and effective. It prevents
+the implementation of flawed behaviors and guarantees that
+the designed behaviors are within the system’s capability to
+carry out, ultimately contributing to the successful applica￾tion of BTs in complex, real-world tasks.
+LLMs have shown promise in the BT generation. The
+advent of LLMs represents a recent milestone in machine
+learning, showcasing immense capabilities in natural lan￾guage processing tasks and textual generation [33]. For
+Task Understanding, LLMs demonstrate an exceptional
+ability in understanding natural languages as well as in
+the creation of new content that is coherent, contextually
+relevant, and appropriate. For Task Planning, LLMs are
+equipped with intricate mechanisms for strategic planning,
+dynamically generating multi-step action sequences and
+adapting them to evolving scenarios. For Behavior Gen￾eration, although LLMs do not directly create BTs, they
+can play a supportive role in the behavior generation pro￾cess and bridge the gap between human communication and
+machine-executable behavior sequences. For Verification
+and validation, recent scientific reports indicate that LLMs
+have the potential to function as comprehensive world mod￾els, simulating complex environments and scenarios with a
+high degree of fidelity, which could provide robust frame￾works for testing the reliability and performance of AI￾driven systems before they are developed in real-world ap￾plications.
+Applying LLMs to the BT generation tasks still faces
+multiple challenges. Obtaining an effective BTGen model
+based on LLMs can be divided into three steps: training,
+developing and V&V. We summarize these challenges from
+these three steps as follows.
+First, in terms of training the BTGen model, the abil￾ity of BT generation involves key considerations about the
+interaction between model performance and its constituent
+elements. We simply encapsulate this ability, denoted as
+ABTGen, in Eq 2.
+ABTGen = M ⊕ D (2)
+According to Eq 2, three items are included: the founda￾tion LLM M, the datasets used to train D, and the training
+pipeline ⊕. Thus, three challenges remain to be addressed
+in training LLMs for the BT generation. Challenge 1: How
+to select a proper foundation LLM for the BT generation?
+Many foundation LLMs with billions of parameters have
+been proposed, such as GPT [29], LLaMA [30], and GLM
+[34]. The BTGen model can be trained on these foundation
+LLMs incrementally rather than being trained from scratch
+when computing resources are limited. However, how to
+choose an appropriate foundation LLM based on the abili￾ties required for the BT generation needs to be addressed.
+To the best of our knowledge, there is limited research in
+this area. Challenge 2: How to generate a high-quality BT
+dataset? A growing body of work emphasizes the impact
+of data quality on the performance of LLMs [35, 36]. Data
+quality significantly impacts the performance of LLMs in
+terms of their abilities to understand language and provide
+reliable outputs. A high-quality dataset is integral to en￾hancing both the efficiency and the performance of the BT
+generation process. However, how to prepare a high-quality
+BT dataset for training a BTGen model has received limited
+attention. Challenge 3: How to develop a training pipeline
+for the BT generation? Moreover, optimizing the interac￾tion between foundation LLMs and data quality is impor￾tant for enhancing the ability of AI systems [37, 38]. This
+balance between model complexity and data quality acts as
+a guiding principle to maximize the learning effects of the
+model on collected BT datasets. A good training pipeline
+that effectively aligns the BT generation with LLM original
+abilities is needed.
+Second, the BTGen model needs to be employed in real￾world scenarios and address practical challenges. The BT￾Gen model still struggles with a series of problems, such
+as hallucination, data bias, lack of domain knowledge, and
+explanation after the training process. The next challenge is
+Challenge 4: How to develop the BTGen model in real￾world scenarios? A good development pipeline tailored
+to BT generation integrates advanced strategies, such as
+prompts and agents, to address and attenuate these prevalent
+challenges inherent in LLMs, paving the way to generate
+BTs with a higher degree of sophistication and operational
+reliability.
+Lastly, measuring the effectiveness of the BTGen model
+after training and developing is crucial. Thus, the last chal￾lenge is Challenge 5: How to verify and validate the BT￾Gen model? Many researches have reported that LLMs can￾not generate correct outcomes when faced with complex
+tasks. Thus, an effective V&V pipeline is imperative for
+the BT generation. By instituting rigorous evaluation proto￾cols and testing methodologies, the V&V pipeline can guar￾antee that the BTs not only operate effectively within their
+intended operational parameters but also conform to strin￾gent quality standards. Consequently, the incorporation of a
+comprehensive V&V pipeline thus serves as a cornerstone
+for the utilization of BTGen model in producing dependable
+BTs.
+In this paper, we explore the use of LLMs to enhance the
+BT generation and offer insights and perspectives on over￾coming the aforementioned challenges. The main struc￾ture of our paper is shown in Figure 1, including the train￾ing phase, developing phase, and verification and validation
+phase. Specifically, the training phase is further divided into
+foundation LLM selection, BT dataset collection, and the
+3
+
+--- PAGE ---
+
+Foundation Model
+(Section 3)
+BT Dataset Collection
+(Section 4)
+Verification & Validation (Section 7)
+Training (Section 5)
+Developing
+(Section 6)
+Figure 1. The overview structure of our paper.
+training pipeline. We introduce each component that ad￾dresses the above-summarized challenges in each section in
+detail.
+3. Foundation Models
+A foundation model is a model that is trained on broad
+data (generally using self-supervision at scale) and can be
+adapted (e.g., fine-tuned) to a wide range of downstream
+tasks [39]. These models are based on deep neural networks
+and self-supervised learning, both of which have existed for
+decades. However, the recent scale and scope of founda￾tion models have pushed the boundaries of what is possi￾ble. Foundation models are typically huge, with billions
+or even trillions of parameters, which allows them to learn
+complex language patterns and perform tasks that would be
+difficult or impossible for smaller models. In recent years,
+several foundation LLMs have been proposed by different
+organizations, each with its own characteristics. We briefly
+summarize and introduce three representative foundation
+LLMs: GPT-series, LLaMA-series, and GLM-series.
+GPT-Series: The GPT (Generative Pre-trained Trans￾former) series of LLMs developed by OpenAI1 has under￾gone significant development over the years. The family of
+GPT-series models is briefly shown in Figure 3. The first
+two initial models are GPT-1 [40] and GPT-2 [41], which
+can be considered as the foundation for more powerful mod￾els subsequently, such as GPT-3 [42] and GPT-4 [29]. GPT￾1 was introduced in June 2018 and developed based on a
+generative, decoder-only Transformer architecture with 117
+million parameters. It adopts a hybrid approach of unsuper￾vised pretraining and supervised fine-tuning. GPT-1 [40] set
+up the core architecture for the GPT-series models and es￾tablished the underlying principle of modeling natural lan￾guage text, i.e., predicting the next word. GPT-2 was intro￾duced in February 2019 and increased the parameter scale
+to 1.5B, trained with a large webpage dataset. As claimed
+in the paper of GPT-2 [41], it seeks to perform tasks via un￾supervised language modeling, without explicit fine-tuning
+using labeled data. Based on GPT-2, GPT-3 [42] released
+1https://openai.com/
+in 2020 demonstrated a significant capacity leap by scal￾ing the generative pre-training architecture to an even larger
+size of 175B parameters. GPT-3 can be viewed as a re￾markable landmark in the journey from PLMs to LLMs. It
+empirically proved that scaling the neural networks to a sig￾nificant size can lead to a huge increase in model capacity.
+The conversation model ChatGPT2 was released by Ope￾nAI in November 2022, based on the GPT models (GPT-3.5
+and GPT-4). ChatGPT exhibits superior capacities in com￾municating with humans, possessing a vast store of knowl￾edge, skill at reasoning on mathematical problems, accu￾rately tracing the context in multi-turn dialogues, and align￾ing well with human values for safe use. GPT-4 [29], re￾leased in March 2023, extends the text input to multimodal
+signals with more parameters. Overall, GPT-4 has stronger
+capacities in solving complex tasks than all former GPT￾series models, showing a large performance improvement
+on many evaluation tasks.
+LLaMA-Series: LLaMA (LLM Meta AI) [30] is a
+family of LLMs released by Meta AI starting in Febru￾ary 2023. LLaMA foundational models are trained on a
+dataset with 1.4 trillion tokens, drawn from publicly avail￾able data sources. Four model sizes were trained: 7, 13, 33,
+and 65 billion parameters. LLaMA uses the transformer
+architecture with minor architectural differences. Com￾pared to GPT-3, LLaMA uses the SwiGLU [43] activa￾tion function instead of ReLU, rotary positional embed￾dings [44] instead of absolute positional embedding, and
+root-mean-squared layer-normalization instead of standard
+layer-normalization. LLaMA 2 [45] is trained on a dataset
+with 2 trillion tokens and increases the context length from
+2K tokens to 4K tokens. Three model sizes, 7, 13, and 70
+billion parameters, are released. LLaMA 2-Chat is addi￾tionally fine-tuned on 27,540 prompt-response pairs created
+for this project, which performs better than larger but lower￾quality third-party datasets. For AI alignment, reinforce￾ment learning with human feedback (RLHF) is used with a
+combination of 1,418,091 Meta examples and seven smaller
+datasets.
+GLM-Series: GLM (General Language Model) [34]
+2https://openai.com/chatgpt
+4
+
+--- PAGE ---
+
+GPT-1
+2018.06
+GPT-2
+2019.02
+GPT-3
+2020.05
+Codex
+2021.07
+GPT-3.5
+2022.03
+GPT-4
+2023.03
+Code-davinci-002
+2022.03
+text-davinci-002
+2022.03
+text-davinci-003
+2022.03
+GPT-3.5-turbo
+2023.03
+ChatGPT
+GPT-4 Turbo
+2023.09
+GPT-4 Turbo with vision
+2023.09
+Figure 2. A brief illustration for the evolution of GPT-series models [33].
+is pretrained with an autoregressive blank-filling objective.
+It randomly blanks out continuous spans of tokens from
+the input text, following the idea of auto-encoding, and is
+trained to sequentially reconstruct the spans, following the
+idea of autoregressive pertaining. ChatGLM-6B is a conver￾sational language model that supports bilingual question￾answering in Chinese and English. ChatGLM-6B adopts
+the same model architecture as GLM-130B. As of July
+2022, GLM-130B [46] has only been trained on 400 billion
+tokens with a 1:1 ratio of Chinese to English. In contrast,
+ChatGLM-6B utilizes a larger training dataset with up to 1
+trillion tokens, consisting solely of Chinese and English text
+in a 1:1 ratio.
+These foundation models exhibit strong capacities in the
+area of natural language after being trained on large unla￾beled corpus datasets. However, the BT generation tasks
+are more complex compared to text generation. As founda￾tion LLMs, certain basic abilities are needed for BT gener￾ation tasks. We categorize the basic abilities of foundation
+LLMs for BT generation into four principal domains: nat￾ural language-related abilities, reasoning-related abilities,
+tool-related abilities, and code-related abilities, as shown in
+Table 3.
+3.1. Natural-Language-Related Abilities
+Natural language-related abilities are the core abilities
+of human linguistic competence. These abilities include
+natural language understanding, natural language genera￾tion, in-context learning, and instruction following. Natu￾ral language understanding refers to the ability to under￾stand natural language text and extract useful information
+for downstream tasks. Common tasks in natural language
+understanding include sentiment analysis, text classifica￾tion, natural language inference, and semantic understand￾ing. Natural language generation evaluates the capabili￾ties of LLMs in generating specific texts, including tasks
+such as summarization, dialogue generation, machine trans￾lation, question answering, and other open-ended genera￾tion tasks. In-context learning (ICL) is a paradigm that al￾lows language models to learn tasks given only a few ex￾amples in the form of demonstrations [42]. With ICL, the
+pre-training and utilization of LLMs converge to the same
+language modeling paradigm: pre-training predicts the fol￾lowing text sequence conditioned on the context, while ICL
+predicts the correct task solution, which can also be for￾matted as a text sequence, given the task description and
+demonstrations. Instruction following enables LLMs to un￾derstand and carry out instructions or commands accurately
+and effectively. With instruction following, LLMs can align
+with the intentions of humans, follow task instructions for
+new tasks without using explicit examples, and improve
+their generalization ability.
+Related to BT Generation: These natural language￾related abilities play a crucial role in the BT generation as
+they enable LLMs to understand the task description, envi￾ronmental information, and the desired objective states. Un￾der prompts involving a few examples in similar scenarios
+and specific instructions, the models can effectively com￾prehend and interpret the provided instructions, ensuring a
+clear understanding of the task requirements. Moreover,
+these abilities empower the models to generate human￾readable and explainable actions, allowing for transparent
+and interpretable decision-making processes. This not only
+enhances the model’s overall performance but also pro￾motes trust and understanding between the model and its
+users.
+3.2. Reasoning-Related Abilities
+Complex reasoning encompasses the capacity to com￾prehend and effectively employ supporting evidence and
+logical frameworks to deduce conclusions or facilitate
+decision-making. By analyzing the reasoning abilities re￾quired for BT generation, we believe that the three most
+crucial reasoning abilities currently needed for BT gener￾ation are commonsense reasoning, logical reasoning, and
+planning. Commonsense reasoning is a fundamental in￾gredient of human cognition, encompassing the capacity to
+comprehend the world and make decisions. This cognitive
+5
+
+--- PAGE ---
+
+Table 1. Abilities of foundation LLMs related to the BT generation.
+Categories Abilities Description BT Generation
+Natural-Language-Related Natural language understanding Comprehend and interpret natural
+language.
+Understand the meaning of actions,
+entities, and intentions of the BT gen￾eration tasks.
+Natural language generation Generate human-readable texts. Achieve better human-computer in￾teraction and return natural language
+texts to explain the process in the BT
+generation for humans.
+In-context learning Learn and perform new tasks by ob￾serving a few examples.
+Learn novel knowledge from few￾shots demonstrations, especially in
+unseen scenarios of the BT generation
+tasks.
+Instruction following Understand and carry out instructions
+or commands accurately and effec￾tively.
+Align with the human intentions in
+the BT generation.
+Reasoning-Related Commonsense reasoning Understand and use general knowl￾edge that is common to the most peo￾ple in their daily lives.
+Make reasonable assumptions and in￾ferences in the absence of specific in￾formation.
+Logical reasoning Using logical principles and rules to
+arrive at valid conclusions or make
+sound judgment.
+Understand and make the transition of
+actions and states in BTs.
+Planning Decompose a potentially complex
+task into subtasks.
+Decompose the complex BT genera￾tion tasks into several simple subtasks
+that are easy for LLMs to implement.
+Tool-Related Retrieval Enable AI to find the proper knowl￾edge from database based on the
+given query conditions.
+Find corresponding tools or knowl￾edge for BT generation tasks.
+Tool manipulation Enable AI to manipulate the existing
+tools to get the desired outputs.
+Use specialized tools, such as the
+node libraries and visual detectors for
+BT generation tasks.
+Code-Related Code generation Generating program codes. Generate the BT codes that are exe￾cutable and meet the requirements of
+users.
+Code explanation Return the concrete meanings of the
+code program.
+Explain the BT codes in natural lan￾guages for humans.
+Code translation Translate the codes from one lan￾guage to other language.
+Translate BT codes between different
+code languages for different goals.
+ability plays a pivotal role in developing natural language
+processing systems capable of making situational presump￾tions and generating human-like language. Logical reason￾ing is the ability to examine, analyze, and critically evalu￾ate arguments as they occur, holding significant importance
+in understanding. The chain of thoughts (CoT) [47] is a
+well-known logical reasoning technique that solves prob￾lems or accomplishes tasks through a series of intermediate
+steps and logical operations. With the CoT prompting strat￾egy, LLMs can solve many tasks by utilizing the prompting
+mechanism that involves intermediate reasoning steps for
+deriving the final answer. Planning decomposes a poten￾tially complex task into simpler subtasks that the LLM can
+solve more easily by itself or using tools according to [48].
+Planning involves developing a course of actions (policy) to
+execute tasks, which takes the agent to a desired state of the
+world.
+Related to BT Generation: These three capabilities
+synergistically combine and collaborate in the intricate pro￾cess of the BT generation based on LLMs. Commonsense
+reasoning serves as the foundation, allowing the model to
+grasp the task context and apply contextual knowledge to its
+decision-making. Logical reasoning ensures the coherence
+and rationality of the reasoning process, enabling the model
+to make sound judgments and logical connections between
+different components of BTs. Planning facilitates the ef￾fective execution of the task by devising efficient strate￾gies to accomplish the desired objectives. Therefore, LLMs
+equipped with these capabilities possess a profound under￾standing of the task at hand, ensuring the generation of com￾plex BTs.
+3.3. Tool-Related Abilities
+Tool-related abilities refer to the capabilities of founda￾tion models to manipulate tools, leading to more potent and
+streamlined solutions for real-world tasks. These abilities
+6
+
+--- PAGE ---
+
+enable LLMs to interact with the real world, such as manip￾ulating search engines [49], shopping on e-commerce web￾sites [50], planning in robotic tasks [51, 52]. We summarize
+the tool-related abilities into retrieval and tool manipulation.
+Retrieval refers to the model’s ability to efficiently and ac￾curately retrieve query-related information from a knowl￾edge library. This includes retrieving relevant tools, domain
+knowledge, and other pertinent information based on the
+given query conditions. The model should be capable of
+effectively searching and retrieving the most relevant and
+useful information to assist in addressing the query or task
+at hand. Tool manipulation refers to the ability of LLMs to
+utilize various tools or software to perform specific tasks.
+It enhances and expands the performance of models, lead￾ing to more potent and streamlined solutions for real-world
+tasks, bridging the gap between its language generation ca￾pabilities and practical scenarios.
+Related to BT Generation: The tool-related abilities
+are crucial for complex BT generation tasks as they allow
+leveraging the functionalities and expertise of existing tools
+and knowledge. Given the complexity and domain-specific
+nature of the BT generation tasks, utilizing domain-specific
+tools simplifies the process and significantly enhances the
+quality of BTs. These tools offer specialized functionalities
+like visual editors, code analysis, and debugging, greatly
+assisting in creating and validating the BT generation. By
+integrating with these tools, LLMs can generate effective
+BTs while leveraging domain-specific knowledge.
+3.4. Code-Related Abilities
+Code-related abilities play a key role in ensuring the cor￾rectness and executability of BTs. We summarize three
+main abilities: code generation ability, code explanation
+ability, and code translation ability. Code generation abil￾ity is the core ability in the code-related category and aims
+to make LLMs automatically generate a program that sat￾isfies a given natural language requirement. It requires
+LLMs to generate code snippets, complete functions, or
+even entire programs based on given prompts or specifi￾cations. To enable LLMs to acquire code generation abil￾ity, mainstream LLMs are trained on large code repositories
+from GitHub, competitive programming websites, and pub￾lic benchmarks. They can be trained from scratch or based
+on existing LLMs. CodeGen [53], StarCoder [35], and
+CodeGeeX [36] are representative works that are trained
+from scratch based on a decoder-only transformer architec￾ture. They are pre-trained in an autoregressive manner on a
+large corpus of code, resulting in significant training costs.
+In contrast, some works perform incremental training based
+on existing LLMs to obtain code generation capabilities.
+Codex [54] is incrementally trained based on GPT-3, and
+Code LLaMA [55] is incrementally trained on LLaMA-2.
+Code explanation ability refers to describing and clarifying
+what a piece of code does, how it works, its purpose, and its
+logic in a human-understandable way. The goal of code ex￾planation is to make the code maintainable and understand￾able for anyone who might read it in the future, including
+the original author. Code translation ability refers to con￾verting code written in one programming language into an￾other programming language while preserving the original
+program’s functionality and logic under different require￾ments. Translating code often requires significant refine￾ment and testing to ensure it behaves as intended and fol￾lows the conventions of the target language.
+Related to BT Generation: Since BTs are represented
+in the form of code, the code-related abilities play a pivotal
+role in the BT generation tasks, ensuring the generation of
+executable and human-desired codes. These abilities facil￾itate the translation of abstract instructions into actionable
+code that can be readily executed by agents or systems, ex￾plain the codes for developers in natural language, and en￾hance the transparency and interpretability of the generated
+BTs.
+4. BT Dataset Collection
+As highlighted in Section 2, the role of data is pivotal in
+the development of proficient LLMs. In the context of gen￾erating BTs, a high-quality dataset is integral to enhancing
+both the efficiency and performance of the BT generation
+process.
+4.1. Dataset Composition
+We commence by outlining the structure and format of
+the dataset required for training our LLM-based BT gen￾eration. Given that our approach leverages the capabilities
+of LLMs, it is essential to incorporate both structured and
+natural language elements within each data entry. We pro￾pose a novel dataset schema tailored for BT generation, en￾compassing five key components: Name, Description, XML
+Representation, Nodes Metadata, and Implementations.
+• Name: This field specifies the identifier of the BT,
+which is meaningful in both a domain-specific and a
+natural language context. For instance, the name could
+reflect the type of robotic platform or the intended ob￾jective of the BT.
+• Description: A comprehensive description of the BT’s
+purpose is provided here, detailing aspects such as the
+robotic platform it is designed for, the task it aims
+to achieve, and any relevant environmental consider￾ations.
+• XML Representation: An XML-formatted represen￾tation encapsulates the structural and node-specific de￾tails of the BT, facilitating both human readability and
+machine parsability.
+7
+
+--- PAGE ---
+
+• Nodes Metadata: This part elucidates the functional￾ity and operational logic of individual nodes within the
+tree, encompassing their respective names and roles.
+• Implementations: This section delineates the con￾crete code implementations for the behavior encapsu￾lated by each node, promoting an understanding of the
+practical application of the tree’s logic.
+To elucidate the proposed data format, we present an il￾lustrative example in Table 2.
+4.2. Synthetic Data Generation
+The utilization of LLMs typically necessitates the avail￾ability of vast amounts of data. In many cases, such datasets
+are derived from human-generated sources, which present
+several challenges: they can be costly to gather [56], are of￾ten difficult to obtain [57], may suffer from limitations in
+scope and diversity [58], or, in some instances, are simply
+not available [59, 60]. Within the domain of BT generation,
+these issues are exacerbated due to the dearth of BT-specific
+datasets, which tend to be scattered across various platforms
+such as paper-based prototypes, gaming environments, and
+robotic applications. The scarcity of BT data hinders the
+effective training or fine-tuning of LLMs.
+Yet, recent advancements have shown that synthetic data,
+generated by models themselves, can yield performance on
+par with, if not superior to, that of human-generated coun￾terparts [61]. Synthetic data provides a viable solution
+to circumvent the limitations posed by human-generated
+datasets, enhancing sample efficiency [56], mitigating the
+shortage of training data, and reducing the cost associated
+with data collection. Therefore, the automatic construction
+of high-quality synthetic datasets emerges as an effective
+strategy to quickly expand the volume of available training
+data. Our focus will be on delineating the methodologies
+for generating synthetic data pertinent to BTs.
+Approaches to data synthesis can generally be classi￾fied into two categories: those based on domain informa￾tion and those leveraging LLMs. Domain-based methods
+may utilize features inherent to the data, exploit domain￾specific knowledge [62], or employ domain-centric tools
+[63]. On the other hand, LLM-based synthesis capitalizes
+on the ability of LLMs to generate contextually relevant
+content through specific instructions [64].
+4.2.1 Learning-Based Methods
+Learning-based methods for BT generation demonstrate su￾perior adaptability by effectively representing strategic be￾haviors within BT structures [24]. These methods lever￾age large amounts of data to learn behavior patterns and
+strategies, enabling agents to adapt more effectively across
+diverse tasks and environments. By automatically discov￾ering and capturing strategic behaviors, learning methods
+empower agents to make adaptive decisions in complex en￾vironments. Furthermore, through iterative training, these
+methods can refine the generated BTs based on its actual
+effectiveness, ensuring better alignment with desired goals
+and requirements. Notable examples of these methods in￾clude RL-based approaches [24, 25], evolution-based tech￾niques [65, 66], and demonstration-based methods [8, 67].
+RL-Based BT Generation. Reinforcement learning
+(RL) has proven effective in the generation of BTs. The pro￾cess entails defining state and action spaces, creating reward
+functions [25], establishing RL models [27], and determin￾ing appropriate representations for BTs [24]. Notably, RL
+has demonstrated its capability to learn both the structure
+and parameters of BTs, making them applicable in dynamic
+settings [68]. Moreover, hierarchical RL techniques have
+been employed to decompose tasks into subtasks, each with
+its localized strategy [69].
+Evolution-based BT Generation. Evolution-based
+methods, centered around the genetic algorithm, play a cru￾cial role in BT generation. These methods emulate biologi￾cal evolution by employing selection, crossover, and muta￾tion processes to optimize BTs based on fitness evaluation
+outcomes [70]. In practical implementation, populations are
+initialized, renewed, and termination criteria are established
+[65]. Genetic programming is one approach used for BT
+generation, which involves defining encoding methods [66].
+Another approach is grammar evolution, where grammati￾cal rules are specified to constrain the search space of evolu￾tionary algorithms, simplifying problem-solving [71]. . Ge￾netic programming has proven effective in handling highly
+uncertain environments during BT generation [72], while
+grammar evolution aids in constraining the search space and
+streamlining the evolutionary process [73].
+Demonstration-Based BT Generation. Learning from
+demonstrations allows the acquisition of complex, multi￾step tasks through observation of expert-provided examples
+[8]. Such a method captures the decision-making pathways
+and rule sets within these demonstrations, extracting the
+underlying structures and regulations to form BTs. This
+approach has enabled the generation of BTs by observing
+human behaviors [74] and has led to the development of
+semi-automatic optimization methods for adjusting expert￾constructed BTs [67].
+4.2.2 Planning-Based Methods
+Planning-based methods offer an intuitive and interpretable
+framework for BT generation. These methods are grounded
+in the principles of automated planning and have been
+explored extensively in the literature [21, 22, 23, 13].
+Colledanchise et al. introduced a novel reactive planning
+8
+
+--- PAGE ---
+
+Table 2. A piece of formatted BT data
+Name UAV Patrol Campsite
+Desc. The tree describes the UAV patrolling based on a predetermined route. If a suspicious target is detected, the UAV will
+warn the target, otherwise, the UAV will move to the next location in the route.
+XML
+<Fallback instance name = ’fallback node’/>
+<Sequence instance name = ’sequence node’/>
+<Condition instance name = ’check-target detected’/>
+<Action instance name = ’warn-target’ />
+</Sequence>
+<Action instance name = ’move-to next-pos’/>
+</Fallback>
+Nodes
+check-target detected: Check if any suspicious targets have been detected.
+warn-target: Warn the target.
+move-to next-pos: Move to the next location in the route.
+Impls
+check-target detected:
+class class CheckTarget
+{
+CheckTarget() { };
+node status run()
+{
+targetDetected = getStatus(target);
+if (targetDetected)
+return Success;
+else
+return Failure;
+}
+}
+warn-target:
+class class Warn
+{
+Warn() { };
+node status run()
+{
+try
+target = getTarget();
+warning status = warn target(target);
+setStatus(warning status);
+return Success;
+catch(...)
+return Failure;
+}
+}
+move-to next-pos: ···
+algorithm that facilitates the automatic generation and dy￾namic updating of BTs, effectively integrating the mod￾ular and reactive nature of BTs with the systematic syn￾thesis process of automated planning [13]. We categorize
+planning-based methods into three distinct types: logic￾based, hierarchical, and active planning methods.
+Logic-Based Method Approaches such as linear tem￾poral logic (LTL) have been utilized to synthesize BTs
+[21, 22], providing a formal mechanism to define complex
+behaviors. For instance, [75] employs decision tree learning
+combined with logical decomposition techniques to gener￾ate BTs from execution traces of previously manually de￾signed plans. Additionally, a top-down divide-and-conquer
+strategy is proposed in [76], which simplifies complex F￾LTL formulas into manageable sub-formulas that facilitate
+the automatic BT generation.
+9
+
+--- PAGE ---
+
+Hierarchical Method Hierarchical methods utilize task
+networks to structure BTs. A state space representation can
+be incorporated to ensure the soundness and completeness
+of BTs, enabling robots to handle all solvable external dis￾turbances [77]. [78] integrates hierarchical planning to con￾struct BTs systematically. Coordination among intelligent
+vehicles is achieved using a hierarchical auction algorithm
+in [79], while state-aware hierarchical BTs are developed to
+support post-action decision-making, preferences, and lo￾cal priorities within robotic applications [80]. Francesco et
+al. advocated for the use of hierarchical task networks opti￾mized for execution time efficacy in BT creation [23].
+Active Planning Methods Active planning methods
+merge environmental perception with planning capabilities
+to address the dynamics of action execution contexts. A
+method incorporating both environmental awareness and
+planning to infer context and automatically generate BTs
+is presented in [81]. Hybrid active planning, which allows
+BTs to dynamically adjust in response to environmental
+changes, is discussed in [82]. Further, active reasoning is
+leveraged in [83] through the introduction of new leaf node
+types that specify desired states and determine actions on￾line to achieve those states. Finally, strategies for generating
+BTs in partially observable environments, aimed at mitigat￾ing uncertainty within conditional nodes, are explored in
+[84].
+Nevertheless, it is imperative to acknowledge the inher￾ent limitations of planning-based methods. Their depen￾dency on pre-defined knowledge constrains their ability to
+adapt to unforeseen circumstances or environments where
+explicit rules may not exist. This reliance on existing do￾main knowledge poses challenges when encountering novel
+scenarios, necessitating further research to enhance the ro￾bustness and generality of BT generation in dynamic and
+unpredictable settings.
+4.2.3 LLM-Based Methods
+The advent of large language models has catalyzed innova￾tive approaches in BT generation by harnessing the genera￾tive and semantic comprehension capabilities of such mod￾els. The advanced linguistic processing prowess of LLMs
+facilitates the crafting of detailed descriptions and defini￾tions, thereby enabling the generation of high-quality BTs
+from task narratives or constraints. This method encom￾passes various stages including task description completion,
+task decomposition, node selection, BT structuring, prelim￾inary BT validation, and iterative BT refinement.
+Among the notable applications, [85] encodes a BT into
+a numerical vector while preserving both the semantic con￾tent of task descriptions and the structural intricacies of hi￾erarchical task arrangements through pre-trained language
+embeddings and node aggregation mechanisms. In another
+study, [31] introduces an embedding methodology for BTs
+that accepts as input a BT associated with individual tasks
+and outputs the corresponding numerical representation.
+4.2.4 Alternative Methods
+In the paper by Gonzalo Florez-Puga [86], Case-based Rea￾soning (CBR) is employed to facilitate the retrieval and
+adaptation of existing BTs, allowing for the reuse of pre￾viously developed BTs. This approach enhances efficiency
+and promotes knowledge transfer. El-Ariss [87] proposes a
+novel extension to traditional BTs that enables them to re￾call and utilize information from previously executed sub￾trees, leveraging historical context to make informed deci￾sions. This enhancement improves the sophistication and
+reusability of BTs, enabling them to adapt and improve
+based on past experiences. Umeyama [88] constructs an
+action node graph using geospatial data, which is then au￾tomatically converted into a nuanced BT, enhancing its ca￾pabilities and effectiveness for context-aware decision mak￾ing. Scheide [89] formalizes the search space for BTs as a
+grammar, allowing the BT structure to be derived through
+exploration using the Monte Carlo tree search algorithm.
+This formalization provides a systematic and efficient ap￾proach to generating BTs, improving the overall effective￾ness of the generation process. Lastly, Gao [90] introduces a
+three-phase BT generation algorithm that includes construc￾tion, simulation, and online re-planning, enabling the gener￾ation of adaptive BTs that can dynamically adjust their be￾havior based on the current situation, enhancing their flexi￾bility and robustness.
+4.3. Node Library
+The Node Library is pivotal for assuring that the execu￾tion of BTs fulfills its purpose effectively and translates ab￾stract task directives into operational code. This library is a
+cornerstone in refining task descriptions and furnishing leaf
+nodes that are both adaptable to various software and hard￾ware environments and designed with scalability in mind.
+To bolster data synthesis, it is essential to curate a Node
+Library that offers a repository of reusable node types cru￾cial for the assembly of BT data. The library’s design em￾phasizes ease of use and modularity, enabling straightfor￾ward adoption and extension of nodes to suit a variety of
+developmental needs. Moreover, by modularizing the de￾velopment workflow, the Node Library streamlines the de￾sign process, leading to improved productivity.
+Within the context of BTs, nodes are generally parti￾tioned into control nodes, which govern the BT’s execution
+flow, and leaf nodes, which enact precise condition assess￾ments and action implementation. Specifically: Control
+Nodes dictate the logical structure and sequencing within
+the BT. Leaf Nodes include Condition Nodes and Action
+10
+
+--- PAGE ---
+
+Nodes. Condition Nodes that appraise logical states and
+navigate the BT along different branches based on those
+evaluations. Action Nodes that initiate distinct operations
+capable of altering environmental states.
+The symbiosis of condition nodes and action nodes un￾der the auspices of control nodes allows BTs to adapt to
+and make informed decisions in response to environmental
+contingencies, thus achieving sophisticated behavioral pat￾terns. Our Node Library’s primary aim is to facilitate robust
+implementations of these leaf nodes.
+For each node, the following attributes are meticulously
+curated:
+• Type: A dichotomy encompassing condition nodes
+and action nodes typifies node classification.
+• Name: Descriptive naming conventions enhance the
+readability and accessibility of the node library, foster￾ing user-friendly interaction.
+• Description(Desc.): An elaborate exposition of the
+node’s function delineates its objectives, behaviors, pa￾rameters (both input and output), and its contextual
+role within the BT framework. Clarity in function
+description is instrumental for developers and LLMs
+alike, ensuring appropriate node deployment in BT
+generation.
+• Implementation (Impl.): This constitutes the node’s
+operational codebase, which includes simulation veri￾fication scripts and real-world operational code. Rig￾orous testing in simulated environments precedes de￾ployment, validating the node’s efficacy in fulfilling
+intended tasks and confirming its practical problem￾solving capabilities in authentic settings.
+4.4. Our Method for Data Generation
+Despite LLMs demonstrating significant promise in BT
+generation, their application to domain adaptation is still an
+emerging field. The integration of BTs with natural lan￾guage directives to guide agents in learning and executing
+complex tasks is explored in [91], with potential extensions
+to novel contexts.
+Hierarchical Generation with LLM Method Investi￾gating automatic task generation based on BTs, [28] delin￾eates a stage-step prompting technique tailored for hierar￾chically structured robot tasks. Sequentially Ordered Tasks
+(SOT)[92] pioneer a strategy whereby LLMs draft a skele￾tal framework for responses before conducting parallel API
+queries or collective decoding to flesh out each element of
+the skeleton simultaneously.
+Reasoning with LLM Method Chain-of-Thought
+(COT)[47] empowers LLMs by articulating reasoning pro￾cesses step-by-step, thereby augmenting the models’ infer￾ential capabilities. Expansion of Thoughts (XOT)[93] em￾ploys reinforcement learning coupled with Monte Carlo tree
+search methodologies to navigate thought processes, enrich￾ing LLMs with external domain expertise during problem￾solving phases.
+Constrained Selection with LLM Method [32]
+presents an autonomous robotic control approach predi￾cated on an LLM fine-tuned from the Stanford Alpaca 7B
+architecture, specializing in generating robot BTs from tex￾tual descriptions using a predefined node library.
+Retrieval with LLM Method In realms demanding spe￾cialized knowledge, database integration can elevate the ex￾pertise of LLMs. Introducing programmatic mapping lay￾ers bridges the gap between general-purpose and domain￾specific vernaculars.
+The emergence of LLMs has sparked new and innova￾tive approaches in generating BTs by leveraging the gen￾erative and semantic comprehension capabilities of these
+models. The advanced linguistic processing capabilities of
+LLMs enable the creation of detailed descriptions and defi￾nitions, facilitating the generation of high-quality BTs from
+task narratives or constraints. This method involves several
+stages that collectively contribute to the generation process,
+such as task description completion, task decomposition,
+node selected, structure design, verification and verification,
+reflection, etc.
+The proposed methodology involves synthesizing syn￾thetic data through interaction with Large Language Models
+(LLMs), guided by carefully structured prompts. We priori￾tize the fine-tuning phase in this work but also acknowledge
+the potential of investigating pre-training strategies in fu￾ture research. The crux of effective fine-tuning lies in the
+construction of question and answer pairs; however, exist￾ing datasets often present challenges such as being incom￾plete or having an imbalance between questions and an￾swers. LLMs excel in filling these gaps by producing the
+missing elements—whether that involves generating ques￾tions from given answers or vice versa. Contemporary tac￾tics for LLM-based synthetic data generation are predomi￾nantly categorized into two streams: example imitation and
+data-driven information extraction.
+To generate synthetic BTs, we leverage methods such as
+self-instruct [94] and evol-instruct [95], which draw upon
+an extensive problem seed pool. These methodologies inte￾grate the seed pool data with foundational prompts to create
+new problem instances. The quality and diversity of the
+seed pool substantially affect the caliber of the resulting
+queries. Our focus is on formulating robust inputs for task￾solving data, considering that solutions to certain problems
+are already accessible within established knowledge bases.
+Utilizing an LLM enables us to infer the corresponding
+problems grounded in these known solutions. A compre￾hensive seed data repository is constructed by analyzing the
+11
+
+--- PAGE ---
+
+Figure 3. Illustration of the BT Generation method utilizing a framework inspired by Monte Carlo Tree Search (MCTS) for generating
+BTs. Each state represents a BT, with transitions informed by selection, expansion, validation, and iterative refinement processes. The
+approach integrates a language model for decision-making and node expansion.
+vast array of information from internet resources and litera￾ture. For complex problems, the decompositional ability of
+LLMs is employed to construct associated questions. Fur￾ther, incorporating multi-input/multi-output schemas and
+meta-hint techniques facilitates the LLM in autonomously
+creating suggestive prompts that steer the synthetic data
+generation process.
+Building upon these insights and identified enhancement
+opportunities, we propose a revised framework for BT gen￾eration tasks, formalized in the following updated Equa￾tion 3:
+S0 = finit(root),
+St+1 = fMCT S(St, fRAG(St)),
+(3)
+where finit signifies the initial setup function that cre￾ates the root of the tree, fMCT S denotes the enhanced
+planning function integrating Monte Carlo Tree Search,
+and fRAG represents the Retrieval-Augmented Generation
+mechanism.
+Expanding on our analysis, we introduce the BT gen￾eration method and an agent-based framework for its im￾plementation. As portrayed in Figure 3, the BT generation
+approach adopts a strategy patterned after the Monte Carlo
+Tree Search (MCTS), elucidating the progression of states
+throughout the process of BT generation.
+In this schema, each BT is depicted as a state St. Ini￾tiated with only a root node at S0, the BT generation al￾gorithm iteratively develops St into intermediate BTs that
+function yet may not entirely align with predefined objec￾tives. The ultimate aim is to converge upon a final state
+Sf inal, reflecting a BT proficient in executing the intended
+task accurately.
+The transition between states is choreographed using an
+MCTS-like strategy, composed of four cardinal stages: Se￾lection, Expansion, Validation, and Iterative Refinement, all
+tailored to accommodate the nuances of BT generation.
+During the Selection phase, LLM-based strategies are
+utilized, especially those involving Retrieval-Augmented
+Generation (RAG) as previously mentioned. The ’Ops Li￾brary’ contains a suite of actions that facilitate the transition
+from parent nodes to child nodes, including various decom￾position operations like sequential and parallel constructs.
+Simultaneously, the Knowledge Base retains a catalog of
+actionable leaf nodes applicable in simulation or real-world
+environments. The result of the Selection phase encom￾passes custom operations and task-specific nodes, laying the
+groundwork for subsequent expansion prompts.
+Following this, the Expansion phase engages LLMs to
+use the generated prompts to extend the structure of BT.
+This leads to the development of multiple sub-nodes, delin￾eating the succeeding state.
+Next, the Validation phase rigorously evaluates the
+newly formed BT St+1, determining the viability of this
+progression. Should the expansion adhere to the pre-set
+benchmarks, the state transformation proceeds; if not, feed￾back is harnessed to guide additional Selection and Expan￾sion cycles—this recursive process embodies Iterative Re￾finement.
+The process culminates when further decomposition of
+leaf nodes becomes untenable, signaling the creation of the
+final BT, denoted as Sf inal. The performance of the BT
+generation methodology hinges on these methodical trans￾formations, collectively ensuring the systematic assembly
+of a capable and efficient BT.
+5. Training
+LLMs exhibit substantial improvements when trained on
+extensive datasets rich in domain-specific language and ter￾minologies. Such targeted training enhances their capabili￾ties in specialized applications that necessitate robust natu￾ral language understanding, including interaction with com￾puting systems through tasks like program synthesis, code
+completion, debugging, and documentation generation.
+In our BT generation method, as we analyzed, require
+various LLM abilities which are the most advanced usage of
+LLM, such as planning, reasoning, tool manipulation abili￾12
+
+--- PAGE ---
+
+ties, etc. Some maybe meet our task requirements after be￾ing pretrained but it is various on the different LLM model.
+And Some abilities can not meet our requirements. So to
+make LLM model more useble, the training is necessary.
+The quality of data is paramount for effective training and
+ethical development of LLMs, a principle equally relevant
+to the context of BT generation. Typically, these models
+leverage diverse and publicly accessible open-source data
+during their initial training phase.
+In this section, we will delineate the pretraining and Su￾pervised Fine-Tuning (SFT) stages within the LLM training
+pipeline.
+5.1. Pretraining
+The pretraining of LLMs is conventionally initiated us￾ing a broad dataset. However, to refine and elevate the lin￾guistic capabilities of an existing model, additional pretrain￾ing is employed, targeting domain-specific data that may
+have been underrepresented during the initial training cor￾pus compilation.
+This pretraining phase is designed to bolster the model’s
+comprehension by introducing it to more focused data sets
+that encapsulate the idiosyncrasies and jargon intrinsic to
+the tasks for which the model is being primed. The con￾struction of this domain-oriented data for our BT generation
+task has been elaborated in the preceding section. Similar
+to the original pretraining, this phase engages unsupervised
+or self-supervised learning strategies but narrows down the
+data spectrum to align with specific domains. For exam￾ple, Masked Language Modeling (MLM) techniques are re￾utilized, prompting the model to infer masked segments of
+text, thus honing its grasp on the subtleties of specialized
+lexicons.
+Although a substantial portion of the model’s parame￾ters was established during primary pretraining, the addi￾tional pretraining introduces refinements through the as￾similation of novel datasets. The quintessential goal re￾mains consistent: to reduce predictive inaccuracies and en￾able the model to adjust its extensive knowledge base to
+resonate more precisely with targeted fields of application.
+This augmented pretraining stage is particularly vital when
+the intended applications possess linguistic features that are
+markedly different from those prevalent in the original pre￾training data. By ensuring that the model enters the fine￾tuning phase already attuned to the nuances of the tasks,
+this step substantially augments the efficiency of Supervised
+Fine-Tuning (SFT) and the overall performance of the LLM
+within domain-specific contexts.
+The execution of this pretraining segment presents sig￾nificant challenges, rooted not only in the arduous task of
+acquiring pertinent BT-related data but also in the intricate
+details of the training process that are critical for optimal
+performance. While some foundational work [55] has il￾luminated aspects of these complexities, extensive empir￾ical practice remains indispensable. Despite its inherent
+difficulties, this preparatory phase is essential, setting the
+groundwork for effective task-specific LLM applications.
+5.2. Supervised Fine-Tuning (SFT)
+In scrutinizing the training dynamics of foundation mod￾els such as Code LLaMa [55], the predominant emphasis
+has been placed on refining the underlying base model. This
+focus underscores a belief that foundational enhancements
+are instrumental for long-term performance gains, relegat￾ing changes in inference mechanisms to a secondary role.
+However, the examination of intricate inference methodolo￾gies constitutes a compelling frontier in the research land￾scape. Initiatives in this domain have introduced the in￾tegration of structural programming insights into training
+objectives. For instance, bespoke objectives dedicated to
+code deobfuscation have been formulated [96], along with
+the application of contrastive learning using semantically
+invariant transformations of code [97], and the adoption of
+Abstract Syntax Trees to impart tree-aware positional en￾codings [98].
+An expanding area of research contemplates the utility
+of program execution or unit tests for enhancing the evalua￾tion and reinforcement of program correctness, particularly
+when the pool of solutions is limited [99, 100, 101, 102]. In
+parallel, other studies have woven unit tests into the tapestry
+of reinforcement learning, thereby magnifying the training
+signal [102, 103].
+Fine-tuning represents the process by which a model’s
+broad capabilities, honed during pretraining, are tailored to
+meet the specific demands of a target task or domain, lead￾ing to substantial gains in targeted application efficacy. As
+its name implies, supervised fine-tuning leverages super￾vised learning techniques, relying on labeled datasets that
+map inputs to their respective target outputs. This correla￾tion enables the model to adjust its parameters with preci￾sion, optimizing it for the task at hand. For SFT in our BT
+generation task, the data corpus exclusively comprises task￾specific input-output pairs. Data collection spans multiple
+formats, each designed to engage different required abili￾ties. The aim of this fine-tuning phase is to train the LLM
+to interpret user prompts and generate appropriate outputs
+across various formats such as Code, XML, or constrained
+languages.
+Recent advancements in fine-tuning techniques have
+yielded methodologies like P-tuning, LoRA, and QLoRA,
+each offering unique contributions to the customization
+of models for particular tasks. P-tuning[104] introduces
+prompt tuning as a method of soft prompt engineering,
+where continuous vectors (prompts) are optimized to guide
+the model’s predictions without altering the model’s param￾eters. LoRA[105], which stands for low-rank adaptation,
+13
+
+--- PAGE ---
+
+modifies the attention mechanism by introducing low-rank
+matrices to adapt the model’s behavior while maintaining
+most of the pre-trained parameters intact. QLoRA[106]
+takes this concept further by quantizing the low-rank ma￾trices, reducing memory footprint and computational over￾head even more significantly. In practice, LoRA and
+QLoRA are the methods that can easy to train and deploy,
+yet keep the good performance of the LLM model. In prac￾tice, training packages such as Deepspeed 3 provide useful
+and easy-to-setup tools to support the achievement of SFT.
+These packages utilize optimizations to make the training
+process fast, reliable and distributed.
+These fine-tuning approaches enhance model specificity,
+outperforming their corresponding generic pretrained vari￾ants on specialized tasks. While the computational re￾sources required for fine-tuning are considerable, they are
+generally less intense than those needed for comprehensive
+pretraining, given the head start provided by an existing pre￾trained model foundation.
+6. Developing
+After thorough training and extensive testing to con￾firm that the BTGen Model satisfies our stringent capabil￾ity criteria, we are now poised to outline the proposed ap￾proaches for generating BTs. These strategies capitalize
+on the LLM’s robust features for effective deployment and
+real-world application.
+We propose a BT generation application method based
+on LLMs. This method requires carefully crafted prompts
+to ensure that the LLM’s responses align with specified
+criteria. To tackle the issues of hallucination and out-of￾domain knowledge, we employ an agent-based framework
+that incorporates elements of memory, planning, action, and
+multi-agent interactions. This framework is specifically de￾signed to manage the complexities involved in creating BTs
+and harnesses the strengths of LLMs to simulate real-world
+scenarios that robots might encounter.
+6.1. Prompting
+LLMs have evolved as instrumental assets across
+a plethora of Natural Language Processing applica￾tions, markedly when guided through judiciously crafted
+prompts.4 The art of prompt engineering—meticulous and
+strategic development of prompts—is paramount, as it in￾volves a nuanced selection of language that steers the LLM
+toward producing relevant and articulate outputs. This as￾pect becomes even more critical within the realm of BT
+3https://github.com/microsoft/DeepSpeed
+4Within academic circles, the conception of a ”prompt” is multifaceted.
+For our discussion, it is defined as a directive for a specific task, such as
+”Translate English to French,” or a structured cue like ”Let’s dissect this
+problem step by step.”
+generation for robotics, where proficient prompting directly
+influences the creation of effective BTs.
+There exists an array of methodologies for devising
+prompts, with notable approaches being Zero-shot Prompt￾ing, Few-shot Prompting, Chain-of-Thought Prompting,
+and Prompts Optimization.
+Zero-shot Prompting: Zero-shot prompting introduces
+a novel task to the language model without furnishing any
+preceding examples. Within the domain of BT Genera￾tion, zero-shot prompts must be succinct yet comprehen￾sive, capturing an explicit representation of the required be￾havior, which includes delineating the problem at hand, the
+operative regulations, and the envisioned final state. An ex￾emplary zero-shot prompt may declare, Design a BT for an
+autonomous robot tasked with prioritizing kitchen cleanli￾ness whilst optimizing energy consumption. In this scenario,
+the model leverages its preexisting knowledge to compose
+a viable BT without reliance on extraneous exemplars.
+Few-shot Prompting: Advancing from zero-shot tech￾niques, few-shot prompting equips LLMs with a handful of
+instances. These precedents, proven effective in the domain
+of coding tasks [55], embody the target output structure or
+schema prior to soliciting the generation of novel content.
+For BT Generation, providing the system with rudimen￾tary examples of BTs or schematics of antecedent tasks can
+bolster its adeptness in fabricating precise and contextually
+suitable BTs. Moreover, few-shot prompting can alleviate
+uncertainties inherent in the initial prompt and construct a
+sturdier scaffolding for the model to replicate, culminating
+in outcomes that are more uniform and reliable.
+Chain-of-Thought related Prompting: Advance￾ments in LLMs have seen the emergence of novel prompt￾ing techniques that enhance their reasoning capabilities.
+A pivotal development is the Chain-of-Thought (CoT)
+prompting method introduced by Wei et al.[47]. This tech￾nique encourages LLMs to articulate intermediate reason￾ing steps, which increases transparency and performance on
+complex tasks. Extending CoT’s linear approach, Yao et al.
+proposed the Tree-of-Thoughts (ToT) framework[107], en￾abling LLMs to perform multi-trajectory decision-making,
+a boon for tasks requiring substantial exploration or intri￾cate planning. The ToT’s branching structure better re￾flects the nonlinear nature of such problem-solving sce￾narios. Complementing this, Besta et al. introduced
+the Graph-of-Thoughts (GoT) strategy[108], which orga￾nizes knowledge into a graph where nodes symbolize dis￾crete information units interconnected by edges represent￾ing their relationships. This graph-based method encapsu￾lates human cognitive complexity, offering an approach for
+its emulation within LLMs. To facilitate rapid decision￾making, Ning et al. developed the Skeleton-of-Thought
+(SoT) technique[92], priming the generative process with
+broad strokes before detailing specifics. This hierarchical
+14
+
+--- PAGE ---
+
+technique not only accelerates the response time of LLMs
+but also yields more diverse and pertinent outcomes. In
+coding, Li et al. introduced the Structured-CoT (SCoT)
+[109] and the Chain-of-Code (CoC) [110] methodologies.
+SCoT uses structured patterns inherent in source code to
+guide LLMs, enhancing code generation accuracy. CoC in￾tegrates natural language, pseudocode, and executable code,
+featuring an LMulator, a dual-mode execution system com￾bining traditional interpreters with a language model-based
+emulator, to maintain program state continuity even when
+code is non-executable. These Chain-of-Thought methods
+aim to enable LLMs to comprehend complex tasks not di￾rectly solvable from inputs and stored knowledge, and to
+decompose them into manageable sub-steps. They em￾ploy specialized designs prompt LLMs to think sequen￾tially (CoT), from coarse-to-fine (SCoT), or from code￾to-solution (CoC), simulating human-like problem-solving.
+Representing a shift towards more organized and sophis￾ticated reasoning, these methods allow LLMs to address
+problems with increased cognitive fidelity.
+Prompts Optimization: The design of prompts signif￾icantly affects the quality of generated BTs. It is crucial to
+check how the prompts affect the quality of outputs. Stud￾ies have found that the selection of demonstrations included
+in prompts significantly impacts accuracy across most tasks
+[111, 112, 113]. Lu [114] thinks that altering the ordering of
+a fixed set of demonstrations can affect downstream accu￾racy. Prompts sensitive to demonstration permutation often
+exhibit lower accuracies [115], making them less reliable,
+particularly in low-resource domains. InstructEval [116] is
+an in-context learning evaluation suite to conduct a thor￾ough assessment of these techniques. Using the suite, In￾structEval evaluates the relative performance of seven pop￾ular instruction selection methods over five metrics relevant
+to in-context learning.
+For the BT Generation Task. To produce functional
+and organized BTs, it is essential to create prompts that ac￾curately reflect the structural intricacies of BTs, which in￾clude both composite nodes (sequences, selectors, parallels)
+and leaf nodes (actions or conditions). A well-designed
+prompt should clearly outline the objectives of the agent,
+the environmental factors, and any behavioral constraints
+while incorporating domain-specific terminology and con￾structs. This ensures that the resulting BTs are specific and
+adhere to the norms of automated planning and artificial
+intelligence. Prompts Optimization drawing inspiration
+from recent works such as InstructEval, aim to optimize
+our designed prompts by testing them on existing LLMs.
+evaluate the prompts using accuracy and sensitivity metrics.
+Accuracy measures whether BTs run without compilation
+and achieve the desired functions, while sensitivity uses the
+standard deviation of accuracies obtained with varying se￾lection or permutation of the demonstrations. The average
+scores of accuracy and sensitivity serve as the final perfor￾mance indicators for the designed prompts.
+BTs organize the execution of action nodes similarly to
+how lines of code are executed in programming, highlight￾ing control flow and data exchange among nodes. Their
+hierarchical nature suits the sequential processes found in
+CoT methods, which decompose goals into smaller tasks,
+map out possible actions, and assess them against current
+conditions. To leverage CoT techniques in generating BTs,
+we advocate two main ideas: Utilizing Control Struc￾tures: Drawing from SCoT method, initially use a large
+language model to discern the control structure from an ab￾stract task description. This forms the basis for creating a
+logical BT. By combining this structure with task context,
+the LLM can build a BT architecture that embodies a logi￾cal sequence of behaviors to achieve the robotic objectives.
+Aligning to Code Generation: Aligning with the CoC ap￾proach, synthesize the BT by first framing a solution in code
+format using an LLM. This facilitates effective problem in￾terpretation and leads to the translation of the coded solu￾tion into a BT. This technique leverages the parallel between
+coding logic and BT structures, ensuring the generated BTs
+accurately represent the required action sequences and con￾trols for autonomous robot operation.
+6.2. Agent Technologies
+One significant problem with LLMs is their production
+of hallucinated content—responses that appear coherent but
+are not factually accurate or relevant. This issue is partic￾ularly critical when LLMs are used to create BTs, which
+turn abstract commands into specific actions for robots, Un￾manned Aerial Vehicles (UAVs), and other hardware sys￾tems. In such applications, the exactness and domain￾specific knowledge are vital because any errors in trans￾forming digital instructions into physical actions can cause
+malfunctions or inefficiency.
+Agent technology leads the way in overcoming these
+challenges by being more than a collection of advanced
+methods—it’s an integrated approach that improves the ef￾fectiveness of the entire system. Integrating LLMs within
+agent frameworks has enriched question-answering systems
+significantly, representing a crucial advance in artificial in￾telligence. To develop dynamic and adaptive autonomous
+agents that can operate and grow within intricate environ￾ments, it’s important to design sophisticated architectures.
+Recent strides in integrating LLMs with agent-centric
+frameworks provide compelling evidence of progress to￾ward achieving artificial general intelligence across multi￾ple domains. For instance, the Ghost in the Minecraft
+(GITM) project [117] showcases how Generally Capa￾ble Agents (GCAs) can skillfully complete complex tasks
+like the ObtainDiamond challenge in the open-world game
+Minecraft, leveraging text-based knowledge and mem￾15
+
+--- PAGE ---
+
+ory without heavy reliance on GPU-intensive training ap￾proaches. Concurrently, the Voyager initiative [118]
+presents an LLM-inspired embodied agent exhibiting con￾tinuous learning and autonomous skill acquisition, surpass￾ing existing benchmarks in tasks such as item collection,
+exploration, and mastering technology progression. More￾over, the Plan4mc program [119] aims to overcome the in￾herent limitations of Reinforcement Learning (RL) in multi￾tasking within expansive, procedural environments. By fus￾ing skill-based reinforcement learning with strategic plan￾ning and intrinsic motivation, this approach fosters a di￾verse skill set and employs LLMs to craft a skill graph
+that streamlines task achievement. Additionally, Hugging￾GPT [120] places LLMs at its core, orchestrating a consor￾tium of specialized AI models emanating from communities
+like Hugging Face. This synergistic approach substantially
+enhances problem-solving capabilities across numerous do￾mains and modalities using linguistic interfaces.
+The contemporary trend in leveraging LLMs suggests
+a shift from merely solving tasks to engaging in elaborate
+planning and orchestration within complex scenarios. This
+new era of autonomous agent ability extends significantly
+beyond previous capabilities, supported by an advanced
+structure comprising four interrelated modules: The Mem￾ory Module serves as the cornerstone for future decision￾making by storing past interactions, akin to human memory.
+It’s responsible for handling immediate sensory informa￾tion, sustaining long-term knowledge, and includes reading,
+writing, and reflective processes that aid in the agent’s evo￾lution. The Action Module integrates insights from other
+modules to generate concrete actions. It deals with inten￾tion setting, crafting action sequences, assessing possible
+actions, and reviewing outcomes, ensuring a coherent inter￾action between the agent and its environment through con￾templation, execution, and evaluation phases. The Planning
+Module equips the agent with strategic problem-solving
+skills. Mirroring human reasoning by breaking down com￾plex issues into more manageable components, it offers
+static and dynamic planning techniques, the latter adjusting
+in response to environmental changes to preserve adaptabil￾ity. The Profile Module defines the agent’s identity and role
+for specific applications, embodying various personas such
+as a coder or teacher.
+6.2.1 Memory Module
+In the field of robotics, creating BTs requires specialized
+knowledge and the ability to adjust to changing environ￾ments. While LLMs are good at forming complex pat￾terns, their training on fixed datasets limits them. To en￾hance LLMs in developing BTs, we’ve tried using carefully
+crafted prompts. However, this method often fails with new,
+unpredictable situations that were not part of the original
+data.
+To address this issue, we can integrate a Retrieval￾Augmented Generation (RAG) system, similar to how hu￾man memory works. This combines LLM with a database,
+letting the model access fresh and relevant information be￾yond what it learned initially. This ”memory” stores past
+interactions, guiding the robot’s future behaviors and de￾cisions. Like our memory turns sensory input into lasting
+knowledge, this integrated system enables continual learn￾ing and adapting through read, write, and reflect processes
+for novel experiences.
+The field of BT generation stands on the cusp of trans￾formation with emerging technologies such as Self Re￾flective Retrieval Augmented Generation (Self-RAG)[121],
+Thought Propagation (TP)[122], Sketch-based Automatic
+Code Generation (SkCoder)[123], and Automatic Multi￾Step Reasoning and Tool-Use (ART)[124]. Self-RAG en￾hances traditional LLM functionalities by integrating a self￾evaluation tool, pivotal for refining dynamic, accurate, and
+context-aware BTs. In contrast, TP eliminates the need for
+extensive prompting by utilizing solutions from similar past
+issues, enriching the model’s cognitive faculties for craft￾ing more complex and applicable BTs. SkCoder employs
+an incremental approach familiar to human programmers,
+starting with basic code sketches and progressively enhanc￾ing them, aligning well with the iterative nature of develop￾ing BTs. Lastly, ART bolsters the model’s problem-solving
+acumen by adding sequential reasoning and the use of ex￾ternal computational tools, enabling the construction of BTs
+that exceed the intrinsic limitations of the model itself.
+The effects of RAG on LLMs are both beneficial and
+challenging. On the one hand, incorporating RAG into
+LLMs enhances their performance by utilizing up-to-date
+external knowledge, improving context understanding and
+response precision. This can lead to better outcomes than
+models without access to such data integration [125]. How￾ever, using RAG introduces the risk of incorporating poor￾quality data from external sources, which can lead to incor￾rect outputs [126]. Over-reliance on one data source may
+cause overfitting and reduce the model’s ability to gener￾alize. Careful validation methods are essential to ensure
+that newly integrated information maintains the accuracy of
+LLMs.
+For the BT Generation Task. It is critical to estab￾lish a comprehensive and accurate knowledge base. The
+effectiveness of a large language model relies heavily on
+accessing precise information, as inaccuracies can lead to
+irrelevant or incorrect output, particularly when designing
+BTs. A well-curated knowledge base enables the LLM to
+produce contextually relevant and factually sound BTs. In￾corporating the RAG approach into the generation pipeline
+is essential and involves two main aspects. Data Engineer￾ing: The success of a RAG system depends on the quality
+16
+
+--- PAGE ---
+
+of domain-specific data available. For creating BTs for spe￾cific scenarios, it’s vital to have an extensive set of relevant
+facts organized effectively. If this data isn’t prepared care￾fully, the resulting BTs may lack contextual relevance and
+fail to support effective planning. Retrieval Methods: The
+retrieval process must ensure a close semantic match be￾tween the user’s query and the knowledge base content. Se￾mantic similarity metrics help find and extract information
+closely related to the query. The caliber of retrieved data
+significantly influences the LLM’s performance in generat￾ing BTs. Poor retrieval could introduce irrelevant details,
+undermining the content’s validity. Thus, sophisticated re￾trieval techniques are imperative to fetch the most pertinent
+information for accurate and useful BT generation.
+6.2.2 Action Module
+BTs offer a structured methodology for formulating high￾level behaviors across various execution platforms, includ￾ing robotic systems and Unmanned Aerial Vehicles. By rep￾resenting behaviors as nodes within the BT, we abstract the
+intricacies of lower-level control mechanisms. In our ap￾proach, each node encapsulates a set of functionalities ac￾cessible via Application Programming Interfaces (APIs) or
+bespoke tools found in proprietary code libraries.
+APIs are pivotal in software engineering, offering an
+abstraction that simplifies complex logic into more man￾ageable, modular interfaces. This level of abstraction en￾ables easier task delegation, diminishes interdependencies,
+and promotes modularity. LLMs to generate BTs involves
+prompting these models with specific API calls. In turn, the
+LLMs construct BTs that exhibit logical coherence and in￾tegrate seamlessly with extant systems or libraries. Through
+encapsulation, LLMs produce targeted snippets of code that
+conform to the unique specifications of the project at hand.
+Several methods have been proposed for incorporating
+API usage into LLMs, thereby addressing related chal￾lenges. Search tools within frameworks such as Tool￾Coder [127] and CRAFT [128] empower LLMs to identify
+and incorporate suitable APIs directly into generated code,
+ensuring precision and contextual appropriateness. These
+frameworks’ toolsets support dynamic API retrieval and ex￾ecution, which aids in crafting efficient code without ne￾cessitating model retraining. The LATM framework [129]
+casts LLMs both as creators and consumers of tools, fos￾tering continuous utility function generation and applica￾tion. Such strategies enhance reuse and cost-efficiency; they
+enable advanced models to develop intricate tools and al￾low simpler models to use them effectively. Open-source
+projects like the Toolink framework [130] employ a chain￾of-solving approach, wherein smaller models tackle specific
+tasks efficiently, rivaling proprietary alternatives at a frac￾tion of the computational expense. This embodies a com￾prehensive strategy for the development and utilization of
+specialized toolsets and intelligent API integration, tailored
+for robust and flexible coding solutions in private domains.
+For the BT Generation Task, its efficacy hinges upon
+the strategic configuration of selected nodes that are attuned
+to the requirements of the intended platform. These nodes
+constitute integral segments of code that direct the opera￾tions of robotics or artificial intelligence agents. It is imper￾ative to meticulously establish these nodes to ensure proper
+functionality. The action module should rigorously consider
+the following domains: Node Libraries: The construction
+of a comprehensive node library is a labor-intensive process
+that demands considerable reflection on the capabilities and
+constraints of the platform in question. Nodes must be tai￾lored to align with the platform’s functionalities, necessi￾tating customization for seamless integration. The develop￾ment of this library entails extensive strategic planning and
+an in-depth understanding of potential tasks the BT may be
+required to execute. Additionally, there is a need for flex￾ibility to accommodate the creation of novel nodes in re￾sponse to emergent behaviors. Node Selection: After the
+assembly of the node library, the selection of the appropriate
+nodes becomes pivotal in sculpting the BTs to fulfill its des￾ignated purpose. The employment of Retrieval-Augmented
+Generation (RAG) can facilitate the identification of opti￾mal nodes. This approach leverages insights gleaned from
+expansive databases to recommend prime nodes while gen￾erating new contextual information. Such methodologies
+enhance the relevance and quality of the nodes selected.
+Constrain the Results: Ensuring that outcomes derived
+from Large Language Models are confined within the pa￾rameters of the pre-established node-set is a critical con￾sideration. This constraint is vital to maintain systemic in￾tegrity and to guarantee the operability of BTs on their re￾spective platforms. Integrating the BTs with the execution
+systems is essential for devising a coherent action plan. Fur￾thermore, this forms the basis for subsequent phases of Val￾idation — which ascertains the accurate functioning of the
+BTs — and Execution, whereby the AI or robotic entity pur￾posefully engages with its environment.
+6.2.3 Planning Module
+The planning module is a critical element within the archi￾tecture of an autonomous agent, highlighting the substantial
+influence that LLMs exert in the realm of robotics, espe￾cially concerning the BT generation. LLMs are at the fron￾tier of propelling robotic systems to interpret contexts and
+perform tasks autonomously, an attribute essential to gen￾uine intelligence.
+Forging a rational and executable strategy for problem￾solving, whether it be through programming or natural lan￾guage processing, is fundamental. Methods like the Chain￾17
+
+--- PAGE ---
+
+of-Thought process promote clarity in the reasoning trajec￾tory, while RAG integrates specialized knowledge, increas￾ing the precision of responses. The incorporation of these
+planning techniques into LLMs strengthens their ability to
+devise organized multi-step solutions.
+Historically, automated planning draws upon classical
+frameworks such as the Planning Domain Definition Lan￾guage (PDDL) [131] and the Stanford Research Institute
+Problem Solver (STRIPS), which utilize abstract represen￾tations and action-precondition schemes to generate plans
+sequentially. However, these conventional approaches may
+struggle in dynamic contexts due to their reliance on fixed
+models. Contrastingly, modern developments in Convolu￾tional Neural Networks and Reinforcement Learning have
+ushered in alternative planning paradigms like Monte Carlo
+Tree Search (MCTS)[132], renowned for its sophisticated
+search capabilities. Despite their efficacy in controlled
+scenarios, these methods can become less reliable amidst
+incomplete data and the inherent unpredictability of real￾world environments. Here, LLMs with their pattern recog￾nition expertise have the potential to enhance analytical and
+decision-making processes when amalgamated with plan￾ning algorithms.
+In the context of code generation, LLMs’ planning fac￾ulties aid in comprehending and carrying out intricate com￾mands. Models that split the task into separate planning
+and execution stages, along with methodologies such as
+Planning-Guided Transformer Decoding (PG-TD)[101], di￾rect token generation toward more refined outputs. For
+robot task planning, directed graphs employed by LLMs
+facilitate the BT generation designed for complex envi￾ronments. Approaches like Language Agent Tree Search
+(LATS)[133] and Reasoning via Planning (RAP)[134] use
+tree search methods informed by environmental input to im￾prove decision-making. The neuro-symbolic approach of
+the LLM-DP model[135] outperforms standard planners in
+executing physical tasks, with recent research demonstrat￾ing GPT-4’s adeptness in planning across various fields,
+underscoring the importance of automated debugging and
+summarization of Chain-of-Thought in this sphere.
+For the BT Generation Task. Embedding LLM-based
+planning into BT generation offers notable advantages.
+These trees systematically arrange actions, allowing agents
+to handle diverse situations competently. By integrating
+LLMs endowed with advanced planning capabilities, BTs
+can evolve dynamically, embodying authentic decision￾making structures. Sophisticated planning strategies within
+LLMs, such as those utilized by LATS and RAP, confer
+strategic insight upon BTs, enabling them to adapt to envi￾ronmental shifts and make forward-looking decisions. This
+engenders a system capable of complex, human-like rea￾soning and planning, thereby enhancing its robustness and
+flexibility. The merger of LLM-enabled planning and BT
+generation heralds a transformative era for autonomous sys￾tems management, preparing them to navigate intricate and
+volatile conditions with agility paralleling human cognition.
+The intertwined progress of LLMs and planning method￾ologies promises to redefine the autonomy of future sys￾tems, signifying a stride towards an AI that reflects the nu￾ance and complexity of human thought processes.
+6.2.4 Profile Module
+The versatility of LLMs lies in their capacity to adopt var￾ied personas under the direction of specific prompts. Within
+an agent-based framework, LLMs can function across mul￾tiple modules, each with a unique application. The Profile
+module is pivotal in managing diverse roles during compu￾tational processes.
+Recent research highlights the effective use of LLMs
+as team members in software development. [136] intro￾duces a self-collaborative system where several ChatGPT
+instances serve as experts in specific fields such as anal￾ysis and testing, mimicking human teamwork to simplify
+processes and improve code quality autonomously. Sim￾ilarly, [137] presents ChatDev, a virtual platform follow￾ing the waterfall model, where communicative agents fa￾cilitate a seamless workflow through dialogue in all stages
+of software production. This method is cost-effective and
+expedites development while proactively addressing errors.
+Furthermore, the DyLAN framework proposed by [138] en￾hances LLM agent collaboration with a flexible interaction
+paradigm that forms optimal teams for tasks, especially in
+complex areas like logic and code creation. By assess￾ing agent significance without supervision, DyLAN consis￾tently outperforms single-agent models. Together, these ad￾vancements suggest a shift towards harnessing LLM agents’
+collective intelligence in automated software development,
+combining diverse cognitive skills with increased efficiency.
+For the BT Generation Task. the LLM adopts distinct
+personas including a planner, who segments the task into
+smaller actionable subtasks, and a validator, who ascertains
+the accuracy of outputs and provides feedback for iterative
+enhancements, among others. The Profile module employs
+a multi-agent perspective to organize these varying roles,
+managing the assortment of prompts required to navigate
+the task’s pipeline effectively.
+6.2.5 Refinement: beside Agent
+Refinement describes the process of incrementally enhanc￾ing computational outputs through cycles of evaluation and
+modification. Echoing human solution-refining practices,
+it employs a trial-and-error approach akin to programmers’
+iterative debugging and optimization of code.
+This concept, though not new, has been pivotal in the re￾cent progress seen in LLM advancement. For instance, the
+18
+
+--- PAGE ---
+
+Figure 4. Illustration of the BTGen Agent framework.
+Self-Refine model [139] illustrates the capability of LLMs
+to engage in self-improvement cycles, autonomously refin￾ing their outputs. Such mechanisms are integral to cutting￾edge models, including GPT-4, highlighting the importance
+of self-evaluation. Additionally, Reflexion [140] introduces
+linguistic feedback loops into language learning, further re￾fining the decision-making processes in language agents.
+These feedback mechanisms have made significant strides
+in code generation tasks, suggesting advances in AI sys￾tems that adapt with limited training data. In robotic task
+planning, the ISR-LLM (Iterative and Self-Refining LLM)
+model [141] integrates a verification phase in its iterative
+cycle, verifying the robustness and feasibility of proposed
+action plans. Similarly, the STOP (Self-Training with Opti￾mistic Planning) framework [142] promotes recursive self￾improvement, illuminating the prospects for self-evolving
+AI systems.
+For the BT Generation Task. It is unrealistic to ex￾pect perfect LLM outputs from the onset. Instead, itera￾tive refinement serves as a strategy to progressively improve
+LLM-generated BTs, with an emphasis on executability and
+functional coherence. The initial output from the LLM acts
+as a baseline, subject to consecutive rounds of testing, eval￾uation, and adjustment. Drawing inspiration from success￾ful LLM frameworks, such as ISR-LLM, we endeavor to fa￾cilitate the initial generation and continuous refinement of
+generated BTs. The central component of the refinement is
+the validator, which functions similarly to a code executor,
+acting as a world model to execute and offer feedback on the
+generated BTs. The iterative cycle includes automated sim￾ulations or manual assessments, tailored to specific domain
+requirements, involving detailed adjustments to the BTs and
+corresponding API calls to meet performance benchmarks.
+6.3. Our BTGen Agent
+Building upon the established agent framework, we have
+devised a BT generation framework intended to create exe￾cution BTs, named BTGen Agent. It comprises four main
+modules: memory module, action module, planning mod￾ule, and profile module. In addition to these modules, it also
+incorporates a refinement mechanism to ensure usability.
+Memory Module: The memory module serves as the
+linchpin of our agent-based execution BT generation frame￾work. Its purpose is to accumulate and utilize essential
+knowledge efficiently to construct sophisticated execution
+BTs. The design accommodates dynamic and rapid ac￾cess to domain-specific knowledge required for tree gener￾ation. Comprising several components, it includes Short￾Term Memory (STM), which retains transient contextual
+expertise from expert input, ongoing process cues, and ini￾tial LLM reasoning outcomes; Long-Term Memory (LTM),
+a durable store that aggregates and safeguards the agent’s
+accumulated experiences and strategies, compatible with
+scalable vector databases for complex data sets and struc￾tured databases; Prompt Optimization and Retrieval En￾hancement, which hone the LLM outputs to align with pre￾defined leaf node ontologies and operational parameters of
+the agent, enriching its retrieval capabilities using long-term
+memory.
+Action Module: The action module, essential in veri￾fying the execution BT’s ability to achieve the anticipated
+task performance, translates abstract task outlines into ex￾ecutable actions. It refines task descriptions and provides
+action nodes adaptable to diverse software and hardware
+platforms, designed for both scalability and practicality. Its
+three vital elements are the Action Node Ontology for cat￾egorizing and decoding various actions, Action Node Link￾ing that binds leaf nodes to executable segments or APIs,
+and the Action Node Repository, which houses updatable
+resources for new tasks and platforms. Through these com￾ponents, the module underscores the execution of the effec￾tiveness of BTs and supports seamless functioning across
+different settings.
+Planning Module: The planning module amalgamates
+LLMs’ advanced planning abilities with classic planning
+algorithms, facilitating the transformation of user-supplied
+task descriptions to execution BTs. It leverages outputs
+from the Memory Module and employs MCTS and CoT
+algorithms to build precise and effective trees. By incor￾porating RL, the module iteratively optimizes tree genera￾tion based on feedback from the agent’s interactions with its
+environment, consequently enhancing plan quality and effi￾19
+
+--- PAGE ---
+
+ciency. Furthermore, the alignment of tree generation with
+code generation tasks improves complexity and accuracy,
+enabling coherent high-level reasoning and meticulous exe￾cution of complex commands by the platform.
+Profile Module: The profile module enables the gener￾ation of execution BTs across varied roles by configuring
+LLMs using distinct prompt templates. This Configuration
+Module designs role-specific prompts to excavate and am￾plify LLMs’ performance in knowledge extraction, task de￾composition, tool selection, and verification driving. Real￾time prompt adjustments permit the model to adapt to dif￾ferent roles seamlessly, optimizing performance to suit op￾erational scenarios within complex task environments. This
+methodology has significantly improved the LLMs’ capac￾ity in key areas, ensuring their applicability to the dynamic
+requisites of intricate tasks.
+Refinement Mechanism: The refinement in our BTGen
+Agent is not an independent module, but rather a mecha￾nism that ensures the correct execution of the BT generation
+task by incorporating feedback from the simulation. The
+refinement occurs at multiple levels. During the generation
+of the BTs, this refinement is fast, inexpensive, but not en￾tirely accurate. It provides affordable yet effective feedback
+to guide the generation process. Additionally, the execution
+of the BTs is necessary for the final output. During the val￾idation stage, it evaluates whether the final BTs can achieve
+the target goal. The evaluation results may lead to discard￾ing the generated behavior and initiating a new generation.
+This multi-level refinement is key to generating useful and
+correct BTs.
+6.4. Application
+In this section, we detail the framework and methodolo￾gies employed to develop BT generation pipelines within
+production settings. Our emphasis is on the dual aspects of
+the application framework enabling such deployments and
+the evaluation of performance metrics crucial for a seam￾less, responsive user experience. The proposed application
+framework is an amalgam of back-end services comple￾mented by a front-end user interface. These components
+synergistically facilitate the creation, administration, and
+application of BTs in robotic systems.
+Back-end Services is the cornerstone of our approach,
+encompassing a comprehensive suite of APIs that provide
+robust support for the front-end interaction. These APIs are
+designed to handle a spectrum of operations that include the
+BT generation, iterative refinement of these structures, inte￾gration of executable action nodes or ancillary tools, and the
+employment of rigorous validation mechanisms to ensure
+structural and functional integrity. The Back-end architec￾ture is conceived to function as the computational backbone
+of the system—processing complex requests and returning
+results with minimal latency, thus fostering a dynamic, re￾silient environment conducive to sophisticated manipula￾tions of BTs.
+Front-end User Interface (UI) is architected to offer an
+intuitive, streamlined user engagement with BTs. Through
+the UI, users can access a diverse toolkit enabling tasks like
+the execution of BTs, verification of their architectural co￾herence and logical soundness, and graphical representation
+to elucidate and share concepts. The UI aids in real-time
+editing, simulates behavior execution, and provides analyt￾ics regarding performance. Collectively, these features em￾power users to efficiently iterate over the development cy￾cle, optimizing the BTs for deployment in robots.
+7. Verification and Validation
+V&V plays an important role in training and develop￾ing BTGen model and they ensure the functions correctly
+while meeting the specified requirements. On the one hand,
+verification focuses on checking whether the BTGen model
+and the generated BTs are built correctly according to the
+original design. On the other hand, validation focuses on
+checking whether the BTGen model can output the desired
+outcomes and the generated BTs could effectively perform
+the desired tasks. According to Figure 1, V&V should cover
+all stages of training and developing the BTGen model. We
+summarize them from two aspects: V&V for abilities of
+BTGen models and V&V for the performance of BTs.
+7.1. V&V for Abilities of BTGen Models
+These abilities have been introduced and required for the
+selection of foundation LLMs in Section 3. However, we
+still check these abilities in verifying and validating the BT￾Gen model due to two reasons. First, these abilities are
+crucial for the BT generation task and they may be de￾graded during the steps of training and developing the BT￾Gen model. We need to ensure that the BTGen model al￾ways has these abilities. Second, we also introduce the BT
+related benchmarks and metrics to assist verifying and val￾idating these abilities. Thus, to generate the high quality
+BTs, we need to check these abilities of the BTGen model
+in V&V. We summarize the metrics and benchmarks may
+be used in Table 3.
+Most natural-language-related tasks and reasoning￾related tasks could be divided into two classes: classifica￾tion tasks and generation tasks. In terms of the classifica￾tion tasks, such as sentiment analysis, text classification,
+natural language inference, the inputs consist of a single
+sentence or sentence pairs, while the output labels denote
+the specific classes or indicate whether the two sentences
+are related. Since their outputs are class labels, the ac￾curacy and F1-scores are always adopted as the metrics.
+In terms of the generation tasks, common tasks include
+translation, summarization and multi-turn dialogues. These
+tasks are challenging primarily due to diversity and flex￾20
+
+--- PAGE ---
+
+Table 3. Benchmarks and metrics of verifying and validating abilities of BTGen model
+Categories Abilities Metrics Benchmarks
+Natural-Language-Related
+Natural language understanding
+accuracy, F1-scores, perplexity,
+ROUGE-L
+GLUE[143], SuperGLUE[144],
+CLUE[145]
+Natural language generation LMSYS-Chat-1M[146], MT￾bench[147], LongBench[148]
+In-context learning COIG[149], Flan[150], Flan 2022[151],
+OPT-IML[152], SuperNI[153]
+Instruction following
+Reasoning-Related Commonsense reasoning
+accuracy, F1-scores
+CommonsenseQA[154], PIQA[155],
+Pep-3k[155], Social IQA[156],
+HellaSWAG[157]
+Logical reasoning Alpaca-CoT[158], LSAT[159],
+MultiNLI[160], LogicNLI[161],
+ConTRoL[162], ReClor[163],
+LogiQA[164], LogiQA 2.0[165]
+Planning PlanBench[166]
+Tool-Related Retrieval precision, recall, F1-scores API-Bank[167], APIBench[168],
+ToolBench[169], ToolLLM[170]
+Tool manipulation accuracy, F1-scores, ROUGE-L, pass
+rate, success rate
+Code-Related Code generation
+pass@k, perplexity, ROUGE-L
+HumanEval[54], MBPP[171],
+APPS[172], MultiPL-E[173],
+EvalPlus[174], HumanEval-X[175]
+Code explanation CodeXGLUE [176]
+Code translation XLCoST [177], HumanEvalPack
+[178]
+ibility. ROUGE-L (Recall-Oriented Understudy for Gist￾ing Evaluation-Longest Common Subsequence) is an eval￾uation metric commonly used in natural language process
+and text summarization tasks. It is designed to measure
+the similarity between a generated summary and a refer￾ence summary. Moreover, perplexity is also adopted in text
+generation to assess the effectiveness of LLMs. It is a way
+to measure how surprised or uncertain the model is when
+trying to predict the next token in a sequence. Mathemati￾cally, perplexity is defined as the inverse probability of the
+test set, normalized by the number of words (or tokens) in
+the test set, which can be calculated using Eq 4.
+P erplexity = N
+s
+1
+P(w1, w2, · · · , wN )
+(4)
+In this equation, N is the number of tokens in the test set
+and P(w1, w2, · · · , wN ) is the probability assigned by the
+language model to the test set.
+The current V&V methods on tool-related abilities pri￾marily focus on following three aspects: Assessing re￾trieval evaluates the retrieval ability involves assessing how
+well the system can find and present the most relevant infor￾mation in response to a query or user need. Common met￾rics used to evaluate the retrieval ability are precision, re￾call, and F1-scores. Assessing feasibility assesses whether
+the model can successfully execute the given tools by com￾prehending them. Commonly used evaluation metrics in
+this dimension include the execution pass rate and tool
+operation success rate. Assessing performance evaluates
+how well it performs once it has been established that the
+model can achieve the task. It examines the correctness of
+the final answer by calculating the accuracy, F1-scores, and
+ROUGE-L depending on specific tasks.
+def incr_list(l: list):
+“““Return list with elements incremented by 1.
+>>> incr_list([1, 2, 3])
+[2, 3, 4]
+>>> incr_list([5, 3, 5, 2, 3, 3, 9, 0, 123])
+[6, 4, 6, 3, 4, 4, 10, 1, 124]
+”””
+return [i+1 for i in l]
+Figure 5. An example for the HumanEval benchmark. The prompt
+provided to the model is shown in green, and a successful model￾generated completion is shown in orange.
+In terms of the code-related abilities, pass@k is the most
+important metric to evaluate the correctness of generated
+program codes. [179] evaluates functional correctness using
+the widely adopted metric, pass@k, where k code samples
+are generated per problem, a problem is considered solved
+if any sample passes the unit tests, and the total fraction of
+problems solved is reported. In each problem, the LLMs
+generate n ≥ k samples per task, counts the number of
+correct samples c ≤ n which pass unit tests, and calculates
+21
+
+--- PAGE ---
+
+the unbiased estimator in Eq 5. HumanEval[54] has been
+widely adopted in assessing the ability of code generation
+by many research works and leaderboards5
+. Each problem
+in HumanEval, as shown in Figure 5, provides a prompt
+with descriptions of the function to be generated, function
+signature, and example test cases in the form of assertions.
+The LLM needs to complete a function given the prompt
+such that it can pass all provided test cases, thus measuring
+the performance by functional correctness.
+pass@k = Eproblems 
+1 −
+C
+k
+n−c
+Ck
+n
+
+(5)
+def test_fight(self):
+x=……
+ y=……
+ z=……
+ expect = 0
+result = CalUtil.fight(x, y, z)
+self.assertEqual(expect, result)
+def test_detect(self):
+x=……
+ y=……
+ expect = 0
+result = CalUtil.detect(x, y)
+self.assertEqual(expect, result)
+(a) Unit tests (b) Simulators (c) LLMs
+Figure 6. V&V of BTGen model could be classified into three cat￾egories based on unit tests, simulators, and LLMs.
+7.2. V&V for the Performance of BTs
+Second, V&V checks the performance of BT to improve
+the credibility of generated BTs and further adjusts the gen￾erated BTs. As shown in Figure 6, existing V&V meth￾ods could be summarized into three categories based on
+unit tests, simulators, and LLMs. We will introduce each
+of them as follows.
+7.2.1 Unit-Tests-Based V&V
+Unit tests are essential practices in software development
+that involves testing individual units or components of a
+software system in isolation, including function testing,
+class testing, module testing, integration testing, and code
+coverage testing. They target various input scenarios of
+the function and check whether the function returns the ex￾pected outputs correctly.
+As for testing BTs, these unit tests could test the BT
+nodes, tree execution, and logic integration. First, each
+node in a BT can be considered a unit, and thus unit tests
+can be written to verify that each node performs its in￾tended function correctly. For example, the action nodes
+that perform specific tasks can be tested to ensure they han￾dle edge cases and errors properly. Second, unit tests can be
+constructed to test the correct execution of the BTs itself.
+These tests can verify that the tree traversal is happening
+correctly, that nodes are being executed in the proper order,
+and that the correct branches are taken based on different
+5https://www.datalearner.com/ai-models/llm-coding￾evaluation,https://huggingface.co/spaces/bigcode/bigcode-models￾leaderboard,https://evalplus.github.io/leaderboard.html
+conditions. Third, when a BT is part of a larger application,
+unit tests can be utilized to ensure that the BT interacts with
+other application components properly. This might involve
+mocking external dependencies and testing the behavior of
+the tree under various simulated conditions. Common test
+tools, such as JUnit6
+, GoogleTest7
+and manually crafted a
+set of unit tests checks whether the corresponding functions
+in generated BTs are effective.
+7.2.2 Simulator-Based V&V
+Simulator, as a computational tool, encompasses the em￾ulation of real-world processes or systems by employing
+mathematical formulas, algorithms, or computer-generated
+representations to imitate their behaviors or characteristics
+[180]. The significance of simulation spans various do￾mains, serving as a valuable tool for understanding, ana￾lyzing, and predicting intricate phenomena that might be
+impractical or impossible to observe directly in real life.
+Simulators aims to simulate the transition of states based
+on specified rules and object properties, which has been
+widely adopted in many tasks [118, 181, 182, 183]. Voy￾ager [118] is a lifelong learning agent in Minecraft sim￾ulator8
+that continuously explores the world, acquires di￾verse skills, and makes novel discoveries without human
+intervention. It is able to utilize the learned skill library in
+a new Minecraft world to solve novel tasks from scratch,
+while other techniques struggle to generalize. Moreover,
+Zhu [117] also aims to create Generally Capable Agents
+(GCAs) in Minecraft. MindAgent [181] establishes a new
+gaming scenario and related benchmark based on a multi￾agent virtual kitchen environment, CuisineWorld. It adopts
+a minimal text-based game format and supports various
+planning task structures and difficulties, making it an ideal
+test bed for the emergent multi-agent planning (scheduling
+and coordination) capacity. In addition, ALFWorld [182]
+is a simulator that enables agents to learn abstract, text￾based policies in TextWorld [184] and then execute goals
+from the ALFRED benchmark [185] in a rich visual envi￾ronment. Specifically, TextWorld is an engine for interac￾tive text-based games and ALFRED is a large scale dataset
+for vision-language instruction following in embodied envi￾ronments. Similar thoughts exist in [186] where Puig intro￾duces the VirtualHome simulator that allows researchers to
+create a large activity video dataset with rich ground-truth
+by using programs to drive an agent in a synthetic world.
+By using simulators, we can simulate various scenarios
+and situations to observe the behavior and decision-making
+of agents under different conditions. However, building a
+high-quality simulator is not an easy task and requires sig￾6https://junit.org/junit5/
+7https://google.github.io/googletest/
+8https://www.minecraft.net/
+22
+
+--- PAGE ---
+
+nificant time and resources. First, it is essential to gather
+data from the real world to create a precise simulation set￾ting. This step might encompass laborious tasks like amass￾ing data, refining it, and adding descriptive labels. Second,
+the creation and execution of the simulation’s physics, be￾havior, and perception models is critical to guarantee the
+fidelity and dependability of the simulated context. Execut￾ing these steps demands much specialized knowledge.
+7.2.3 LLM-Based V&V
+LLMs are a breaking achievement in the field of machine
+learning, demonstrating vast potential in tasks related to
+natural language understanding and text creation. Utiliz￾ing their impressive skills, LLMs are regarded as world
+models to represent the physical world, capable of simu￾lating changes in the world’s state in rseponse to various
+actions. They offer potential improvements to simulations
+through facilitating more sophisticated and lifelike portray￾als of decision-making, communication, and adaptability in
+simulated scenarios.
+Test cases generation from LLMs is a practical scenario
+of LLM-based V&V to aid the software development. Code
+LLaMA [55] constructs the self-instruction dataset in the
+following: (1) Generate interview-style programming ques￾tions by prompting LLaMA-2 and de-duplicate the set of
+questions. (2) Generate unit tests and ten Python solutions
+by prompting Code LLaMA. (3) Run the unit tests on the
+ten solutions and add the first solution that passes the tests
+to the self-instruct dataset. Similar thoughts could be seen
+in [100, 187]. They use the generated test cases to validate
+the effectiveness of generated codes. Other works have at￾tempted to directly replace simulators with LLMs. [188]
+employs GPT-4 as an inspector for compilation and run￾time error. If errors are found, the inspector provides sug￾gestions for corrections. The process iterates until either the
+code passes inspection or a maximum number of inspec￾tions is reached. [134] uses LLMs to understand the current
+environment state, comprehend the impact of actions on the
+environment state, and output the next environment state,
+thereby simulating state transitions.
+LLMs can serve as a new paradigm for simulation with
+human-level intelligence. Integrating LLMs into simula￾tion holds the potential to enrich the fidelity and complex￾ity of simulations, potentially yielding deeper insights into
+system behaviors and emergent phenomena for the follow￾ing reasons [180]: (1) LLMs can adaptively react and per￾form tasks based on the environment without predefined ex￾plicit instructions. (2) LLMs have strong intelligence to re￾spond realistically and even actively take actions with self￾oriented planning and scheduling. However, effectiveness
+and accuracy of LLM-based V&V still require further re￾search and investigation.
+BT-Simulator
+BT Codes
+LLM
+Iterative Feedback
+Simulator
+LLM
+Environment
+States & Actions
+Feedback
+message
+pass
+Figure 7. The framework of BT simulator in the loop of training
+and developing BTGen model.
+7.3. Our Method for V&V
+As shown in the above analysis, our method for V&V
+could be divided into two steps.
+First, we plan to introduce a benchmark for evaluating
+basic abilities of BTGen model in BT generation. It evalu￾ates these natural-language-related, reasoning-related, tool￾related, and code-related abilities. Specifically, to measure
+the performance of BTGen model in natural language un￾derstanding, natural language generation, in-context learn￾ing, and instruction following, we select CLUE [145], MT￾Bench [147], COIG [149], and Flan 2022 [151] as bench￾marks to evaluate the BTGen model in terms of accuracy,
+F1-scores, and ROUGE-L. To measure the performance
+of BTGen model in commonsense reasoning, logical rea￾soning, and planning, we select CommonsenseQA [154],
+Alpaca-CoT [158], PlanBench [166] to evaluate the BTGen
+model in terms of the same metrics. ToolBench[169] and
+APIBench[168] are selected to measure the BTGen model
+in the tool-related tasks i terms of the accuracy, F1-scores,
+ROUGE-L, pass rate, and success rate. At last, we mea￾sure the code-related abilities, including code generation,
+code explanation, and code translation of BTGen model
+on HumanEval[54] and CodeXGLUE [176] in terms of
+pass@k.
+Second, we measure the performance of BTs in simula￾tion environments. Li [110] proposes an LMulator as a port￾manteau of LLMs and code emulator. If the generated code
+is successfully executed, the program state is updated and
+the execution continues. Otherwise, the language model in￾stead is used to simulate the execution. The program state is
+subsequently updated by the outputs of LLMs and the exe￾cution continues. Inspired by LMulator, we plan to propose
+a novel preliminary idea of BT simulator that interweaves
+the existing simulator with LLM in a feedback loop, deal￾ing with both semantic and algorithmic reasoning. The de￾tailed process could be shown in Figure 7. On the one hand,
+existing simulators can provide a basic framework for sim￾ulating. On the other hand, LLMs with world knowledge
+23
+
+--- PAGE ---
+
+could assist the simulator achieving more generalization in
+different unseen scenarios and reduce labor overhead in de￾signing simulators. Specifically, the intermediate message
+information can be passed between the simulator and LLM
+to provide more valuable information. LLM can exert its
+advantages in the following three aspects: setting environ￾ments, simulating states transition and actions generation,
+and designing feedback functions. Moreover, the BT simu￾lator exists in the loop of BT generation where the outputs
+of it are regarded as the feedback to iteratively update the
+LLM to generate higher quality of BT codes.
+8. Open Questions
+Data Question. The success of LLMs like ChatGPT is
+largely dependent on the quality of data they are trained
+with. Acquiring high-caliber, representative datasets is a
+significant concern in this domain. Synthetic data genera￾tion has its merits, including scalability and customization;
+however, it also carries intrinsic limitations. Notably, when
+LLMs create data for a less advanced target model, the out￾put may seem satisfactory but can lead to ”hallucination is￾sues”—instances where the data contains baseless compo￾nents due to the training limitations of the source LLM.
+Moreover, publicly sourced datasets are prone to con￾tain ’dirty data’—information that is erroneous or extrane￾ous—which can propagate bias or inaccuracies in the mod￾els. This highlights the crucial need for extensive data￾cleaning processes and the establishment of benchmarks for
+dataset quality. Striking a balance between the volume and
+integrity of data is intricate, necessitating precise attention
+in order to advance the creation of more precise and reli￾able LLMs. Future research should concentrate on devising
+sophisticated methodologies for automated data validation
+and refinement, thereby ensuring models are trained on a
+robust and credible dataset.
+Training Question. In addition to data selection, the
+training strategies implemented for LLMs present a nu￾anced challenge. The complexities of pretraining and sub￾sequent supervised fine-tuning have significant ramifica￾tions for an LLM’s performance, which requires a deep un￾derstanding of the interplay between model scale and gen￾eralization capabilities. The appropriate configuration of
+hyperparameters and optimization techniques during fine￾tuning is critical for task-specific adaptation, while avoiding
+pitfalls such as overfitting or catastrophic forgetting.
+Further exploration is warranted to identify optimal prac￾tices for transfer learning in the LLM landscape, potentially
+employing meta-learning paradigms to promote quick ac￾climatization to new tasks or domains. There is also po￾tential for innovation in refining LLM architectures, possi￾bly through introducing modular elements or variations in
+attention mechanisms, which could improve the efficiency
+and effectiveness of training protocols. An in-depth exam￾ination of these training approaches is imperative to clarify
+the factors contributing to the superior efficacy of certain
+LLMs relative to others under comparable conditions.
+Planning Question. In the context of reasoning pro￾cesses within LLMs, planning serves as a fundamental com￾ponent for BT generation tasks. The input consists of the
+task objective, while the output manifest as structured ex￾ecutable actions in the form of a BT that robotic systems
+can enact. Presently, despite the demonstrated promise of
+LLMs in planning functions, there is a conspicuous dispar￾ity between these nascent skills and the necessities of prac￾tical applications.
+To narrow this divide, research should focus on aug￾menting LLMs’ understanding of sequential and causal re￾lationships pertinent to tasks. The assimilation of external
+knowledge repositories and simulation platforms may pro￾vide ancillary support for grounding LLM-formulated plans
+in actuality. Moreover, it is essential to evolve from static
+planning models to accommodate dynamic settings, where
+real-time decisions are essential. Investigations should
+pivot toward composite models that blend LLMs’ genera￾tive strengths with deterministic systems to manage the un￾predictability of real-world circumstances effectively. En￾hancing LLMs with contextual awareness and sensitivity
+may lead to innovative planning methodologies that reflect
+the intricacies of robotic operations more accurately.
+Validation Question. A primary concern within our re￾search is the verification of correctness in the outputs pro￾duced. Efficient validation of generated BTs represents
+a complex balancing act. We suggest that LLMs could
+streamline this process and offer novel insights compared
+to traditional simulators.
+There is a pressing requirement for the development of
+stringent testing regimes capable of consistently assessing
+the functionality and safety of BTs. Such protocols should
+not merely test the logical consistency of sequences but
+also their responsiveness to environmental fluctuations or
+goal modifications. Additionally, establishing metrics for
+evaluating the interpretability and explicability of the trees
+is paramount, enabling end-users to trust and utilize them
+competently. Incorporating feedback mechanisms from ac￾tual deployments into the validation process may yield crit￾ical information for continuous enhancement.
+Looking ahead, it is vital to explore the integration of
+simulation technologies with LLMs to craft virtual testing
+grounds where BTs can undergo rigorous assessment across
+diverse scenarios. This approach would facilitate compre￾hensive and economical validation prior to implementation
+in tangible robots, thus reducing risk and bolstering the de￾pendability of autonomous actions. In essence, the goal is
+to cultivate a synergistic dynamic between LLM-guided de￾sign and empirical evaluations, potentially revolutionizing
+the standards of robotic system validation.
+24
+
+--- PAGE ---
+
+9. Conclusions
+In conclusion, this paper has provided a comprehensive
+exploration of the nascent field of LLMs utilization for BT
+Generation. By harnessing the power of LLMs, we have
+showcased the potential to significantly enhance the adapt￾ability, generality, and interpretability of BTs. Our investi￾gation into the deployment of LLMs within BT generation
+reveals that it is possible to streamline this task.
+The proposed phase-step prompt design and the use of
+self-instructive datasets represent pioneering steps towards
+more user-friendly and intuitive methodologies for BT gen￾eration. These approaches could potentially alleviate com￾mon issues such as hallucination, data bias, out-of-domain
+limitations, and lack of explainability and transparency in
+current models.
+Furthermore, our work emphasizes the importance of
+V&V driven pipeline designed to consistently yield high￾quality BTs. This pipeline serves to ensure that all stages of
+training and development meet stringent criteria for func￾tionality and compliance with specified requirements.
+It is imperative to acknowledge that while this field is
+still in its early developmental stages, the foundational work
+outlined in this paper sets forth a robust framework for fu￾ture research. The strategies and insights presented here
+aim to catalyze progress, inviting further investigation and
+refinement of LLM applications in BT generation. As we
+advance, the intersection of AI automation and BT systems
+stands to gain significant innovations, ultimately benefiting
+a wide array of developers and researchers across diverse
+domains.
+References
+[1] Yunlong Wu, Jinghua Li, Huadong Dai, Xiaodong Yi,
+Yanzhen Wang, and Xuejun Yang. micros.bt: An event￾driven behavior tree framework for swarm robots. In IEEE
+International Conference on Intelligent Robots and Sys￾tems, pages 9146–9153. IEEE, 2021. 1
+[2] Jonathan Styrud, Matteo Iovino, Mikael Norrlof, M ¨ arten ˚
+Bjorkman, and Christian Smith. Combining planning and ¨
+learning of behavior trees for robotic assembly. In 2022 In￾ternational Conference on Robotics and Automation, pages
+11511–11517. IEEE, 2022. 1
+[3] Michele Colledanchise and Petter Ogren. ¨ Behavior trees in
+robotics and AI: An introduction. CRC Press, 2018. 1
+[4] Oliver Biggar, Mohammad Zamani, and Iman Shames.
+An expressiveness hierarchy of behavior trees and related
+architectures. IEEE Robotics and Automation Letters,
+6(3):5397–5404, 2021. 1
+[5] Michele Colledanchise and Lorenzo Natale. Improving the
+parallel execution of behavior trees. In 2018 IEEE/RSJ In￾ternational Conference on Intelligent Robots and Systems,
+pages 7103–7110. IEEE, 2018. 1
+[6] Christopher Iliffe Sprague and Petter Ogren. Adding neu- ¨
+ral network controllers to behavior trees without destroying
+performance guarantees. In 2022 IEEE 61st Conference on
+Decision and Control, pages 3989–3996. IEEE, 2022. 1
+[7] Bikramjit Banerjee. Autonomous acquisition of behavior
+trees for robot control. In 2018 IEEE/RSJ International
+Conference on Intelligent Robots and Systems, pages 3460–
+3467. IEEE, 2018. 1
+[8] Kevin French, Shiyu Wu, Tianyang Pan, Zheming Zhou,
+and Odest Chadwicke Jenkins. Learning behavior trees
+from demonstration. In 2019 International Conference on
+Robotics and Automation, pages 7791–7797. IEEE, 2019.
+1, 8
+[9] Rahul Dey and Chris Child. Ql-bt: Enhancing behaviour
+tree design and implementation with q-learning. In 2013
+IEEE Conference on Computational Inteligence in Games,
+pages 1–8. IEEE, 2013. 1
+[10] Adam Wathieu, Thomas R Groechel, Haemin Jenny Lee,
+Chloe Kuo, and Maja J Mataric. Re: Bt-espresso: Im- ´
+proving interpretability and expressivity of behavior trees
+learned from robot demonstrations. In 2022 International
+Conference on Robotics and Automation, pages 11518–
+11524. IEEE, 2022. 1
+[11] Michele Colledanchise, Richard M. Murray, and Petter
+Ogren. Synthesis of correct-by-construction behavior trees. ¨
+In 2017 IEEE/RSJ International Conference on Intelligent
+Robots and Systems, pages 6039–6046, 2017. 1
+[12] Chris Paxton, Nathan Ratliff, Clemens Eppner, and Di￾eter Fox. Representing robot task plans as robust logical￾dynamical systems. In 2019 IEEE/RSJ International Con￾ference on Intelligent Robots and Systems, pages 5588–
+5595. IEEE, 2019. 1
+[13] Michele Colledanchise, Diogo Almeida, and Petter Ogren. ¨
+Towards blended reactive planning and acting using behav￾ior trees. In 2019 International Conference on Robotics and
+Automation, pages 8839–8845. IEEE, 2019. 1, 8, 9
+[14] Haotian Zhou, Huasong Min, and Yunhan Lin. An au￾tonomous task algorithm based on behavior trees for robot.
+In 2019 2nd China Symposium on Cognitive Computing
+and Hybrid Intelligence, pages 64–70. IEEE, 2019. 1
+[15] Chris Paxton, Andrew Hundt, Felix Jonathan, Kelleher
+Guerin, and Gregory D Hager. Costar: Instructing collabo￾rative robots with behavior trees and vision. In 2017 IEEE
+international conference on robotics and automation, pages
+564–571. IEEE, 2017. 1
+[16] Sile Shu, Sarah Preum, Haydon M Pitchford, Ronald D
+Williams, John Stankovic, and Homa Alemzadeh. A be￾havior tree cognitive assistant system for emergency med￾ical services. In 2019 IEEE/RSJ International Conference
+on Intelligent Robots and Systems, pages 6188–6195. IEEE,
+2019. 1
+[17] Xiong Haijun and Zhang Qi. Simulation and real time anal￾ysis of network protection tripping strategy based on behav￾ior trees. Cluster Computing, 22:5269–5278, 2019. 1
+25
+
+--- PAGE ---
+
+[18] Jian Yao, Qiwang Huang, and Weiping Wang. Adaptive hu￾man behavior modeling for air combat simulation. In 2015
+IEEE/ACM 19th International Symposium on Distributed
+Simulation and Real Time Applications, pages 100–103.
+IEEE, 2015. 1
+[19] Yannick Francillette, Bruno Bouchard, Kevin Bouchard, ´
+and Sebastien Gaboury. Modeling, learning, and simulating ´
+human activities of daily living with behavior trees. Knowl￾edge and Information Systems, 62(10):3881–3910, 2020. 1
+[20] Matteo Iovino, Edvards Scukins, Jonathan Styrud, Petter
+Ogren, and Christian Smith. A survey of behavior trees ¨
+in robotics and ai. Robotics and Autonomous Systems,
+154:104096, 2022. 1
+[21] Michele Colledanchise, Richard M Murray, and Petter
+Ogren. Synthesis of correct-by-construction behavior ¨
+trees. In IEEE/RSJ International Conference on Intelligent
+Robots and Systems, pages 6039–6046, 2017. 1, 8, 9
+[22] Menglu Lan, Shupeng Lai, Tong Heng Lee, and Ben M
+Chen. Autonomous task planning and acting for micro
+aerial vehicles. In 2019 IEEE 15th International Confer￾ence on Control and Automation, pages 738–745. IEEE,
+2019. 1, 8, 9
+[23] Francesco Rovida, Bjarne Grossmann, and Volker Kruger. ¨
+Extended behavior trees for quick definition of flexible
+robotic tasks. In 2017 IEEE/RSJ International Conference
+on Intelligent Robots and Systems, pages 6793–6800. IEEE,
+2017. 1, 8, 10
+[24] Yuxiao Chen, Peter Karkus, Boris Ivanovic, Xinshuo Weng,
+and Marco Pavone. Tree-structured policy planning with
+learned behavior models. In IEEE International Confer￾ence on Robotics and Automation, ICRA 2023, London,
+UK, May 29 - June 2, 2023, pages 7902–7908. IEEE, 1
+2023. 1, 8
+[25] Faseeh Ahmad, Matthias Mayr, and Volker Krueger. Learn￾ing to adapt the parameters of behavior trees and motion
+generators to task variations. CoRR, abs/2303.08209, 3
+2023. 1, 8
+[26] Danijar Hafner, Timothy Lillicrap, Jimmy Ba, and Moham￾mad Norouzi. Dream to control: Learning behaviors by la￾tent imagination. In 8th International Conference on Learn￾ing Representations, ICLR 2020, Addis Ababa, Ethiopia,
+April 26-30, 2020. OpenReview.net, 12 2020. 1
+[27] Xianwen Zhu. Behavior tree design of intelligent behavior
+of non-player character (npc) based on unity3d. Journal of
+Intelligent and Fuzzy Systems, 37:6071–6079, 2019. 1, 8
+[28] Yue Cao and C. S. George Lee. Robot behavior-tree-based
+task generation with large language models. In Proceedings
+of the AAAI 2023 Spring Symposium on Challenges Requir￾ing the Combination of Machine Learning and Knowledge
+Engineering , Hyatt Regency, San Francisco Airport, Cal￾ifornia, USA, March 27-29, 2023, volume 3433 of CEUR
+Workshop Proceedings. CEUR-WS.org, 2023. 1, 2, 11
+[29] OpenAI. Gpt-4 technical report. ArXiv, abs/2303.08774,
+2023. 1, 3, 4
+[30] Hugo Touvron, Thibaut Lavril, Gautier Izacard, Xavier
+Martinet, Marie-Anne Lachaux, Timothee Lacroix, Bap- ´
+tiste Roziere, Naman Goyal, Eric Hambro, Faisal Azhar, `
+et al. Llama: Open and efficient foundation language mod￾els. arXiv preprint arXiv:2302.13971, 2023. 1, 3, 4
+[31] Yue Cao and C. S.George Lee. Behavior-tree embeddings
+for robot task-level knowledge. In IEEE/RSJ International
+Conference on Intelligent Robots and Systems, IROS 2022,
+Kyoto, Japan, October 23-27, 2022, volume 2022-October,
+pages 12074–12080. IEEE, 2022. 2, 10
+[32] Artem Lykov and Dzmitry Tsetserukou. Llm-brain: Ai￾driven fast generation of robot behaviour tree based on large
+language model. arXiv preprint arXiv:2305.19352, 2023. 2,
+11
+[33] Wayne Xin Zhao, Kun Zhou, Junyi Li, Tianyi Tang, Xiaolei
+Wang, Yupeng Hou, Yingqian Min, Beichen Zhang, Junjie
+Zhang, Zican Dong, et al. A survey of large language mod￾els. arXiv preprint arXiv:2303.18223, 2023. 3, 5
+[34] Zhengxiao Du, Yujie Qian, Xiao Liu, Ming Ding, Jiezhong
+Qiu, Zhilin Yang, and Jie Tang. Glm: General language
+model pretraining with autoregressive blank infilling. arXiv
+preprint arXiv:2103.10360, 2021. 3, 4
+[35] Raymond Li, Loubna Ben Allal, Yangtian Zi, Niklas Muen￾nighoff, Denis Kocetkov, Chenghao Mou, Marc Marone,
+Christopher Akiki, Jia Li, Jenny Chim, et al. Star￾coder: may the source be with you! arXiv preprint
+arXiv:2305.06161, 2023. 3, 7
+[36] Peng Di, Jianguo Li, Hang Yu, Wei Jiang, Wenting
+Cai, Yang Cao, Chaoyu Chen, Dajun Chen, Hongwei
+Chen, Liang Chen, et al. Codefuse-13b: A pretrained
+multi-lingual code large language model. arXiv preprint
+arXiv:2310.06266, 2023. 3, 7
+[37] Ian Goodfellow, Yoshua Bengio, and Aaron Courville.
+Deep learning. MIT press, 2016. 3
+[38] Chiyuan Zhang, Samy Bengio, Moritz Hardt, Benjamin
+Recht, and Oriol Vinyals. Understanding deep learning
+(still) requires rethinking generalization. Communications
+of the ACM, 64(3):107–115, 2021. 3
+[39] Rishi Bommasani, Drew A Hudson, Ehsan Adeli, Russ Alt￾man, Simran Arora, Sydney von Arx, Michael S Bernstein,
+Jeannette Bohg, Antoine Bosselut, Emma Brunskill, et al.
+On the opportunities and risks of foundation models. arXiv
+preprint arXiv:2108.07258, 2021. 4
+[40] Teven Le Scao, Thomas Wang, Daniel Hesslow, Lucile
+Saulnier, Stas Bekman, M Saiful Bari, Stella Biderman,
+Hady Elsahar, Niklas Muennighoff, Jason Phang, et al.
+What language model to train if you have one million gpu
+hours? arXiv preprint arXiv:2210.15424, 2022. 4
+[41] Alec Radford, Jeffrey Wu, Rewon Child, David Luan,
+Dario Amodei, Ilya Sutskever, et al. Language models
+are unsupervised multitask learners. OpenAI blog, 1(8):9,
+2019. 4
+[42] Qingxiu Dong, Lei Li, Damai Dai, Ce Zheng, Zhiyong
+Wu, Baobao Chang, Xu Sun, Jingjing Xu, and Zhifang
+26
+
+--- PAGE ---
+
+Sui. A survey for in-context learning. arXiv preprint
+arXiv:2301.00234, 2022. 4, 5
+[43] Noam Shazeer. Glu variants improve transformer. arXiv
+preprint arXiv:2002.05202, 2020. 4
+[44] Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan, Wen
+Bo, and Yunfeng Liu. Roformer: Enhanced transformer
+with rotary position embedding. Neurocomputing, page
+127063, 2023. 4
+[45] Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert,
+Amjad Almahairi, Yasmine Babaei, Nikolay Bashlykov,
+Soumya Batra, Prajjwal Bhargava, Shruti Bhosale, et al.
+Llama 2: Open foundation and fine-tuned chat models.
+arXiv preprint arXiv:2307.09288, 2023. 4
+[46] Aohan Zeng, Xiao Liu, Zhengxiao Du, Zihan Wang, Hanyu
+Lai, Ming Ding, Zhuoyi Yang, Yifan Xu, Wendi Zheng,
+Xiao Xia, et al. Glm-130b: An open bilingual pre-trained
+model. arXiv preprint arXiv:2210.02414, 2022. 5
+[47] Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten
+Bosma, Fei Xia, Ed Chi, Quoc V Le, Denny Zhou, et al.
+Chain-of-thought prompting elicits reasoning in large lan￾guage models. Advances in Neural Information Processing
+Systems, 35:24824–24837, 2022. 6, 11, 14
+[48] Gregoire Mialon, Roberto Dess ´ `ı, Maria Lomeli, Christo￾foros Nalmpantis, Ram Pasunuru, Roberta Raileanu, Bap￾tiste Roziere, Timo Schick, Jane Dwivedi-Yu, Asli Celiky- `
+ilmaz, et al. Augmented language models: a survey. arXiv
+preprint arXiv:2302.07842, 2023. 6
+[49] Reiichiro Nakano, Jacob Hilton, Suchir Balaji, Jeff Wu,
+Long Ouyang, Christina Kim, Christopher Hesse, Shan￾tanu Jain, Vineet Kosaraju, William Saunders, et al. We￾bgpt: Browser-assisted question-answering with human
+feedback. arXiv preprint arXiv:2112.09332, 2021. 7
+[50] Shunyu Yao, Howard Chen, John Yang, and Karthik
+Narasimhan. Webshop: Towards scalable real-world web
+interaction with grounded language agents. Advances in
+Neural Information Processing Systems, 35:20744–20757,
+2022. 7
+[51] Wenlong Huang, Pieter Abbeel, Deepak Pathak, and Igor
+Mordatch. Language models as zero-shot planners: Ex￾tracting actionable knowledge for embodied agents. In In￾ternational Conference on Machine Learning, pages 9118–
+9147. PMLR, 2022. 7
+[52] Wenlong Huang, Fei Xia, Ted Xiao, Harris Chan, Jacky
+Liang, Pete Florence, Andy Zeng, Jonathan Tompson, Igor
+Mordatch, Yevgen Chebotar, et al. Inner monologue: Em￾bodied reasoning through planning with language models.
+arXiv preprint arXiv:2207.05608, 2022. 7
+[53] Erik Nijkamp, Bo Pang, Hiroaki Hayashi, Lifu Tu,
+Huan Wang, Yingbo Zhou, Silvio Savarese, and Caim￾ing Xiong. Codegen: An open large language model for
+code with multi-turn program synthesis. arXiv preprint
+arXiv:2203.13474, 2022. 7
+[54] Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan,
+Henrique Ponde de Oliveira Pinto, Jared Kaplan, Harri Ed￾wards, Yuri Burda, Nicholas Joseph, Greg Brockman, et al.
+Evaluating large language models trained on code. arXiv
+preprint arXiv:2107.03374, 2021. 7, 21, 22, 23
+[55] Baptiste Roziere, Jonas Gehring, Fabian Gloeckle, Sten
+Sootla, Itai Gat, Xiaoqing Ellen Tan, Yossi Adi, Jingyu Liu,
+Tal Remez, Jer´ emy Rapin, et al. Code llama: Open foun- ´
+dation models for code. arXiv preprint arXiv:2308.12950,
+2023. 7, 13, 14, 23
+[56] Inbar Oren, Jonathan Herzig, and Jonathan Berant. Find￾ing needles in a haystack: Sampling structurally-diverse
+training sets from synthetic data for compositional gener￾alization. In Proceedings of the 2021 Conference on Em￾pirical Methods in Natural Language Processing, EMNLP
+2021, Virtual Event / Punta Cana, Dominican Republic, 7-
+11 November, 2021, pages 10793–10809. Association for
+Computational Linguistics, 2021. 8
+[57] Naman Bansal, Mousumi Akter, and Shubhra Kanti Kar￾maker. Learning to generate overlap summaries through
+noisy synthetic data. In Proceedings of the 2022 Confer￾ence on Empirical Methods in Natural Language Process￾ing, EMNLP 2022, Abu Dhabi, United Arab Emirates, De￾cember 7-11, 2022, pages 11765–11777. Association for
+Computational Linguistics, 2022. 8
+[58] Alon Shoshan, Nadav Bhonker, Igor Kviatkovsky, Matan
+Fintz, and Gerard Medioni. Synthetic data for model selec- ´
+tion. In Proceedings of the 40th International Conference
+on Machine Learning, ICML’23. JMLR.org, 2023. 8
+[59] Giuseppe Vietri, Grace Tian, Mark Bun, Thomas Steinke,
+and Zhiwei Steven Wu. New oracle-efficient algorithms for
+private synthetic data release. In Proceedings of the 37th
+International Conference on Machine Learning, ICML’20.
+JMLR.org, 2020. 8
+[60] Terrance Liu, Jingwu Tang, Giuseppe Vietri, and Zhi￾wei Steven Wu. Generating private synthetic data with ge￾netic algorithms. In International Conference on Machine
+Learning, ICML 2023, 23-29 July 2023, Honolulu, Hawaii,
+USA, volume 202 of Proceedings of Machine Learning Re￾search, pages 22009–22027. PMLR, 2023. 8
+[61] Avi Singh, John D Co-Reyes, Rishabh Agarwal, Ankesh
+Anand, Piyush Patil, Peter J Liu, James Harrison, Jae￾hoon Lee, Kelvin Xu, Aaron Parisi, et al. Beyond human
+data: Scaling self-training for problem-solving with lan￾guage models. arXiv preprint arXiv:2312.06585, 2023. 8
+[62] Ruohao Guo and Dan Roth. Constrained labeled data
+generation for low-resource named entity recognition. In
+Findings of the Association for Computational Linguistics:
+ACL/IJCNLP 2021, Online Event, August 1-6, 2021, vol￾ume ACL/IJCNLP 2021 of Findings of ACL, pages 4519–
+4533. Association for Computational Linguistics, 2021. 8
+[63] Matt Maufe, Filament Ai, James Ravenscroft, Rob Proc￾ter, and Maria Liakata. A pipeline for generating, anno￾tating and employing synthetic data for real world ques￾tion answering. In Proceedings of the The 2022 Confer￾ence on Empirical Methods in Natural Language Process￾ing, EMNLP 2022 - System Demonstrations, Abu Dhabi,
+UAE, December 7-11, 2022, pages 80–97. Association for
+Computational Linguistics, 2022. 8
+27
+
+--- PAGE ---
+
+[64] Libing Zeng, Lele Chen, Wentao Bao, Zhong Li, Yi Xu,
+Junsong Yuan, and Nima K Kalantari. 3d-aware facial
+landmark detection via multi-view consistent training on
+synthetic data. In IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, CVPR 2023, Vancouver,
+BC, Canada, June 17-24, 2023, pages 12747–12758. IEEE,
+2023. 8
+[65] Nathan Partlan, Luis Soto, Jim Howe, Sarthak Shrivastava,
+Magy Seif El-Nasr, and Stacy Marsella. Evolvingbehavior:
+Towards co-creative evolution of behavior trees for game
+npcs. In FDG ’22: Proceedings of the 17th International
+Conference on the Foundations of Digital Games, FDG22,
+Athens, Greece, September 5-8, 2022, pages 36:1–36:13.
+ACM, 9 2022. 8
+[66] Matteo Iovino, Jonathan Styrud, Pietro Falco, and Chris￾tian Smith. A framework for learning behavior trees in col￾laborative robotic applications. In 19th IEEE International
+Conference on Automation Science and Engineering, CASE
+2023, Auckland, New Zealand, August 26-30, 2023, pages
+1–8. IEEE, 3 2023. 8
+[67] Tomasz Machalewski, Mariusz Marek, and Adrian
+Ochmann. Optimization of parameterized behavior trees in
+rts games. In International Conference on Artificial Intelli￾gence and Soft Computing, pages 387–398. Springer, 2022.
+8
+[68] Parikshit Verma, Mohammed Diab, and Jan Rosell. Au￾tomatic generation of behavior trees for the execution of
+robotic manipulation tasks. In 2021 26th IEEE Interna￾tional Conference on Emerging Technologies and Factory
+Automation, pages 1–4. IEEE, 2021. 8
+[69] Nicholas Potteiger and Xenofon Koutsoukos. Safe explain￾able agents for autonomous navigation using evolving be￾havior trees. In 2023 IEEE International Conference on
+Assured Autonomy, pages 44–52. IEEE, 2023. 8
+[70] Miguel Nicolau, Diego Perez-Liebana, Michael Oneill, and
+Anthony Brabazon. Evolutionary behavior tree approaches
+for navigating platform games. IEEE Trans. Comput. Intell.
+AI Games, 9(3):227–238, 9 2017. 8
+[71] Aadesh Neupane and Michael A. Goodrich. Efficiently
+evolving swarm behaviors using grammatical evolution
+with ppa-style behavior trees. CoRR, abs/2203.15776, 3
+2022. 8
+[72] Matteo Iovino, Jonathan Styrud, Pietro Falco, and Chris￾tian Smith. Learning behavior trees with genetic program￾ming in unpredictable environments. In 2021 IEEE Inter￾national Conference on Robotics and Automation, pages
+4591–4597. IEEE, 2021. 8
+[73] Ahmed Hallawa, Simon Schug, Giovanni Iacca, and Gerd
+Ascheid. Evolving instinctive behaviour in resource￾constrained autonomous agents using grammatical evolu￾tion. In Applications of Evolutionary Computation: 23rd
+European Conference, EvoApplications 2020, Held as Part
+of EvoStar 2020, Seville, Spain, April 15–17, 2020, Pro￾ceedings 23, pages 369–383. Springer, 2020. 8
+[74] Yannick Francillette, Bruno Bouchard, Kevin Bouchard,
+and Sebastien Gaboury. Modeling, learning, and sim￾ulating human activities of daily living with behavior
+trees. KNOWLEDGE AND INFORMATION SYSTEMS,
+62(10):3881–3910, OCT 2020. 8
+[75] Simona Gugliermo, Erik Schaffernicht, Christos Koniaris,
+and Federico Pecora. Learning behavior trees from plan￾ning experts using decision tree and logic factorization.
+IEEE Robotics and Automation Letters, 2023. 9
+[76] Tadewos G Tadewos, Abdullah Al Redwan Newaz, and Ali
+Karimoddini. Specification-guided behavior tree synthesis
+and execution for coordination of autonomous systems. Ex￾pert Systems with Applications, 201:117022, 2022. 9
+[77] Zhongxuan Cai, Minglong Li, Wanrong Huang, and Wen￾jing Yang. Bt expansion: a sound and complete algorithm
+for behavior planning of intelligent robots with behavior
+trees. In Proceedings of the AAAI Conference on Artificial
+Intelligence, volume 35, pages 6058–6065, 2021. 10
+[78] Sunandita Patra, James Mason, Malik Ghallab, Dana Nau,
+and Paolo Traverso. Deliberative acting, planning and
+learning with hierarchical operational models. Artificial In￾telligence, 299:103523, 2021. 10
+[79] Tadewos G Tadewos, Laya Shamgah, and Ali Karimoddini.
+Automatic decentralized behavior tree synthesis and execu￾tion for coordination of intelligent vehicles. Knowledge￾Based Systems, 260:110181, 2023. 10
+[80] Guilherme de Campos Affonso, Kei Okada, and Masayuki
+Inaba. State-aware layered bts—behavior tree extensions
+for post-actions, preferences and local priorities in robotic
+applications. In International Conference on Intelligent Au￾tonomous Systems, pages 673–689. Springer, 2022. 10
+[81] Oscar Gustavsson, Matteo Iovino, Jonathan Styrud, and
+Christian Smith. Combining context awareness and plan￾ning to learn behavior trees from demonstration. In 2022
+31st IEEE International Conference on Robot and Human
+Interactive Communication, pages 1153–1160. IEEE, 2022.
+10
+[82] Mohamed Behery, Minh Trinh, Christian Brecher, and Ger￾hard Lakemeyer. Self-optimizing agents using mixed ini￾tiative behavior trees. In 2023 IEEE/ACM 18th Symposium
+on Software Engineering for Adaptive and Self-Managing
+Systems, pages 97–103. IEEE, 2023. 10
+[83] Corrado Pezzato, Carlos Hernandez Corbato, Stefan Bon- ´
+hof, and Martijn Wisse. Active inference and behavior trees
+for reactive action planning and execution in robotics. IEEE
+Transactions on Robotics, 39(2):1050–1069, 2023. 10
+[84] Evgenii Safronov, Michele Colledanchise, and Lorenzo Na￾tale. Task planning with belief behavior trees. In 2020
+IEEE/RSJ International Conference on Intelligent Robots
+and Systems, pages 6870–6877. IEEE, 2020. 10
+[85] Yue Cao and CS George Lee. Behavior-tree embeddings
+for robot task-level knowledge. In 2022 IEEE/RSJ Interna￾tional Conference on Intelligent Robots and Systems, pages
+12074–12080. IEEE, 2022. 10
+28
+
+--- PAGE ---
+
+[86] Gonzalo Florez-Puga, Marco Antonio G ´ omez-Mart ´ ´ın, Pe￾dro Pablo Gomez-Mart ´ ´ın, Belen D ´ ´ıaz-Agudo, and Pe￾dro Antonio Gonzalez-Calero. Query-enabled behavior ´
+trees. IEEE Transactions on Computational Intelligence
+and AI in Games, 1:298–308, 12 2009. 10
+[87] Wafic El-Ariss, Naseem Daher, and Imad H Elhajj. To re￾sume or not to resume: A behavior tree extension. In 2021
+American Control Conference, pages 770–776. IEEE, 2021.
+10
+[88] Ryusuke Umeyama, Shun Niijima, Yoko Sasaki, and Hi￾roshi Takemura. Action node graph: Graph design for mo￾bile robot route planning in cities. In 2022 IEEE/SICE In￾ternational Symposium on System Integration, pages 645–
+651. IEEE, 2022. 10
+[89] Emily Scheide, Graeme Best, and Geoffrey A Hollinger.
+Behavior tree learning for robotic task planning through
+monte carlo dag search over a formal grammar. In 2021
+IEEE International Conference on Robotics and Automa￾tion, pages 4837–4843. IEEE, 2021. 10
+[90] Chuanxiang Gao, Yu Zhai, Biao Wang, and Ben M Chen.
+Synthesis and online re-planning framework for time￾constrained behavior tree. In 2021 IEEE International Con￾ference on Robotics and Biomimetics, pages 1896–1901.
+IEEE, 2021. 10
+[91] Gavin Suddrey, Ben Talbot, and Frederic Maire. Learning
+and executing re-usable behaviour trees from natural lan￾guage instruction. IEEE Robotics and Automation Letters,
+7:10643–10650, 10 2022. 11
+[92] Xuefei Ning, Zinan Lin, Zixuan Zhou, Huazhong Yang,
+and Yu Wang. Skeleton-of-thought: Large language models
+can do parallel decoding. arXiv preprint arXiv:2307.15337,
+2023. 11, 14
+[93] Ruomeng Ding, Chaoyun Zhang, Lu Wang, Yong Xu,
+Minghua Ma, Wei Zhang, Si Qin, Saravan Rajmohan, Qing￾wei Lin, and Dongmei Zhang. Everything of thoughts: De￾fying the law of penrose triangle for thought generation.
+arXiv preprint arXiv:2311.04254, 2023. 11
+[94] Yizhong Wang, Yeganeh Kordi, Swaroop Mishra, Alisa
+Liu, Noah A. Smith, Daniel Khashabi, and Hannaneh Ha￾jishirzi. Self-instruct: Aligning language models with self￾generated instructions. arXiv preprint arXiv:2212.10560,
+2023. 11
+[95] Can Xu, Qingfeng Sun, Kai Zheng, Xiubo Geng, Pu Zhao,
+Jiazhan Feng, Chongyang Tao, and Daxin Jiang. Wizardlm:
+Empowering large language models to follow complex in￾structions. arXiv preprint arXiv:2304.12244, 2023. 11
+[96] Marie-Anne Lachaux, Baptiste Roziere, Marc Szafraniec,
+and Guillaume Lample. Dobf: A deobfuscation pre-training
+objective for programming languages. Advances in Neural
+Information Processing Systems, 34:14967–14979, 2021.
+13
+[97] Paras Jain, Ajay Jain, Tianjun Zhang, Pieter Abbeel,
+Joseph E Gonzalez, and Ion Stoica. Contrastive code repre￾sentation learning. arXiv preprint arXiv:2007.04973, 2020.
+13
+[98] Han Peng, Ge Li, Wenhan Wang, Yunfei Zhao, and Zhi
+Jin. Integrating tree path in transformer for code representa￾tion. Advances in Neural Information Processing Systems,
+34:9343–9354, 2021. 13
+[99] Yujia Li, David Choi, Junyoung Chung, Nate Kush￾man, Julian Schrittwieser, Remi Leblond, Tom Eccles, ´
+James Keeling, Felix Gimeno, Agustin Dal Lago, et al.
+Competition-level code generation with alphacode. Sci￾ence, 378(6624):1092–1097, 2022. 13
+[100] Bei Chen, Fengji Zhang, Anh Nguyen, Daoguang Zan,
+Zeqi Lin, Jian-Guang Lou, and Weizhu Chen. Codet:
+Code generation with generated tests. arXiv preprint
+arXiv:2207.10397, 2022. 13, 23
+[101] Shun Zhang, Zhenfang Chen, Yikang Shen, Mingyu Ding,
+Joshua B Tenenbaum, and Chuang Gan. Planning with
+large language models for code generation. arXiv preprint
+arXiv:2303.05510, 2023. 13, 18
+[102] Hung Le, Yue Wang, Akhilesh Deepak Gotmare, Silvio
+Savarese, and Steven Chu Hong Hoi. Coderl: Mastering
+code generation through pretrained models and deep rein￾forcement learning. Advances in Neural Information Pro￾cessing Systems, 35:21314–21328, 2022. 13
+[103] Jiate Liu, Yiqin Zhu, Kaiwen Xiao, Qiang Fu, Xiao Han,
+Wei Yang, and Deheng Ye. Rltf: Reinforcement learning
+from unit test feedback. arXiv preprint arXiv:2307.04349,
+2023. 13
+[104] Xiao Liu, Kaixuan Ji, Yicheng Fu, Weng Lam Tam,
+Zhengxiao Du, Zhilin Yang, and Jie Tang. P-tuning v2:
+Prompt tuning can be comparable to fine-tuning universally
+across scales and tasks. arXiv preprint arXiv:2110.07602,
+2021. 13
+[105] Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen￾Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+Lora: Low-rank adaptation of large language models. arXiv
+preprint arXiv:2106.09685, 2021. 13
+[106] Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke
+Zettlemoyer. Qlora: Efficient finetuning of quantized llms.
+arXiv preprint arXiv:2305.14314, 2023. 14
+[107] Shunyu Yao, Dian Yu, Jeffrey Zhao, Izhak Shafran,
+Thomas L Griffiths, Yuan Cao, and Karthik Narasimhan.
+Tree of thoughts: Deliberate problem solving with
+large language models, may 2023. arXiv preprint
+arXiv:2305.10601, 2023. 14
+[108] Maciej Besta, Nils Blach, Ales Kubicek, Robert Gersten￾berger, Lukas Gianinazzi, Joanna Gajda, Tomasz Lehmann,
+Michal Podstawski, Hubert Niewiadomski, Piotr Nyczyk,
+et al. Graph of thoughts: Solving elaborate problems with
+large language models. arXiv preprint arXiv:2308.09687,
+2023. 14
+[109] Jia Li, Ge Li, Yongmin Li, and Zhi Jin. Structured chain￾of-thought prompting for code generation. arXiv preprint
+arXiv:2305.06599, 2023. 15
+[110] Chengshu Li, Jacky Liang, Andy Zeng, Xinyun Chen,
+Karol Hausman, Dorsa Sadigh, Sergey Levine, Li Fei-Fei,
+29
+
+--- PAGE ---
+
+Fei Xia, and Brian Ichter. Chain of code: Reasoning with a
+language model-augmented code emulator. arXiv preprint
+arXiv:2312.04474, 2023. 15, 23
+[111] Jiachang Liu, Dinghan Shen, Yizhe Zhang, Bill Dolan,
+Lawrence Carin, and Weizhu Chen. What makes
+good in-context examples for gpt-3? arXiv preprint
+arXiv:2101.06804, 2021. 15
+[112] Sweta Agrawal, Chunting Zhou, Mike Lewis, Luke Zettle￾moyer, and Marjan Ghazvininejad. In-context exam￾ples selection for machine translation. arXiv preprint
+arXiv:2212.02437, 2022. 15
+[113] Benfeng Xu, Quan Wang, Zhendong Mao, Yajuan Lyu,
+Qiaoqiao She, and Yongdong Zhang. k nn prompt￾ing: Beyond-context learning with calibration-free near￾est neighbor inference. arXiv preprint arXiv:2303.13824,
+2023. 15
+[114] Yao Lu, Max Bartolo, Alastair Moore, Sebastian Riedel,
+and Pontus Stenetorp. Fantastically ordered prompts and
+where to find them: Overcoming few-shot prompt order
+sensitivity. arXiv preprint arXiv:2104.08786, 2021. 15
+[115] Yanda Chen, Chen Zhao, Zhou Yu, Kathleen McKe￾own, and He He. On the relation between sensitiv￾ity and accuracy in in-context learning. arXiv preprint
+arXiv:2209.07661, 2022. 15
+[116] Anirudh Ajith, Chris Pan, Mengzhou Xia, Ameet Desh￾pande, and Karthik Narasimhan. Instructeval: Systematic
+evaluation of instruction selection methods. arXiv preprint
+arXiv:2307.00259, 2023. 15
+[117] Xizhou Zhu, Yuntao Chen, Hao Tian, Chenxin Tao, Wei￾jie Su, Chenyu Yang, Gao Huang, Bin Li, Lewei Lu, Xiao￾gang Wang, et al. Ghost in the minecraft: Generally capable
+agents for open-world enviroments via large language mod￾els with text-based knowledge and memory. arXiv preprint
+arXiv:2305.17144, 2023. 15, 22
+[118] Guanzhi Wang, Yuqi Xie, Yunfan Jiang, Ajay Mandlekar,
+Chaowei Xiao, Yuke Zhu, Linxi Fan, and Anima Anandku￾mar. Voyager: An open-ended embodied agent with large
+language models. arXiv preprint arXiv:2305.16291, 2023.
+16, 22
+[119] Haoqi Yuan, Chi Zhang, Hongcheng Wang, Feiyang Xie,
+Penglin Cai, Hao Dong, and Zongqing Lu. Plan4mc:
+Skill reinforcement learning and planning for open-world
+minecraft tasks. arXiv preprint arXiv:2303.16563, 2023.
+16
+[120] Yongliang Shen, Kaitao Song, Xu Tan, Dongsheng Li,
+Weiming Lu, and Yueting Zhuang. Hugginggpt: Solving
+ai tasks with chatgpt and its friends in huggingface. arXiv
+preprint arXiv:2303.17580, 2023. 16
+[121] Akari Asai, Zeqiu Wu, Yizhong Wang, Avirup Sil, and
+Hannaneh Hajishirzi. Self-rag: Learning to retrieve, gen￾erate, and critique through self-reflection. arXiv preprint
+arXiv:2310.11511, 2023. 16
+[122] Junchi Yu, Ran He, and Rex Ying. Thought propagation:
+An analogical approach to complex reasoning with large
+language models. arXiv preprint arXiv:2310.03965, 2023.
+16
+[123] Jia Li, Yongmin Li, Ge Li, Zhi Jin, Yiyang Hao, and Xing
+Hu. Skcoder: A sketch-based approach for automatic code
+generation. arXiv preprint arXiv:2302.06144, 2023. 16
+[124] Bhargavi Paranjape, Scott Lundberg, Sameer Singh, Han￾naneh Hajishirzi, Luke Zettlemoyer, and Marco Tulio
+Ribeiro. Art: Automatic multi-step reasoning and
+tool-use for large language models. arXiv preprint
+arXiv:2303.09014, 2023. 16
+[125] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio
+Petroni, Vladimir Karpukhin, Naman Goyal, Heinrich
+Kuttler, Mike Lewis, Wen-tau Yih, Tim Rockt ¨ aschel, et al. ¨
+Retrieval-augmented generation for knowledge-intensive
+nlp tasks. Advances in Neural Information Processing Sys￾tems, 33:9459–9474, 2020. 16
+[126] Jacob Devlin Ming-Wei Chang Kenton and Lee Kristina
+Toutanova. Bert: Pre-training of deep bidirectional trans￾formers for language understanding. In Proceedings of
+naacL-HLT, volume 1, page 2, 2019. 16
+[127] Kechi Zhang, Ge Li, Jia Li, Zhuo Li, and Zhi Jin. Tool￾coder: Teach code generation models to use apis with
+search tools. arXiv preprint arXiv:2305.04032, 2023. 17
+[128] Lifan Yuan, Yangyi Chen, Xingyao Wang, Yi R Fung, Hao
+Peng, and Heng Ji. Craft: Customizing llms by creating
+and retrieving from specialized toolsets. arXiv preprint
+arXiv:2309.17428, 2023. 17
+[129] Tianle Cai, Xuezhi Wang, Tengyu Ma, Xinyun Chen, and
+Denny Zhou. Large language models as tool makers. arXiv
+preprint arXiv:2305.17126, 2023. 17
+[130] Cheng Qian, Chenyan Xiong, Zhenghao Liu, and Zhiyuan
+Liu. Toolink: Linking toolkit creation and using through
+chain-of-solving on open-source model. arXiv preprint
+arXiv:2310.05155, 2023. 17
+[131] Tom Silver, Soham Dan, Kavitha Srinivas, Joshua B Tenen￾baum, Leslie Pack Kaelbling, and Michael Katz. General￾ized planning in pddl domains with pretrained large lan￾guage models. arXiv preprint arXiv:2305.11014, 2023. 18
+[132] Maciej Swiechowski, Konrad Godlewski, Bartosz Sawicki, ´
+and Jacek Mandziuk. Monte carlo tree search: A review ´
+of recent modifications and applications. Artificial Intelli￾gence Review, 56(3):2497–2562, 2023. 18
+[133] Andy Zhou, Kai Yan, Michal Shlapentokh-Rothman, Hao￾han Wang, and Yu-Xiong Wang. Language agent tree
+search unifies reasoning acting and planning in language
+models. arXiv preprint arXiv:2310.04406, 2023. 18
+[134] Shibo Hao, Yi Gu, Haodi Ma, Joshua Jiahua Hong, Zhen
+Wang, Daisy Zhe Wang, and Zhiting Hu. Reasoning with
+language model is planning with world model. arXiv
+preprint arXiv:2305.14992, 2023. 18, 23
+[135] Gautier Dagan, Frank Keller, and Alex Lascarides.
+Dynamic planning with a llm. arXiv preprint
+arXiv:2308.06391, 2023. 18
+30
+
+--- PAGE ---
+
+[136] Yihong Dong, Xue Jiang, Zhi Jin, and Ge Li. Self￾collaboration code generation via chatgpt. arXiv preprint
+arXiv:2304.07590, 2023. 18
+[137] Chen Qian, Xin Cong, Cheng Yang, Weize Chen, Yusheng
+Su, Juyuan Xu, Zhiyuan Liu, and Maosong Sun. Commu￾nicative agents for software development. arXiv preprint
+arXiv:2307.07924, 2023. 18
+[138] Zijun Liu, Yanzhe Zhang, Peng Li, Yang Liu, and Diyi
+Yang. Dynamic llm-agent network: An llm-agent collab￾oration framework with agent team optimization. arXiv
+preprint arXiv:2310.02170, 2023. 18
+[139] Aman Madaan, Niket Tandon, Prakhar Gupta, Skyler Hal￾linan, Luyu Gao, Sarah Wiegreffe, Uri Alon, Nouha Dziri,
+Shrimai Prabhumoye, Yiming Yang, et al. Self-refine:
+Iterative refinement with self-feedback. arXiv preprint
+arXiv:2303.17651, 2023. 19
+[140] Noah Shinn, Federico Cassano, Ashwin Gopinath,
+Karthik R Narasimhan, and Shunyu Yao. Reflexion: Lan￾guage agents with verbal reinforcement learning. In Thirty￾seventh Conference on Neural Information Processing Sys￾tems, 2023. 19
+[141] Zhehua Zhou, Jiayang Song, Kunpeng Yao, Zhan Shu, and
+Lei Ma. Isr-llm: Iterative self-refined large language model
+for long-horizon sequential task planning. arXiv preprint
+arXiv:2308.13724, 2023. 19
+[142] Eric Zelikman, Eliana Lorch, Lester Mackey, and
+Adam Tauman Kalai. Self-taught optimizer (stop): Re￾cursively self-improving code generation. arXiv preprint
+arXiv:2310.02304, 2023. 19
+[143] Alex Wang, Amanpreet Singh, Julian Michael, Felix Hill,
+Omer Levy, and Samuel R Bowman. Glue: A multi-task
+benchmark and analysis platform for natural language un￾derstanding. arXiv preprint arXiv:1804.07461, 2018. 21
+[144] Alex Wang, Yada Pruksachatkun, Nikita Nangia, Aman￾preet Singh, Julian Michael, Felix Hill, Omer Levy, and
+Samuel Bowman. Superglue: A stickier benchmark for
+general-purpose language understanding systems. Ad￾vances in neural information processing systems, 32, 2019.
+21
+[145] Liang Xu, Hai Hu, Xuanwei Zhang, Lu Li, Chenjie Cao,
+Yudong Li, Yechen Xu, Kai Sun, Dian Yu, Cong Yu, et al.
+Clue: A chinese language understanding evaluation bench￾mark. arXiv preprint arXiv:2004.05986, 2020. 21, 23
+[146] Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Tianle Li,
+Siyuan Zhuang, Zhanghao Wu, Yonghao Zhuang, Zhuo￾han Li, Zi Lin, Eric Xing, et al. Lmsys-chat-1m: A large￾scale real-world llm conversation dataset. arXiv preprint
+arXiv:2309.11998, 2023. 21
+[147] Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan
+Zhuang, Zhanghao Wu, Yonghao Zhuang, Zi Lin, Zhuo￾han Li, Dacheng Li, Eric Xing, et al. Judging llm-as-a￾judge with mt-bench and chatbot arena. arXiv preprint
+arXiv:2306.05685, 2023. 21, 23
+[148] Yushi Bai, Xin Lv, Jiajie Zhang, Hongchang Lyu, Jiankai
+Tang, Zhidian Huang, Zhengxiao Du, Xiao Liu, Aohan
+Zeng, Lei Hou, Yuxiao Dong, Jie Tang, and Juanzi Li.
+Longbench: A bilingual, multitask benchmark for long
+context understanding. arXiv preprint arXiv:2308.14508,
+2023. 21
+[149] Ge Zhang, Yemin Shi, Ruibo Liu, Ruibin Yuan, Yizhi Li,
+Siwei Dong, Yu Shu, Zhaoqun Li, Zekun Wang, Chenghua
+Lin, et al. Chinese open instruction generalist: A prelimi￾nary release. arXiv preprint arXiv:2304.07987, 2023. 21,
+23
+[150] Jason Wei, Maarten Bosma, Vincent Y Zhao, Kelvin Guu,
+Adams Wei Yu, Brian Lester, Nan Du, Andrew M Dai, and
+Quoc V Le. Finetuned language models are zero-shot learn￾ers. arXiv preprint arXiv:2109.01652, 2021. 21
+[151] Shayne Longpre, Le Hou, Tu Vu, Albert Webson,
+Hyung Won Chung, Yi Tay, Denny Zhou, Quoc V Le, Bar￾ret Zoph, Jason Wei, et al. The flan collection: Designing
+data and methods for effective instruction tuning. arXiv
+preprint arXiv:2301.13688, 2023. 21, 23
+[152] Srinivasan Iyer, Xi Victoria Lin, Ramakanth Pasunuru,
+Todor Mihaylov, Daniel Simig, Ping Yu, Kurt Shus￾ter, Tianlu Wang, Qing Liu, Punit Singh Koura, et al.
+Opt-iml: Scaling language model instruction meta learn￾ing through the lens of generalization. arXiv preprint
+arXiv:2212.12017, 2022. 21
+[153] Yizhong Wang, Swaroop Mishra, Pegah Alipoormolabashi,
+Yeganeh Kordi, Amirreza Mirzaei, Anjana Arunkumar,
+Arjun Ashok, Arut Selvan Dhanasekaran, Atharva Naik,
+David Stap, et al. Super-naturalinstructions: Generaliza￾tion via declarative instructions on 1600+ nlp tasks. arXiv
+preprint arXiv:2204.07705, 2022. 21
+[154] Alon Talmor, Jonathan Herzig, Nicholas Lourie, and
+Jonathan Berant. Commonsenseqa: A question answer￾ing challenge targeting commonsense knowledge. arXiv
+preprint arXiv:1811.00937, 2018. 21, 23
+[155] Yonatan Bisk, Rowan Zellers, Jianfeng Gao, Yejin Choi,
+et al. Piqa: Reasoning about physical commonsense in nat￾ural language. In Proceedings of the AAAI conference on
+artificial intelligence, volume 34, pages 7432–7439, 2020.
+21
+[156] Maarten Sap, Hannah Rashkin, Derek Chen, Ronan Le￾Bras, and Yejin Choi. Socialiqa: Commonsense reasoning
+about social interactions. arXiv preprint arXiv:1904.09728,
+2019. 21
+[157] Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali Farhadi,
+and Yejin Choi. Hellaswag: Can a machine really finish
+your sentence? arXiv preprint arXiv:1905.07830, 2019. 21
+[158] Qingyi Si, Tong Wang, Zheng Lin, Xu Zhang, Yanan Cao,
+and Weiping Wang. An empirical study of instruction￾tuning large language models in chinese. arXiv preprint
+arXiv:2310.07328, 2023. 21, 23
+[159] Siyuan Wang, Zhongkun Liu, Wanjun Zhong, Ming Zhou,
+Zhongyu Wei, Zhumin Chen, and Nan Duan. From
+31
+
+--- PAGE ---
+
+lsat: The progress and challenges of complex reasoning.
+IEEE/ACM Transactions on Audio, Speech, and Language
+Processing, 30:2201–2216, 2022. 21
+[160] Adina Williams, Nikita Nangia, and Samuel R Bowman. A
+broad-coverage challenge corpus for sentence understand￾ing through inference. arXiv preprint arXiv:1704.05426,
+2017. 21
+[161] Jidong Tian, Yitian Li, Wenqing Chen, Liqiang Xiao, Hao
+He, and Yaohui Jin. Diagnosing the first-order logical rea￾soning ability through logicnli. In Proceedings of the 2021
+Conference on Empirical Methods in Natural Language
+Processing, pages 3738–3747, 2021. 21
+[162] Hanmeng Liu, Leyang Cui, Jian Liu, and Yue Zhang. Nat￾ural language inference in context-investigating contextual
+reasoning over long texts. In Proceedings of the AAAI Con￾ference on Artificial Intelligence, volume 35, pages 13388–
+13396, 2021. 21
+[163] Weihao Yu, Zihang Jiang, Yanfei Dong, and Jiashi Feng.
+Reclor: A reading comprehension dataset requiring logical
+reasoning. arXiv preprint arXiv:2002.04326, 2020. 21
+[164] Jian Liu, Leyang Cui, Hanmeng Liu, Dandan Huang, Yile
+Wang, and Yue Zhang. Logiqa: A challenge dataset for ma￾chine reading comprehension with logical reasoning. arXiv
+preprint arXiv:2007.08124, 2020. 21
+[165] Hanmeng Liu, Jian Liu, Leyang Cui, Zhiyang Teng, Nan
+Duan, Ming Zhou, and Yue Zhang. Logiqa 2.0—an im￾proved dataset for logical reasoning in natural language un￾derstanding. IEEE/ACM Transactions on Audio, Speech,
+and Language Processing, 2023. 21
+[166] Karthik Valmeekam, Matthew Marquez, Alberto Olmo,
+Sarath Sreedharan, and Subbarao Kambhampati. Plan￾bench: An extensible benchmark for evaluating large lan￾guage models on planning and reasoning about change. In
+Thirty-seventh Conference on Neural Information Process￾ing Systems Datasets and Benchmarks Track, 2023. 21, 23
+[167] Minghao Li, Feifan Song, Bowen Yu, Haiyang Yu, Zhoujun
+Li, Fei Huang, and Yongbin Li. Api-bank: A benchmark
+for tool-augmented llms. arXiv preprint arXiv:2304.08244,
+2023. 21
+[168] Shishir G Patil, Tianjun Zhang, Xin Wang, and Joseph E
+Gonzalez. Gorilla: Large language model connected with
+massive apis. arXiv preprint arXiv:2305.15334, 2023. 21,
+23
+[169] Qiantong Xu, Fenglu Hong, Bo Li, Changran Hu, Zhengyu
+Chen, and Jian Zhang. On the tool manipulation capabil￾ity of open-source large language models. arXiv preprint
+arXiv:2305.16504, 2023. 21, 23
+[170] Yujia Qin, Shihao Liang, Yining Ye, Kunlun Zhu, Lan Yan,
+Yaxi Lu, Yankai Lin, Xin Cong, Xiangru Tang, Bill Qian,
+et al. Toolllm: Facilitating large language models to master
+16000+ real-world apis. arXiv preprint arXiv:2307.16789,
+2023. 21
+[171] Jacob Austin, Augustus Odena, Maxwell Nye, Maarten
+Bosma, Henryk Michalewski, David Dohan, Ellen Jiang,
+Carrie Cai, Michael Terry, Quoc Le, et al. Program
+synthesis with large language models. arXiv preprint
+arXiv:2108.07732, 2021. 21
+[172] Dan Hendrycks, Steven Basart, Saurav Kadavath, Man￾tas Mazeika, Akul Arora, Ethan Guo, Collin Burns, Samir
+Puranik, Horace He, Dawn Song, et al. Measuring cod￾ing challenge competence with apps. arXiv preprint
+arXiv:2105.09938, 2021. 21
+[173] Federico Cassano, John Gouwar, Daniel Nguyen, Sydney
+Nguyen, Luna Phipps-Costin, Donald Pinckney, Ming-Ho
+Yee, Yangtian Zi, Carolyn Jane Anderson, Molly Q Feld￾man, et al. Multipl-e: a scalable and polyglot approach to
+benchmarking neural code generation. IEEE Transactions
+on Software Engineering, 2023. 21
+[174] Jiawei Liu, Chunqiu Steven Xia, Yuyao Wang, and Ling￾ming Zhang. Is your code generated by chatgpt really cor￾rect? rigorous evaluation of large language models for code
+generation. arXiv preprint arXiv:2305.01210, 2023. 21
+[175] Qinkai Zheng, Xiao Xia, Xu Zou, Yuxiao Dong, Shan
+Wang, Yufei Xue, Zihan Wang, Lei Shen, Andi Wang, Yang
+Li, et al. Codegeex: A pre-trained model for code gener￾ation with multilingual evaluations on humaneval-x. arXiv
+preprint arXiv:2303.17568, 2023. 21
+[176] Shuai Lu, Daya Guo, Shuo Ren, Junjie Huang, Alexey Svy￾atkovskiy, Ambrosio Blanco, Colin Clement, Dawn Drain,
+Daxin Jiang, Duyu Tang, et al. Codexglue: A machine
+learning benchmark dataset for code understanding and
+generation. arXiv preprint arXiv:2102.04664, 2021. 21,
+23
+[177] Ming Zhu, Aneesh Jain, Karthik Suresh, Roshan Ravin￾dran, Sindhu Tipirneni, and Chandan K Reddy. Xlcost:
+A benchmark dataset for cross-lingual code intelligence.
+arXiv preprint arXiv:2206.08474, 2022. 21
+[178] Niklas Muennighoff, Qian Liu, Armel Zebaze, Qinkai
+Zheng, Binyuan Hui, Terry Yue Zhuo, Swayam Singh,
+Xiangru Tang, Leandro Von Werra, and Shayne Longpre.
+Octopack: Instruction tuning code large language models.
+arXiv preprint arXiv:2308.07124, 2023. 21
+[179] Sumith Kulal, Panupong Pasupat, Kartik Chandra, Mina
+Lee, Oded Padon, Alex Aiken, and Percy S Liang. Spoc:
+Search-based pseudocode to code. Advances in Neural In￾formation Processing Systems, 32, 2019. 21
+[180] Chen Gao, Xiaochong Lan, Nian Li, Yuan Yuan, Jing￾tao Ding, Zhilun Zhou, Fengli Xu, and Yong Li. Large
+language models empowered agent-based modeling and
+simulation: A survey and perspectives. arXiv preprint
+arXiv:2312.11970, 2023. 22, 23
+[181] Ran Gong, Qiuyuan Huang, Xiaojian Ma, Hoi Vo, Zane
+Durante, Yusuke Noda, Zilong Zheng, Song-Chun Zhu,
+Demetri Terzopoulos, Li Fei-Fei, et al. Mindagent: Emer￾gent gaming interaction. arXiv preprint arXiv:2309.09971,
+2023. 22
+[182] Mohit Shridhar, Xingdi Yuan, Marc-Alexandre Cotˆ e,´
+Yonatan Bisk, Adam Trischler, and Matthew Hausknecht.
+32
+
+--- PAGE ---
+
+Alfworld: Aligning text and embodied environments for in￾teractive learning. arXiv preprint arXiv:2010.03768, 2020.
+22
+[183] Zhao Yang, Jiaxuan Liu, Yucheng Han, Xin Chen, Ze￾biao Huang, Bin Fu, and Gang Yu. Appagent: Mul￾timodal agents as smartphone users. arXiv preprint
+arXiv:2312.13771, 2023. 22
+[184] Marc-Alexandre Cotˆ e, Akos K ´ ad´ ar, Xingdi Yuan, Ben ´
+Kybartas, Tavian Barnes, Emery Fine, James Moore,
+Matthew Hausknecht, Layla El Asri, Mahmoud Adada,
+et al. Textworld: A learning environment for text-based
+games. In Computer Games: 7th Workshop, CGW 2018,
+Held in Conjunction with the 27th International Conference
+on Artificial Intelligence, IJCAI 2018, Stockholm, Sweden,
+July 13, 2018, Revised Selected Papers 7, pages 41–75.
+Springer, 2019. 22
+[185] Mohit Shridhar, Jesse Thomason, Daniel Gordon, Yonatan
+Bisk, Winson Han, Roozbeh Mottaghi, Luke Zettlemoyer,
+and Dieter Fox. Alfred: A benchmark for interpreting
+grounded instructions for everyday tasks. In Proceedings
+of the IEEE/CVF conference on computer vision and pat￾tern recognition, pages 10740–10749, 2020. 22
+[186] Xavier Puig, Kevin Ra, Marko Boben, Jiaman Li, Tingwu
+Wang, Sanja Fidler, and Antonio Torralba. Virtualhome:
+Simulating household activities via programs. In Proceed￾ings of the IEEE Conference on Computer Vision and Pat￾tern Recognition, pages 8494–8502, 2018. 22
+[187] Dong Huang, Qingwen Bu, and Heming Cui. Codecot
+and beyond: Learning to program and test like a developer.
+arXiv preprint arXiv:2308.08784, 2023. 23
+[188] Fernanda De La Torre, Cathy Mengying Fang, Han Huang,
+Andrzej Banburski-Fahey, Judith Amores Fernandez, and
+Jaron Lanier. Llmr: Real-time prompting of interac￾tive worlds using large language models. arXiv preprint
+arXiv:2309.12276, 2023. 23
+33

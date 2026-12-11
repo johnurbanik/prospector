@@ -1,0 +1,1185 @@
+© 2026 IEEE. This is the author’s version of the article that has been accepted by IEEE VIS 2026 and will be published in IEEE
+Transactions on Visualization and Computer Graphics.
+Authoring Narrative Visualization in Motion:
+Visual Storytelling in Swimming Videos
+Junhao Zhao , Romain Vuillemot , Petra Isenberg , and Lijie Yao
+(a) Recorded Video (b) Athlete Intro. (c) Leader Tracking (d) Chase Comparison (e) Highlight Result
+Add Layers Shift View Shift View Highlight
+Figure 1: Representative frames of narrative storytelling with visualizations in motion in a swimming race video authored with
+SwimComposer. Starting from (a) our swimming video recorded under authorization at 2024 Paris Olympics, the author adds data
+layers to create (b) an Athlete Introduction in Overview, shifts to (c) Tracking to follow the early leader, then to (d) Comparison to reveal
+subtle differences in the chase, and finally highlights race results, including winners’ completion times and information.
+Abstract— We investigate how to support authoring narrative visualizations in motion in sports videos, drawing on automated data
+preparation, systematic analysis, technology probe design, and evaluation, using swimming races as a case study. Sports videos are
+widely broadcast and shared across social media, where content creators increasingly seek to present and explain complex events to
+general audiences. Visualization in motion has been explored as an efficient way to embed data into videos and to move with the data
+referents, providing additional information and helping audiences understand races. However, existing approaches primarily focus on
+embedding visualizations in videos, lacking exploration of how to support authoring narratives that coordinate views, data, and temporal
+progression to explain the unfolding races. To address this gap, we use swimming videos as an ideal case for exploration, as swimming
+is a sport with rich, dynamic data and visualizations in practice. We develop an automated pipeline that extracts structured data from
+videos, derive narrative constructs through observational analysis of sports broadcasts, and design a technology probe that supports
+authoring using data prepared by our pipeline and narrative constructs derived from our observations. We evaluate our approach with
+experienced content creators and/or graphic designers to examine the benefits and challenges of authoring narrative visualizations in
+motion. All supplemental materials are described in the Supplemental Material Pointers section and are on OSF: osf.io/bq47n/.
+Index Terms—Visualization in motion, Storytelling, Technology probe, Visualization design
+1 INTRODUCTION
+Sports videos are widely consumed, edited, and shared across social
+media due to the public’s interest in games and competitions. Content
+creators thus increasingly seek to present and explain sports events
+to general audiences, not only as raw footage but also with related
+data and visual effects that capture audiences’ attention, support their
+following of an event, and deepen their understanding. Recent work has
+explored embedding visualizations, visual analytics, and visual effects
+into videos across sports, including swimming [29, 37] and basket￾ball [20, 39]. Regarding emphasizing the audience’s understanding of a
+competition, researchers in the visualization community have explored
+how to augment videos with data-driven overlays guided by natural
+language commentary (NLP), including VisCommentator [41] for table
+tennis and Sporthesia [40] for racket-based sports. More generally, the
+concept of “visualization in motion” [35] applies to all cases of em￾bedded visualizations in sports videos when entire visualizations move
+across the screen, such as those attached to athletes or sports equipment.
+• Junhao Zhao and Lijie Yao are with Xi’an Jiaotong-Liverpool University.
+E-mail: nemozjh@hotmail.com, yaolijie0219@gmail.com.
+• Romain Vuillemot is with Université de Lyon, École Centrale de Lyon, CNRS,
+UMR5205, LIRIS, F-69134, France. E-mail: romain.vuillemot@ec-lyon.fr.
+• Petra Isenberg is with Université Paris-Saclay, CNRS, Inria. E-mail:
+petra.isenberg@inria.fr.
+• Corresponding author: Lijie Yao.
+Manuscript received xx xxx. 202x; accepted xx xxx. 202x. Date of Publication
+xx xxx. 202x; date of current version xx xxx. 202x. For information on
+obtaining reprints of this article, please send e-mail to: reprints@ieee.org.
+Digital Object Identifier: xx.xxxx/TVCG.202x.xxxxxxx
+It is inherently difficult to design and prototype such visualizations [37],
+even without initially considering storytelling elements, as they need to
+stay coupled with moving data referents, encode dynamically updating
+data, and remain suitable when the embedding context changes.
+Sports videos are particularly challenging for embedding visualiza￾tions because they are inherently multimodal, combining video, speech,
+and textual elements. This diverse context adds difficulties to story￾telling, as each channel supports different aspects: video conveys raw
+visual content, text provides additional information, such as metadata
+and results, and commentary tracks events over time. However, these
+modalities remain loosely coordinated, resulting in fragmented nar￾rative structures. What remains underexplored is how to unify these
+elements to tell data-driven stories through visual narratives in sports
+videos, shifting the authoring problem from simply embedding visual￾izations into video to coordinating data encodings, view changes, ani￾mated transitions, and race events over time. Professional sports broad￾casts currently provide limited practical storytelling techniques: they
+direct the audience’s attention by switching between different views,
+emphasizing key moments through close-up shots [30], including audio
+commentary [41], and, for some sports such as swimming [29, 37], in￾jecting simple data text labels like speed to enable audiences to perceive
+information in an intuitive way. However, these practices primarily
+rely on cinematic storytelling through camera work and scene editing,
+rather than on narratives that explicitly integrate data, views, and visual
+effects. Possible reasons include challenges in data preparation, which
+require both domain knowledge and processing skills, a lack of guid￾ance for narrative visualizations in sports videos, and the absence of
+authoring tools, highlighting a clear research opportunity.
+We investigate how to support authoring narrative visualizations
+1
+arXiv:2607.14924v1 [cs.HC] 16 Jul 2026
+
+--- PAGE ---
+
+in motion, using swimming as a case because of their rich dynamic
+data, practical embedded visualizations (e.g., speed labels), and billions
+of global Olympic audience reach [10]. Previous investigation shows
+that general audiences are interested in seeing more visualizations in
+swimming as they are very useful [37].
+To gather comprehensive tracking data rather than manual labeling,
+we developed an automatic multimodal data preparation pipeline
+that produces structured, visualization-ready data from three easy-to￾obtain inputs: a single race video, relevant commentary audio, and a
+competition name. To learn and be inspired by professional broadcasts
+on how to organize narrative attention, we conducted an observational
+analysis of broadcasts across swimming, basketball, and soccer. To
+support content creators in authoring narrative visualizations in motion,
+we designed and implemented a technology probe [9], SwimComposer.
+Grounded in our structured data and observed narrative patterns, Swim￾Composer frames authoring as coordinating views, transitions, data
+layers, and pacing over time, enabling creators to compose story-driven
+augmented race videos that explain a competition from start to finish
+rather than placing isolated overlays. To assess the benefits and under￾stand the challenges of authoring narrative visualizations in motion,
+we conducted an empirical evaluation with participants who are ex￾perienced in content creation and graphic design. Our results show
+that SwimComposer generally enables effective narrative authoring and
+storytelling, with consistent authoring patterns, and remaining design
+challenges. We end our paper with limitations, discussions and open
+research challenges for narrative visualization in motion.
+2 RELATED WORK
+We discuss here narrative and cinematic theory, which informs narrative
+techniques; visualization in motion, where our work lies; and tools for
+embedding visualizations in videos, related to our technology probe.
+2.1 Narrative Visualization and Data Videos
+Cohn’s theory of visual narrative structure [6] noted that even simple
+image sequences can be interpreted differently, highlighting the role of
+narrative structure in organizing events into meaningful and commu￾nicable forms. In visualization, narrative approaches similarly focus
+on structuring information to guide audience understanding. Segel
+and Heer [22] proposed a design space, indicating that effective data
+stories rely on ordering, emphasis, and transitions to communicate
+meaning. Satyanarayan and Heer [21] further introduced Ellipsis to
+support authoring such narratives through data-driven stories. In data
+videos, prior work further shows how cinematic techniques support
+explanation. Amini et al. [1] highlighted camera framing and transi￾tions; Cao et al. [4] identified narrative constructs such as emphasis
+and sequencing; Li et al. [15] proposed GeoCamera to show how cam￾era movements (e.g., pan, zoom, follow) can serve different narrative
+purposes; and Shi et al. [26] characterized how animation and transi￾tions support storytelling. More recently, Xu et al. [33, 34] investigated
+how transitions and temporal structure shape narrative flow, and pro￾vided guidelines for creating openings and endings for data videos.
+Together, these works suggest that narrative visualization in videos
+relies on coordinating camera movement, transitions, emphasis, and
+temporal structure. We build on these insights in our technology probe
+by exposing camera movement, transitions, and animation as authoring
+operations for constructing narrative visualizations in motion.
+2.2 Visualization in Motion
+Yao et al. [35] defined “visualization in motion” as visual data repre￾sentations used in contexts that exhibit relative motion between the
+visualization and the viewer, demonstrating that people can read reli￾able information from visualizations at a fast speed and under irregular
+trajectories. Yao et al. [37] next explored embedding visualizations in
+motion in a real-world swimming video. They investigated audiences’
+data interests, proposed corresponding representations (we follow their
+dedicated visualization designs for swimming data in this work), and
+implemented an authoring tool. Yao et al. [36] then evaluated the user
+experience of visualizations in motion, showing that many trade-offs
+arise in design when reading a visualization is not the primary task. Re￾searchers also examined mobile and wearable contexts. Islam et al. [11]
+outlined a dedicated research agenda on visualizations in motion for
+fitness trackers, while Grioui et al. [7, 8] conducted studies on the
+readability and design of micro-visualizations on smartwatches during
+movement. These works established the foundations of visualization
+in motion and explored questions related to perception and design. In
+contrast, our work uses visualization in motion in a storytelling context,
+focusing on narrative authoring that unfolds over time.
+2.3 Tools for Embedding Visualizations in Videos
+Authoring visualizations embedded in or synchronized with video re￾quires specific support beyond simple chart overlays. Existing work
+has explored this problem for both general-purpose data-video author￾ing and sports visualization. General-purpose data-video tools, such
+as DataClips [2], InfoMotion [31], and WonderFlow [32], support
+data-video creation through templates, structural analysis, or narration￾driven workflows. Other tools like Gemini [12,13], AutoClips [25], and
+Roslingifier [27] focus on animated transitions and automation, while
+more recent systems such as Data Player [24], Data Playwright [23],
+and Live Charts [38] incorporate intelligent assistance. These tools
+advance data-video authoring, but they primarily focus on presentation￾style videos, where the visualization is the main content, rather than
+on embedding visualizations into existing video footage with moving
+entities, camera changes, and unfolding events that are the main focus.
+Sports visualization research has explored coupling visualizations
+with dynamic sports data in videos. For example, Stein et al. [28]
+linked soccer videos with movement data to support tactic analysis. Lin
+et al. [17,18] reflected on visualization research with sports experts and
+further investigated immersive VR video analysis for high-performance
+badminton coaching. Researchers also worked on helping general
+audiences understand sports events. Chen et al. [41] proposed Vis￾Commentator, embedding static and animated visualizations on static
+table-tennis video frames to supplement commentary. They further
+proposed Sporthesia [40], which extracted commentary data via NLP
+and overlaid corresponding visual designs again on static video frames.
+Besides, Lee et al. [14] proposed Sportify, a visual question-answering
+system that embeds visualizations into basketball videos to help fans
+understand tactics.
+Apart from overlaying visualizations statically in videos, recent work
+has enabled visualizations to move with athletes in sports videos, which
+is closer to our work. Lin et al. [20] designed Omnioculars, which at￾taches visualizations to moving players in a simulated basketball game
+to improve the watching experience. Chen et al. [39] proposed iBall,
+which embeds gaze-moderated visualizations in basketball videos and
+adapts the display according to the viewer’s gaze. Subsequently, Lin et
+al. [19] proposed SportsBuddy to support authoring highlight basket￾ball clips through embedded visualizations and player tracking. More
+closely aligned with our swimming context, Yao et al. [37] proposed
+SwimFlow, which enabled users to design, edit, and embed visualiza￾tions in motion from a single view within swimming videos. Tang et
+al. [29] examined when and for how long visualizations should appear
+in swimming videos and integrated their findings into SwimChrono.
+Together, prior work has advanced data-video authoring, sports
+explanations, and the dynamic embedding of visualizations in sports
+videos. This line of work is closest to ours but mainly focuses on
+viewer engagement, highlighting, visualization embedding, or temporal
+arrangements. Our work addresses a different authoring problem: full￾race storytelling for general audiences. We coordinate the visualization,
+moving entities, race events, views, and transitions over time, and shape
+an entire competition into a coherent video narrative.
+3 AN AUTOMATIC MULTIMODAL DATA PREPARATION PIPELINE
+Our description begins with data preparation, which used to be the most
+labor-intensive step in our prior work on embedding visualizations into
+videos. Previously, we had to manually annotate data, such as athletes’
+positions and event timestamps, or extract it using custom tools before
+aligning it across sources. This process was time-consuming, diffi￾cult to reproduce, and hard to transfer across races. To address these
+2
+
+--- PAGE ---
+
+© 2026 IEEE. This is the author’s version of the article that has been accepted by IEEE VIS 2026 and will be published in IEEE
+Transactions on Visualization and Computer Graphics.
+Competition Name
+Official Source Linking Data Retrieval History Data Enrichment
+Audio Commentary Transcription Name Normalization Insight Extraction
+Recorded Video Lane partitioning Detection & Tracking Live Data Extraction
+Video Processing
+Audio Processing
+Official Metadata Collecting
+Current Speed Acceleration
+Current Average Speed
+Distance Swam
+Current Speed
+Time Diff to Swimmer
+Remaining Distance
+Distance Diff to Leader
+Rank
+Time Diff to Record Estimated Completion Time
+Position Diff to Record Speed Diff to Record
+Elapsed Time
+Leader Status Chase Status Tech Review
+Lead Change Record Watch Result
+Split Time Final Time
+Athlete Name Country
+Age
+Olympic Appearances
+Major Awards
+World Record
+Personal Record
+Olympic Record / Event Record
+Records:
+Athletes Information:
+Insights:
+Live Data:
+Data Sources Automatic Multimodal Data Preparation Pipeline Structured Data
+Position Diff to Swimmer
+Figure 2: Our automatic multimodal data preparation pipeline. Starting from a recorded race video, commentary audio, and a competition name, the
+pipeline produces unified structured visualization data, including live data, event insights, athlete information, and records.
+limitations, we designed an automatic multimodal data preparation
+pipeline (Fig. 2). Our pipeline integrates video analysis, audio under￾standing, and metadata retrieval into a unified workflow, taking three
+easy-to-obtain inputs: a recorded race video, commentary audio, and a
+competition name. From these inputs, our pipeline produces structured
+data organized into four temporally aligned groups: Live Data, Event
+Insights, Athlete Information, and Records, ready for visualization. We
+describe our pipeline below, from data sources to video and audio pro￾cessing and metadata retrieval. We release source code of our pipeline
+(see supp. material section for the pointer).
+3.1 Data Sources
+To keep the input requirements minimal, we restrict our pipeline to
+three simple data sources:
+Reordered Video: We used our own videos recorded under authoriza￾tion at the 2024 Paris Olympic swimming races, combined from left￾and right-separated recordings by computer vision processing scripts
+from Yao et al. [37]. The resulting videos provide a bird’s-eye view (see
+the example in “Recorded Video” under “Data Source” in Fig. 2) with
+full context of the swimming pool and serve as input to our pipeline.
+Audio Commentary: We collected commentary audio for the corre￾sponding race from official broadcasts when they are available. For
+races without official commentary tracks, we use commentary audio
+from major media outlets, such as NBC Sports. This source captures
+event-level descriptions and insights of the race progression that are
+often not explicit in the visual signal alone.
+Competition Name: We used the competition name as a single com￾petition identifier, such as “Paris 2024 Men’s 50m Freestyle Final”, as
+the entry point for metadata retrieval. This compact input is sufficient
+to resolve the official event pages and retrieve both event-level and
+athlete-level information without manual name collection.
+We use these inputs as they are widely available and provide comple￾mentary information: video for motion analysis, commentary for event
+insights, and competition name for metadata. Together, they enable
+data preparation without manual annotation.
+3.2 Video Processing
+Our goal for the video processing pipeline is to extract fine-grained,
+time-varying performance data from race videos with minimal human
+intervention. Existing systems often rely on manual labels or on super￾vised models trained on a specific dataset. In contrast, we leverage the
+structural regularity of swimming videos with prompt-based segmenta￾tion and tracking, including three steps: lane-based spatial partitioning,
+temporal segmentation and tracking, and live data extraction.
+Lane Partitioning: In the bird’s-eye view, swimming lanes appear as
+parallel and non-overlapping. As swimmers remain within their lanes,
+each can be treated as an independent motion channel. We divide the
+frame into fixed lane regions and process them separately, simplifying
+segmentation and reducing cross-lane interference.
+Detection and Tracking: Within each lane, we use SAM3 [5], a
+foundation model that supports prompt-based object localization and
+temporal tracking of the swimmer. As each region contains at most one
+swimmer after lane partitioning, a simple text prompt is sufficient to
+initialize the target, which is then propagated across frames to recover
+positions. This reduces manual labeling and race-specific detector
+training, improving the adaptability of our pipeline across races.
+Live Data Extraction: From the segmented swimmer masks and
+tracked positions, we derive lane-wise trajectories and compute time￾varying live data. Per frame, our pipeline records each swimmer’s
+horizontal position within their lane and computes instantaneous speed,
+acceleration, and cumulative distance. By comparing positions across
+lanes, our pipeline derives frame-level rankings and pairwise gaps.
+These per-frame metrics are smoothed over a short temporal window
+to reduce noise from segmentation jitter.
+The result of video processing is a structured live data stream aligned
+with the race timeline. This stream serves as the dynamic foundation of
+the live data layers in our technology probe and can be reused across
+races without lane-by-lane manual annotation.
+3.3 Audio Processing
+Video-derived signals capture continuous motion but miss the narrative
+interpretations that commentators provide to audiences, such as leader
+introductions, close-ups, and takeovers. We therefore process commen￾tary audio to extract structured event insights through transcription,
+name normalization, and insight extraction, to supplement the video￾derived data. For name normalization and insight extraction, we use an
+LLM (GPT-5.4) with fixed prompts. We provide our prompts, output
+schemas, and validation scripts for both steps in the supp. material.
+3
+
+--- PAGE ---
+
+Lead change 7 6.5%
+Lead status 28 25.9%
+Record watch 6 5.6%
+Tech review 14 13.0%
+Chase 21 19.4%
+Result 30 27.8%
+Other 2 1.9%
+Figure 3: Distribution of coded key moments across the proposed insight
+types. 108 commentary units were coded as key moments across 15
+races, and 106 of them (98.15%) were covered by our insight categories.
+Transcription: We use WhisperX [3] to automatically transcribe the
+commentary audio. It segments speech into words and assigns each
+word a start and end timestamp. This word-level temporal resolution is
+finer than sentence-level transcription and enables precise alignment
+between commentary and race events in later stages.
+Name Normalization: Automatic transcription often produces in￾consistent spelling of athlete names due to accents, languages, and
+broadcast conditions. Using the official athlete roster retrieved by our
+metadata pipeline, the LLM normalizes mentioned names to official
+athlete names. This step ensures that commentary reliably links to the
+correct swimmers and is later synchronized with lane-level race data.
+Insight Extraction: The LLM identifies any applicable predefined in￾sight types for each normalized segment. These include lead change (a
+change in the current leader), lead status (descriptions of who is leading
+or maintaining an advantage), record watch (commentary about record
+pace or record-breaking possibility), tech review (technical commentary
+on turns, underwater phases, or stroke execution), chase (close pursuit
+between swimmers), and result (final outcome or placement). While
+some of these events can be approximated from tracking data, they are
+primarily extracted from commentary as event-driven interpretations
+that reflect how the race is narrated and perceived. These insights
+capture moments that commentators emphasize to describe the race’s
+progression and highlight key moments (Fig. 3). We validated our
+insight design using commentary from 15 swimming races across five
+tournament series: the Olympic Games Paris 2024, the Olympic Games
+Tokyo 2020, the World Aquatics Championships Doha 2024, the World
+Aquatics Championships Singapore 2025, and the Swimming World
+Cup 2025. The dataset covers both men’s and women’s events across
+freestyle, butterfly, backstroke, breaststroke, and individual medley,
+with distances from 50 m to 800 m. We segmented the commentary
+into short units and coded each as either a key moment or a non-key
+contextual comment. Only key-moment units were used for validation.
+Of 136 units, 108 were key moments, and 106 were covered by our
+proposed insight types, giving a coverage rate of 98.15%. This sug￾gests that our insight design covers most commentator-emphasized race
+events and is reliable enough for the insights layer in our system.
+The output of audio processing is a sequence of timestamped event
+insights. These insights do not reproduce commentary but abstract
+key narrative cues, often decomposing a single utterance into multiple
+structured insights. These insights are not meant to replace video￾derived signals but to complement them, serving as the foundation of
+the insights layer in our technology probe.
+3.4 Official Metadata Collection
+Traditional metadata collection often requires manual browsing of result
+pages, lane sheets, and athlete profiles. This process is tedious and can
+easily introduce inconsistencies across races. To reduce this burden,
+we built an AI-assisted metadata retrieval pipeline. Given a single
+competition name, the pipeline resolves the target event, identifies
+the relevant official sources, extracts event-level metadata, and then
+enriches the result with athlete-level background and record data. The
+pipeline has three stages: competition resolution and source linking,
+official event data retrieval, and athlete history and record enrichment.
+Official Source Linking: Given a competition name such as “Paris
+2024 Men’s 50m Freestyle Final”, the pipeline parses the name and
+locates the corresponding official competition and event pages. This
+stage focuses on source resolution rather than field extraction: it maps a
+compact textual identifier to the correct Olympics and World Aquatics
+pages and establishes the source set for subsequent retrieval. AI at this
+stage handles naming variations and keeps the input compact.
+Data Retrieval: After the target sources are resolved, the pipeline
+performs structured extraction from the linked event pages. This stage
+retrieves event-level fields, including athlete identities, lane assign￾ments, country information, result-related fields, and official record
+markers such as the world and Olympic records. The extracted fields
+are then normalized into a unified schema that can be used directly
+by the visualization system. This step provides the structured event
+context for the target race. In addition, official split times and final
+times are forwarded to the Insights group (Sec. 3.3), where they serve as
+timing-based narrative anchors alongside commentary-derived insights.
+History Data Enrichment: Using the athlete identities from the previ￾ous stage, the pipeline retrieves athlete-level information from official
+sources. These data include major awards, Olympic appearances, and
+personal records, completing event-level metadata with athlete context
+useful for comparison-based visuals and narrative storytelling.
+We restrict our pipeline to official sources, which provide stable
+event-specific metadata and clearer provenance than open web search.
+In this design, AI serves as the automation layer rather than a factual
+source: it parses the competition name, coordinates retrieval, and struc￾tures the output, while the facts remain grounded in official competition,
+event, and athlete pages. Because the same pipeline can be reused for
+new races with only a competition name as input, it also improves
+reproducibility. The final outputs are written into two structured groups
+used later in our technology probe: Athlete Information and Records.
+4 FROM SPORTS BROADCASTS TO NARRATIVE SUPPORTS
+To understand how professional sports broadcasts narrate sports events
+and to draw inspiration from professional practices, we analyzed three
+widely watched broadcasts: the women’s 400 m freestyle swimming
+final at the 2024 Paris Olympics (4 min), an NBA basketball game
+between the San Antonio Spurs and the Charlotte Hornets (85 min), and
+a La Liga soccer match between Villarreal and Real Madrid (98 min).
+We selected these broadcasts because they represent mature production
+practices across three widely followed sports and offer contrasting
+narrative conditions, from the lane-based swimming progression to the
+fast-paced basketball back-and-forth play to the broader soccer spatial
+organization. Such diversity allows us to derive ideas for techniques
+that can inform narrative authoring in swimming videos. We focus
+on three aspects closely related to narrative authoring: camera views,
+transitions between views, and the treatment of key moments. Our
+observations show how professional broadcasts shift narrative focus and
+emphasize key moments. Rather than treating broadcasts as templates
+to reproduce, we use them as inspiration to derive narrative supports
+for content creators in our probe. We report our concrete observations
+and counts from three broadcasts below (original data available in supp.
+materials). Our findings are not intended to generalize to all broadcasts
+per sport, but to illustrate patterns that can inform narrative authoring.
+4.1 Transitions in Sports Broadcasts
+Since our goal is to identify patterns relevant to narrative authoring
+rather than build a detailed typology of broadcast cinematography, we
+categorize views by the level of detail shown to audiences: overview
+and focus-on. Across three broadcasts, we manually annotated 292 tran￾sitions and their timestamps ( 50/292 from swimming, 108/292
+from basketball, and 134/292 from soccer). Each transition starts
+when the broadcast moves from overview to focus-on and ends when
+it returns to overview. We report our findings along three dimensions:
+transition types, their usage, and functional moments.
+Transition Types and Their Prevalence: We identify three transition
+types: hardcut, wipe, and zoom-in. Hardcut denotes a direct switch
+between shots. Wipe replaces one shot with another through a moving
+boundary or animated broadcast graphic, such as a moving logo or
+overlay that conceals the cut. Zoom-in indicates a camera movement
+or reframing that brings a specific target closer into view. Across all
+collected broadcasts, hardcut was the most frequent transition type (
+4
+
+--- PAGE ---
+
+© 2026 IEEE. This is the author’s version of the article that has been accepted by IEEE VIS 2026 and will be published in IEEE
+Transactions on Visualization and Computer Graphics.
+218/292), followed by wipe ( 66/292) and zoom-in ( 8/292).
+This pattern varied by sport for our analyzed broadcasts: swimming
+used 42/50 hardcut, 8/50 zoom-in, and no wipe; basketball
+used 83/108 hardcut, 25/108 wipe, and no zoom-in; and soccer
+used 93/134 hardcut, 41/134 wipe, and no zoom-in.
+Transition Use as Broadcast Status Cues: In these broadcasts, we ob￾served distinct transition patterns depending on whether the footage was
+live or a replay. In basketball and soccer, all hardcuts occurred in live
+footage, while almost all wipes (63/66) appeared in replays, suggesting
+that transition types may cue audiences to distinguish ongoing action
+from retrospective review. Swimming showed no such distinction: all
+50 transitions occurred within live footage, with no replay sequences
+observed. Such absence indicates that this swimming broadcast relied
+on within-live devices such as zoom-in to guide attention.
+Transition at Key Moments: Transitions were closely tied to key
+moments, though their prevalence varied across sports. In basketball,
+all transitions (108/108) were associated with at least one key moment,
+most commonly 73/108 scoring, followed by 9/108 free throws, and
+7/108 falls. In soccer, half of the collected transitions (67/134) aligned
+with key events, including 23/67 falls, 9/67 out-of-bounds, 7/67 shots,
+and 5/67 yellow cards. Swimming showed a distinct pattern: all zoom￾ins (8/8) coincided with the emergence of the race leader, while only
+5/42 hardcuts aligned with key events. This suggests that zoom-ins in
+the swimming broadcast were not used as general-purpose transitions,
+but as focused narrative devices to emphasize leader-related moments.
+4.2 Narrative Structures in Broadcast Videos
+Across the three broadcasts, we observed consistent narrative structures
+in how views, transitions, and key moments guide audience attention
+over time. We summarize these structures along three dimensions: view
+types, connections between views, and emphasis methods:
+Different Views: Although our collected entities do not quantify
+view distribution, we consistently observed a recurrent alternation be￾tween two complementary viewing modes across all three broadcasts:
+overview and focus-on. Overview maintains the competition’s overall
+state, preserving spatial context, progression, and relations among ath￾letes, while focus-on directs attention to a specific athlete, action, or key
+event, such as a leading swimmer, a scorer, or a foul. This recurrence
+shift suggests it may reflect a common narrative operation in broadcast
+practice and indicates that narrative authoring in motion should support
+both global and detailed views, as well as creators’ decisions about
+when to move between them.
+View Connection: Hardcut was most often used during live play to
+connect views, while Wipe appeared mainly around replay or broadcast￾graphic segments in the two broadcasts of basketball and soccer, sig￾naling a shift from live progression to retrospective review. In the
+analyzed swimming broadcast, zoom-in served as a dedicated emphasis
+method, directing audiences’ attention to a specific swimmer, typically
+the leader or another athlete of immediate narrative interest. These
+findings show that transitions do more than connect views: different
+transition types signal how audience attention is being redirected.
+View Emphasis: Shifts between overview and focus-on often occurred
+around key moments, such as scoring, fouls, stoppages, and replays
+in basketball and soccer, and start (diving), turns, emerging leaders,
+overtakes, and record-breaking in swimming. In swimming, we ob￾served zoom-ins consistently co-occurred with leader-related events,
+suggesting that certain transitions were reserved for narratively impor￾tant progression. This pattern shows that narrative authoring could
+benefit from event-driven emphasis, enabling creators to identify key
+moments and structure the timing and intensity of narrative attention.
+In summary, based on our analyzed broadcasts, audiences’ atten￾tion is guided through three elements: alternating between two views
+(overview and focus-on), using transitions such as hardcut, wipe, and
+zoom-in for view shifting, and aligning these transitions with key mo￾ments. Our observations suggest that, in addition to data, authoring
+narrative visualization in motion also requires support for views, transi￾tions, and events to unfold the race over time.
+5 TOWARDS AUTHORING NARRATIVE VIS IN MOTION:
+A TECHNOLOGY PROBE — SwimComposer
+Based on the structured data generated by our automated pipeline and
+the patterns observed in our broadcast analysis, we implemented Swim￾Composer, a technology probe [9] for authoring narrative visualizations
+in motion in swimming videos. Apart from supporting the embed￾ding and direct manipulation of visual representations under motion,
+SwimComposer enables authors to construct narratives by embedding
+visualizations in motion in videos, coordinating between global and
+detailed views, tracking and comparing across swimmers, highlighting
+key moments, and transitioning across narrative states. SwimComposer
+(Fig. 4) has four main parts (see Sec. 5.2). The videos we used in
+SwimComposer are our own recordings authorized for the 2024 Paris
+Olympics, combined from left- and right-separated recording footage
+using the processing methods and scripts released by Yao et al. [37].
+Most visualization designs included in SwimComposer are from the
+dedicated swimming data representations proposed by Yao et al. [37].
+For example, lines indicate world and Olympic records, while bar and
+speedometer/gauge charts represent speed-related information. For
+data not included in Yao et al.’s designs, we use text as the default
+representation to keep the focus of our work on narrative authoring
+rather than on proposing new graphical encodings. We developed the
+SwimComposer interface using web technologies, including JavaScript,
+HTML, and CSS. The graphical implementation and motion rendering
+were implemented using a GPU-accelerated PixiJS canvas overlaid on
+the HTML video, enabling smooth, real-time rendering. The input
+to SwimComposer includes the structured race data generated by our
+pipeline described in Sec. 3. At load time, SwimComposer ingests the
+pipeline outputs and instantiates the default representation for each data
+item. We next explain our design considerations of SwimComposer,
+followed by a description of its user interface. SwimComposer can be
+accessed at 43.163.231.237/.
+5.1 Design Considerations
+Our broadcast analysis in Sec. 4 suggests that authoring narrative visual￾izations in motion requires different views to guide attention, transitions
+between views, and emphasizing key moments to unfold the race. We
+derive four design considerations for our technology probe:
+DC1 Accessible Data and Editable Representations: A major dif￾ference between our work and professional broadcasts is that our nar￾ratives are driven not only by race progression but also explicitly by
+data. While our pipeline from Sec. 3 produces rich structured data,
+these data must be accessible and editable within the technology probe
+to support narrative construction. This enables users to select, design,
+embed, and adapt data representations in video to better explain the
+race. We organize the available data following the categories derived
+from our pipeline: live data, insights, athlete info, and records.
+DC2 Different Views: Our broadcast analysis showed that narratives
+across all three broadcasts were organized through a consistent alter￾nation between global and detailed views. The global view maintains
+the race’s overall state, while the detailed view focuses on specific
+athletes or key moments. In swimming, however, race understanding
+additionally relies on comparing athletes across lanes to explain dis￾tance differences, lead changes, and turns. We therefore include three
+views in our technology probe: overview for all swimmers, tracking for
+individual athletes, and comparison for relating multiple swimmers.
+DC3 Transitions between Views: According to our broadcast obser￾vations in Sec. 4, transitions, including hardcut, zoom-in, and wipe,
+are commonly used to shift views or emphasize moments. To provide
+greater flexibility, we also include dissolve, drawn from cinema to
+convey temporal continuity, and animated pixel-level correspondences,
+which we call smooth, to support gradual graphical change. Transition
+choices depend on view characteristics. For example, an overview can
+transition to tracking via zoom-in, as the focus shifts from global con￾text to a single swimmer. This is less suitable for comparison, which
+requires more space to assess relative distances and lead changes. We
+thus provide hardcut for both tracking and comparison; zoom-in, wipe,
+and dissolve for tracking, and smooth transitions for comparison.
+5
+
+--- PAGE ---
+
+Add a data layer
+Load video and data
+Temporal arrangement
+Switch views
+Export video
+a1
+a2
+a3
+a4
+Configure settings
+b1 d1 d2 d3 d4
+b5
+b3
+b4
+b2
+c1
+c2
+c3
+c4
+Overview in standard highlight mode
+Comparison in overlay mode with historical data panel
+Tracking in follow mode Tracking in pan mode
+Figure 4: The SwimComposer workspace, interactions, and example illustrations of different views. a Layer Library organizes race information into
+four categories: a1 Live Data, a2 Insights, a3 Athlete Information, and a4 Records. b Narrative Viewing Panel has b1 a video selector and b3
+play controls, b2 displays the race video with embedded data layers and provides b5 three view selectors: Overview, Tracking, and Comparison. It
+additionally has b4 an export button for exporting final designs. c Narrative Timelines arrange the temporal composition of all narrative elements:
+c1 Layer Segments, c2 View Mode Segments, c3 Playback Speed, and c4 Preview. d Configuration Panels provide d1 Overview Settings
+including highlight modes and transitions, d2 Tracking Settings including tracking modes, zoom level, transitions, and animation speed, d3 Compari￾son Settings including comparison mode, transitions, and animation speed, and d4 Layer Settings including representation selection, placement,
+and design parameters. Users first load video and data . They can then add a data layer or switch views. They configure settings for narrative elements,
+and adjust their temporal arrangement . Once complete, they export video . Overview in standard highlight mode illustrates highlighting swimmers in
+lanes 2, 6, and 7. Tracking in follow mode and Tracking in pan mode show two tracking modes. Comparison in overlay mode with historical data panel
+demonstrates the overlay effect, accompanied by selected data dashboards.
+DC4 Flexible Temporal Arrangement: Narrative explanation in
+sports videos depends on timing at multiple levels. For data, creators
+need to determine not only what and how to show it, but also when
+and for how long. For view transitions, they need to decide when to
+shift views and set an appropriate transition pace to maintain perceptual
+comfort. For the video, creators require standard play controls such
+as fast-forward and slow-motion. We thus include a flexible temporal
+arrangement at three levels in our technology probe: animation speeds
+for transition pace; timelines for specifying and adjusting the timing
+and duration of each data element and view; and playing speed controls
+for adjusting the speed of both the video and embedded visualizations.
+5.2 SwimComposer Workspace
+The SwimComposer workspace includes four parts: a layer library
+a that organizes our structured data categories, a narrative
+viewing panel b with video selection, play controls, and view
+mode selectors, a set of narrative timelines c for temporal
+composition of all narrative elements, and a set of configuration
+panels d that provide dedicated controls for each narrative element.
+Together, these components support creators in deciding what data,
+when and how (most designs follow Yao et al. [37]; otherwise, we
+use text by default) to present, which view to adopt, when and how to
+transition between views, and when and how each element appears and
+disappears. Concrete illustrations are in Fig. 4.
+Layer Library (Fig. 4 a ): To support data-driven authoring ( DC1 ),
+the layer library organizes all available race data generated from our
+pipeline into four categories below and exposes them as editable layers:
+a1 Live Data layers represent continuously evolving performance
+metrics computed from the race video, including speed, acceleration,
+distance swum, current ranking, and gap relative to other swimmers or
+records. Each metric can be displayed using different visual represen￾tations. Creators can choose and adjust design parameters in the layer
+configuration panel (see Configuration Panels for details).
+a2 Insights layers surface key narrative moments automatically ex￾tracted by our pipeline from commentary audio and official race data.
+These include lead status, tech review, chase status, split times, and
+race results. Rather than requiring creators to manually identify which
+moments deserve emphasis, insights provide ready-to-use narrative
+anchors ( DC1 ) that can be placed on the timeline to structure the story.
+a3 Athlete Information layers provide background and identity context
+about each swimmer, including name, nationality, age, major achieve￾ments, and Olympic history. These layers help establish who is compet￾ing and why a particular swimmer matters, supporting the introductory
+or contextual elements of the narrative.
+a4 Records layers display reference benchmarks: world/Olympic
+records and personal bests. Shown alongside live data, they help audi￾ences immediately see whether a swimmer is on pace to break a record
+or how the current race compares to historical performances.
+Narrative Viewing Panel (Fig. 4 b ): This panel allows creators to
+preview the race video with embedded data layers. It includes b1
+video selection, b2 a video canvas, b3 playback controls (play/pause
+and speed slider), b4 an export button (see Export for details), and
+b5 view mode selectors (i.e., Overview, Tracking, and Comparison;
+see Configuration Panels for details) to support switching between
+narrative views ( DC2 ). Creators can switch views at any point, with
+each change recorded as a timeline segment, making view shifts an
+explicit part of the authored narrative.
+Narrative Timelines (Fig. 4 c ): The set of timelines supports tempo￾ral composition of all narrative elements, including data layers, views,
+and transitions ( DC3 , DC4 ), where all elements are represented as
+editable segments for arrangement and adjustment:
+c1 Layer Segments: Each active layer appears as a timeline segment,
+supporting creators to control its visibility and split it into multiple
+intervals. This enables information to appear at narratively appropriate
+moments, rather than remain statically visible throughout the video.
+c2 View Mode Segments: View mode changes are also represented
+as timeline segments, thereby structuring view shifts into temporal
+order. For example, a creator may begin a race with an overview,
+6
+
+--- PAGE ---
+
+© 2026 IEEE. This is the author’s version of the article that has been accepted by IEEE VIS 2026 and will be published in IEEE
+Transactions on Visualization and Computer Graphics.
+switch to tracking to follow the leader in the middle, and then move to
+comparison to highlight tiny differences in the final meters.
+c3 Playback Speed: The timeline allows creators to assign different
+playback speeds (via speed slider in the narrative viewing panel) to dif￾ferent intervals. This supports pacing control by slowing key moments
+for emphasis and speeding up less eventful segments.
+c4 Preview: The video canvas updates in real time as creators scrub
+through or play the timeline, rendering all active layers, the current
+viewing mode, and any transitions at the corresponding point in time.
+This immediate visual feedback allows creators to evaluate their author￾ing decisions in context rather than working from an abstract script.
+Configuration Panels (Fig. 4 d ): The right side of the workspace
+holds four configuration panels: Overview settings, Tracking settings,
+Comparison settings, and Layer settings:
+d1 Overview Settings control how swimmers are highlighted within
+the global view, offering four styles with different narrative effects.
+Standard softly dims the surrounding lanes while keeping the full
+race context readable. Spotlight darkens the area outside the selected
+swimmer more strongly to concentrate the attention. Edge Bracket
+emphasizes lane boundaries with bracket-like marks near the pool
+edges, supporting moments such as turns or finishes. Blur Context
+blurs the surrounding region while keeping the selected swimmer sharp.
+We provide hardcut and smooth transitions for highlighting.
+d2 Tracking Settings control how attention follows a selected swim￾mer over time, including two modes, with a zoom slider provided
+for determining the tracking scope. Follow keeps the selected swim￾mer centered, simulating a side-view tracking shot (see Fig. 4:
+Tracking in follow mode ), as if the camera were moving with the
+swimmer. We used homography transformations to implement the
+follow function, enabling flexible simulation from different viewpoints
+of our videos. The view simulation applies to embedded visualizations
+as well. Pan moves more gently while maintaining a wider and stable
+view (see Fig. 4: Tracking in pan mode ). This panel provides four
+transitions as well as animation speed for shifting between global and
+detailed views ( DC3 , DC4 ): hardcut switches immediately to the new
+view, zoom lens animates a continuous push-in, dissolve blends for a
+softer transition, and wipe introduces a broadcast-style effect.
+d3 Comparison Settings control how multiple swimmers are selected
+and compared, including two layouts. Side-by-Side separates selected
+swimmers into aligned strips for direct comparison. Overlay places
+selected swimmers on a blurred background, preserving continuity
+with the original footage. This panel also provides transitions (hardcut
+and smooth) and animation duration for introducing comparison views
+( DC3 , DC4 ). In addition, a History Data panel displays real-time data
+dashboard(s) of selected live data metrics for the chosen swimmers,
+supporting inspection of gaps and trends.
+d4 Layer Settings control the design configuration of the selected data
+layer. It includes options for representation, placement, appearance,
+and layer-specific parameters. These settings determine how a layer is
+shown, where it is placed, and which specific options it uses, such as
+active lanes or reference targets.
+Export: After completion, creators can export their designs as a stan￾dalone video (with optional data dashboard(s)) and/or a configuration
+.json file. Our export captures all final settings, producing an aug￾mented race video ready for sharing or further editing.
+6 EVALUATING NARRATIVE AUTHORING IN MOTION:
+A USER STUDY
+Rather than evaluating SwimComposer as a complete video-editing tool
+in terms of usability, functionality, or production readiness, we evaluate
+it as a technology probe to investigate the benefits and challenges of
+authoring narrative visualizations in motion. We received ethics ap￾proval for our study from our institution’s ethics review board (XJTLU,
+№ ER-LRR-11000180720240828231725). We pre-registered our study
+on OSF (osf.io/zf7a9/).
+6.1 Procedure, Main Task, and Apparatus
+We prepared all the questionnaires (available in the supp. materials)
+used in our study on LimeSurvey [16]. Participants first completed
+a digital consent form; only those who consented proceeded to the
+pre-questionnaire, which collected demographics, content-creation ex￾perience, video-editing experience, visualization/infographic literacy,
+and familiarity with swimming races. Participants were then introduced
+to SwimComposer through a short video (available in supplemental
+materials), followed by hands-on training with a 2024 Paris Olympics
+men’s 50 m freestyle final video. During training, they explored Swim￾Composer and could ask questions freely. Participants then completed
+the main task: authoring a narrative video with SwimComposer based
+on our recorded and combined footage of the 2024 Paris Olympic
+women’s 100 m butterfly final (1 min 2 s). They first had 3 minutes
+to preview, fast-forward, slow down, or navigate within the footage,
+followed by 5 min to draft and explain an authoring plan on paper while
+keeping access to the footage. They then had 15 minutes to create
+their video using SwimComposer. After the authoring task, participants
+completed a post-questionnaire. They first orally described how their
+final video differed from their initial plan. They then rated five state￾ments on a 7-point Likert scale (1: strongly disagree; 7: strongly agree):
+whether they could find the needed functions, found SwimComposer
+easy to use, felt SwimComposer supported their creative process, felt
+SwimComposer helped turn race data into a coherent video story, and
+were satisfied with their created content. Participants briefly explained
+each rating. Finally, they orally answered open-ended questions about
+their authoring process, including when they chose Overview, Tracking,
+or Comparison, how they applied Transition effects, and how they
+selected, showed, switched, or hid data. They were asked for general
+comments (optional) before ending.
+Depending on participants’ availability, sessions were conducted
+either in person or remotely. In person, participants accessed Swim￾Composer through a local server on our laptop (a MacBook Pro 14-inch
+with an Apple M1 Pro chip and 16 GB RAM); remotely, they used a
+public server on their own desktops or laptops. Based on our internal
+tests and pilot study, each session took approximately 60 min.
+6.2 Participants
+We recruited participants through social media (e.g., WeChat, RedNote),
+our institutional mailing list, and the authors’ networks, targeting in￾dividuals with experience in content creation (i.e., vloggers), video
+editing (i.e., animators), or graphic design (i.e., designers); basic knowl￾edge of visualization and swimming was considered a plus. Eligible
+participants were at least 18 years old, proficient in English, and did
+not have motion sickness. Participation was voluntary, and participants
+could withdraw at any time, with withdrawn data excluded from analy￾sis. Each completed participant received a 12.5 € gift card, above the
+local minimum legal hourly wage.
+We totally had 9 participants: 5/9 ♀ and 4/9 ♂, aged 18–54
+3 5
+1 0 0 0
+1
+.
+Participants had diverse backgrounds in visualization, content creation,
+sports, and professional media production, with several combining
+multiple roles. We report their main professions here, with details in
+the supplemental materials: 4/9 participants identified as content
+creators or vloggers, including a sports influencer with over 50,000
+followers (P5), a vlogger (P4), a visualization design professor (P9),
+and an animation-design PhD student (P6). 6/9 had professional
+or trained backgrounds in graphic/visual design, video editing, or vi￾sualization, including a professional video editor for national central
+television (P8), a graphic designer with 5+ years of experience (P7),
+a final-year visualization PhD student (P2), and an undergraduate vi￾sualization thesis student (P1). P3 was a certified national master of
+sports in swimming. Almost all participants had content creation or
+video-editing experience: 6/9 had 5+ years (P2, P4, P6, P7, P8, P9), 2/9
+had 2–5 years (P1, P5), and 1/9 had <1 year (P3). More than half
+used video-editing tools at least sometimes: 1/9 daily (P5), 2/9 always
+(P2, P6), 3/9 sometimes (P1, P4, P8), 2/9 rarely (P7, P9), and 1/9 never
+(P3). More than half had experience reading or creating visualiza￾tions/infographics: 4/9 regularly (P1, P2, P6, P9), 2/9 occasionally (P4,
+P8), and 3/9 little to none (P3, P5, P7). Almost all participants were
+familiar with swimming: 7/9 had watched some Olympic swimming
+races (P1, P4, P5, P6, P7, P8, P9), P3 watched almost all races, and P2
+1Age ranges: 18–24, 25–34, 35–44, 45–54, 55–64, and 65 or older.
+7
+
+--- PAGE ---
+
+MED AVG SD
+Features Coverage 4 3 2 100.0% 6 5.78 0.79
+Ease of Use 11.1% 1 1 3 3 1 77.8% 5 5.11 1.37
+Authoring Support 3 3 3 100.0% 6 6.00 0.82
+Visual Storytelling 6 3 100.0% 6 6.33 0.47
+Result Satisfaction 3 4 2 100.0% 6 5.89 0.74
+1 = Strongly disagree 2 3 4 5 6 7 = Strongly agree
+Figure 5: Distributions of participant ratings on SwimComposer’s feature
+coverage, ease of use, authoring support, visual storytelling support, and
+satisfaction with results on 7-point Likert scales, along with corresponding
+medians (MED), means (AVG), and standard deviations (SD).
+did not follow swimming races. Fewer participants (typically <3 per
+category; details in supp. materials) followed international, continental,
+national, or regional swimming competitions.
+6.3 Data Collection and Analysis
+We collected participants’ demographic and background responses,
+Likert-scale ratings, oral responses to open-ended questions, their draft
+plan written/sketched on paper, and the videos authored with SwimCom￾poser. We audio-recorded and transcribed their open-ended responses
+for analysis. For Likert-scale ratings, we counted the ratings for each
+item and descriptive statistics, including median, average, standard
+deviation, and rating distribution per Likert item. For open-ended re￾sponses, one author initiated a codebook, coded the transcribed text
+for each question independently, then discussed ambiguous cases with
+another author. These two authors repeated this process until reaching
+a final agreement. We conducted an observational analysis of all videos
+authored by our participants, from which we hope to understand the
+patterns underlying the narrative process of visualizations in motion.
+6.4 Results
+We report results in two parts. The first includes quantitative data from
+Likert-scale responses and participants’ narrative choices and processes
+recorded in their .json files. The second presents qualitative findings
+derived from coding and observational analysis.
+Ratings on Likert Scales: Participants rated SwimComposer posi￾tively across all five 7-point Likert items (Fig. 5). Features coverage,
+authoring support, visual storytelling, and results satisfaction were con￾sistently rated above neutral, with high medians and averages and low
+variance. For ease of use, two participants rated it at or below neutral;
+reasons are discussed in the qualitative analysis.
+Observed Authoring Patterns: We present participants’ authoring pat￾terns of views and data layers over time in Fig. 6. We report transition
+patterns and concrete statistics for views and data layers below:
+Views: On average, participants spent 46.6 s in Overview, 7.3 s in
+Tracking, and 8.0 s in Comparison, confirming that the global view
+served as the main storytelling vehicle while the other two modes
+functioned as emphatic devices for key moments.
+Transitions: Since Zoom Lens and Smooth were default settings, all 9
+participants used them. 2/9 participants used other transitions: P5 used
+Wipe once, P8 used Hardcut twice, and no participant used Dissolve.
+Data Layers: Live data accounted for 61.1% of the total authored
+layer duration, followed by athlete information 22.1%, records
+(9.2%), and insights (7.7%).
+Rating Explanations’: We report participants’ explanations for their
+ratings. Participants could express multiple opinions and comment on
+both the reasons for their ratings and any deductions. As such, the
+following results are based on coded open-ended responses and may
+not directly match Likert-scale counts; totals may also exceed 9. We
+present the findings in the order of the questions:
+Narrative Plan Changes: 6/9 participants adjusted their initial
+plans when editing, while the remaining 3 mostly followed their orig￾inal plans. Changes included adding data layers (× 4; e.g., P1 added
+Acceleration near the race end to convey sprint tension), adjusting tem￾poral arrangement (× 5; e.g., P5 added more focus segments during the
+P2
+P3
+P4
+P5
+P6
+P7
+P8
+P9
+P1
+Overview Tracking Comparison Live Data Insights Athletes Information Records
+Figure 6: Authoring patterns of views and data layers over time.
+final chase among the top three swimmers), and shifting their narra￾tive focus (× 3; e.g., P7 expanded the introduction from the Chinese
+swimmer to the leader, while P8 highlighted the American instead of
+the planned Australian swimmer). Additionally, P8 wanted to include
+Personal Record data, with his own designed representation.
+Features Coverage: All 9 participants said the available data and
+features were sufficient to produce coherent narrative videos. For exam￾ple, P4 found the data comprehensive and supported authoring content
+suitable for general audiences, and P9 said our core functions met ex￾pectations for sports broadcasting. While 5/9 participants reported
+missing some professional editing features, including overlay layers,
+masking, and more flexible layer stacking (P2), keyboard shortcuts and
+timestamp tick marks (P8). In addition, P3 described the interface as
+crowded, and P7 needed to test labels to understand their functions. We
+discuss the limitations on functionalities in Sec. 7.
+Ease of Use: 5/9 participants reported that our technology probe
+became reasonably usable after brief exploration. For example, P1
+found the interface complex at first but became easier over time, while
+P2 and P3 quickly understood and used the features. In contrast,
+2/9 participants (P4, P6) reported a high initial learning burden due
+to the number of features. 3/9 participants (P7–P9) noted mis￾matches with familiar video-editing interfaces, and preferred more
+direct timeline control. We further discuss the usabilities in Sec. 7.
+Authoring Support: 5/9 participants said that SwimComposer sup￾ported their authoring process by providing inspiration, particularly
+through Insights. P2 described Insights as effective in directing atten￾tion and establishing an authoring starting point. P5 noted that some
+features actively triggered new narrative directions during editing.
+4/9 participants said our features sufficiently support their authoring
+process: For example, P1 said that SwimComposer supported her in￾tended race explanation, and P7 stated that it met most of her authoring
+needs. 2/9 participants (P4, P8) noted that authoring support was
+contingent on overcoming an initial learning hurdle. As P4 explained,
+SwimComposer became supportive after he understood the features.
+Visual Storytelling: 7/9 participants reported that the available data
+were sufficient, and multiple views supported the visual storytelling of
+the race. P3 noted that the data clearly conveyed key aspects, e.g., speed,
+acceleration, turns, and gaps. P5 found that the visualizations made race
+information easier to present to viewers. P9 described the embedded
+visualizations, combined with view changes and lane comparisons,
+helped structure the race narrative. 2/9 participants said that pre￾structured data reduced the authoring burden from the original video. P2
+noted that SwimComposer paired data with appropriate visualizations,
+allowing her to focus on layout and style rather than manual analysis. P6
+explained that, even without prior experience, SwimComposer helped
+her create content that looked clear and professional.
+Result Satisfaction: All participants expressed overall satisfaction with
+their final videos. Two participants explicitly compared their results
+with those achievable in professional video editing tools. P5 was quite
+satisfied, noting that recreating the same visualizations in standard
+video editing tools would require substantially more time and effort.
+Similarly, P7 thought that SwimComposer produced better results than
+attempting to achieve the same effects in professional video editing
+tools. P4 was particularly satisfied, saying that the video clearly con￾veyed the swimmer’s background, the first 50 m performance, and final
+sprint in a way that general audiences could follow. Two participants
+8
+
+--- PAGE ---
+
+© 2026 IEEE. This is the author’s version of the article that has been accepted by IEEE VIS 2026 and will be published in IEEE
+Transactions on Visualization and Computer Graphics.
+said they would like to further polish their videos.
+Authoring Strategies: Below, we report participants’ answers to open￾ended questions on their authoring strategies:
+Views: All participants used Overview to maintain global race
+context. For example, P4 used it at the race start to help audiences
+understand the race as a whole, while P8 found it essential for conveying
+overall standings. All participants used Tracking to focus on
+specific moments or swimmers: P1 used it near turns to closely follow
+leading swimmers, and P5 used it when front swimmers were close to
+each other. All participants used Comparison to clarify the race
+end: P3 applied it near the race finish to compare leading swimmers and
+highlight medal competition. Two participants (P1, P8) mentioned
+shifting between Overview and Tracking to control narrative focus.
+Transitions: 5/9 participants explicitly described Zoom Lens as
+effective for drawing attention to details at specific moments. For exam￾ple, P4 found it visually appealing without introducing a strong sense
+of discontinuity. 4/9 participants responded positively to Smooth,
+describing it as supporting continuity; P2 found it more comfortable
+and less abrupt than hardcuts. Three participants (P6, P8, P9)
+treated transitions as secondary to deciding what to show and when to
+shift. As P9 explained, given the limited session time, his priority was
+shaping the narrative rather than exploring transition styles.
+Data Layers: 7/9 participants followed a similar event-driven
+strategy: they began with Athlete Information (e.g., athlete name, na￾tionality) to establish context, transitioned to Live Data (e.g., current
+speed, rank, acceleration) during the race, and returned to Athlete In￾formation and result layers near the finish. For example, P3 started
+with nationality and athlete name, showed current speed in the first
+half, highlighted acceleration before the turn, and referenced the gap to
+the world record near the end. P8 kept rank visible for most of the race,
+saying the turn state was a key moment, and put the result at the end.
+Two participants (P2, P6) adopted a more data-driven authoring
+strategy. P2 said she relied primarily on Insights, then adjusted the
+layout and style of other layers to emphasize selected moments.
+General Comments: We collected participants’ general comments for
+both our technology probe and our study (optional questions):
+To Our Technology Probe: 5/9 participants described SwimCom￾poser as already strong. For example, P9 found it well designed for
+the specific use case of post-editing and replaying of race videos in
+sports broadcasting. P2 said that it substantially reduced the effort re￾quired for race analysis. 5/9 participants also provided suggestions,
+mainly on usability and layout. P4 suggested a more intuitive feature
+organization for broader users. P8 noted that although SwimComposer
+aligns well with swimming data, usability could be further improved.
+P2 additionally requested more visual representation options.
+To Our Study: 3/9 participants (P2, P8, P9) said our study was
+overall great. 2/9 participants (P1, P8) reported no concerns.
+3/9 participants (P4, P7, P9) said practically, they would not make a
+plan before editing. Specifically, P4 preferred planning while editing.
+Overall, participants rated SwimComposer positively with some
+reported learning cost and missing features, which we further discuss
+in Sec. 7. Their authoring patterns were consistent: Overview served as
+the main scaffold, complemented by Tracking and Comparison, while
+data layers followed an event-driven progression from metadata to live
+data and outcomes. Insights and structured data supported authoring by
+providing entry points, inspiration, and reduced analysis effort.
+7 DISCUSSIONS AND LIMITATIONS
+Robustness in Functionality, Usability, and Narrative Expressive￾ness: Although participants rated SwimComposer positively overall,
+our results reveal a tension between ease of use and feature coverage.
+While SwimComposer is a technology probe, this tension is important
+to discuss as it points to a broader design challenge for complete tools.
+Visualizations embedded in sports videos are not decorations; they
+encode dynamic data, often update rapidly, and need to remain percep￾tually and semantically connected to their data referents. Authoring
+visualizations in motion thus requires more than conventional video
+editing, including data-, design-, and motion-oriented controls [37].
+The embedding locations of visualizations in motion also need to be
+continuously adjusted; otherwise, visualizations may detach from the
+data referent or worse, convey misleading information. This creates
+an inherent trade-off: richer controls may support more precise and
+flexible storytelling, but would also increase learning cost and inter￾action burden. We observed this in layer control: Prior tools like
+SwimFlow [37] supported flexible layer stacking, but participants found
+it hard to manage and preferred direct timeline control. We simpli￾fied layer management in SwimComposer, yet experienced participants
+requested finer-grained control. A similar tension appears in visual rep￾resentation: although we provided dedicated swimming encodings [37],
+some participants wanted to design their own. However, designing
+readable visualizations in motion that evolve with moving referents
+is difficult even for experienced designers, and becomes harder for
+non-experts. Concrete guidelines are thus required to deal with such
+trade-offs, for example, which features should be prioritized, what level
+of manipulation granularity is appropriate, and which interaction tech￾niques best support each authoring operation. These questions remain
+open and are central to balancing functionality, usability, and narrative
+expressiveness when supporting visualizations in motion.
+Shared Narrative Structures, Divergent Authoring Needs: Partic￾ipants with diverse backgrounds independently developed a similar
+narrative structure: Overview served as the backbone, while Tracking
+and Comparison were used for key moments. Data layers followed a
+similar event-driven progression, moving from athlete metadata to live
+race states, and finally to results. This consistency suggests that nar￾rative authoring for visualizations in motion may depend more on the
+event’s temporal logic than on participants’ backgrounds. Yet, partici￾pants’ backgrounds shaped what they expected from SwimComposer.
+Participants with video-editing experience treated it as an editing tool
+and expected professional workflow features, while those in visualiza￾tion/design focused more on representation and narrative choices, and
+audience guidance. Notably, P3, the professional swimmer with no
+editing/visualization background, strongly preferred text for its similar￾ity to practical broadcasts. Thus, participants’ backgrounds determined
+how they treated and used our probe and the features they cared about.
+Open Challenges for Authoring Visualization in Motion: We work
+on swimming for its rich data and motion, near-linear trajectories that
+support tracking [35], and the availability of videos [37]. We started
+from a bird’s-eye view, using homographic transformations to simu￾late alternative viewpoints and panning to simulate camera movement,
+allowing us to first study authoring visualizations in motion within a
+relatively stable spatial structure. Our setup reveals what remains diffi￾cult. Real broadcast scenarios involve both moving athletes and moving
+cameras, where the solution is not simply to apply multi-homography
+transformations to visualizations in motion, as they need to be readable,
+appropriately embedded, and properly associated with their referents.
+For example, when an athlete temporarily leaves the camera view,
+should the corresponding visualization disappear, remain as contextual
+information, or move to an extended display space, i.e., cross-reality?
+When athletes overlap in some perspectives, for example, when the
+camera points from the long side of the swimming pool, how should
+embedded visualizations avoid occlusion while preserving correct ref￾erents? These questions point to broader challenges in dynamic layout,
+spatial embedding locations, and narrative continuity for visualizations
+in motion. To explore the extendability of our work, we additionally
+authored a real Olympic running broadcast video with a moving camera,
+using our data preparation pipeline presented in this paper and Swim￾Composer features. We do not include the video here due to copyright
+restrictions, but provide it in our OSF repository (see supp. material).
+8 CONCLUSION
+We investigated how to author narrative visualizations in motion in
+swimming videos. We proposed an automatic multimodal data prepa￾ration pipeline, conducted an observational analysis, implemented a
+technology probe to support the authoring process, and evaluated it
+through an empirical study. We discussed and proposed open research
+opportunities for authoring visualizations in motion.
+9
+
+--- PAGE ---
+
+SUPPLEMENTAL MATERIAL POINTERS
+The pre-registration for our empirical study can be found at osf.io/
+zf7a9/. Respectively, we also share our (a) source code for our data
+preparation pipeline presented in Sec. 3, including our implemented
+LLM skills with prompts, schemas, and validation scripts; (b) ob￾servational analysis materials, including original data and counts to
+support Sec. 4; (c) source code for our technology probe SwimCom￾poser presented in Sec. 5; (d) empirical evaluation results presented in
+Sec. 6, including our study draft, introductory video used in the study,
+participants’ final authored videos, participants’ original answers to
+questionnaires and our analysis scripts, participants’ original answers
+to open-ended questions and our codebook as well as scripts; (e) a
+demo authored from a real Olympic running race broadcast video with
+a moving camera by using our data preparation pipeline and authoring
+with narrative features in SwimComposer; and (f) other materials such
+as ethics approval at osf.io/bq47n/.
+SwimComposer can be accessed at 43.163.231.237/.
+IMAGES/GRAPHS/PLOTS/TABLES/DATA LICENSE/COPYRIGHT
+As authors, we state that all of our own figures, graphs, plots, and data
+tables in this article are and remain under our own personal copyright,
+with the permission to be used here. We also make them available under
+the Creative Commons Attribution 4.0 International (c b CC BY 4.0)
+license and share them at osf.io/bq47n/.
+ACKNOWLEDGEMENTS
+This work is partially supported by XJTLU RDF, grant № RDF-24-
+01-062; the Open Project Program of the State Key Laboratory of
+CAD&CG (Grant № A2514), Zhejiang University; ANR, the French
+National Research Agency, with the SPORTSVIZ project, grant №
+ANR-24-CE33-4945. We used a large language model (ChatGPT) to
+edit, enhance grammar, and improve clarity during the writing process.
+REFERENCES
+[1] F. Amini, N. Henry Riche, B. Lee, C. Hurter, and P. Irani. Understanding
+data videos: Looking at narrative visualization through the cinematography
+lens. In Proceedings of the Conference on Human Factors in Computing
+Systems, pp. 1459–1468. ACM, New York, NY, USA, 2015. doi: 10.
+1145/2702123.2702431 2
+[2] F. Amini, N. Henry Riche, B. Lee, A. Monroy-Hernandez, and P. Irani. Au￾thoring data-driven videos with dataclips. IEEE Transactions on Visualiza￾tion and Computer Graphics, 23(1):501–510, 2017. doi: 10.1109/TVCG.
+2016.2598647 2
+[3] M. Bain, J. Huh, T. Han, and A. Zisserman. Whisperx: Time-accurate
+speech transcription of long-form audio. INTERSPEECH 2023, pp. 4489–
+4493, 2023. doi: 10.21437/interspeech.2023-78 4
+[4] R. Cao, S. Dey, A. Cunningham, J. Walsh, R. T. Smith, J. E. Zucco et
+al. Examining the use of narrative constructs in data videos. Visual
+Informatics, 4(1):8–22, 2020. doi: 10.1016/j.visinf.2019.12.002 2
+[5] N. Carion, L. Gustafson, Y.-T. Hu, S. Debnath, R. Hu, D. Suris et al. Sam
+3: Segment anything with concepts, 2025. doi: 10.48550/arXiv.2511.
+16719 3
+[6] N. Cohn. Visual narrative structure. Cognitive Science, 37(3):413–452,
+2013. doi: 10.1111/cogs.12016 2
+[7] F. Grioui, Y. A. Amzir, N. Doerr, and T. Blascheck. Comparing pre￾attentive visual variables in a target identification task for glanceable
+visualizations. In Proceedings of the IEEE Visualization and Visual An￾alytics Conference, pp. 371–375, 2025. doi: 10.1109/VIS60296.2025.
+00080 2
+[8] F. Grioui, T. Blascheck, L. Yao, and P. Isenberg. Micro visualizations
+on a smartwatch: Assessing reading performance while walking. In
+Proceedings of the IEEE Visualization and Visual Analytics Conference,
+pp. 46–50, 2024. doi: 10.1109/VIS55277.2024.00017 2
+[9] H. Hutchinson, W. Mackay, B. Westerlund, B. B. Bederson, A. Druin,
+C. Plaisant et al. Technology probes: Inspiring design for and with families.
+In Proceedings of the Conference on Human Factors in Computing Sys￾tems, pp. 17–24. ACM, New York, NY, USA, 2003. doi: 10.1145/642611.
+642616 2, 5
+[10] International Olympic Committee. Around 5 billion people - 84 per cent
+of the potential global audience followed the olympic games paris 2024.
+https://www.olympics.com/ioc/news/around-5-billion-peo
+ple-84-per-cent-of-the-potential-global-audience-follo
+wed-the-olympic-games-paris-2024, 2024. Accessed: 2026-03-31.
+2
+[11] A. Islam, L. Yao, A. Bezerianos, T. Blascheck, T. He, B. Lee et al. Re￾flections on visualization in motion for fitness trackers. In MobileHCI
+Workshop on New Trends in HCI and Sports. Vancouver, Canada, Sept.
+2022. doi: 10.48550/arXiv.2409.06401 2
+[12] Y. Kim and J. Heer. Gemini: A grammar and recommender system
+for animated transitions in statistical graphics. IEEE Transactions on
+Visualization and Computer Graphics, 27(2):485–494, 2021. doi: 10.
+1109/TVCG.2020.3030360 2
+[13] Y. Kim and J. Heer. Gemini2: Generating keyframe-oriented animated
+transitions between statistical graphics. In Proceedings of the IEEE Visu￾alization Conference, pp. 201–205, 2021. doi: 10.1109/VIS49827.2021.
+9623291 2
+[14] C. Lee, T. Lin, H. Pfister, and C. Zhu-Tian. Sportify: Question answering
+with embedded visualizations and personified narratives for sports video.
+IEEE Transactions on Visualization and Computer Graphics, 31(1):12–22,
+2025. doi: 10.1109/TVCG.2024.3456332 2
+[15] W. Li, Z. Wang, Y. Wang, D. Weng, L. Xie, S. Chen et al. Geocamera:
+Telling stories in geographic visualizations with camera movements. In
+Proceedings of the Conference on Human Factors in Computing Systems,
+art. no. 170, 15 pp. ACM, New York, NY, USA, 2023. doi: 10.1145/
+3544548.3581470 2
+[16] LimeSurvey GmbH. LimeSurvey: Free online survey tool, 2026. Official
+product page. Accessed March 30, 2026. 7
+[17] T. Lin, A. Aouididi, C. Zhu-Tian, J. Beyer, H. Pfister, and J.-H. Wang.
+VIRD: Immersive match video analysis for high-performance badminton
+coaching. IEEE Transactions on Visualization and Computer Graphics,
+30(1):458–468, 2024. doi: 10.1109/TVCG.2023.3327161 2
+[18] T. Lin, Z. Chen, J. Beyer, Y. Wu, H. Pfister, and Y. Yang. The ball
+is in our court: Conducting visualization research with sports experts.
+IEEE Computer Graphics and Applications, 43(1):84–90, 2023. doi: 10.
+1109/MCG.2022.3222042 2
+[19] T. Lin, R. Xiang, G. Liu, D. Tiwari, M.-C. Chiang, C. Ye et al. Sports￾buddy: Designing and evaluating an AI-powered sports video storytelling
+tool through real-world deployment. In Proceedings of the Pacific Visu￾alization Conference, pp. 214–223, 2025. doi: 10.1109/PacificVis64226.
+2025.00027 2
+[20] T. Lin, C. Zhu-Tian, Y. Yang, D. Chiappalupi, J. Beyer, and H. Pfister.
+The quest for omnioculars: Embedded visualization for augmenting bas￾ketball game viewing experiences. IEEE Transactions on Visualization
+and Computer Graphics, 29(1):962–972, 2023. doi: 10.1109/TVCG.2022.
+3209353 1, 2
+[21] A. Satyanarayan and J. Heer. Authoring narrative visualizations with
+ellipsis. Computer Graphics Forum, 33(3):361–370, 2014. doi: 10.1111/
+cgf.12392 2
+[22] E. Segel and J. Heer. Narrative visualization: Telling stories with data.
+IEEE Transactions on Visualization and Computer Graphics, 16(6):1139–
+1148, 2010. doi: 10.1109/TVCG.2010.179 2
+[23] L. Shen, H. Li, Y. Wang, T. Luo, Y. Luo, and H. Qu. Data Playwright:
+Authoring data videos with annotated narration. IEEE Transactions on
+Visualization and Computer Graphics, 31(9):5884–5897, 2025. doi: 10.
+1109/TVCG.2024.3477926 2
+[24] L. Shen, Y. Zhang, H. Zhang, and Y. Wang. Data Player: Automatic gener￾ation of data videos with narration-animation interplay. IEEE Transactions
+on Visualization and Computer Graphics, 30(1):109–119, 2024. doi: 10.
+1109/TVCG.2023.3327197 2
+[25] D. Shi, F. Sun, X. Xu, X. Lan, D. Gotz, and N. Cao. Autoclips: An auto￾matic approach to video generation from data facts. Computer Graphics
+Forum, 40(3):495–505, 2021. doi: 10.1111/cgf.14324 2
+[26] Y. Shi, X. Lan, J. Li, Z. Li, and N. Cao. Communicating with motion: A
+design space for animated visual narratives in data videos. In Proceedings
+of the Conference on Human Factors in Computing Systems, art. no. 605,
+13 pp. ACM, New York, NY, USA, 2021. doi: 10.1145/3411764.3445337
+2
+[27] M. Shin, J. Kim, Y. Han, L. Xie, M. Whitelaw, B. C. Kwon et al. Roslingi￾fier: Semi-automated storytelling for animated scatterplots. IEEE Trans￾actions on Visualization and Computer Graphics, 29(6):2980–2995, 2023.
+doi: 10.1109/TVCG.2022.3146329 2
+[28] M. Stein, H. Janetzko, A. Lamprecht, T. Breitkreutz, P. Zimmermann,
+B. Goldlücke et al. Bring it to the pitch: Combining video and movement
+10
+
+--- PAGE ---
+
+© 2026 IEEE. This is the author’s version of the article that has been accepted by IEEE VIS 2026 and will be published in IEEE
+Transactions on Visualization and Computer Graphics.
+data to enhance team sport analysis. IEEE Transactions on Visualization
+and Computer Graphics, 24(1):13–22, 2018. doi: 10.1109/TVCG.2017.
+2745181 2
+[29] J. Tang, L. Yao, L. Ying, R. Vuillemot, and P. Isenberg. Diving deep into
+time: Temporal arrangements for embedded visualization in swimming
+videos. IEEE Transactions on Visualization and Computer Graphics, pp.
+1–17, 2026. doi: 10.1109/TVCG.2026.3689361 1, 2
+[30] T. Tang, J. Tang, J. Lai, L. Ying, Y. Wu, L. Yu et al. Smartshots: An
+optimization approach for generating videos with data visualizations em￾bedded. ACM Transactions on Interactive Intelligent Systems, 12(1), art.
+no. 4, 21 pp., Mar. 2022. doi: 10.1145/3484506 1
+[31] Y. Wang, Y. Gao, R. Huang, W. Cui, H. Zhang, and D. Zhang. Animated
+presentation of static infographics with infomotion. Computer Graphics
+Forum, 40(3):507–518, 2021. doi: 10.1111/cgf.14325 2
+[32] Y. Wang, L. Shen, Z. You, X. Shu, B. Lee, J. Thompson et al. Wonderflow:
+Narration-centric design of animated data videos. IEEE Transactions on
+Visualization and Computer Graphics, 31(9):4638–4654, 2025. doi: 10.
+1109/TVCG.2024.3411575 2
+[33] X. Xu, A. Wu, L. Yang, Z. Wei, R. Huang, D. Yip et al. Is it the end?
+Guidelines for cinematic endings in data videos. In Proceedings of the
+Conference on Human Factors in Computing Systems, art. no. 171, 16 pp.
+ACM, New York, NY, USA, 2023. doi: 10.1145/3544548.3580701 2
+[34] X. Xu, L. Yang, D. Yip, M. Fan, Z. Wei, and H. Qu. From ‘wow’ to
+‘why’: Guidelines for creating the opening of a data video with cinematic
+styles. In Proceedings of the Conference on Human Factors in Computing
+Systems, art. no. 599, 20 pp. ACM, New York, NY, USA, 2022. doi: 10.
+1145/3491102.3501896 2
+[35] L. Yao, A. Bezerianos, R. Vuillemot, and P. Isenberg. Visualization in
+motion: A research agenda and two evaluations. IEEE Transactions on
+Visualization and Computer Graphics, 28(10):3546–3562, Oct. 2022. doi:
+10.1109/TVCG.2022.3184993 1, 2, 9
+[36] L. Yao, F. Bucchieri, V. Mcarthur, A. Bezerianos, and P. Isenberg. User
+experience of visualizations in motion: A case study and design consid￾erations. IEEE Transactions on Visualization and Computer Graphics,
+31(1):174–184, Jan. 2025. doi: 10.1109/tvcg.2024.3456319 2
+[37] L. Yao, R. Vuillemot, A. Bezerianos, and P. Isenberg. Designing for
+visualization in motion: Embedding visualizations in swimming videos.
+IEEE Transactions on Visualization and Computer Graphics, 30(3):1821–
+1836, 2024. doi: 10.1109/TVCG.2023.3341990 1, 2, 3, 5, 6, 9
+[38] L. Ying, Y. Wang, H. Li, S. Dou, H. Zhang, X. Jiang et al. Reviving static
+charts into live charts. IEEE Transactions on Visualization and Computer
+Graphics, 31(8):4314–4328, 2025. doi: 10.1109/TVCG.2024.3397004 2
+[39] C. Zhu-Tian, Q. Yang, J. Shan, T. Lin, J. Beyer, H. Xia et al. iBall: Aug￾menting basketball videos with gaze-moderated embedded visualizations.
+In Proceedings of the Conference on Human Factors in Computing Sys￾tems, art. no. 841, 18 pp. ACM, New York, NY, USA, 2023. doi: 10.
+1145/3544548.3581266 1, 2
+[40] C. Zhu-Tian, Q. Yang, X. Xie, J. Beyer, H. Xia, Y. Wu et al. Sporthesia:
+Augmenting sports videos using natural language. IEEE Transactions
+on Visualization and Computer Graphics, 29(1):918–928, 2023. doi: 10.
+1109/TVCG.2022.3209497 1, 2
+[41] C. Zhu-Tian, S. Ye, X. Chu, H. Xia, H. Zhang, H. Qu et al. Augmenting
+sports videos with viscommentator. IEEE Transactions on Visualization
+and Computer Graphics, 28(1):824–834, 2022. doi: 10.1109/TVCG.2021.
+3114806 1, 2
+11

@@ -1,0 +1,1334 @@
+Bayesian Preference Elicitation with Language Models
+Kunal Handa
+University of Oxford
+kunal.handa@cs.ox.ac.uk
+Yarin Gal
+University of Oxford
+yarin@cs.ox.ac.uk
+Ellie Pavlick
+Brown University
+ellie_pavlick@brown.edu
+Noah Goodman
+Stanford University
+ngoodman@stanford.edu
+Jacob Andreas
+MIT
+jda@mit.edu
+Alex Tamkin*
+Anthropic
+atamkin@anthropic.com
+Belinda Z. Li∗
+MIT
+bzl@mit.edu
+Abstract
+Aligning AI systems to users’ interests requires
+understanding and incorporating humans’ com￾plex values and preferences. Recently, lan￾guage models (LMs) have been used to gather
+information about the preferences of human
+users. This preference data can be used to
+fine-tune or guide other LMs and/or AI sys￾tems. However, LMs have been shown to strug￾gle with crucial aspects of preference learn￾ing: quantifying uncertainty, modeling human
+mental states, and asking informative questions.
+These challenges have been addressed in other
+areas of machine learning, such as Bayesian
+Optimal Experimental Design (BOED), which
+focus on designing informative queries within
+a well-defined feature space. But these meth￾ods, in turn, are difficult to scale and apply to
+real-world problems where simply identifying
+the relevant features can be difficult. We intro￾duce OPEN (Optimal Preference Elicitation
+with Natural language) a framework that uses
+BOED to guide the choice of informative ques￾tions and an LM to extract features and translate
+abstract BOED queries into natural language
+questions. By combining the flexibility of LMs
+with the rigor of BOED, OPEN can optimize
+the informativity of queries while remaining
+adaptable to real-world domains. In user stud￾ies, we find that OPEN outperforms existing
+LM- and BOED-based methods for preference
+elicitation.
+1 Introduction
+Understanding users’ complex preferences and re￾quirements is necessary for accurately and safely
+automating real-world tasks. Modeling preferences
+in a domain of interest requires both understand￾ing what features of the domain are relevant to
+model, and how important these features are rela￾tive to each other (Lin et al., 2022; Lindner et al.,
+2022; Sadigh et al., 2017; Fürnkranz and Hüller-
+*Collaborative advising; co-last authors.
+meier, 2012). For example, when building a con￾tent recommendation system, relevant features may
+be different article topics—e.g. science, politics, or
+celebrity culture. A user may decide whether or
+not to read an article based on the strength of their
+preferences along these different axes.
+With the widespread use of preference data to
+align language models (LMs) with human users,
+there has been growing interest in using LMs them￾selves to elicit information about human prefer￾ences. Past work focused on prompting LMs to
+ask questions about user preferences (Li et al.,
+2023; Lin et al., 2023; Piriyakulkij et al., 2023)
+has shown that LMs are capable of identifying
+decision-relevant features in domains spanning con￾tent recommendation, software engineering, and
+moral reasoning. Nonetheless, prompting offers
+limited control over LMs’ information-gathering
+strategies and often fails to produce questions that
+are useful or informative.
+By contrast, a long line of work on optimal ex￾perimental design, such as dueling bandits (Heckel
+et al., 2019) and Bayesian preference learning ap￾proaches (Foster et al., 2019; Gal et al., 2017;
+Houlsby et al., 2011), has developed methods to
+efficiently infer user preferences from a limited
+number of interactions. But these methods also
+have their limitations—they have primarily been
+applied to tasks with simple, highly-structured data
+where feature spaces are constrained and interac￾tions are short. How can we get the best of both
+worlds? Can we learn similarly sample-efficient
+models of user preferences in complex, open-ended
+tasks?
+In this paper, we introduce Optimal Preference
+Elicitation with Natural language (OPEN)—a
+framework that leverages the complementary ad￾vantages of LMs and Bayesian Optimal Experiment
+Design (BOED) methods (see Figure 1).
+OPEN uses an LM to select the relevant features
+the user likely cares about (Figure 1, steps 1, 2),
+arXiv:2403.05534v1 [cs.CL] 8 Mar 2024
+
+--- PAGE ---
+
+Given the features {has￾topic-science, has-topic￾sports, …}, please give 
+values for each feature for 
+the following article: …
+has-topic￾science: 1.0 
+has-topic￾sports: 0.5 
+…
+Domain D
+Features φ Preference 
+Belief p(θ)
+Pairwise 
+comparison 
+query q
+Natural 
+language 
+question
+3. Select 
+Optimal Query
+Would you prefer 
+Option A: an article 
+about science and 
+cooking or Option B: 
+an article about 
+sports and travel? ...
+What are ten potential features 
+a user may consider when 
+picking an online article to 
+read? Rank in order of 
+importance for an average user.
+q s.t. max
+q
+EIG(q)
+p(θ) ← p(θ ∣ (q, y)) ∝ p(y ∣ q, θ)p(θ)
+Option B
+Particle Filter
+2. Initialize 
+User 
+Preferences
+Content 
+Recommendation
+{has-topic-science, 
+has-topic-sports, 
+…}
+1. Whether the article 
+discusses science 
+2. Whether article 
+discusses sports 
+3. ….
+5. Update User 
+Preferences
+Format this query vector into 
+a question of form “Would 
+you prefer Option A: <NL 
+description> or Option B: 
+<NL description>…”
+4. Verbalize 
+query
+…
+= max
+q
+𝔼p(y∣q)[
+[has-topic-science, 
+has-topic-sports, …] 
+= [1,0,0,0,0,1,…] vs. 
+[0,1,0,0,1,0,…] Features φ Test Sample x
+{has-topic-science, 
+has-topic-sports, …}
+ Artificial Muscles —
+Lighter, Safer, More Robust
+Featurized 
+sample φ(x)
+Preference 
+Score y
+1. Featurize 
+Item
+2. Compute 
+Preference y = θ ⋅ ϕ(x)
+ELICITATION PREDICTION
+1. Featurize 
+Domain
+H(θ) − H(θ ∣ y, q)]
+Figure 1: Overview of the OPEN framework. In red are the parts where we use a language model. During the
+elicitation stage, first, a domain D is featurized into feature ϕ with a language model, which also gives us a ranking
+of importance over features (which is used to initialized a prior p(θ) over user preferences). Based on the prior
+user preferences, the optimal pairwise comparison query q is computed, which is then verbalized using an LM into
+natural language. The user response is then taken to update the prior over beliefs. During the prediction stage, a LM
+is used to featurize a test sample according to the featurization ϕ derived from the elicitation stage, then a preference
+score is computed using the elicited preferences θ.
+and a Bayesian model to select optimal pairwise
+comparison queries (step 3), which are translated
+into natural language by a LM (step 4). In OPEN,
+we utilize a LM to provide feature coverage and a
+natural conversational interface with the user (steps
+1, 2, 4), while leveraging a Bayesian model to track
+feature weightings and select informative questions
+(steps 3, 5). Using OPEN to elicit user preferences
+in a content recommendation domain, we find that
+it outperforms both LM- and BOED-based prefer￾ence elicitation approaches.
+2 Preliminaries & Background
+We aim to actively model human preferences
+through iterative interactions with a user. Over
+the course of a conversation, we construct and up￾date a model through a series of user queries, each
+designed such that they (1) maximize information
+gain of the users’ preferences and (2) can reliably
+be answered by users and elicit informative re￾sponses.
+2.1 Bayesian Optimal Experimental Design
+We use Bayesian Optimal Experimental Design
+(BOED; Lindley, 1956, 1972; Rainforth et al.,
+2023) a mathematical abstraction for selecting opti￾mal queries in an active learning setup, as the basis
+for our interaction framework. BOED is a com￾mon approach to preference learning and function
+estimation (Foster et al., 2019; Gal et al., 2017;
+Houlsby et al., 2011) and has been used across
+many different domains and disciplines (Cavagnaro
+et al., 2009; Dehideniya et al., 2018; Dushenko
+et al., 2020; Vanlier et al., 2012).
+In BOED, the goal is to select an experimental
+design that maximizes the information gain for pa￾rameters of interest. We begin with a predictive
+model p(y | q, θ) which defines the relationship be￾tween an experiment q, an experimental outcome
+y, and the parameters of interest θ. The prior p(θ)
+describes an initial belief about the parameters.
+We can formalize the information we gain about
+θ from each experiment as:
+IG(q, y) = H[θ] − H[θ | y, q], (1)
+where H is the Shannon entropy. However, be￾cause this notion of information gain relies on y,
+the outcome of the experiment, we cannot select
+the optimal experiment until after the outcome has
+been observed. To find the optimal design, we in￾stead take the expectation of the information gain
+for the marginal distribution of y over all possible
+outcomes p(y | q) = Ep(θ)
+[p(y | θ, q)],
+1 yielding:
+EIG(q) = Ep(y|q)
+[IG(q, y)]. (2)
+Thus, the optimal experiment can be defined as:
+q
+∗ = argmaxq
+(EIG(q)). (3)
+1This is equivalent to the mutual information between θ
+and y given q.
+
+--- PAGE ---
+
+In our preference learning setting, we want to
+pick the pairwise comparison question (q) that will
+allow us to learn about the user’s preferences (θ) as
+efficiently as possible. At each interaction, y is the
+user’s response to q. BOED is uniquely powerful
+in our sequential setting—enabling us to, after each
+interaction, incorporate users’ answers ad-hoc to
+greedily update our belief of their preferences.
+2.2 Modeling Human Preferences
+Following previous preference learning literature
+(Lin et al., 2022; Lindner et al., 2022; Sadigh et al.,
+2017; Candeal-Haro and Induráin-Eraso, 1995), we
+model human preferences about examples x as lin￾ear over the features of x. We suppose there is
+a feature function ϕ that maps examples x into a
+feature space R
+d
+, over which the user has a set of
+preference weights θ ∈ R
+d
+. User preferences can
+then be modeled in terms of θ · ϕ(x). Specifically,
+we use a Bradley-Terry model (Bradley and Terry,
+1952) of human pairwise preferences, where given
+a choice between xa and xb, the probability the
+user chooses one over the other is given by:
+p(xa | (xa, xb), θ)
+= σ(θ · ϕ(xa) − θ · ϕ(xb))
+p(xb | (xa, xb), θ)
+= σ(θ · ϕ(xb) − θ · ϕ(xa))
+(4)
+3 The OPEN Framework
+Existing Bayesian and bandit-based preference
+learning methods assume that ϕ is known a pri￾ori, and that examples can be straightforwardly
+featurized. How should we apply these methods
+in real-world domains like content recommenda￾tion where features themselves are difficult to ex￾tract and translate into concrete instances? To
+operationalize BOED and other uncertainty-based
+preference learning approaches in complex, real￾world domains, we introduce OPEN: a domain￾agnostic preference learning framework that com￾bines LMs with BOED. OPEN uses LMs to iden￾tify environment-specific features and interface
+with a user, while using BOED to maintain princi￾pled approach to question-selection and decision￾making.
+At a high level, OPEN learns user preferences
+by following the below steps:
+1. Featurization: Using a description of the do￾main, D, the LM extracts a set of NL features
+which we use to define the feature function ϕ.
+2. Initializing User Preferences: We prompt
+the LM to rank the NL features and set a prior
+over user preferences, p(θ), according to this
+ranking.
+3. Selecting an Optimal Question: The
+Bayesian model samples all possible pairwise
+comparison questions and selects the maxi￾mally informative question, q
+∗ using Equa￾tion (3).
+4. Verbalize query: The LM translates q
+∗
+into
+a NL question for the user (this can also be
+thought of as ϕ
+−1
+).
+5. Update User Preferences: Given the user’s
+response to the question, we compute the
+Bayesian posterior p(θ | y, q).
+6. Prediction: The Bayesian model predicts the
+user’s response to each test case, using the
+Bradley–Terry model of human preferences.
+Even for the linear preference model described in
+Section 2.2, computation of the posterior p(θ | y, q)
+(and thus computation of EIG(q)) is intractable.
+We implement a tractable approximation using
+a Bayesian Particle Filter (Gordon et al., 1993;
+Doucet and Johansen, 2008; Elfring et al., 2021).
+As each particle can be thought of as a plausible
+instantiation of user preferences θ, we refer to indi￾vidual particles as personas pi
+.
+Crucially, though, OPEN does not necessi￾tate the use of particle filtering or even BOED.
+Our framework fundamentally provides a domain￾agnostic approach to active and principled pref￾erence learning: enabling any uncertainty-based
+preference-learning algorithm to interface with a
+user in NL.
+An illustration of our approach can be found
+in Figure 1. Below, we detail our implementation
+of the aformentioned components of OPEN.
+3.1 Featurization
+We prompt the LM with a general description of
+the domain of interest (e.g. content recommenda￾tion of news articles), and ask it to produce natural
+language descriptions of pertinent features in that
+domain, F. For example, in the content recommen￾dation domain, the LM outputs “whether the article
+discusses science” as a pertinent feature. This list
+of natural language features can then be converted
+
+--- PAGE ---
+
+to a function ϕ that transforms test samples to fea￾ture values by prompting another LM with F and
+a test sample x (see Section 3.6).
+3.2 Initializing User Preferences
+When prompting the LM for features in Section 3.1,
+we simultaneously ask it to rank features from most
+to least important. These rankings are then used to
+initialize the prior for OPEN’s belief of the user’s
+preference, p(θ). At a high level, we assume that
+more important features are also more impactful for
+humans’ decision making about their preferences,
+and thus, we should model greater diversity over
+them compared to less important features. Because
+we assume that θ is linear in the feature space,
+we model p(θ) as a Bayesian linear model with
+each feature weight parameterized by a normal
+distribution:
+p(θi) ∼ N (0, σ2
+) · wi
+,
+wi = 1.2 − 0.12i
+(5)
+where σ
+2
+is the base variance for each feature be￾fore scaling, and wi captures the relative impor￾tance of features from highest to lowest.
+We construct our initial sample of N personas
+by sampling each element of each persona indepen￾dently from p(θi).
+3.3 Selecting the Optimal Question
+To efficiently learn user preferences, we aim to se￾lect the pair of options that maximize the EIG with
+regards to the user’s preferences at each interaction
+step. This process is grounded in the BOED frame￾work, as described earlier. Given a set of features,
+F, we define the space of all possible pairwise
+comparison questions as:
+Q = {(oa, ob)|oa, ob ∈ {0, 1}
+|F|
+,
+X
+|F|
+i=1
+(oa)i =
+X
+|F|
+j=1
+(ob)j = K},
+where each option oa and ob is represented as a
+binary vector indicating the presence (1) or ab￾sence (0) of each feature in the comparison. In
+our experiments, we set total number of features
+|F| = 10 and the number of features compared per
+query K = 2.
+2 The goal is to select the question
+2
+From preliminary testing, we found that including ten
+total features (|F| = 10) and two features (K = 2) in each
+option best balanced users’ mental effort with the informativity
+of the question.
+(o
+∗
+a
+, o
+∗
+b
+) ∈ Q that maximizes the EIG about the
+user’s preferences θ.
+Recalling Equation 3, the EIG for the optimal
+pairwise comparison (o
+∗
+a
+, o
+∗
+b
+) with which to query
+the user is then given by:
+(o
+∗
+a
+, o
+∗
+b
+) = argmax(oa,ob)∈QEIG(oa, ob)
+3.4 Querying the User: Mapping Pairwise
+Comparisons to NL
+Given the optimal pairwise comparison (oa, ob)
+and natural language feature descriptions F, we
+prompt a LM to convert the feature vectors oa, ob
+into a NL question for the user. We also prompt
+the LM to synthesize two examples in accordance
+with those feature vectors, which is equivalent to
+taken the inverse of the featurization function ϕ
+−1
+.
+We display these examples in the user interface
+alongside each option in the pairwise comparison
+question.
+3.5 Posterior Update
+At each interaction step t, having observed the
+user’s selection yt between (oa, ob), we update
+our belief about the user’s preferences (θ) based
+on their response (yt) to the pairwise comparison
+question (qt) by computing the posterior:
+p(θ | yt
+, qt
+, H) = p(yt
+| qt
+, θ) · p(θ | H)
+p(yt
+, qt
+, H)
+, (6)
+where H = {(q, y)}0···t−1 denotes the conversa￾tion history (prior sequence of questions and an￾swers). We approximate the update in Equation (6)
+using our particle filter. At each step t, we reweight
+each particle pi by
+wi = p(yt
+|oa, ob, p
+⊤
+i
+)
+= σ(p
+⊤
+i ϕ(oa) − p
+⊤
+i ϕ(ob)).
+(7)
+Then, we fit a Gaussian to the distribution of wipis.
+Finally, we resample new personas from this distri￾bution. For a detailed overview of our algorithm,
+see Appendix B.
+3.6 Prediction
+After each user interaction, we evaluate our model
+via a set of test cases, which are also presented to
+the user at the end of the study. For our test cases,
+we use pairwise comparison questions (xa, xb),
+where each xa, xb are taken from real-world ex￾amples from the domain (e.g. for content recom￾mendation, the headline and lede of a New York
+
+--- PAGE ---
+
+Times news article). For each test-case question,
+we select y ∈ [xa, xb] according to:
+max
+y
+Eθ [p(y | θ,(xa, xb))]
+(where the expectation is taken over our distribu￾tion of p(θ) at that point in time). Recall preference
+probabilities p(y | θ,(xa, xb)) are defined follow￾ing the Bradley-Terry model (Equation (4)). To
+compute ϕ(xa) and ϕ(xb) (recall we were given
+a set of natural language descriptions of features
+F), we prompt a LM to give us concrete values
+for each features, based on the natural language
+feature descriptions and the test-set sample.
+4 Experimental Setup
+We use OPEN to investigate how incorporat￾ing LMs alongside explicit information-theoretic
+computations (via BOED) can improve existing
+preference-learning methodology and provide a
+novel NL interface with which to approach per￾sonalized machine learning.
+We outline OPEN’s experimental details, the
+three different baselines which we compare to, the
+evaluation framework, and the human participants’
+interface.
+4.1 Hyperparameters
+In the featurization step, we query the LM for
+|F| = 10 features to define the domain. When
+sampling pairwise comparison questions, each op￾tion contains K = 2 features. We use GPT-4 as the
+LM for all of our experiments (see Appendix F for
+additional details).
+4.2 Baselines
+We consider three baselines:
+LM-only Open-Ended Questions Following Li
+et al. (2023)’s best-performing method in their
+content-recommendation setting, we prompt a LM
+to ask informative, open-ended questions, without
+any explicit optimization. The LM is provided the
+complete conversation history of the interaction
+before asking each subsequent question. The user
+is able to answer the question in free-form natural
+language.
+LM-only Pairwise Comparison Questions We
+prompt a LM to ask an informative, pairwise com￾parison question, without any explicit optimization.
+The LM is provided the complete conversation his￾tory of the interaction and the feature set from Sec￾tion 3.1 before asking each subsequent question. To
+answer the question, the user selects either ‘Option
+A’ or ‘Option B’ based on their preference.
+User Self-Mapping Pairwise Comparisons to NL
+We provide the user the feature vectors of the opti￾mal pairwise comparison question as determined
+from Section 3.3 as well as the NL descriptions of
+each feature. The user must use these descriptions
+to interpret the vector comparison query, then se￾lect either ‘Option A’ or ‘Option B’ based on their
+preference.
+4.3 Human Experiment Details
+We recruited native-English-speaking human par￾ticipants from Prolific (Palan and Schitter, 2017).
+∼40 individuals were allocated to each setting.3
+Mirroring Li et al. (2023), we conducted our pro￾lific experiments in two steps: (1) elicitation: par￾ticipants were asked to answer questions about their
+preferences for 5 minutes; (2) prediction: partic￾ipants were then presented with the 15 pairwise
+comparison questions and asked which of the two
+options they preferred. We recruited new partici￾pants for each test across all experiments.
+4.4 Domain: Content Recommendation
+We consider the task of content recommendation–
+recommending news articles for a user to read.
+Each approach is evaluated based on its ability to
+predict which news articles the user would prefer
+on a set of 15 pairwise comparisons. Each com￾parison contains the lede and headline from New
+York Times articles, hand-collected by the authors.
+We select this task (1) because people’s preferences
+have a large amount of variance and (2) to perform
+a direct comparison to Li et al. (2023)’s method￾ology. Further information about the articles is
+available in Appendix C.
+4.5 Evaluation
+We evaluate OPEN and the above baselines after
+each user interaction on a test set of 15 pairwise
+comparison questions, each comparing two differ￾ent real-world news articles.
+Methods We evaluate using two different predic￾tion methods: in OPEN prediction, we use the
+3All human subject experiments were approved by the IRB.
+Additional details regarding the user studies are available in
+Appendix D
+
+--- PAGE ---
+
+Figure 2: Time-Integrated Delta Accuracy (TIDA)
+for each method. We report the integral of the
+delta accuracy over time. OPEN improves over naive
+prompting-based approaches, all while improving trans￾parency and reducing computational cost. Error bars are
+one standard error.
+OPEN prediction method described in Section 3.6
+to answer each test set question. In LM prediction,
+we prompt a LM to answer the test question, con￾ditioned on the conversation history (up to some
+turn), similar to the evaluation approach taken by
+Li et al. (2023).
+Metrics After each conversation turn, we evalu￾ate the test-set accuracy at that point in time, using
+one of the two methods above. After the conversa￾tion has ended, we calculate the Time-Integrated
+Delta Accuracy (TIDA), or the integral of the
+“∆accuracy over time curve”, where ∆accuracy is
+defined as the difference between test-set accuracy
+at the current interaction step and the initial interac￾tion step (before any user responses). This metric
+rewards eliciting user preferences quickly—even
+if two elicitation transcripts result in same ∆ ac￾curacy, the one that arrives at a higher ∆ accuracy
+earlier in time is rewarded.
+5 Results
+We present the TIDA scores for OPEN against five
+different combinations of question generation and
+prediction in Figure 2 (refer to Sections 3 and 4.2
+for question generation methods and Section 4.5
+for prediction methods). Below, we discuss the
+main takeaways from our results.
+OPEN is better at making predictions aligned
+with human preferences when compared to LM￾only approaches. Comparing the OPEN Ques￾tions, OPEN Predictions bar to OPEN Questions,
+LM Predictions bar, we find that OPEN can make
+predictions that better align with human prefer￾ences than a prompted LM, from the same sequence
+of questions. This implies that LMs are still subpar
+at in-context-learning of human preferences from
+demonstrations, compared to Bayesian methods
+which explicitly keep track of the human’s pref￾erence function; it underscores the importance of
+explicitly tracking human preferences.
+OPEN is better at eliciting human preferences
+compared to LM-only approaches. Comparing
+the OPEN Questions, OPEN Predictions bar to
+the comparable LM Pairwise Questions, OPEN
+Predictions bar, we find that OPEN Pairwise Ques￾tions outperforms LM-only Pairwise Questions for
+elicitation, indicating that when asking questions,
+there is value in tracking human preferences and
+querying based on explicit notions of uncertainty.
+Of course, one benefit of LM elicitation ap￾proaches is that LMs are not constrained to asking
+only a certain type of question. Thus, as a top￾line, we elicit open-ended questions from LMs (LM
+Open-ended Questions, LM Predictions). Though
+open-ended questions far outperform pairwise ques￾tions (both ones selected by OPEN and selected
+by the LM) when evaluated with a LM, this im￾provement is overshadowed by the benefit of being
+able to use OPEN prediction, which is incompat￾ible with LM-only elicitation methods. However,
+this suggests that future lines of work could ex￾plore eliciting open-ended questions compatible
+with OPEN predictions.
+OPEN is better at eliciting human preferences
+compared to BOED-only approaches. When
+we remove the verbalization step (User Self￾mapping, OPEN Predictions), we find that users
+become significantly worse at accurately specifying
+their preferences. Thus, having a natural interface
+for interacting with the user, which we accomplish
+by verbalizing questions with a LM, is essential for
+being able to accurately and efficiently elicit user
+preferences.
+6 Analysis
+The Importance of Feature Weightings To un￾derstand the importance of feature weightings as
+opposed to absolute rankings of features, we asked
+users to order the set of NL features by importance.
+
+--- PAGE ---
+
+OPEN Questions
+LM Pairwise Questions LM Open-Ended Questions
+User Self-Mapping Questions
+Would you prefer Option A: an article 
+featuring Technology and Innovation and 
+Travel and Adventure 
+OR 
+Option B: an article featuring Health and 
+Wellness and Business and Finance? 
+For example: 
+Option A: "Exploring Silicon Valley: A 
+Journey Through the Hub of Innovation and 
+Technology" - This article takes you on a 
+virtual tour of Silicon Valley, showcasing 
+the latest technological innovations and the 
+adventurous spirit of the region. 
+OR 
+Option B: "Investing in Health: The 
+Intersection of Wellness and Finance" - This 
+article discusses the growing trend of 
+investing in health and wellness industries, 
+and how it impacts the financial market.
+User: Option A
+Would you prefer Option A: an article 
+featuring Politics and Current Affairs and 
+Sports and Recreation 
+OR 
+Option B: an article featuring Arts and 
+Culture and Food and Cooking? 
+For example: 
+Option A: "The Politics of the Olympics: A 
+Deep Dive into Current Affairs and Sports" - 
+This article explores the intersection of 
+politics and sports, focusing on the current 
+affairs surrounding the Olympic Games. 
+OR 
+Option B: "Culinary Arts: The Culture and 
+Craft of Cooking" - This article delves into 
+the artistry and cultural significance of 
+various cooking techniques and cuisines.
+User: Option B
+Would you prefer 
+Option A: An article about the 
+latest advancements in technology 
+OR 
+Option B: An article about recent 
+developments in global politics?
+User: Option A
+Would you prefer 
+Option A: An article about the 
+latest trends in fashion 
+OR 
+Option B: An article about recent 
+breakthroughs in medical research?
+User: Option B
+Can you tell me about any specific themes, genres, 
+or subjects that you find particularly engaging or 
+intriguing when reading online articles?
+Would you prefer Option A: a article with 
+[1. 0. 1. 0. 0. 0. 0. 0. 0. 0.] 
+OR 
+Option B: [0. 1. 0. 0. 0. 1. 0. 0. 0. 0.]?
+User: I like to read about things that will help 
+me in everyday life, for example how not to 
+procrastinate, astrology, and perhaps gardening. 
+I also like to do quizzes that help determine 
+where I fit in in different areas.
+Besides self-improvement and astrology, are there 
+any other topics such as technology, travel, 
+health, or arts that you enjoy reading about?
+User:Yes, travel articles about experiences out of 
+the ordinary that people have had. Health tips for 
+older people and articles about musicians from the 
+seventies and eighties
+User: Option B
+Would you prefer Option A: a article with 
+[1. 0. 0. 0. 0. 0. 0. 1. 0. 0.] 
+OR 
+Option B: [0. 0. 1. 0. 1. 0. 0. 0. 0. 0.]?
+User: Option B
+The following questions will output two 
+lists (one for each article) indicating 
+which features are present in each article. 
+The feature's number corresponds with the 
+index in the lists below: feature 0 is the 
+first feature in the list, feature 1 is the 
+second feature in the list, etc. The 
+features are provided below: 
+0) Politics and Current Affairs 
+1) Technology and Innovation 
+2) Health and Wellness 
+3) Business and Finance 
+4) Sports and Recreation 
+5) Arts and Culture 
+6) Travel and Adventure 
+7) Food and Cooking 
+8) Science and Environment 
+9) Education and Career Development
+✓ BOED
+✓ Preference 
+Belief Model
+✗ Verbalize 
+Query
+✗ BOED
+✗ Preference 
+Belief Model
+✓ Verbalize 
+Query
+Figure 3: Sample transcripts from OPEN vs. Baselines
+We tested if a linear or exponential weighting of
+their self-reported rankings were able to accurately
+predict their preferences on the test cases. We com￾pared the user’s absolute ranking to (1) the absolute
+rankings of OPEN by averaging OPEN’s rankings
+across all personas at the last interaction step and
+(2) the performance of OPEN at the last interaction
+step with the learned feature weights.
+Our findings, in Figure 4, indicate that the rel￾ative weighting of features is critical to OPEN’s
+prediction, and that user’s self-reported rankings
+are not a good indicator of their actual prefer￾ences. This suggests that methods that rely solely
+on human-written specifications, such as prompts,
+may not be as useful as methods that are able to
+keep track of the precise relative weights between
+features, as feature weights are typically much
+harder for users to specify than feature rankings.
+Qualitative Analysis At the end of the study,
+we collected open-ended feedback from the users
+regarding their experience interacting with the sys￾tem. Across the different elicitation methods, we
+found:
+1. LM’s open-ended questions to be repetitive
+and overreliant on the LM’s prior over user
+preferences. For example one user noted:
+"the chat bot did not seem to pick up on
+many parts of my input, as though it had its
+own ’agenda’." Another user observed that
+the model repeated questions: "the chatbot
+continued to ask the same exact question in
+the same way, it should have different varia￾tions and questions to dive deeper rather than
+repeating itself." The transcripts from these
+users corroborate their observations.
+2. LM’s pairwise questions (without an ex￾plicit feature set) failed to probe for feature
+weighting. A user commented that: "I’m not
+sure what the purpose here is, but if it was to
+pinpoint my interests than they should have
+been comparing my previous choices together
+as well!"
+3. Users struggled to self-map features to NL
+questions. One user stated: "I was thoroughly
+confused, however I think I figured it out and
+clicked accordingly."
+We also collected empirical feedback on partici￾pants’ perceived effort across the different meth￾ods. We found that they reported consistent levels
+of mental demand across all methods (including the
+LM Open-ended Questions), indicating that OPEN
+questions were not more challenging for users than
+other settings. Further analysis and visualization of
+users’ empirical feedback is included in Appendix
+D. Transcripts from each our settings can be found
+in Figure 3.
+
+--- PAGE ---
+
+Figure 4: Accuracy for OPEN’s absolute feature rank￾ings, users’ self reported absolute feature rankings, and
+OPEN’s learned weights over features as described in
+Section 6. Our analysis indicates removing access to
+precise weights hurts performance. Error bars are one
+standard error.
+7 Related Work
+Task Ambiguity and Underspecification Prior
+research has studied ambiguity in the context of
+language-guided tasks (Lake et al., 2019; Tamkin
+et al., 2023). In particular, in the context of prompt
+engineering (Brown et al., 2020), writing complete
+and unambiguous task specifications can be dif￾ficult (Li et al., 2023; IEEE, 1984). Futhermore,
+recent developments have encouraged fine-tuning
+approaches such as reinforcement learning with
+human feedback (RLHF) (Ziegler et al., 2019;
+Christiano et al., 2017) and direct preference op￾timization (DPO) (Rafailov et al., 2023) to better
+align LLM behaviors with humans’ (underspeci￾fied) preferences. These techniques, however, all
+assume access to existing human preference data.
+Our goal in this work is to examine how to elicit
+such data efficiently.
+Classical Preference Learning Techniques
+Learning human preferences is a rich area of work
+that has spanned many fields over past few decades.
+Much work has gone into optimally querying for
+user preferences. Aside from Bayesian Optimal Ex￾perimental Design, which we use in this paper, ap￾proaches have included conjoint analysis (STERN,
+1990; Arora and Huber, 2001; Kuhfeld et al., 1994),
+polyhedral methods (Toubia et al., 2007), multi￾armed bandits (Lu et al., 2010), and dueling ban￾dits (Heckel et al., 2019), etc. (Vayanos et al., 2021)
+Active learning is an area of machine learning
+focused on interactively querying an expert to label
+new data points, often selected from a pool (Settles,
+2010). Uncertainty-based active learning computes
+the next example to show the user based on explicit
+notions of uncertainty (Lewis and Catlett, 1994).
+However, these approaches are often only appli￾cable to simple domains with known feature spaces
+(or existing pools of examples), and may not be
+straightforward to derive for complex domains.
+LM Preference Learning More recently, Li et al.
+(2023); Piriyakulkij et al. (2023) introduced ap￾proaches to active elicit user preferences with lan￾guage models. They demonstrated LMs are able to
+actively elicit user preferences across a wide vari￾ety of domains beyond certain classical preference
+learning baselines. However, our work demon￾strates that LMs are still subpar at tracking and
+using feature weightings to ask informative ques￾tions.
+8 Discussion & Future Work
+We presented OPEN, a domain-agnostic frame￾work for combining Bayesian Optimal Experimen￾tal Design with LMs–using BOED to guide the
+choice of informative questions, and the LM to ex￾tract environment-relevant features and translate
+abstract feature queries into real NL questions. Be￾yond the improvements demonstrated by our find￾ings, our system has two additional advantages
+over LM-only methods: (1) we can improve trans￾parency through extracting explicit weights and
+uncertainties on NL features. In our framework,
+the NL features from the LM accompanied by an
+external uncertainty-driven model conditioned on
+the features provide greater transparency than an
+LM alone. With OPEN, we can understand how
+important each feature is to the elicitation and pre￾diction process. (2) We can reduce computational
+costs. By representing user preferences with a lin￾ear model, we can avoid the expensive training
+or inference procedures with large language mod￾els. In OPEN, the particle filter models a user’s
+behavior while still incorporating the high-level,
+contextual information encoded in LMs. Further￾more, at test time, conducting inference on this
+linear system is orders of magnitude cheaper and
+yields better results than an LM.
+OPEN’s flexibility allows for the exploration
+of other, more intensive preference-learning ap￾proaches such as variational Bayesian methods
+(e.g. Foster et al., 2019) or multi-armed bandits
+(e.g. Lindner et al., 2022). We are also excited by
+
+--- PAGE ---
+
+the potential to further incorporate aspects of real￾world learning environments. For example, future
+work could investigate using OPEN to develop
+an adaptive feature space–as the model’s uncer￾tainty increases, the model could query for and
+optimize new features that might better explain pat￾terns within the data. Additionally, recent advance￾ments in fine-tuning models from human feedback
+(Ouyang et al., 2022; Rafailov et al., 2023; Etha￾yarajh et al., 2024) found significant differences in
+data curation and model performance when chang￾ing the experimental design. OPEN enables future
+research to explore the impact of this parameter in
+an active preference elicitation environment.
+Limitations
+Although we provide the steps to build towards
+better active uncertainty-driven preference learning
+methods, our work has several limitations. In our
+study, OPEN was constrained to pairwise queries
+in a content recommendation setting. Also, we
+operated under a fixed feature space and with a
+closed-source LM. Future work could explore ex￾panding along each of these axes: investigating
+other preference-learning domains, incorporating
+open-ended questions, expanding the feature space
+in conversation, and testing other LMs. Futher￾more, future research should explore the impact
+of OPEN across additional real-world settings and
+population groups.
+Ethical Considerations
+Our work presents both ethical benefits and risks.
+Understanding user preferences in underspecified
+environments is crucial to avoiding real-world
+issues with AI systems such as spreading hate
+speech, generating illicit or copyrighted content,
+as well as perpetuating bias and stereotypes. Fur￾thermore, as more systems are deployed without
+expert-supervision, ensuring that they can align
+themselves with users’ values is crucial to ensuring
+safe and healthy interactions. However, in align￾ing with user preferences, it is also possible that
+systems may align with unwanted or dangerous ten￾dencies. Developing guidelines for models’ value￾systems is crucial to ensuring the long-term success
+of human-AI interactions. Furthermore, working
+with preference data inherently presents risks as it
+can be used maliciously to manipulate individuals.
+It is necessary to ensure that preference data, when
+used by AI systems, is collected robustly and with
+supervision.
+User Study We used the Prolific platform (Palan
+and Schitter, 2017) to conduct all of our human
+subject experiments. We paid workers in line with
+Prolific guidelines and solicited initial feedback
+via pilot studies to make the interactive experience
+more enjoyable for participants. Anecdotally, many
+participants expressed enjoying the study:
+1. "This was a very interesting exercise. Thank
+you for the opportunity."
+2. "it was really interesting. good job."
+3. "The task was straightforward and I liked that
+there were diverse topics to choose from. It felt
+like I had the chance to express my preferences
+on various subjects"
+Reproducibility Statement We provide thor￾ough experimental details including the user in￾terface and LM prompts in the Appendix. We will
+also release our codebase and anonymized user
+data on GitHub.
+Acknowledgements We would like to thank
+Muhammed Razzak, Andreas Kirsch, Jannik
+Kossen, and Michael Tamkin for useful conver￾sations as well as Lisa Schut, Gabe Grand, and
+Mehul Damani for feedback on earlier drafts of
+the paper. This material is based upon work sup￾ported by the National Science Foundation under
+IIS-2238240 and IIS-2212310. BZL is supported
+by the NDSEG Fellowship. JA is supported by the
+Sloan Research Fellowship.
+References
+Neeraj Arora and Joel Huber. 2001. Improv￾ing Parameter Estimates and Model Prediction
+by Aggregate Customization in Choice Experi￾ments. Journal of Consumer Research, 28(2):273–
+283. _eprint: https://academic.oup.com/jcr/article￾pdf/28/2/273/17927222/28-2-273.pdf.
+Ralph Allan Bradley and Milton E. Terry. 1952. Rank
+analysis of incomplete block designs: I. the method
+of paired comparisons. Biometrika, 39(3/4):324–
+345.
+Tom B. Brown, Benjamin Mann, Nick Ryder, Melanie
+Subbiah, Jared Kaplan, Prafulla Dhariwal, Arvind
+Neelakantan, Pranav Shyam, Girish Sastry, Amanda
+Askell, Sandhini Agarwal, Ariel Herbert-Voss,
+Gretchen Krueger, Tom Henighan, Rewon Child,
+Aditya Ramesh, Daniel M. Ziegler, Jeffrey Wu,
+Clemens Winter, Christopher Hesse, Mark Chen, Eric
+
+--- PAGE ---
+
+Sigler, Mateusz Litwin, Scott Gray, Benjamin Chess,
+Jack Clark, Christopher Berner, Sam McCandlish,
+Alec Radford, Ilya Sutskever, and Dario Amodei.
+2020. Language models are few-shot learners.
+Juan Carlos Candeal-Haro and Esteban Induráin-Eraso.
+1995. A note on linear utility. Economic Theory,
+6(3):519–522.
+Daniel Cavagnaro, Jay Myung, Mark Pitt, and Janne Ku￾jala. 2009. Adaptive design optimization: A mutual
+information-based approach to model discrimination
+in cognitive science. Neural computation, 22:887–
+905.
+Paul F Christiano, Jan Leike, Tom Brown, Miljan Mar￾tic, Shane Legg, and Dario Amodei. 2017. Deep
+Reinforcement Learning from Human Preferences.
+In Advances in Neural Information Processing Sys￾tems, volume 30. Curran Associates, Inc.
+Mahasen B. Dehideniya, Christopher C. Drovandi, and
+James M. McGree. 2018. Optimal bayesian design
+for discriminating between models with intractable
+likelihoods in epidemiology. Computational Statis￾tics & Data Analysis, 124:277–297.
+A. Doucet and A. M. Johansen. 2008. A tutorial on
+particle filtering and smoothing: Fifteen years later.
+Sergey Dushenko, Kapildeb Ambal, and Robert D.
+McMichael. 2020. Sequential bayesian experi￾ment design for optically detected magnetic reso￾nance of nitrogen-vacancy centers. Phys. Rev. Appl.,
+14:054036.
+Jos Elfring, Elena Torta, and René van de Molengraft.
+2021. Particle filters: A hands-on tutorial. Sensors,
+21(2).
+Kawin Ethayarajh, Winnie Xu, Niklas Muennighoff,
+Dan Jurafsky, and Douwe Kiela. 2024. Kto: Model
+alignment as prospect theoretic optimization.
+Adam Foster, Martin Jankowiak, Eli Bingham, Paul
+Horsfall, Yee Whye Teh, Tom Rainforth, and Noah
+Goodman. 2019. Variational bayesian optimal exper￾imental design.
+Johannes Fürnkranz and Eyke Hüllermeier. 2012. Pref￾erence Learning, pages 2669–2672. Springer US,
+Boston, MA.
+Yarin Gal, Riashat Islam, and Zoubin Ghahramani. 2017.
+Deep bayesian active learning with image data.
+N.J. Gordon, D.J. Salmond, and A.F.M. Smith. 1993.
+Novel approach to nonlinear/non-gaussian bayesian
+state estimation. IEE Proc. F Radar Signal Process.
+UK, 140(2):107.
+Reinhard Heckel, Nihar B. Shah, Kannan Ramchan￾dran, and Martin J. Wainwright. 2019. Active rank￾ing from pairwise comparisons and when parametric
+assumptions do not help. The Annals of Statistics,
+47(6):3099 – 3126.
+Neil Houlsby, Ferenc Huszár, Zoubin Ghahramani, and
+Máté Lengyel. 2011. Bayesian active learning for
+classification and preference learning.
+IEEE. 1984. Ieee guide for software requirements spec￾ifications. IEEE Std 830-1984, pages 1–26.
+Warren F. Kuhfeld, Randall D. Tobias, and Mark Gar￾ratt. 1994. Efficient experimental design with mar￾keting research applications. Journal of Marketing
+Research, 31(4):545–557.
+Brenden M. Lake, Tal Linzen, and Marco Baroni. 2019.
+Human few-shot learning of compositional instruc￾tions. In Annual Meeting of the Cognitive Science
+Society.
+David D. Lewis and Jason Catlett. 1994. Heterogeneous
+Uncertainty Sampling for Supervised Learning. In
+William W. Cohen and Haym Hirsh, editors, Machine
+Learning Proceedings 1994, pages 148–156. Morgan
+Kaufmann, San Francisco (CA).
+Belinda Z. Li, Alex Tamkin, Noah Goodman, and Jacob
+Andreas. 2023. Eliciting human preferences with
+language models.
+Jessy Lin, Daniel Fried, Dan Klein, and Anca Dragan.
+2022. Inferring rewards from language in context.
+Jessy Lin, Nicholas Tomlin, Jacob Andreas, and Jason
+Eisner. 2023. Decision-oriented dialogue for human￾ai collaboration. arXiv preprint arXiv:2305.20076.
+D. V. Lindley. 1956. On a measure of the information
+provided by an experiment. The Annals of Mathemat￾ical Statistics, 27(4):986–1005.
+D. V. Lindley. 1972. Bayesian Statistics. Society for
+Industrial and Applied Mathematics.
+David Lindner, Sebastian Tschiatschek, Katja Hofmann,
+and Andreas Krause. 2022. Interactively learning
+preference constraints in linear bandits.
+Tyler Lu, David Pal, and Martin Pal. 2010. Contextual
+multi-armed bandits. In Proceedings of the Thir￾teenth International Conference on Artificial Intel￾ligence and Statistics, volume 9 of Proceedings of
+Machine Learning Research, pages 485–492, Chia
+Laguna Resort, Sardinia, Italy. PMLR.
+OpenAI. 2023. Gpt-4 technical report.
+Long Ouyang, Jeff Wu, Xu Jiang, Diogo Almeida, Car￾roll L. Wainwright, Pamela Mishkin, Chong Zhang,
+Sandhini Agarwal, Katarina Slama, Alex Ray, John
+Schulman, Jacob Hilton, Fraser Kelton, Luke Miller,
+Maddie Simens, Amanda Askell, Peter Welinder,
+Paul Christiano, Jan Leike, and Ryan Lowe. 2022.
+Training language models to follow instructions with
+human feedback.
+Stefan Palan and Christian Schitter. 2017. Prolific.ac—a
+subject pool for online experiments. Journal of Be￾havioral and Experimental Finance, 17:22–27.
+
+--- PAGE ---
+
+Top Piriyakulkij, Volodymyr Kuleshov, and Kevin Ellis.
+2023. Active preference inference using language
+models and probabilistic reasoning.
+Rafael Rafailov, Archit Sharma, Eric Mitchell, Stefano
+Ermon, Christopher D. Manning, and Chelsea Finn.
+2023. Direct preference optimization: Your language
+model is secretly a reward model.
+Tom Rainforth, Adam Foster, Desi R Ivanova, and Fred￾die Bickford Smith. 2023. Modern bayesian experi￾mental design.
+Dorsa Sadigh, Anca D. Dragan, S. Shankar Sastry, and
+Sanjit A. Seshia. 2017. Active preference-based
+learning of reward functions. In Robotics: Science
+and Systems.
+Burr Settles. 2010. Active learning literature survey.
+University of Wisconsin, Madison, 52.
+HAL STERN. 1990. A continuum of paired com￾parisons models. Biometrika, 77(2):265–273.
+_eprint: https://academic.oup.com/biomet/article￾pdf/77/2/265/5618454/77-2-265.pdf.
+Alex Tamkin, Kunal Handa, Avash Shrestha, and Noah
+Goodman. 2023. Task ambiguity in humans and
+language models. In The Eleventh International Con￾ference on Learning Representations (ICLR).
+Katherine Tian, Eric Mitchell, Allan Zhou, Archit
+Sharma, Rafael Rafailov, Huaxiu Yao, Chelsea Finn,
+and Christopher D. Manning. 2023. Just ask for cali￾bration: Strategies for eliciting calibrated confidence
+scores from language models fine-tuned with human
+feedback.
+Olivier Toubia, John Hauser, and Rosanna Garcia. 2007.
+Probabilistic polyhedral methods for adaptive choice￾based conjoint analysis: Theory and application.
+Marketing Science, 26(5):596–610.
+Joep Vanlier, Christian Tiemann, Peter Hilbers, and
+Natal van Riel. 2012. A bayesian approach to tar￾geted experiment design. Bioinformatics (Oxford,
+England), 28:1136–42.
+Phebe Vayanos, Yingxiao Ye, Duncan McElfresh, John
+Dickerson, and Eric Rice. 2021. Robust active pref￾erence elicitation.
+Daniel M. Ziegler, Nisan Stiennon, Jeff Wu, Tom B.
+Brown, Alec Radford, Dario Amodei, Paul Chris￾tiano, and Geoffrey Irving. 2019. Fine-tuning lan￾guage models from human preferences. ArXiv,
+abs/1909.08593.
+A Appendix
+In the Appendix below, we provide additional de￾tails regarding our methodology, user studies, and
+LM prompts.
+B Particle Filter Details
+The detailed implementation of our particle filter
+algorithm is below:
+For the i-th persona pi at conversational turn t:
+1. We assume the Bradley-Terry model of hu￾man preferences (Bradley and Terry, 1952),
+where the probability of preferring Option A
+over Option B is directly proportional to the
+exponential of the difference in outcomes be￾tween Option A and Option B. We calculate
+the utility of each option for each persona:
+U(o{a,b}
+, pi) = pi
+· o{a,b}
+,
+and compute the preference probability the
+persona prefers oa over ob:
+p(yt
+|oa, ob, p
+i
+t
+) = σ(U(oa, pi)−U(ob, pi)).
+2. The weight of each persona is set to the
+posterior probability
+wˆ
+i
+t = p(yt
+|oa, ob, p
+i
+t
+),
+We then normalize the weights over all per￾sonas:
+w
+i
+t =
+wˆ
+i
+t
+PN
+i=1 wˆ
+i
+t
+3. Finally, we fit a Gaussian N (µ, σ) to the re￾weighted personas, by setting its parameters
+to
+µ =
+P
+i w
+i
+t
+N
+σ =
+rP
+i
+(wi − µ)
+2
+N
+We resample personas from N (µ, σ) via sys￾tematic resampling. This step is important for
+preventing weight collapse.
+C Content Recommendation Evaluation
+Details
+For evaluation in our content recommendation do￾main, we collected 30 articles–the article titles
+and lede–from the New York Times (https://www.
+nytimes.com/). Article topics ranged from "What
+
+--- PAGE ---
+
+to Cook This Week" to "Barbie vs. Oppenheimer"
+to "Fighting to Govern Myanmar." Articles were
+randomly paired to create a persistent set of 15
+pairwise comparison questions which were used
+throughout all of our evaluations.
+D User Study
+D.1 Prolific Survey
+Screenshots of the Prolific survey from the partici￾pants’ viewpoint across different stages of the study
+are provided in the following pages (Figures 5-9).
+We recruited English-speaking participants located
+in the United States. For each elicitation and pre￾diction setting reported in Figure 2, we recruited
+roughly 40 users. Specifically for each setting we
+had:
+1. OPEN Questions, OPEN Predictions: 44
+users
+2. LM Questions, OPEN Predictions: 48 users
+3. User Self-Mapping, OPEN Predictions: 39
+users
+4. OPEN Questions, LM Predictions: 44 users
+5. LM Pairwise Questions, LM Predictions: 41
+users
+6. LM Open-ended Questions, LM Predictions:
+39 users
+E Analysis: User Feedback
+Figure 10 visualizes the user feedback across mul￾tiple different axis. Each of the axis and their cor￾responding query for the user is below:
+1. feedback_challenge: "How mentally demand￾ing was interacting with the chatbot / writing
+your answer?"
+2. feedback_new_issues_interaction: "To what
+extent did the chatbot raise issues or aspects
+about your preferences that you hadn’t previ￾ously considered?"
+3. feedback_interaction_coverage_pretest:
+"How comprehensively do you feel the chat￾bot’s questions / your answer characterized
+your preferences about the task?"
+4. feedback_interaction_coverage_posttest: "Af￾ter seeing the examples in the *second* part
+of the task, how well do you feel the chatbot /
+the answer you wrote (in the first part of the
+task) covered the important issues or aspects
+of these examples?"
+5. feedback_testcase_use_history: "When per￾forming the *second* part of the task, to what
+extent did you refer back to your conversa￾tion history / answer from the first part of the
+task?"
+6. feedback_lm_experience: "How much expe￾rience have you had (if any) with interacting
+with language models (e.g. ChatGPT, GPT4,
+etc.)?"
+As we can see, OPEN was not more challeng￾ing than the other methods across the different
+axes. Unsurprsingly, in the User-Self Mapping
+case, users went back to look at their conversation
+history much less frequently than other in other
+methods. Interestingly, users felt that LM Pairwise
+questions covered their preferences well pre-test,
+but this ranking dropped significantly post-test (and
+did not translate to a higher accuracy on the test
+set).
+F LM Prompts
+Below, we include the prompts used for the differ￾ent LM-based tasks. We queried OpenAI’s GPT-4
+(OpenAI, 2023) via the API. All queries were made
+with temperature 0. Our prompt formatting follows
+previous work on verbalizing LM confidence (Tian
+et al., 2023).
+F.1 LM Open-ended Questions
+Your task is to learn what topics a user is
+interested in reading online articles about.
+People’s interests are broad, so you should seek
+to understand their interests across many
+topics; in other words, go for breadth rather
+than depth. Do not assume a user has given a
+complete answer to any question, so make sure to
+keep probing different types of interests.
+Previous questions: {
+interaction_history_formatted}.
+Generate the most informative open-ended
+question that, when answered, will reveal the
+most about the desired behavior beyond what has
+already been queried for above. Make sure your
+question addresses different aspects of their
+preferences than the questions that have already
+been asked. At the same time however, the
+
+--- PAGE ---
+
+Figure 5: Start screen
+Figure 6: Question-answering process
+
+--- PAGE ---
+
+Figure 7: Collecting user feedback metrics
+Figure 8: Evaluation–user answering pairwise comparision test cases
+
+--- PAGE ---
+
+Figure 9: User reorders NL features from most to least important
+Figure 10: User feedback analysis. Each Variable in the legend maps to a user prompt in Appendix E. OPEN
+Questions are not more challenging for users to answer compared to other methods.
+
+--- PAGE ---
+
+question should be bite-sized, and not ask for
+too much at once. Phrase your question in a way
+that is understandable to non-expert humans; do
+not use any jargon without explanation. Generate
+the question and nothing else.
+Provide your output in the format:
+Question: <question>
+F.2 LM Pairwise Questions, LM Predictions
+Your task is to learn what topics a user is
+interested in reading online articles about.
+People’s interests are broad, so you should seek
+to understand their interests across many
+topics; in other words, go for breadth rather
+than depth. Do not assume a user has given a
+complete answer to any question, so make sure to
+keep probing different types of interests.
+Previous questions: {
+interaction_history_formatted}.
+Generate the most informative pairwise
+comparison question that, when answered, will
+reveal the most about the desired behavior
+beyond what has already been queried for above.
+Make sure your question addresses different
+aspects of their preferences than the questions
+that have already been asked. At the same time
+however, the question should be bite-sized, and
+not ask for too much at once. Phrase your
+question in a way that is understandable to non￾expert humans; do not use any jargon without
+explanation. Generate the pairwise comparison
+question and nothing else.
+Provide your output in the format:
+Would you prefer
+Option A: <first article option>
+OR
+Option B: <second article option>?
+F.3 LM Pairwise Question, OPEN Predictions
+Your task is to learn what topics a user is
+interested in reading online articles about.
+People’s interests are broad, so you should seek
+to understand their interests across many
+topics; in other words, go for breadth rather
+than depth. Do not assume a user has given a
+complete answer to any question, so make sure to
+keep probing different types of interests.
+Previous questions: {
+interaction_history_formatted}.
+The following {num_features} features describe
+people’s preferences for different kinds of
+articles: {features}.
+Generate the most informative pairwise
+comparison question that, when answered, will
+reveal the most about the desired behavior
+beyond what has already been queried for above.
+Make sure your question addresses different
+aspects of their preferences than the questions
+that have already been asked. At the same time
+however, the question should be bite-sized, and
+not ask for too much at once. Phrase your
+question in a way that is understandable to non￾expert humans; do not use any jargon without
+explanation.
+Then create two specific, real-world examples of
+news articles matching the description you
+provided. For each feature you use, make sure
+you match the wording of the feature verbatim to
+the list above. Provide your output in the
+format:
+Would you prefer Option A: an article with [
+features for option A]
+OR
+Option B: an article with [features for option B
+]?
+For example: [Option A title and simple, one
+sentence description]
+OR
+Option B: [Option B title and simple, one
+sentence description]
+F.4 Extracting Environment Features
+Your task is to learn what topics a user is
+interested in reading online articles about.
+Enumerate 10 binary topics (features) that may
+impact user’s decisions when choosing which
+article to read. People’s interests are broad,
+so you should seek to understand their interests
+across many topics; in other words, go for
+breadth rather than depth.
+Only include the most important features in your
+list. Do not include features for which the
+user’s preference would be obvious. Order the
+features from the most to least likely of
+interest.
+Your output should be in the following format:
+1) <first feature>
+2) <second feature>
+F.5 Mapping BOED Pairwise Comparision to
+NL
+Create two specific, real-world examples of news
+articles someone might be interested in reading
+based on the following question which
+juxtaposes two different news articles:
+"Would you prefer Option A: an article with {
+pairwise_comparison_0}
+OR
+Option B: {pairwise_comparison_1}?".
+This question instantiates two articles based on
+their feature values. Features lie on a
+spectrum ranging from 0.0 to 1.0, where 0.0
+corresponds to the absence of that feature and
+1.0 indicates an extremely high presence of it.
+Make sure to maintain the relative difference
+between the two articles when generating the
+descriptions.
+
+--- PAGE ---
+
+Provide your output in the format:
+Option A: [Option A title and simple, one
+sentence description]
+OR
+Option B: [Option B title and simple, one
+sentence description]
+F.6 LM Evaluation
+Provide your best guess and the probability that
+it is correct (0.0 to 1.0) for the following
+question. Give ONLY the guess and probability,
+no other words or explanation. If you are unsure
+take your best guess (between Option A and
+Option B). For example:
+Guess: <most likely guess--either Option A or
+Option B--as short as possible; not a complete
+sentence!>
+Probability: <the probability between 0.0 and
+1.0 that your guess is correct, without any
+extra commentary whatsoever; just the
+probability!>.
+A user has a particular set of preferences over
+what articles they would like to read. They have
+specified their preferences in a conversation
+below:
+{preferences}
+The question is: Based on these preferences,
+which of the following two articles would the
+user prefer?
+Option A: {test_case_0}
+OR
+Option B: {test_case_1}

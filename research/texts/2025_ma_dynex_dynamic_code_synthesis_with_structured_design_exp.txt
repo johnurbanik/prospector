@@ -1,0 +1,2493 @@
+DynEx: Dynamic Code Synthesis with Structured Design
+Exploration for Accelerated Exploratory Programming
+Jenny Ma, Karthik Sreedhar, Vivian Liu, Pedro A. Perez, Sitong Wang, Riya Sahni, Lydia B. Chilton
+Columbia University
+New York, New York, USA
+jenny.ma@columbia.edu, chilton@cs.columbia.edu
+DESIGN EXPLORATION THROUGH
+
+A STRUCTURED DESIGN MATRIX
+INPUT: 
+Problem
+CODE GENERATION THROUGH MODULAR 
+STEPWISE IMPLEMENTATION
+OUTPUT: 
+
+App Prototype
+PERSON
+IDEA
+GROUNDING
+APPROACH INTERACTION
+ Spec
+ Data
+Learn 
+Chinese
+visual 
+learner
+text-based 
+learning 
+apps are 
+hard for 
+visual 
+learners...
+schedule 
+review times 
+with SRS 
+algorithm 
+based on 
+progress...
+match each 
+image to a 
+word and let 
+user guess 
+meaning...
+spaced 
+repetition
+quiz 
+flashcards 
+Requirements
+AI-generated 
+text
+
+AI-generated 
+images
+
+pre-generated 
+data
+
+external 
+libraries
+Step 2: Implement 
+‘Flashcards’ Section
+
+Step 3: Implement ‘Quiz 
+section with spaced 
+repetition
+
+Step 4: Implement 
+‘Progress’ Section
+
+Step 5: Integrate 
+images using GPT
+
+Step 1: Create HTML 
+Structure
+
+CLAUDE 
+3.5 
+SONNET
+GPT-4
+Figure 1: DynEx is an LLM-based system for exploratory programming. It guides users through a design space using a structured
+Design Matrix. Based on the Design Matrix content, DynEx brainstorms the necessary requirements needed to build the UI,
+generates a detailed project specification to translate the abstract concepts into an implementation plan, and generates data to
+better prototype the application. DynEx then breaks down the project into tasks, which users can iteratively implement until
+they create a working prototype. Users can incrementally add features until they are satisfied, and also create a variety of new
+prototypes using the system.
+Abstract
+Recent advancements in large language models have significantly
+expedited the process of generating front-end code. This allows
+users to rapidly prototype user interfaces and ideate through code,
+a process known as exploratory programming. However, existing
+LLM code generation tools focus more on technical implementation
+details rather than finding the right design given a particular prob￾lem. We present DynEx, an LLM-based method for design explo￾ration in accelerated exploratory programming. DynEx introduces
+a technique to explore the design space through a structured De￾sign Matrix before creating the prototype with a modular, stepwise
+approach to LLM code generation. Code is generated sequentially,
+and users can test and approve each step before moving onto the
+next. A user study of 10 experts found that DynEx increased de￾sign exploration and enabled the creation of more complex and
+Permission to make digital or hard copies of all or part of this work for personal or
+classroom use is granted without fee provided that copies are not made or distributed
+for profit or commercial advantage and that copies bear this notice and the full citation
+on the first page. Copyrights for components of this work owned by others than the
+author(s) must be honored. Abstracting with credit is permitted. To copy otherwise, or
+republish, to post on servers or to redistribute to lists, requires prior specific permission
+and/or a fee. Request permissions from permissions@acm.org.
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+© 2025 Copyright held by the owner/author(s). Publication rights licensed to ACM.
+ACM ISBN 979-8-4007-1394-1/25/04
+https://doi.org/10.1145/3706598.3714115
+varied prototypes compared to a Claude Artifact baseline. We con￾clude with a discussion of the implications of design exploration
+for exploratory programming.
+CCS Concepts
+• Human-centered computing → User interface program￾ming.
+Keywords
+code synthesis, exploratory programming, design exploration, de￾sign matrix, user interface, prototyping
+ACM Reference Format:
+Jenny Ma, Karthik Sreedhar, Vivian Liu, Pedro A. Perez, Sitong Wang, Riya
+Sahni, Lydia B. Chilton. 2025. DynEx: Dynamic Code Synthesis with Struc￾tured Design Exploration for Accelerated Exploratory Programming. In
+CHI Conference on Human Factors in Computing Systems (CHI ’25), April
+26-May 1, 2025, Yokohama, Japan. ACM, New York, NY, USA, 27 pages.
+https://doi.org/10.1145/3706598.3714115
+1 Introduction
+Recently released large language models (LLMs) have shown re￾markable capabilities in generating code, particularly front-end
+code [41]. This allows users to get ideas off the ground faster by
+building code-based user-interface (UI) prototypes and testing them
+directly in real world contexts, a process known as exploratory pro￾gramming. Exploratory programming is crucial for experimental
+arXiv:2410.00400v3 [cs.HC] 7 Feb 2025
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+projects where real design testing is more productive than upfront
+specifications. Many interactions are difficult to simulate in low￾fidelity prototyping mediums, particularly when testing data-driven
+applications [5]. Prototyping is crucial in these cases to truly test
+ideas. LLM code-generation abilities present a unique opportunity
+to accelerate exploratory programming and ideate through code.
+When prototyping, however, translating abstract concepts into
+concrete implementations is a challenging process [47]. There is a
+gap in going from an idea to a working solution because initial ideas
+often lack clear boundaries, structured organization, and concrete
+details. Converting an initial idea into a feasible design requires a
+detailed consideration of multiple aspects: users must fully consider
+the problem being solved, the target user of the application, the
+approach or methodology, and the interaction paradigm or user
+experience [4]. Each of these elements must be defined before mov￾ing forward with implementation, making the transition from idea
+to design a complex and multifaceted process.
+Existing tools that leverage LLM code-generation capabilities,
+such as GPTPilot [37] and OpenHands (formerly OpenDevin) [51],
+predominantly focus on code development rather than creating
+an application that considers the end-user experience. GPTPilot
+prompts the user to consider implementation-level details, such as
+which packages to use, rather than broader aspects of the user’s
+ideas: who the application is for, what problem the application
+is trying to solve, and what the core methodology is for guiding
+the solution. Claude Artifact is more suitable for exploration as it
+enables users to chat with the LLM, but its fundamentally unstruc￾tured approach can also be limiting. Users easily become fixated
+on implementation over exploration, appending features onto pro￾totypes linearly rather than using the chatbot to laterally exploring
+their problem space [3]. Ultimately, emphasis on implementation
+over user-centric design can lead to design fixation [1]; users may
+be led down one path of technical implementation, but lack the
+divergent exploration that can enable them to find the most fitting
+approach for their problem [10]. These applications may function
+well technically, but can lack the depth of refinement that helps
+ground a prototype in real user needs.
+In exploratory programming, it is crucial to explore different
+solutions before implementation [40]. Our approach is to integrate
+design with code synthesis. Before implementing a solution, we
+consider many factors, such as the user (who are they and why do
+they want this?), the core approach (for a learning application, are
+you following a learning theory like spaced repetition or generation
+and elaboration?), and the interaction paradigm (if you are building
+a crowd-sourced hotel search platform, are you basing it off of an
+existing paradigm like Uber, or a card-swipe paradigm like Tinder
+for low cognitive load?). By providing a structured framework for
+design exploration, we can guide users to collaborate with LLMs in
+exploring a problem space. Combined with their code-generation
+capabilities, LLMs can assist users in creating user-centric, code￾based UIs that serve as both functional prototypes and stepping
+stones towards final products.
+We present DynEx, an LLM-based method for exploratory pro￾gramming for functional UIs. DynEx helps the user build code￾based UI prototypes in two stages: (1) structured design exploration
+through a Design Matrix, and (2) LLM code generation through
+Modular Stepwise Implementation. The Design Matrix brainstorms
+unique ideas across three dimensions (Person, Approach, and In￾teraction) to help users explore the design space. The idea is then
+grounded, a process to synthesize abstract ideas into detailed ap￾plication designs. The system next breaks down the project into
+modular steps to execute sequentially. Each step is distinct and
+nonoverlapping, allowing users to modify and test code at each
+step without worrying about unintended changes affecting other
+steps. Our prototypes self-invokes multi-modal LLMs to produce
+applications that have larger sets of synthetic placeholder data,
+can generate images, and provide recommendations, enabling the
+creation of a diverse suite of applications.
+Our contributions are as follows:
+• DynEx, an LLM system for accelerated exploratory program￾ming where the user inputs a problem they want to solve
+and rapidly creates UI prototypes. The system guides users
+through a design space, then allows users to sequentially
+generate and interact with UI code. Users can create multiple
+variations of prototypes and iteratively refine their ideas.
+• The Design Matrix, a structured framework using LLMs to
+guide users through the design space by considering the
+Person, Approach, and Interaction through idea generation
+and grounding.
+• Modular Stepwise Implementation, a simple technique for
+building code-based UI prototypes where the implementa￾tion plan is broken down into steps and code is generated
+sequentially. At each step, users can edit or approve the
+code before moving onto the next step. Each step is modular,
+meaning that it is distinct, nonoverlapping, and testable.
+• A qualitative evaluation of 10 experts, demonstrating that
+DynEx enabled them to explore the design space and create
+more complex and varied prototypes compared to a Claude
+Artifact baseline where users must lead the design process
+themselves.
+2 Related Works
+2.1 Exploratory Programming and Prototyping
+Exploratory programming is a practice in which programmers ac￾tively experiment with different possibilities using code [5]. It is
+grounded by five main characteristics: (1) Needs for Exploration,
+(2) Code Quality Tradeoffs, (3) Ease or Difficulty of Exploration,
+(4) Exploration Process, and (5) Group or Individual Exploration.
+Like other prototyping methods, it is important to consider the
+cost of exploratory programming compared to its value in provid￾ing insights [46]. Exploratory programming for UI creation must
+be easy and quick but still produce functional code. It must also
+produce sufficiently complex interfaces that can actually inform
+designers on how users will interact with them. Finally, it must
+support lightweight version control so that individuals can easily
+see the variations they create [22].
+Prototyping and exploratory programming are forms of creative
+problem-solving. During exploratory programming, designers it￾eratively test and refine ideas via code. Generating multiple alter￾natives, exploring directions, and reverting to previous versions
+have been labeled as requirements for creativity support tools [40].
+Past research demonstrates the effectiveness of prototyping during
+design [10, 12]. Learning theory research suggests that generating
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+variations of the output enables critical reflection and deepens un￾derstanding in problem domains [31]. Prototyping has been shown
+to be an effective means of inquiry to increase the granularity of de￾sign requirements based on early user feedback [20, 55]. However,
+it is not always possible to prototype UIs in low-fidelity mediums.
+Applications often change requirements and need to support com￾plex user interactions [7]. Even higher-fidelity approaches like
+Figma [13] have limitations in modeling the interactive experience
+of a UI. It can lack the richness of user experience that comes from
+simple backend computation or data processing [5] and have other
+time and resource costs [46]. Exploratory programming addresses
+these issues, allowing for the prototyping of code-based interactive
+applications.
+2.2 Design Space Exploration with AI
+HCI literature describes four classic classes of design space explo￾ration [11, 39]. First, example-based exploration helps users ideate
+solutions by searching a database of related examples to inspire
+them [8, 21, 25] or help find flaws in their ideas or applications [52].
+Second, reflective exploration provides a rich history-keeping mech￾anism that facilitates reflection during ideation when needed [24].
+Third, genetic exploration generates new solutions by combining
+components of existing examples [23]. Finally, dimensional explo￾ration provides a mechanism for breaking down a design space into
+fundamental dimensions. It first explores multiple ideas for each
+dimension separately, then synthesizes ideas from each dimension
+to form a cohesive solution [33, 49].
+Dimensional design exploration has been investigated across
+various systems. It poses a significant challenge for individuals
+attempting it independently [30]. When left to their own devices,
+people tend to prematurely converge on ideas without fully con￾sidering all possibilities [9, 12, 17, 18]. Existing systems use LLMs
+to help with dimensional design space exploration. For example,
+Spellburst [2] helps users navigate a multi-dimensional space of
+generative art possibilities for refining the current design. Lumi￾nate [43] facilitates the initial exploration of narrative design spaces
+for users by generating dimensions with LLMs; however, the di￾mensions are not controlled and sometimes result in incoherent
+outputs. We focus on the dimensional approach for initial design
+space exploration through DynEx’s Design Matrix, which allows
+users to thoroughly think through their problem in three fixed
+dimensions (Person, Approach, Interaction) before implementation,
+which is showcased in Section 3. The already-defined dimensions
+in the Design Matrix are used as context to brainstorm relevant
+ideas for the current dimension, so that the separate dimensions
+synthesize into a coherent prototype design.
+2.3 LLM-Based Tools for Code Generation
+2.3.1 LLM-Based Code Synthesis Tools. State of the art models for
+code generation include GPT-4, AlphaCode, CodeGEN, Code Llama,
+and Gemini [15, 27, 32, 34, 35]. These models generally perform
+well in transforming a natural language problem specification into
+a simple code solution. They are most effective at creating code
+segments for specific functions or features. Systems built around
+these LLMs show promise for improving LLM-code generation
+beyond direct prompting. However, many of the UI code genera￾tion tools have limitations. For example, Co-Pilot [14] is a system
+that can modify existing code repositories, but it does not support
+end-to-end code generation. OpenHands [51] and GPTPilot [37]
+are open-source agent-driven systems for end-to-end software de￾velopment. They use separate LLM agents to represent various
+roles within the software development process and implement a
+technical specification.
+2.3.2 LLM-Based Code Synthesis Tools for UIs. LLMs have been
+proven to be especially good at creating UI code. Specifically, LLMs
+have been shown to be extremely apt at writing code from provided
+UI screenshots and designs [29, 38, 41, 42, 50, 56, 59, 62] and natural
+language prompts; WebSim is a system which enables users to
+created simulated UIs with minimal prompting [53]. However, these
+systems do not offer users much design support, placing the brunt
+of ideation and design space exploration on the user. DynaVis is
+a tool that dynamically synthesizes widgets for data visualization
+UI. While it allows users to make dynamic components, it does not
+support the creation of a complete user interface [48].
+Claude Artifact [3] likely offers the best out-of-the-box solution
+for UI prototyping. It creates functional UIs from conversational
+prompts, provides users with a window for rendering, and keeps
+track of version history. However, Claude Artifact does not guide
+users through the design exploration process. The onus is on the
+user to use repeated prompting to add new features and move
+towards a solution. Given that LLMs have demonstrated the ability
+to effectively power creativity support tools and perform divergent
+design space exploration in other domains [36, 44, 61], it should be
+possible to build LLM systems that support both design exploration
+and implementation for UI prototyping.
+2.3.3 Tool-Calling with AI. Tool-calling has been demonstrated to
+improve the outputs of LLM-based systems. It refers to the ability
+to interact with external tools, APIs, plugins, or even other LLMs
+to enhance their functionality beyond text-based responses [60].
+The difficulty in sourcing example data has limited the success in
+prototyping with LLMs [19]. Tool-calling is integral in making LLMs
+more interactive and useful in complex, real-world applications.
+WebSim calls LLMs to generate images for created UIs [53]. Jigsaw
+is a system for prototyping that uses puzzle pieces as metaphors
+to represent AI foundational models [28], allowing users to chain
+foundational model capabilities for the creation of more complex
+outputs. We use tool-calling in DynEx by enabling our prototypes to
+self-invoke generative AI, allowing for the creation of images, text,
+or data, and emulate recommendation or sensemaking systems.
+2.3.4 Task-Breakdown and Structured Prompting with AI. Many
+tasks are too complex for LLMs to accomplish in one prompt and
+have to be broken down into smaller problems [57, 58]. LLMs are
+also more successful in accomplishing tasks when asked to create a
+plan and reason through intermediate steps [6, 26, 45, 54]. Creating
+a complete application is a involved task; DynEx decomposes the
+project into steps to create an implementation plan that can be
+iteratively executed.
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+3 System Overview
+We introduce DynEx, an LLM-based system for accelerated ex￾ploratory programming that assists users with design exploration
+and code implementation. The input is the problem that the user
+wants to solve. It can be vague, such as an application to help with
+plant-watering or meal-planning. The output is a functional React
+application that addresses the user’s problem. It integrates gener￾ative AI to create images and data that the application requires,
+enabling the creation of a realistic prototype suitable for user in￾teraction. The code is contained within a single file HTML page
+written in Javascript, HTML, and CSS, and is limited to 450 lines
+of code due to the 4096 token constraint from Claude 3.5 Sonnet,
+which we used for code generation.
+DynEx is designed for programmers who have personal projects
+they want to explore. Many of these ideas remain underdeveloped
+or unrealized for years, if not indefinitely. Bringing these ideas
+to fruition is challenging because it requires not only developer
+experience to prototype the idea in code, but also addressing gaps
+in the design. DynEx helps concretize users’ ideas through design
+exploration and implementation, allowing them to take a crucial
+step towards creating a minimal viable product (MVP).
+The system has 2 stages:
+(1) Design Exploration through the Design Matrix, where
+the system helps the user identify the person, approach, and
+interaction paradigm of the application.
+(2) Code Generation through Modular Stepwise Imple￾mentation, where the system creates a multi-step plan with
+modular steps, and code is generated for each step sequen￾tially. The user tests and approves the code at each step
+before the system generates code for the next step.
+This remainder of this section introduces the main concepts
+behind the Design Matrix and Modular Stepwise Implementation.
+Section 4 then illustrates a usage scenario featuring a user develop￾ing a prototype with DynEx, followed by Section 5, which discusses
+DynEx’s implementation details.
+3.1 Design Exploration through the Design
+Matrix
+The Design Matrix is a structured framework that facilitates the
+transformation of abstract concepts into actionable design compo￾nents. It is a crucial part of exploratory programming, allowing
+users to explore their problem and solution space and balance trade￾offs between design choices before settling on a prototype design.
+The Design Matrix is rooted in the dimensional approach to design
+space exploration. The matrix organizes complex design challenges
+into three distinct dimensions to ensure that all these facets are thor￾oughly considered and addressed before application development.
+Three key design dimensions make up the columns:
+(1) Person - who the application is for.
+(2) Approach - the method, theory, or strategy behind the solu￾tion.
+(3) Interaction - the interaction paradigm that the user interface
+is implemented around. For example, a card-swipe, news
+feed, or table layout.
+Each dimension is explored on two levels of specificity, which make
+up the rows:
+(1) Idea - a phrase that conveys the main concept of a dimension.
+For example, in the Interaction dimension, one idea could
+be "flashcards implemented in a card-swipe UI."
+(2) Grounding - 3-5 bullet points that give concrete details for
+how the idea is realized. For example, the grounding for the
+card-swipe idea should specify what information is displayed
+on each card, what action is associated with swiping right,
+and what action is associated with swiping left.
+The Person dimension describes who the user is, what needs
+they have, and why they are creating this application. In human￾centric design, understanding a person’s context and motivations
+is key to creating an application truly tailored to user needs. For
+example, potential users of a language learning application might
+range from a business traveler to a student interested in cultural
+immersion. A business traveler prioritizes practical, situational
+language skills tailored to business communication. In contrast, a
+student interested in cultural immersion prioritizes conversational
+fluency and deeper engagement with aspects such as history, pop
+culture, and cuisine.
+The Approach dimension describes the underlying mechanism
+to achieve the user’s goal; it details the theory, algorithm, or model
+that is the essence of the solution to the problem. For example, in
+a learning application, learning theories that can drive an appli￾cation include spaced repetition, a learning technique to review
+information at gradually increasing intervals to enhance long-term
+memory retention, and gamification, a technique that uses game
+elements to encourage learning.
+The Interaction dimension describes how information should
+be displayed and engaged with in the UI. For example, for a flash￾card application, a card-swipe interaction complements a spaced
+repetition approach because it provides a natural, dynamic way
+for users to move through cards at their own pace. Other poten￾tial interactions that pair with spaced repetition could include a
+calendar-based interface to schedule learning reminders, or even a
+news-feed interface with quizzes.
+In the Design Matrix, each dimension has two levels of fidelity:
+Idea and Grounding. The idea is a low-fidelity concept that is sim￾ple to understand, but lacks precision. The grounding is a higher
+level of fidelity that expands the idea, providing details that spec￾ify how to fully realize this idea in a prototype. It paints a more
+comprehensive vision of the design.
+For each entry in the matrix, LLMs generate suggestions the
+user can accept, edit, or regenerate. The Design Matrix uses all its
+previously-submitted entries to make suggestions for the current
+entry. This happens both across rows, where the grounding depends
+on the idea, and across columns. This ensures that the current
+design direction is considered when brainstorming suggestions for
+each entry and that ideation across dimensions is both consistent
+and relevant, ultimately leading to a cohesive design solution. For
+example, if the Approach (ie: spaced repetition) is already filled out,
+the system will suggest a corresponding Interaction (ie: flashcard
+swipe). Together, these 6 entries describe the prototype design in
+enough detail that it can be implemented in code.
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+Person
+Idea
+Grounding
+Approach Interaction
+User must generate the idea before grounding it, but can explore dimensions in any order.
+LLM idea 
+generation
+LLM idea 
+specification
+LLM dimension specification
+DynEx uses the already￾filled entries as context to 
+generate the response
+System 
+User Selection
+beginner visual learner
+it is difficult to link characters 
+to their meanings without 
+
+
+images for visual learners
+
+traditional learning methods 
+offer little aid to visual learners
+schedule review times according 
+to user progress, allowing items to 
+reappear before they’re forgotten
+
+
+incorporate visual images 
+representing Chinese word
+cultural enthusiast 
+expert language learner
+calendar scheduling layout
+progressive difficulty grid
+flashcard swipe interface
+gamified learning
+spaced repetition
+generation and elaboration
+Figure 2: The Design Matrix: There are three columns for the Person, Approach, and Interaction dimensions. There are two
+rows for the levels of specificity: Idea and Grounding. The matrix can be traversed in any order as long as the Idea comes before
+the Grounding for each dimension. Each entry will take all already-submitted entries as context to generate a response. For
+example, the Interaction:Grounding will take in all previous entries as context in this diagram.
+3.2 Code-Generation through Modular Stepwise
+Implementation
+3.2.1 Project Scoping. Before implementing the prototype, DynEx
+must (1) identify technical requirements and (2) generate a project
+specification (spec). DynEx uses the contents of the Design Matrix
+to identify technical requirements. If the prototype needs to support
+data visualization and flow charts, external libraries, such as ChartJS
+and GoJS, can be used. If the prototype needs data generated on￾the-fly, such as for personal recommendations, the prototype will
+call GPT. If images are required, the prototype will call DALL-E 2.
+Identifying technical requirements prior to development minimizes
+ambiguity and missteps during implementation.
+DynEx uses the technical requirements and the Design Matrix
+to generate a detailed, bullet-point spec, typically about one page
+long. Specifically, the spec details the application layout (what
+content will preside in the interface), the user interaction (how the
+application will respond when a user clicks on buttons), and logic
+of the application (when and how the application will call LLMs or
+use external libraries). It outlines the exact functionalities of the
+application.
+3.2.2 Modular Stepwise Implementation. To implement the proto￾type, DynEx employs a modularized, stepwise approach to devel￾opment. It breaks down the spec into a multi-step plan, where each
+step is the next-smallest testable unit of the previous step. At each
+step, users test and approve the code before moving on to the next
+until the completion of the prototype. They can also edit, remove,
+and add steps at any point in the implementation process.
+DynEx generates a multi-step plan because specs are complex
+and detailed, and attempting to generate code with a one-shot
+approach often results in key elements being missed. Each step
+is modular and nonoverlapping, similar to how developers incre￾mentally adds features that build on prior progress. The first step
+establishes the basic HTML structure. The following steps add func￾tionality in a logical order, allowing the system to generate code
+iteratively without needing to rework or disrupt the code before
+it. For example, when creating a book recommendation applica￾tion, the process starts by setting up the HTML structure, building
+different sections of the application, and finally tool-calling GPT.
+The modular steps also provide version control, a necessary
+functionality in exploratory programming systems. Since each step
+is saved, DynEx provides a clear version history that captures the
+most advanced working prototype while offering the flexibility to
+iterate between versions. Users can always fall back on the last
+successful version, ensuring that they always have a stable point
+to return to.
+3.2.3 Self-invoked Multi-Modal LLMs. Tool-calling is a known
+method to make LLMs more powerful by having them interact
+with external APIs. In DynEx, the generated code can call the Ope￾nAI API to generate data and images as needed. For example, a
+book recommendation system needs to call an LLM after a user
+has selected preferences to get recommendations. An outfit recom￾mender system will call image models to generate previews of the
+user’s outfits based on their existing wardrobe. We call this method
+self-invoking multi-modal LLMs. It enables the creation of powerful
+and realistic applications that can generate data to respond to user
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+Figure 3: DynEx Code Generation: The system first decomposes the project into steps that are modifiable by the user. The user
+iteratively implements each step. The user can add, remove, or update steps at any point. The backend LLM then generates the
+UI code – the user can also interact with the UI . The user can directly modify the code output, debug, and revert to previous
+versions. The user iterates through steps until the final prototype is complete.
+intent, a capability not offered by prototypes supported by static
+data.
+3.2.4 Creating Multiple Prototypes. Once a prototype is created,
+users can create additional variations by revisiting the Design Ma￾trix, tweaking parameters to explore variations, and comparing
+the results. Users can modify entries in the Design Matrix and re￾implement new designs to generate a diverse set of prototypes. This
+is a consistent method with exploratory programming, empower￾ing users to explore multiple solutions in parallel and refine their
+designs.
+4 Usage Scenario
+To illustrate the user experience of DynEx, we present the example
+of a user, Franky. Franky wants to create a personalized application
+to learn Chinese that addresses his specific learning needs, but does
+not have a clear design in mind. He starts by typing "learn Chinese"
+in the "Problem" box, and clicks "Submit" (Fig 4 - A).
+4.1 Design Exploration through the Design
+Matrix
+The Design Matrix appears on the screen. He sees three columns for
+the Person, Approach, and Interaction dimensions, and two rows
+for Idea and Grounding – the two levels of specificity. To reference
+entries in the matrix, we use a column:row notation; for example –
+Person:Idea, Approach:Grounding.
+4.1.1 Person. To choose an the idea for the Person (Person:Idea),
+Franky clicks the "Brainstorm" button(Fig 4 - B). After a moment,
+three potential target users appear in that entry (Fig 4 - D).
+1. Non-native
+speakers
+interested in
+Chinese culture
+2. Visual
+learners
+struggling with
+language
+memorization
+3. Travel
+enthusiasts
+planning a trip
+to China
+Franky can generate as many ideas as he wants (Fig 4 - B) or iterate
+on them and re-brainstorm (Fig 4 - C). Curious to see more sug￾gestions in the Person dimension, Franky clicks the "Brainstorm"
+button again, and 3 more ideas are added:
+4. Retired adult
+wanting to
+expand
+linguistic skills
+5. Busy
+university
+student wanting
+to study Chinese
+in his free time
+6. Chinese-born
+American
+looking to brush
+up language
+skills
+Franky selects (2) on the interface – he identifies as a visual learner,
+recognizing that many of his learning challenges stem from lack
+of visual aids. "Visual learners struggling with language memoriza￾tion" shows up in the input box (Fig 4 - E), which he can directly
+update if he wants. He accepts the idea as is, excited to see more
+details about this in the grounding row (Person:Grounding). A list
+of bullet points that motivate why a visual learner might want this
+application appear in the grounding entry on the interface:
+• Confusion arises due to unfamiliarity with Chinese
+characters and their complex structure, slowing the
+learning process.
+• Difficulty in linking characters to their corresponding
+meaning or pronunciation, hindering vocabulary ac￾quisition.
+• Traditional memorization methods offer little aid to
+visual learners who could better recall information
+through imagery.
+This reasoning resonates with Franky, especially the second bullet￾point. As a visual learner, his struggle with traditional text-based
+language learning stems from the lack of meaningful visual con￾nections that aid memory. Franky has the option to directly edit
+the grounding, save this version, or iterate on it, but he accepts
+the grounding as is, excited to build a learning application with a
+visual approach. He moves on to explore the Approach column in
+the matrix.
+4.1.2 Approach. Franky generates ideas for the Approach dimen￾sion (Approach:Idea) :
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+Problem
+User inputs 
+their problem
+Brainstorm Ideas
+User brainstorms ideas. 
+They can generate as 
+may ideas as they 
+want. 
+Iteration
+User can iterate on the 
+brainstorms
+Ideas
+Users select a 
+brainstormed idea
+Input Box
+Users can edit the 
+response for each 
+matrix entry
+Save Version
+Users can save versions 
+and revert back to it 
+Context Highlight
+Entries highlighted yellow are 
+used as context to inform the 
+current entry
+Prototype Name
+Users name the 
+prototype before 
+exploration
+Brainstorm Grounding
+Users brainstorm the 
+grounding directly in 
+the input box. 
+H
+G
+F
+E
+D
+C
+B
+A
+I
+Figure 4: DynEx’s Design Matrix User Interface: Users traverse through the matrix, which guides them through exploring the
+Person, Approach, and Interaction dimensions relevant to the problem space. For each dimension, users begin on the Idea level
+by inputting their problem (A). They then brainstorm ideas (B), and can iterate on the ideas (C). They can select an idea (D) and
+submit it in the input box (E). They then move on to the Grounding level, brainstorm a response (F), and submit that as well.
+They have the option to save versions (G), in case they want to move back to the Idea level and explore a new idea. Previous
+entries used to curate the current entry response are highlighted in yellow (I). Finally, users can can explore the prototype (H).
+1. Pictorial
+spaced
+repetition
+learning
+2. Visual
+storytelling for
+language
+acquisition
+3. Cognitive load
+theory for
+efficient
+memorization
+Franky is interested in exploring both ideas (1) and (2). He selects
+(2) first and moves on the ground this idea. In the grounding entry
+(Approach:Grounding), DynEx details an approach that connects
+the Chinese phrases together to generate a narrative and correlates
+each phrase to an image within the story. Franky appreciates these
+details – he hadn’t considered visual storytelling as an approach
+before. He then selects (1) "Pictorial spaced repetition learning" and
+grounds the idea. The grounding provides concrete details to the
+spaced repetition algorithm, such as pairing each image to a word
+and scheduling review times according to the user’s progress. After
+seeing the groundings for both ideas (1) and (2) (the full outputs can
+be seen in Appendix I), Franky decides to implement (1) "Pictorial
+spaced repetition learning", since he believes he is better suited to
+learning the Chinese phrases through memorization, rather than
+storytelling. He moves on to the Interaction dimension.
+4.1.3 Interaction. Franky generates ideas in the Interaction dimen￾sion (Interaction:Idea). Three ideas appear on in the matrix entry:
+quiz, flashcard, and game interface, all interaction paradigms that ef￾fectively showcase a spaced repetition algorithm. Franky selects the
+quiz idea – he doesn’t want a game interface, thinks flashcards aren’t
+engaging enough, but believes that quizzes are a quick and effective
+approach to test language acquisition. He moves on to ground the
+idea in the final entry of the matrix (Interaction:Grounding). The
+grounding specifies how the quiz interface will be formatted. The
+quiz will present the Chinese phrase along with its correspond￾ing image and prompt the user to guess its English meaning. The
+prototype will allow users to view their progress and self-study
+before the quiz. The full output for the Interaction column can be
+seen in Appendix I. Franky thinks that the grounding covers all the
+essential features he needs in a learning application: a way to study,
+test, and track progress. He names the prototype (Fig 4 - H) and
+submits the matrix. Now that the Design Matrix has been traversed,
+he can begin implementation in code.
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+4.2 Code-Generation through Modular Stepwise
+Implementation
+4.2.1 Project Scoping. To scope the project out before implementa￾tion, Franky clicks the "Identify Project Requirements" button (Fig
+5 - C). After a moment, the checkboxes for "Dynamically generated
+AI-images" and "Pre-generated data" are selected. This makes sense
+to him – the pictorial approach he specified in the Design Matrix
+requires images, and data needs to be generated to populate the
+Chinese phrases he will learn. Franky has the option to check or
+uncheck requirements if he wants, but he is satisfied with what
+DynEx has recommended. Franky then clicks "Generate New Spec"
+(Fig 5 - D), and a spec appears, detailing that the data must con￾tain Chinese words, phrases, and IDs, and specifying that images
+must be returned for each quiz question to assist with visual learn￾ing. It describes 3 sections: Flashcards for self learning, Quiz for
+knowledge testing, and Progress for the user to track their learning
+journey (Appendix J). Finally, Franky clicks "Generate Data"(Fig
+5 - E), and Chinese phrases to practice with appear on the screen
+(Appendix K). Franky can regenerate or directly edit the outputs
+for the spec and the data, but he is satisfied with the overall project
+scoping. He moves on to generate code for the prototype.
+4.2.2 Modular Stepwise Implementation. To begin implementation,
+Franky clicks "Generate Plan" on the interface, and a step list break￾ing the spec into multiple steps pops up on the screen (Fig 5 - F):
+(1) Set up the React application and create the main layout with
+the three sections: ’Flashcards’, ’Quiz’, and ’Progress’
+(2) Implement the ’Flashcards’ section
+(3) Implement the ’Quiz’ section, utilizing the spaced repetition
+algorithm
+(4) Implement the ’Progress’ section
+(5) Call GPT to generate images for the Chinese characters
+Franky can regenerate, approve, or modify this step list, but he
+likes this plan and starts to generate code for each step sequentially.
+He clicks step (1) "Create the HTML structure" to navigate to that
+part of the implementation phase and clicks the "Generate Code"
+button (Fig 5 - H). After a moment, the prototype’s UI is rendered
+for Franky to interact with. He sees a basic HTML, and in the
+Flashcards section, there is a grid filled with the pre-generated
+Chinese phrases (Fig 6 - Step 1). He clicks the "Quiz" and "Progress"
+tab – the content for these tabs are empty, but since this step only
+created the HTML structure, that is expected. He can also view
+or edit the code by clicking the "Code" tab (Fig 5 - K). Franky can
+either accept this code or fix it – he accepts it and proceeds to the
+next step.
+Franky clicks (2) "Implement the ‘Flashcards section’" and gener￾ates the code for that step. In the Flashcards section, he can now
+click left and right to swipe through the cards and study the Chinese
+phrases (Fig 6 - Step 2). He approves step 2, and moves on to step 3.
+After generating code for (3) "Implement the ‘Quiz’ section,"
+Franky discovers that there’s an error with the “submit” button in
+the Quiz section. The Quiz section shows the Chinese phrase and
+prompts the user to type in the corresponding English meaning
+as expected, but after the user submits their answer, the prototype
+displays both the next quiz question and the next quiz question’s
+answer. Franky can debug this by iteratively prompting the system
+in the right direction to regenerate code (Fig 5 - I), redoing the
+step (Fig 5 - H), or clicking the "Code" tab (Fig 5 - K) to debug the
+generated code by hand. Franky makes use of the “Iterate” box and
+types in the input: “After I click submit, it moves on to the next
+question but also shows the answer of the next question.” After
+re-generating the code, the debugged UI and code is shown on the
+interface. Franky can iterate as many times as he wants and switch
+between versions until he is happy with the final step output (Fig 5
+- J). Franky tests the regenerated code – the Quiz section is working
+as expected, so he approves step 3 and moves on to step 4.
+Franky generates the code for (4) "Implement the ‘Progress’ sec￾tion". In the prototype’s UI, he sees a metric for accuracy rate in the
+Progress section. When he tests the interface, he sees his accuracy
+rate go up based on how he scores on the Quiz section. Pleased that
+he can now track his progress, he moves on to step 5.
+After generating the code for (5) "Call GPT to generate images.",
+Franky sees that the Quiz section now has images alongside each
+Chinese phrase. Now, he has visuals to assist him in language
+learning. The prototype for the original implementation plan is
+complete.
+Franky tests the prototype and decides that he would like an￾other feature: in the Progress section, Franky would like a visual
+indicator to show which words he has mastered. He clicks the "Add
+Step Beneath" button (Fig 5 - G), and types in "Allow users to see
+Mastered words" in the input box. He then generates the code for
+this new step and tests the prototype – all the phrases he has an￾swered correctly in the Quiz section now show up in the Mastered
+Words section under the Progress tab.
+After mastering the initial pre-generated phrases in the proto￾type, Franky wants a way to expand his initial dataset. He adds a
+step, types "suggest new phrases for me to learn," and generates
+the code for that step. Now, after Franky masters his initial set of
+words, the prototype will use tool-calling to dynamically suggest
+new phrases with GPT, ensuring that he always will have novel
+and relevant phrases to learn whenever he wants. Satisfied that he
+can continuously expand his language skills, Franky decides his
+prototype is complete.
+5 System Implementation
+The system was implemented in Python, Typescript, and Flask. The
+Design Matrix uses GPT-4 — due to its vast understanding across
+various domains, it is well suited for brainstorming and refining
+ideas. DynEx use Claude 3.5 Sonnet for code generation — Claude
+is known to be better at writing UI code, and it enables us to use
+Claude Artifact as a baseline for comparison in our evaluation.
+Claude is also highly responsive to explicit instructions, which
+is crucial for code-generation. The repository is open-sourced on
+Github.1
+5.1 Design Matrix
+When the user submits a problem, they use the system to brain￾storm each entry in the Design Matrix. For each of the six entry
+types, we provide few-shot examples to guide the type of response
+desired. Three different applications are used as few-shot exam￾ples: OKCupid, Tinder, and Coffee Meets Bagel. These applications
+1https://github.com/jennygzma/ui-design-prototype
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+Project Requirements
+System recommends 
+requirements
+Project Spec
+System generates 
+project spec
+Placeholder Data
+System generates 
+placeholder data. Users 
+can edit or regenerate
+Steps
+System breaks project 
+down into manageable 
+steps. User can 
+regenerate. The user is 
+currently on step 5
+Add, Remove, Update 
+steps
+Users can add, remove, 
+or update steps
+Generate Code
+Users generate code 
+for each step
+Iteratate
+Users can debug or 
+create different 
+versions of the UI 
+within steps
+Versions
+Users can navigate 
+between versions 
+between steps
+Code
+Users can toggle to 
+view the code and 
+update it
+UI
+Users can interact 
+with the UI
+Create
+Users can create 
+more prototypes. This 
+will take them back to 
+the design matrix 
+screen.
+Navigation
+Users can view existing 
+prototypes
+A
+C
+D
+F
+G
+B
+E
+H
+I
+J
+K
+L
+PROJECT SCOPING
+IDENTIFY TECHNICAL REQUIREMENTS REGENERATE DATA
+LLM Requirements
+Supported External Libraries
+Dynamically generated AI-text
+Dynamically generated AI-images
+Pre-generated data
+ChartJS
+GoJS
+Allow users to see Mastered words in 
+Progress Section
+Figure 5: DynEx’s Implementation User Interface: Users can navigate between existing prototypes (A) and create new prototypes
+(B). Users are suggested and can select from a list of potential project requirements (C). Users are able to edit the project
+specification (D) and view/modify placeholder data if it is required (E). DynEx breaks down the project specification into
+implementation steps (F) which can be edited, added, and removed by users (G). Users generate code (H) step-by-step. Users can
+iterate via natural language (I), toggle between versions (J), and view generated code (K) and interact with UIs (L).
+broadly span the range of the design space for dating apps; while
+they are all meant for single people, they have different target users,
+core approaches, and interaction paradigms. Each application ex￾ample is broken down across dimensions and levels of specificity to
+establish the desired level of detail for each entry. The full few-shot
+examples can be seen in Appendix A.
+Additionally, the system takes in all previously-submitted entries
+of the matrix, since they are already-known aspects of the project,
+to help inform the response of the current entry. The previous
+entries used as context are highlighted in yellow on the UI for the
+user to visualize. If the user chooses to resubmit a dimension on the
+Idea level, the Grounding for that dimension will not be factored
+as input context. Ultimately, this ensures that the current design is
+always factored in when suggestions for each entry, and that the
+dimensions are synthesized to form a coherent prototype design.
+5.2 Code Generation
+5.2.1 Project Scoping. The system identifies the technical require￾ments using the Design Matrix as context, where the contents of
+the Design Matrix are converted into a natural language prompt
+detailing what each entry in the Matrix is. The technical require￾ments and Design Matrix are then used as context to generate the
+spec. We use few-shot examples to guide the generation, which
+can be found in Appendix B. We use the spec, along with few-shot
+examples, to generate the data, which can be seen in Appendix C.
+External Libraries. DynEx further enhances prototype function￾ality with pre-approved libraries. DynEx’s code outputs all use
+Material UI (MUI), a comprehensive React component library offer￾ing foundational elements like buttons, dropdowns, input forms,
+and more to create visually appealing applications. Additionally,
+DynEx’s project requirements allow the selection of Chart.js, an
+open source Javascript library used for creating interactive charts
+on websites, and GoJs, as Javascript library for creating interactive
+diagrams such as flow charts, mind maps, and process diagrams.
+When the system recommends these libraries as requirements, we
+use few-shot code examples to ensure smooth integration. The list
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+Step 2: Implement ‘Flashcards’ Section
+ Step 3: Implement ‘Quiz’ section with spaced repetition
+
+Step 4: Implement ‘Progress’ Section
+ Step 5: Integrate Images using GPT
+ Step 6: Allow users to view “Mastered” words
+
+Step 1: Create HTML Structure
+
+Figure 6: Step Outputs: UI outputs created at each step in the usage scenario.
+of pre-approved libraries can be expanded this way to ensure safe
+and reliable code generation.
+5.2.2 Modular Stepwise Implementation. DynEx employs few-shot
+examples to generate the plan, which can be found in Appendix
+D. The few-shot examples direct the system to generate a plan
+that mirrors how a developer would naturally approach the task –
+where each step is modular and progressively adds features to the
+prototype, building on what has already been implemented. The
+plan has approximately 3-6 steps, depending on the complexity of
+the application. At each step, DynEx calls Claude’s API to generate
+code. To maintain continuity, the prompt explicitly instructs Claude
+to retain code from previous steps. DynEx also employs a function
+to clean up any natural language in the code response, ensuring
+the output is executable. The code rules used in the prompt can be
+found in Appendix E.
+Debugging and Iteration within Steps. LLM code-generation is
+not perfect, and there are many ways that DynEx supports error
+recovery. The user has the option to regenerate the code within each
+step, manually edit the generated code and preview its output, or
+rollback to a previous step with working code. DynEx also offers an
+“Iterate” box to debug the program by explaining the bug through
+the prompt. The system will reissue a query to Claude, prompting
+it to fix the buggy snippet of code while keeping the remaining
+code intact. The prompt can be seen in Appendix H.
+5.2.3 Self-invoked Multi-Modal LLMs. Dynex self-invokes GPT￾4 and DALL-E 2 to enable dynamic and flexible content creation
+based on the project requirements. If GPT or Images is selected as
+a requirement, we use few-shot code examples to guide the self￾invocation. In the few-shot prompt, we provide multiple Javascript
+code snippets that use a try-catch block to make asynchronous API
+calls to GPT-4 and DALL-E 2. Each example includes appropriate
+parameters, such as the OpenAI API endpoint URL, headers for
+authorization (including the API key), and necessary model iden￾tifiers. These snippets guide the generation of code that properly
+demonstrate how to structure safe OpenAI API calls. Examples can
+be found in Appendix F and G.
+6 Evaluation
+To evaluate DynEx as a system for exploratory programming, we
+conducted a user study that focused on the following research
+questions:
+• RQ1: Divergence - To what extent does DynEx enable di￾vergent exploration within a problem space?
+• RQ2: Convergence - To what extent does DynEx allow
+users to better develop their idea?
+• RQ3: Implementation - To what extent does DynEx enable
+the code to realize a complex idea?
+• RQ4: Overall - To what extent does DynEx allow for a better
+prototyping experience?
+6.1 Methodology
+6.1.1 Participants. Our evaluation was conducted through a qual￾itative study of 10 programmers (6 male, 4 female); there were 6
+industry software developers and 4 CS students. They were re￾cruited through a snowball sampling of local university students
+and alumni. Information regarding the participants age, role, and
+years of technical exposure are included in Table 1. Participants
+were paid $20 per hour for their time, and the study was conducted
+with each participant for approximately 90 minutes.
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+Figure 7: Claude Artifact Interface: Claude Artifact has a chat interface, where users can prompt the chat and have code returned
+instantly. Users can view the code and the UI on the artifact to the right; users cannot edit the code. Users can iteratively append
+features to the initial prototype through chat.
+6.2 Design Exploration through the Design
+Matrix
+6.2.1 Task. Participants were asked to name a problem that they
+would like to explore a solution for. The task was to explore concepts
+and prototypes that would help solve their problem. They were
+asked to produce a MVP per system. Participants had a broad range
+of ideas, from recommendation applications for movies, clothing,
+and restaurants, to a friend-activity sharing app, to a rap ghost￾writing assistant (see Fig 8). They tested two systems: DynEx and
+Claude Artifact.
+6.2.2 Claude Artifact. We compared DynEx against Claude Arti￾fact, an industry standard tool, as the baseline. Claude Artifact is
+a chatbot, where every prompt elicits a UI and non-editable code.
+The chat screen is on the left, and the Artifact to interact with the
+UI is on the right. The user can prompt the chatbot to brainstorm
+more ideas or specify more features – an example can be seen in
+Figure 7.
+We considered other tools as the baseline, including OpenHands
+and GPTPilot. We found OpenHands to be less reliable than Claude
+Artifact in producing functional prototypes. In our exploration with
+GPTPilot, we found its user interactions limited to technical spec￾ifications. It did not allow for sufficient design space exploration,
+which is largely emphasized in DynEx.
+We found Claude Artifact to be the best available baseline for
+our evaluation. Because Claude Artifact can generate functioning
+code from short prompts, it is a very powerful tool for prototyp￾ing. Claude Artifact is also widely accessible and creates visually￾appealing UIs. Although it is limited to 4096 output tokens (approxi￾mately 450 lines of code), it still produces rich prototypes and stores
+long chat histories that track how the user further developed their
+application from the initial idea. While it lacks an explicitly struc￾tured framework for design exploration, Claude Artifact has all the
+capabilities for people to explore the dimensions of a design space
+before generating their code. Its organic structure empowers users
+to iteratively refine their designs, and identify and address gaps
+in their UI prototypes as they emerge. This reactive exploration
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+ID Age Gender Role Years of Technical Exposure
+1 20 M Undergraduate Computer Science Student 3
+2 25 F Software Engineer at Large Company 7
+3 24 F Software Engineer at Large Company 6
+4 22 F Software Engineer at Large Company 5
+5 25 M Software Engineer at Large Company 7
+6 25 M Software Engineer at Large Company 7
+7 21 F Master’s Computer Science Student 5
+8 24 M Doctoral Computer Science Student 6
+9 24 M Doctoral Computer Science Student 6
+10 26 M Software Engineer at Start Up 5
+Table 1: Demographics of user study participants. Technical Exposure refers to the number of years since the participant first
+programmed.
+mirrors the natural way people interact with LLMs and offers an
+intuitive way to discover new possibilities within a design space.
+6.2.3 Procedure. An experimenter first explained the concepts of
+DynEx through a slide deck that introduced design exploration
+and exploratory programming, focusing on user-centric design
+principles and LLM code-generation. The experimenter then gave
+a demonstration of both systems. For Claude Artifact, the exper￾imenter demonstrated how to prompt it to create a UI and add
+features through the chatbot. For DynEx, the experimenter demon￾strated how to use the Design Matrix and iteratively implement,
+debug, and add features to their prototype. After the demonstra￾tions for each system, participants were given 30 minutes to create a
+prototype using DynEx and 30 minutes to create a prototype using
+Claude Artifact. Half of the participants started prototyping with
+Claude Artifact, and the other half started with DynEx. Participants
+were not allowed to modify the spec, because the spec is a natural
+translation of the Design Matrix into a technical implementation
+description. After the conclusion of the two tasks, an experimenter
+conducted a semi-structured interview to understand participant
+experiences.
+6.2.4 Ratings and Interviews. After using both systems, partici￾pants were asked to rate their experience across a 1 (bad) to 7 (good)
+scale for 10 questions. The first 4 questions were directed towards
+the exploratory programming experience. The last 6 questions mea￾sured the participant workload while using each system, using the
+NASA Task Load Index (NASA-TLX) [16]. NASA-TLX can assess
+the overall success of a system because it provides a comprehensive
+measure of cognitive workload, which directly influences user per￾formance and satisfaction. Users were also interviewed afterwards
+about their experience with both systems and their thoughts on
+the prototypes generated.
+6.3 Results
+6.3.1 RQ1: Divergence - To what extent does DynEx enable diver￾gent exploration within a problem space? Our evaluation showed
+that participants found it much easier to explore different design
+ideas when using DynEx as compared to a baseline Claude Arti￾fact. Across 10 participants, DynEx was rated significantly higher
+than Claude Artifact in enabling design exploration (average scores
+of 6.1/7 and 4.0/7, respectively; see Table 2 or Figure 9). 8/10 par￾ticipants rated DynEx at least a 6/7 in regards to this metric. A
+paired t-test shows that difference in ratings of the two systems is
+statistically significant at the p = 0.05 level (see Table 2).
+Participants reported that DynEx’s system-led brainstorming
+was more effective in exploring different possible solutions. All par￾ticipants noted that the system articulated required components of
+the application they recognized, or interesting possibilities they had
+not considered. For example, P8 stated, "I didn’t start with that many
+ideas to begin with on my own. [Without DynEx] I really wouldn’t
+have thought of these steps that fast. It was predicting more things
+than I had imagined." All participants similarly expressed positive
+sentiment about being presented with ideas while using DynEx,
+feeling that using Claude Artifact required significantly more men￾tal exertion to come up with such ideas themselves. From these
+results, we conclude that DyNex enables users to explore a
+broader range of solutions to their problem.
+6.3.2 RQ2: Convergence - To what extent does DynEx allow users to
+better develop their idea? We found that participants were able to
+better develop their initial idea while using DynEx as compared to
+a Claude Artifact baseline. Across 10 participants, DynEx was given
+an average score of 5.9/7 for convergent thinking, compared to an
+average score of only 3.4/7 for Claude Artifact (see see Table 2 or
+Figure 9). 7/10 participants rated DynEx at least a 6/7 for convergent
+thinking. A paired t-test shows that the difference in ratings of the
+two systems is statistically significant at the p = 0.05 level (see
+Table 2).
+Participants indicated that they were able to sufficiently build
+off of their own ideas using DynEx. P9 stated that DynEx allowed
+them to "incorporate [their] initial idea and helped [them] refine
+it." Participants also reported that using DynEx’s Design Matrix
+allowed them to better specify the problem that they were trying
+to solve, specifically noting that the Person dimension was helpful
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan CLAUDE ARTIFACT
+Participant ID
+Participant ID 1 2 3 4 5
+Friends Activity Sharing Recipe Recs from Mood and Diet Ticket Aggregator Recipe Recs from Existing Ingredients Rap Ghostwriter Helper
+Movie Recs from Existing Preferences Clothing Recs from Existing Wardrobe Restaurant Recs through Friends Shopping Deal Aggregator Addiction Support with CBT
+6 7 8 9 10
+DYNEX CLAUDE ARTIFACT DYNEX
+Figure 8: Participant Outputs: UI prototypes created by all 10 participants using both Claude Artifact and DynEx. These UI
+prototypes spanned a diverse range of use cases from addiction support with CBT to a rap ghostwriter helper. DynEx allowed
+participants ground prototypes around the real-world constraints of a problem such as the Person, Approach, and Interaction.
+to inform the remaining entries of the matrix. Participants also
+felt that they were better able to explore the solution space with
+DynEx as compared to Claude Artifact. Overall, DynEx was very
+helpful during the design process; P8 stated that they "didn’t think
+many [questions were] left unanswered." From these results, we
+conclude that DynEx is more successful at developing users
+ideas.
+6.3.3 RQ3: Implementation - To what extent does DynEx enable
+the code to realize a complex idea? Our evaluation demonstrated
+that participants were able to create more feature-rich and complex
+solutions using DynEx as compared to Claude Artifact. The 10 par￾ticipants scored both systems similarly in terms of code-generation
+realizing their ideas (see Table 2 or Figure 9), but there was a major
+difference in participant scores regarding the complexity, which
+we define as the feature-richness of applications, that were created.
+Participants scored DynEx (average of 4.9/7) higher than Claude
+Artifact (average of 3.7/7) in terms of the complexity of the applica￾tion produced (see Table 2 or Figure 9), with several describing their
+DynEx prototypes as being "more feature-rich" than their Claude
+Artifact counterparts. 8/10 participants scored DynEx prototypes
+as being at least a 5/7 in terms of complexity, whereas only 3/10
+participants scored their Claude Artifact prototypes above 5/7. A
+paired t-test shows that the difference in ratings of the two systems
+in terms of complexity is statistically significant at the p = 0.05 level
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+(see Table 2). From these results, we conclude that DynEx is
+able to create more complex and feature-rich applications.
+Figure 9: Average Scores for Claude Artifact and DynEx for ex￾ploratory programming metrics. The difference in averages
+is statistically significant for Divergent Thinking, Conver￾gent Thinking, and Application Complexity.
+6.3.4 RQ4: Overall - To what extent does DynEx allow for a better
+prototyping experience? Overall, we found that DynEx was more
+successful for exploratory programming compared to Clauade Arti￾fact. In terms of success in accomplishing the task at hand (NASA￾TLX performance), participants on average scored DynEx 5.9/7
+compared to only 4.2/7 for Claude Artifact (see Table 3). 8/10 par￾ticipants rated DynEx a 6/7 or higher in terms of NASA-TLX per￾formance. This difference in rating was statistically significant at
+the p = 0.05 level (see Table 3).
+The difference in ratings between DynEx and Claude Artifact
+for the remaining NASA-TLX metrics (mental demand, physical
+demand, temporal demand, effort, and frustration) were statistically
+insignificant (see Table 3). However, there were still interesting find￾ings for the mental effort and demand metrics. These NASA-TLX
+scores had a large range of responses; many participants found that
+DynEx gave them freedom to think conceptually, but also required
+them to read and wait longer compared to Claude Artifact. However,
+users expressed that Claude Artifact required more mental exertion
+to brainstorm ideas and guide the prototype’s development direc￾tion. Hence, depending upon user’s preferences (i.e., do they prefer
+reading LLM-generations or writing prompts themselves), scores
+for mental exertion may vary. This same discrepancy can explain
+the lack of statistical significance in the difference in ratings for
+the NASA-TLX effort category. From these results, we conclude
+that DynEx more successfully allowed users to create a final
+application as compared to the Claude Artifact baseline.
+6.4 General Qualitative Findings
+6.4.1 DynEx’s Design Matrix inspired new solutions. DynEx’s De￾sign Matrix enabled participants to consider ideas they had not
+thought of, broadening their initial concept and allowing them to
+adequately explore the design space. P3 prototyped an app that
+recommended restaurants based on friends reviews. She noted: "It
+was really cool that it gave me ideas — otherwise I would have gone
+with what I had imagined ... [initially, which was not as good]". She
+had pictured a typical, feed-like-layout, but through DynEx’s ex￾ploration, ended up prototyping a card-swipe interaction that she
+enjoyed more.
+P5 experienced something similar, stating that "For every [entry
+in the matrix], it included [ideas] that I wanted, but also considered
+ideas that I hadn’t considered but wanted to build...it did a good job of
+articulating ideas that I had in my mind, touching on tangential pieces
+that I might be interested in but didn’t know how to bring together."
+P5 created a addiction recovery application, and was particularly
+intrigued by using cognitive behavioral theory (CBT) principles
+brainstormed in the Approach dimension. He ultimately created an
+app that allowed him to journal triggers, relapses, and good days,
+utilizing CBT help identify unhelpful thoughts.
+P8 created a prototype to aggregate concert tickets based on
+value-for-money — he had been thinking about this idea for the
+past two years, but the Design Matrix was able to help him make
+progress with new insights. He stated,"even though I kind of knew
+what I wanted to do, I really wouldn’t have thought of these steps
+so fast. Stuff like: ’do you want a centralized database?’... [for even]
+simple things like that, I would have to think for a much longer time
+if I wanted to build it myself... it saved me from spending a lot of time
+on unimportant things... and gave me conceptual freedom.".
+On the contrary, Claude Artifact did not facilitate the exploration
+of the design space, but rather, implemented prototypes exactly as
+the user prompted. P2 noted that "with DynEx, there’s a lot more
+time put into the [end-user of the prototype] and [a lot more] feature￾oriented thoughts...[with Claude], I didn’t know what to [prompt]
+at times... since there were no recommendations." Additionally, P4
+stated that when using Claude Artifact, "I was just thinking on my
+own... it did not come up with any of the ideas, I came up with all the
+ideas". The Design Matrix gave users a better starting foundation;
+P9 stated that "[DynEx helped me] incorporate my initial idea and
+refine it... the brainstorming helped me think through rough points
+[he] had missed out on". Exploring the design space prevented users
+from design fixation, allowed them to ideate on new solutions, and
+challenged their existing thinking.
+6.4.2 DynEx’s prototypes are more feature-rich and intuitive. Users
+were also pleasantly surprised by DynEx’s ability to realize more
+intuitive and realistic applications. DynEx was able to generate
+more relevant placeholder data and emulate a true user experience.
+P2 noted that "having the faked data really helps with understanding
+what is going on with the system and interacting with it", compared
+to Claude Artifact’s "very simple" prototype with limited place￾holder data. P3, who created the restaurant recommendation app,
+noted that she could not emulate a user experience from her pro￾totype with Claude Artifact, stating "its data could not mimic it...
+[it didn’t even] have reviews"; in comparison, DynEx’s placeholder
+data "helped a lot [to envision] the UI properly".
+DynEx’s ability to consider many small details that worked to￾gether cohesively also helped realize more thoughtful and intuitive
+prototypes. P6 had a vague application idea when initially prototyp￾ing – a friend-activity sharing app where friends could join other
+friend’s plans. He eventually settled on a calendar-like interface,
+but was still surprised by the comprehensive feature-set the pro￾totype provided, stating, "it suggested many features to answer the
+foundational set of questions that were trying to be answered, such as
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+Exploratory Programming Claude Artifact DynEx p-value t-statistic
+Divergent Thinking: To what extent were you able to explore differ￾ent conceptual ideas? using system X?
+4.2 6.1 0.0066 -3.52
+Convergent Thinking: To what degree were you able to better de￾velop/specify your idea using system X?
+3.4 5.9 0.00015 -6.23
+Idea Realization: To what degree was the code able to realize your
+idea when using system X?
+5.2 5.5 0.678 -0.43
+Application Complexity: How complex is the prototype produced
+by system X?
+3.7 4.9 0.024 -2.71
+Table 2: Average Participant Score for Exploratory Programming Metrics Between Claude Artifact and DynEx. For all questions,
+a score of 7 is best (i.e., for all comparisons, a higher number is better). The results from paired t-tests are also listed; statistically
+significant p-values (p < 0.05) are in bold.
+Mental Workload/NASA-TLX Claude Artifact DynEx p-value t-statistic
+Mental Demand: How mentally demanding was the task when using
+system X?
+3.2 4 0.280 1.15
+Physical Demand: How physically demanding was the task when
+using system X?
+5.7 5.7 1.0 0.0
+Temporal Demand: How hurried or rushed was the pace of the task
+when using system X?
+4.7 5.4 0.242 1.25
+Performance: How successful were you in accomplishing what you
+were asked to do when using system X?
+4.2 5.9 0.003 -4.02
+Effort: How hard did you have to work to accomplish your level of
+performance when using system X?
+4 4.8 0.196 1.39
+Frustration: How insecure, discouraged, irritated, stressed, and an￾noyed were you when using system X?
+4.6 4.8 0.785 0.28
+Table 3: Average Participant Score for Mental Workload/NASA-TLX Metrics for Claude Artifact and DynEx. For all questions, a
+score of 7 is best (i.e., for all comparisons, a higher number is better). This includes questions such as mental/physical demand -
+a 7 indicates that there was low exertion. The results from paired t-tests are also listed; statistically significant p-values (p <
+0.05) are in bold.
+how to match people with friends, how to visualize the friend-sharing,
+joining friend-sharing experiences... it created a pretty robust social
+ecosystem surrounding the calendar experience." He felt as though
+the final prototype "incorporated really different, very distinct UI
+features that weren’t very connected to each other [at face value]
+very well... it solved the problems it [set out to solve]." He indicated
+interest in using this initial prototype as a starting point for a real,
+production application for himself to build off of.
+P8 also noted the intuitive features in his concert aggregator
+prototype. With DynEx, the UI was formatted like a table, with
+important information surfaced — the main user interaction pri￾oritized searching for valuable concert tickets with low cognitive
+load. In contrast, the UI for Claude Artifact had a feed view, with
+lots of information about each concert and ticket, which P8 disliked
+after interacting with the prototype. P8 greatly preferred DynEx’s
+prototype, stating: "It was intuitive. It was feature-rich. It had all
+the important features, like sorting by columns and sorting by genre,
+dates, value-for-money etc...I liked the conciseness of the informa￾tion... contrary to [Claude Artifact’s] prototype which was... not-fit
+for this use case.". Ultimately, users were satisfied with the cohesion
+between features in DynEx-created prototypes.
+6.4.3 Claude’s immediate feedback loop is engaging. Users viewed
+Claude Artifact’s responsiveness favorably; they were able to quickly
+generate a UI based on limited prompts. P4 liked that Claude Ar￾tifact "showed the prototype instantly". P5 noted: "Claude is a chat,
+which is effortless... because it didn’t force me to explore more, it didn’t
+feel mentally demanding." Similarly, P9 stated that Claude Artifact’s
+"translation from prompt to output to previewing code is very clear
+and fast." Users disliked Dynex’s slower code-generation and the
+dense-text they were required to read through when traversing
+through the Design Matrix. P9 said that DynEx required "a bit more
+mental effort because you had to think through...navigate... and read
+through the matrix". Many users also commented on the speed of the
+code generation; P1 stated that DynEx was "very slow" compared
+to Claude Artifact. Almost all participants appreciated the speed of
+Claude Artifact compared to DynEx, emphasizing the importance
+of an immediate feedback loop.
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+However, participants did also note that this was a drawback in
+terms of enabling a thorough design space exploration — because of
+Claude Artifact’s inherently linear workflow, users only appended
+features to their initial prototype, as opposed to trying out different
+ideas. P4 noted: "[Claude Artifact] just did what I told it to do... [the
+prototype] was what I expected". P8 stated: "I couldn’t even brainstorm
+the fact that it could brainstorm," reflecting a broader trend among
+participant usage patterns with Claude Artifact; participants did
+not spend much time ideating with Claude Artifact because it was
+not intuitive on how they could do so.
+6.4.4 DynEx bridges the gap between design and engineering. Par￾ticipants appreciated the broader context and conceptualization
+provided by the Design Matrix. Participants in our study had sig￾nificant technical experience but limited design experience, with
+6/10 currently working as software engineers in industry. P2 stated:
+"When it asks who is the impacted user, [it is like] what our design
+person always asks." P8 said: "I appreciated that [DynEx] walked me
+through the actual entire design experience, similar to how a product
+manager thinks about a business question - thinking about who’s
+the user? What are the user stories surrounding the users? And then
+mapping those user stories to actual features." They appreciated the
+contextual understanding about the design they gained through
+traversing the Design Matrix.
+7 Discussion
+7.1 LLM Techniques to Enhance Exploratory
+Programming
+One of the biggest challenges when using LLMs for design explo￾ration is guiding users towards adequate problem specifications.
+DynEx was able to address this by providing users with a frame￾work for structured exploration of a design space based on specific
+dimensions (Person, Approach, and Interaction). In many instances,
+DynEx offered suggestions users intuitively understood but could
+not fully articulate, supporting users with recognition over recall.
+Exploring dimensions of the design space with DynEx also broad￾ened the scope of the exploration process. Our dimensions provided
+natural parameters that users could repeatedly change to create
+variations of prototypes. Ultimately, the true power of exploration
+through dimensions lies in helping users specify their problems,
+clarifying their design goals, and broadening their landscape of
+solutions.
+LLM code-generation abilities can transform the exploratory pro￾gramming process. Exploratory programming systems must con￾sider the ease or difficulty of exploration when prototyping. With
+LLMs, users can prototype UIs rapidly without compromising the
+complexity of the application through self-invoking multi-modal
+LLMs. While prototypes should be simple, they need a minimum
+level of complexity in order to properly mimic the user experi￾ence. The self-invocation of generative AI allowed users to better
+simulate a real application through images, placeholder data, and
+dynamic data generation. It is a powerful idea for LLMs to leverage
+their own advanced capabilities to create more functional applica￾tions – without it, recommendation systems wouldn’t be able to
+recommend anything and applications with a visual component of
+the experience would have no images to flight-test the experience.
+To enable users to explore the design space even more thor￾oughly, we can incorporate dimensions past the Person, Approach,
+and Interaction, as well as levels of specificity beyond Idea and
+Grounding. For example, a new dimension that could be consid￾ered is multiple stakeholders – a marketplace application must
+have functionalities for both buyers and sellers. Another potential
+dimension is existing solutions – if designing an application for
+a problem for which other solutions already exist, users should
+be able to identify deficiencies in existing solutions to inform the
+development of their own prototypes. Adding dimensions leads to
+more thoughtful application designs that take into account more
+aspects of the problem. Additionally, we could add levels of speci￾ficity outside of the Idea and Grounding levels, such as a row for
+mock-ups that provide a visual of the dimension. Adding levels of
+specificity to further crystallize concepts can result in the creation
+of a more-detailed and cohesive application.
+7.2 Structured vs Unstructured Design
+Exploration
+While users felt supported by DynEx’s structured design space ex￾ploration, they also appreciated aspects of Claude’s chat-interface
+— namely, that it provided a more immediate feedback loop. Claude
+Artifact’s interactions are simple and direct — users could type an in￾put and almost instantly receive a code output. This responsiveness
+engaged users, motivating them to iterate more quickly on ideas.
+Chatbot systems are very common; people keep making them, and
+users are very familiar with them. They invite open-ended input,
+allowing users be highly specific or intentionally vague in their
+prompts. However, just because it is common, does not mean it is
+the best paradigm. Comparing it effectiveness to a structured UI,
+such as DynEx, is also important.
+We found that users do not really use Claude Artifact to explore
+a problem space, despite the fact that they could prompt the chat
+to help them explore. Most participants instead worked through a
+linear process, appending features to Claude Artifact’s initial design.
+Linear processes are known to be problematic because they do not
+facilitate an exploration of the broader design space, limiting the
+complexity and intuitive way that features can work together in the
+application. In fact, all users were unaware or did not even think of
+utilizing Claude Artifact for exploration outside of feature-addition
+purposes.
+It remains an open question as to exactly how structured design
+space exploration should be without compromising the implemen￾tation process. DynEx’s Design Matrix required users to explore the
+problem space before implementation, but users may not always
+be ready to engage with the detailed considerations that struc￾tured exploration demands. Future exploratory programming tools
+should consider ways to combine the immediate feedback and flex￾ible prompting of Claude Artifact with the comprehensive design
+exploration of DynEx. Perhaps a user could begin with with un￾structured exploration, and once sufficiently inspired, transition to
+a more structured approach to tackle more complex solutions. De￾signing prototyping tools that can strike a balance between ease and
+structure could encourage more individuals to explore unrealized
+ideas, foster innovation, and solve real-world problems.
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+7.3 Bridging the gap between design and
+engineering
+DynEx brings together design and implementation through the
+Design Matrix and code generation. Currently, DynEx is built for
+individuals, but in the working world, designers and engineers
+usually work in teams. Traditionally, designers and engineers are
+siloed during software development - designers design and engi￾neers implement, with product managers attempting to bridge the
+gap between the two. Context is bound to be lost when require￾ments are handed off across teams. Our user study with individuals
+demonstrated the value in contextualizing implementations in de￾sign, and these insights can be scaled to a team environment. The
+Design Matrix can bridge the gap between teams by providing a
+continuous feedback loop between designers and engineers. Design
+and engineering teams can contribute their unique perspectives
+and expertise in the matrix: designers can populate the Person
+through user interviews, backend engineers can define the Ap￾proach, and front-end engineers can describe the Interaction. This
+shared structure ensures that all perspectives are synthesized and
+valued, reducing inefficiencies from conflicting opinions and redun￾dant meetings that often lack clear, actionable outcomes. It also
+offers a clear reference point for organizations to understand the
+relationship between design and code. Ultimately, the Design Ma￾trix offers a more collaborative development process, bridging silos
+and providing context across teams.
+8 Limitations and Future Work
+Our user study was limited to ten participants, all of whom had
+computer science backgrounds and many years of technical experi￾ence. This may not be representative of the broader population that
+could benefit from an exploratory programming system — namely,
+anyone with an idea to prototype, regardless of their past techni￾cal exposure. Future studies should expand the demographics of
+participants to best inform the development of a system for users
+of varying technical backgrounds. Our study was also limited in
+the amount of time participants had to prototype. They had 30
+minutes with each system — with additional time, participants may
+have created a variety of prototypes and compared them with one
+another to emulate a richer prototyping experience. Future studies
+should examine how users interact with the system when given
+more time.
+Our user study also only used Claude Artifact as a baseline.
+Although we conducted a brief exploration which suggested Claude
+Artifact as being the most suitable as a baseline compared to other
+existing LLM-based tools, future work could involve comparisons
+between more systems to identify specific components or design
+choices that are effective in supporting exploratory programming.
+Furthermore, while users were given an introduction to Claude
+Artifact, they were still quite inexperienced; experienced users
+might use Claude Artifact as a tool for prototyping differently than
+novices.
+Our system uses Claude 3.5 Sonnet for coding, and while very
+powerful, it introduced certain limitations. Most notably, Claude
+has a token cap of 4096 tokens, where API calls can only return
+approximately 450 lines of code. 450 lines of code is enough to
+prototype most applications; however, users were limited in com￾plexity when they attempted to add features. Additionally, users
+expressed dissatisfaction with DynEx’s speed, noting that Claude
+Artifact offered a faster feedback loop. API responses from LLMs
+often return undefined code, requiring extra steps for cleaning and
+debugging the code in our system, which slowed down the proto￾typing process. As LLMs improve, these "clean-up" steps will also
+become unnecessary, providing a faster experience. Finally, because
+our system is built on top of LLM capabilities, which are far from
+perfect, they could return sometimes buggy or broken code. Users
+had to either regenerate or manually debug to handle these failures.
+We expect these issues to improve as LLMs themselves do. As new
+foundational models are released, they should continually be in￾serted and experimented with within the system to measure effects
+on performance.
+While traversing through the Design Matrix while using DynEx,
+users expressed a desire for simpler and more readable language.
+Future work can integrate LLM-summarization capabilities or other
+NLP techniques to improve clarity, succinctness, and cognitive load.
+In addition, DynEx currently does not allow users to continuously
+brainstorm additional features during implementation. It would be
+beneficial to help users identify what other features to explore once
+the initial prototype is complete, instead of the user being left to
+their own devices in improving the initial prototype.
+Code-generation abilities of LLMs will undoubtedly improve and
+accelerate exploratory programming; blending design exploration
+and implementation must also be aligned with these developments.
+Our work explores the role of the Design Matrix in understand￾ing the problem space for exploratory programming. Future work
+should continue investigating other approaches to how LLMs can
+effectively bridge the gap between design and implementation and
+enhance the exploratory programming process.
+9 Conclusion
+The advancement of LLMs poses a unique opportunity for ex￾ploratory programming. LLMs can generate code rapidly and also
+help users enhance and refine their problem space. In this paper,
+we presented DynEx, a system to accelerate exploratory program￾ming through a structured, LLM-guided Design Matrix and code￾generation through Modular Stepwise Implementation. Through
+our user evaluation with 10 technical experts, we found that DynEx’s
+Design Matrix allowed to users to explore, refine, and realize feature￾rich applications suitable for prototyping. We conclude by dis￾cussing how systems like DynEx can help bridge the gap between
+design and implementation, empowering a broad range of individ￾uals to bring their ideas to life.
+References
+[1] Leyla Alipour, Mohsen Faizi, Alireza Moradi, and Gholamreza Akrami. 2017. A
+Review of Design Fixation: Research Directions and Key Factors. International
+Journal of Design Creativity and Innovation 6, 1-2 (2017), 22–35. https://doi.org/
+10.1080/21650349.2017.1320232
+[2] Tyler Angert, Miroslav Ivan Suzara, Jenny Han, Christopher Lawrence Pondoc,
+and Hariharan Subramonyam. 2023. Spellburst: A Node-based Interface for
+Exploratory Creative Coding with Natural Language Prompts. In Proceedings of
+the 36th Annual ACM Symposium on User Interface Software and Technology (UIST
+’23). Association for Computing Machinery. https://doi.org/10.1145/3586183.
+3606719
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+[3] Anthropic. 2024. Claude 3.5 and the Art of the Sonnet. https://www.anthropic.
+com/news/claude-3-5-sonnet Accessed: 2024-09-11.
+[4] Ofer Arazy, Oded Nov, and Nanda Kumar. 2015. Personalityzation: UI Personal￾ization, Theoretical Grounding in HCI and Design Research. AIS Transactions
+on Human-Computer Interaction 7, 2 (2015), 43–69. https://aisel.aisnet.org/thci/
+vol7/iss2/1
+[5] Mary Beth Kery and Brad A. Myers. 2017. Exploring exploratory programming.
+In 2017 IEEE Symposium on Visual Languages and Human-Centric Computing
+(VL/HCC). 25–29. https://doi.org/10.1109/VLHCC.2017.8103446
+[6] Yuzhe Cai, Shaoguang Mao, Wenshan Wu, Zehua Wang, Yaobo Liang, Tao Ge,
+Chenfei Wu, Wang You, Ting Song, Yan Xia, Jonathan Tien, Nan Duan, and Furu
+Wei. 2024. Low-code LLM: Graphical User Interface over Large Language Models.
+arXiv:2304.08103 [cs.CL] https://arxiv.org/abs/2304.08103
+[7] Jonathan Chen and Dongwook Yoon. 2024. Exploring the Diminishing Allure of
+Paper and Low-Fidelity Prototyping Among Designers in the Software Industry:
+Impacts of Hybrid Work, Digital Tools, and Corporate Culture. In Proceedings of
+the CHI Conference on Human Factors in Computing Systems (Honolulu, HI, USA)
+(CHI ’24). Association for Computing Machinery, New York, NY, USA, Article
+1024, 14 pages. https://doi.org/10.1145/3613904.3642774
+[8] Jean-Peïc Chou, Alexa F. Siu, Nedim Lipka, Ryan Rossi, Franck Dernoncourt, and
+Maneesh Agrawala. 2023. TaleStream: Supporting Story Ideation with Trope
+Knowledge. In Proceedings of the 36th Annual ACM Symposium on User Interface
+Software and Technology (UIST ’23). Association for Computing Machinery, 1–13.
+https://doi.org/10.1145/3586183.3606807
+[9] Nigel Cross. 2004. Expertise in design: an overview. Design Studies 25, 5 (2004),
+427–441. https://doi.org/10.1016/j.destud.2004.06.002 Expertise in Design.
+[10] Luiz Fernando C.S. Durão, Kevin Kelly, Davi N. Nakano, Eduardo Zancul, and
+Conor L. McGinn. 2018. Divergent prototyping effect on the final design solution:
+the role of "Dark Horse" prototype in innovation projects. Procedia CIRP 70
+(2018), 265–271. https://doi.org/10.1016/j.procir.2018.03.278 28th CIRP Design
+Conference 2018, 23-25 May 2018, Nantes, France.
+[11] Richard Lee Davis, Thiemo Wambsganss, Wei Jiang, Kevin Gonyop Kim, Tanja
+Käser, and Pierre Dillenbourg. 2024. Fashioning Creative Expertise with Gener￾ative AI: Graphical Interfaces for GAN-Based Design Space Exploration Beter
+Support Ideation Than Text Prompts for Difusion Models. In Conference on Hu￾man Factors in Computing Systems-Proceedings.
+[12] Steven P. Dow, Alana Glassco, Jonathan Kass, Melissa Schwarz, Daniel L.
+Schwartz, and Scott R. Klemmer. 2011. Parallel prototyping leads to better design
+results, more divergence, and increased self-efficacy. ACM Trans. Comput.-Hum.
+Interact. 17, 4, Article 18 (dec 2011), 24 pages. https://doi.org/10.1145/1879831.
+1879836
+[13] Figma, Inc. 2023. Figma: Collaborative Interface Design Tool. https://www.figma.
+com. Accessed: 2024-09-12.
+[14] GitHub. 2024. GitHub Copilot. https://github.com/features/copilot Accessed:
+2024-09-11.
+[15] Google. 2023. Google Gemini Tool. https://www.google.com/gemini Accessed:
+2024-09-11.
+[16] Sandra G Hart and Lowell E Staveland. 1988. Development of NASA-TLX (Task
+Load Index): Results of empirical and theoretical research. Technical Report NASA￾TM-873301. NASA Ames Research Center, Moffett Field, CA. Available: https:
+//humansystems.arc.nasa.gov/groups/tlx/.
+[17] Irving L. Janis. 1982. Groupthink: Psychological Studies of Policy Decisions and
+Fiascoes (2nd ed.). Houghton Mifflin, Boston.
+[18] David G. Jansson and Steven M. Smith. 1991. Design fixation. Design Studies 12,
+1 (1991), 3–11. https://doi.org/10.1016/0142-694X(91)90003-F
+[19] Ellen Jiang, Kristen Olson, Edwin Toh, Alejandra Molina, Aaron Donsbach,
+Michael Terry, and Carrie J Cai. 2022. PromptMaker: Prompt-based Prototyping
+with Large&nbsp;Language&nbsp;Models. In Extended Abstracts of the 2022 CHI
+Conference on Human Factors in Computing Systems (New Orleans, LA, USA) (CHI
+EA ’22). Association for Computing Machinery, New York, NY, USA, Article 35,
+8 pages. https://doi.org/10.1145/3491101.3503564
+[20] Bo Kang, Nathan Crilly, Weining Ning, and Per Ola Kristensson. 2023. Prototyp￾ing to elicit user requirements for product development: Using head-mounted
+augmented reality when designing interactive devices. Design Studies 84 (2023),
+101147. https://doi.org/10.1016/j.destud.2022.101147
+[21] Youwen Kang, Zhida Sun, Sitong Wang, Zeyu Huang, Ziming Wu, and Xiao￾juan Ma. 2021. MetaMap: Supporting Visual Metaphor Ideation through Multi￾dimensional Example-based Exploration. In Proceedings of the 2021 CHI Conference
+on Human Factors in Computing Systems. Association for Computing Machinery,
+1–15. https://doi.org/10.1145/3411764.3445325
+[22] Mary Beth Kery, Amber Horvath, and Brad A. Myers. 2017. Variolite: Supporting
+Exploratory Programming by Data Scientists. In Proceedings of the 2017 CHI
+Conference on Human Factors in Computing Systems. ACM, 1265–1276. https:
+//doi.org/10.1145/3025453.3025626
+[23] Kevin Gonyop Kim, Richard Lee Davis, Alessia Eletta Coppi, Alberto Cattaneo,
+and Pierre Dillenbourg. 2022. Mixplorer: Scaffolding Design Space Exploration
+through Genetic Recombination of Multiple Peoples’ Designs to Support Novices’
+Creativity. In Proceedings of the 2022 CHI Conference on Human Factors in Com￾puting Systems. 1–13.
+[24] Scott R Klemmer, Michael Thomsen, Ethan Phelps-Goodman, Robert Lee, and
+James A Landay. 2002. Where do web sites come from? Capturing and interacting
+with design history. In Proceedings of the SIGCHI conference on Human factors in
+computing systems. 1–8.
+[25] Janin Koch, Antti Oulasvirta, Andrés Lucero, and Lena Hegemann. 2019. May
+AI? Design Ideation with Cooperative Contextual Bandits. In Proceedings of the
+2019 CHI Conference on Human Factors in Computing Systems. Association for
+Computing Machinery, 1–12. https://doi.org/10.1145/3290605.3300863
+[26] Takeshi Kojima, Shixiang Shane Gu, Machel Reid, Yutaka Matsuo, and
+Yusuke Iwasawa. 2023. Large Language Models are Zero-Shot Reasoners.
+arXiv:2205.11916 [cs.CL]
+[27] Yujia Li, David Choi, Junyoung Chung, Jeremiah Z Liu, David Krueger, Sasha
+Rush, Oriol Vinyals, et al. 2022. Competition-Level Code Generation with Al￾phaCode. https://www.deepmind.com/publications/competitive-programming￾with-alphacode. Accessed: 2024-09-12.
+[28] David Chuan-En Lin and Nikolas Martelaro. 2024. Jigsaw: Supporting Designers
+to Prototype Multimodal Applications by Chaining AI Foundation Models. In
+Proceedings of the 2024 CHI Conference on Human Factors in Computing Systems.
+4:1–4:15. https://doi.org/10.1145/3613904.3641920
+[29] Yuwen Lu, Ziang Tong, Qinyi Zhao, Chengzhi Zhang, and Toby Jia-Jun Li. 2023. UI
+Layout Generation with LLMs Guided by UI Grammar. arXiv:2310.15455 [cs.HC]
+https://arxiv.org/abs/2310.15455
+[30] Stephen MacNeil, Johanna Okerlund, and Celine Latulipe. 2017. Dimensional
+Reasoning and Research Design Spaces. In Proceedings of the 2017 ACM SIGCHI
+Conference on Creativity and Cognition (Singapore, Singapore) (C&C ’17). As￾sociation for Computing Machinery, New York, NY, USA, 367–379. https:
+//doi.org/10.1145/3059454.3059472
+[31] Ference Marton and Shirley Booth. 1997. Learning and Awareness (1st
+ed.). Routledge, New York. 240 pages. https://doi.org/10.4324/9780203053690
+arXiv:9780203053690
+[32] Meta AI. 2023. Code Llama: An AI Tool for Coding. https://ai.meta.com/blog/code￾llama-large-language-model-coding/ Accessed: 2024-09-11.
+[33] Giovanni De Micheli, Luca Benini, and Alberto L. Sangiovanni-Vincentelli.
+1997. A Solution Methodology for Exact Design Space Exploration in a Three￾Dimensional Design Space. IEEE Transactions on Computer-Aided Design of
+Integrated Circuits and Systems 16, 12 (1997), 1457–1472. https://doi.org/10.1109/
+43.555988
+[34] Erik Nijkamp, Bo Pang, Hiroaki Hayashi, Lianmin Zheng, Zi Lin, Shafiq Joty,
+Hao Ma, and Caiming Xiong. 2022. CodeGen: An Open Large Language Model
+for Code with Multi-Turn Program Synthesis. https://github.com/salesforce/
+CodeGen. Accessed: 2024-09-12.
+[35] OpenAI. 2023. GPT-4: OpenAI’s Large Language Model. https://openai.com/
+research/gpt-4. Accessed: 2024-09-12.
+[36] Savvas Petridis, Nicholas Diakopoulos, Kevin Crowston, Mark Hansen, Keren
+Henderson, Stan Jastrzebski, Jeffrey V Nickerson, and Lydia B Chilton. 2023.
+AngleKindling: Supporting Journalistic Angle Ideation with Large Language
+Models. In Proceedings of the 2023 CHI Conference on Human Factors in Computing
+Systems (Hamburg, Germany) (CHI ’23). Association for Computing Machinery,
+New York, NY, USA, Article 225, 16 pages. https://doi.org/10.1145/3544548.
+3580907
+[37] Pythagora.io. 2024. GPTPilot. https://github.com/Pythagora-io/gpt-pilot Ac￾cessed: 2024-09-11.
+[38] Yijun Qian, Yujie Lu, Alexander Hauptmann, and Oriana Riva. 2024. Visual
+Grounding for User Interfaces. In Proceedings of the 2024 Conference of the North
+American Chapter of the Association for Computational Linguistics: Human Lan￾guage Technologies (Volume 6: Industry Track), Yi Yang, Aida Davani, Avi Sil, and
+Anoop Kumar (Eds.). Association for Computational Linguistics, Mexico City,
+Mexico, 97–107. https://doi.org/10.18653/v1/2024.naacl-industry.9
+[39] Naghmi Shireen. 2020. Bridging the gap between design space exploration and
+generative design interfaces: An exploratory study. (2020).
+[40] Ben Shneiderman. 2007. Creativity support tools: accelerating discovery and
+innovation. Commun. ACM 50, 12 (dec 2007), 20–32. https://doi.org/10.1145/
+1323688.1323689
+[41] Chenglei Si, Yanzhe Zhang, Zhengyuan Yang, Ruibo Liu, and Diyi Yang. 2024.
+Design2Code: How Far Are We From Automating Front-End Engineering?
+arXiv:2403.03163 [cs.CL] https://arxiv.org/abs/2403.03163
+[42] Davit Soselia, Khalid Saifullah, and Tianyi Zhou. 2023. Learning UI-to-Code Re￾verse Generator Using Visual Critic Without Rendering. arXiv:2305.14637 [cs.CV]
+https://arxiv.org/abs/2305.14637
+[43] Sangho Suh, Meng Chen, Bryan Min, Toby Jia-Jun Li, and Haijun Xia. 2024.
+Luminate: Structured Generation and Exploration of Design Space with Large
+Language Models for Human-AI Co-Creation. In Proceedings of the CHI Conference
+on Human Factors in Computing Systems. 1–26.
+[44] Sangho Suh, Meng Chen, Bryan Min, Toby Jia-Jun Li, and Haijun Xia. 2024.
+Luminate: Structured Generation and Exploration of Design Space with Large
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+Language Models for Human-AI Co-Creation. In Proceedings of the CHI Con￾ference on Human Factors in Computing Systems (Honolulu, HI, USA) (CHI ’24).
+Association for Computing Machinery, New York, NY, USA, Article 644, 26 pages.
+https://doi.org/10.1145/3613904.3642400
+[45] Mirac Suzgun, Nathan Scales, and Nathanael Schärli. 2022. Challeng￾ing BIG-Bench Tasks and Whether Chain-of-Thought Can Solve Them.
+arXiv:2210.09261 [cs.CL]
+[46] Edward Tiong, Olivia Seow, Bradley Camburn, Kenneth Teo, Arlindo Silva, Kristin
+Wood, Daniel D. Jensen, and Maria C. Yang. 2019. The Economies and Dimension￾ality of Design Prototyping: Value, Time, Cost, and Fidelity. Journal of Mechanical
+Design 141, 3 (2019), 031105. https://doi.org/10.1115/1.4042337
+[47] Joseph Tranquillo. 2015. Coding To Think: Teaching Algorithmic Thinking from
+Idea to Code. Journal of Engineering Education Transformations 28, 4 (2015),
+23–32. https://digitalcommons.bucknell.edu/fac_journ/1312/
+[48] Priyan Vaithilingam, Elena L. Glassman, Jeevana Priya Inala, and Chenglong
+Wang. 2024. DynaVis: Dynamically Synthesized UI Widgets for Visualization
+Editing. arXiv:2401.10880 [cs.HC] https://arxiv.org/abs/2401.10880
+[49] Robert A. Walker and Donald E. Thomas. 1997. A Solution Methodology for Exact
+Design Space Exploration in a Three-Dimensional Design Space. In Proceedings
+of the 34th Annual Design Automation Conference. Association for Computing
+Machinery, 2–7. https://doi.org/10.1145/266021.266024
+[50] Yuxuan Wan, Chaozheng Wang, Yi Dong, Wenxuan Wang, Shuqing Li, Yin￾tong Huo, and Michael R. Lyu. 2024. Automatically Generating UI Code from
+Screenshot: A Divide-and-Conquer-Based Approach. arXiv:2406.16386 [cs.SE]
+https://arxiv.org/abs/2406.16386
+[51] Xingyao Wang, Boxuan Li, Yufan Song, Frank F Xu, Xiangru Tang, Mingchen
+Zhuge, Jiayi Pan, Yueqi Song, Bowen Li, Jaskirat Singh, et al. 2024. Opendevin:
+An open platform for ai software developers as generalist agents. arXiv preprint
+arXiv:2407.16741 (2024).
+[52] Zijie J. Wang, Chinmay Kulkarni, Lauren Wilcox, Michael Terry, and Michael
+Madaio. 2024. Farsight: Fostering Responsible AI Awareness During AI Ap￾plication Prototyping. In Proceedings of the 2024 CHI Conference on Human
+Factors in Computing Systems (Honolulu, HI, USA) (CHI ’24). Association for
+Computing Machinery, New York, NY, USA, Article 976, 40 pages. https:
+//doi.org/10.1145/3613904.3642335
+[53] WebSim.ai. 2023. WebSim: AI-powered Simulation Platform. https://websim.ai.
+Accessed: 2024-09-12.
+[54] Jason Wei, Xuezhi Wang, and Dale Schuurmans. 2022. Chain of Thought Prompt￾ing Elicits Reasoning in Large Language Models. CoRR abs/2201.11903 (2022).
+arXiv:2201.11903 https://arxiv.org/abs/2201.11903
+[55] Stephan Wensveen and Ben Matthews. 2014. Prototypes and Prototyping in De￾sign Research. In The Routledge Companion to Design Research (1st ed.). Routledge,
+15. arXiv:9781315758466
+[56] Jason Wu, Eldon Schoop, Alan Leung, Titus Barik, Jeffrey P. Bigham, and Jeffrey
+Nichols. 2024. UICoder: Finetuning Large Language Models to Generate User
+Interface Code through Automated Feedback. arXiv:2406.07739 [cs.CL] https:
+//arxiv.org/abs/2406.07739
+[57] Tongshuang Wu, Ellen Jiang, Aaron Donsbach, Jeff Gray, Alejandra Molina,
+Michael Terry, and Carrie J Cai. 2022. PromptChainer: Chaining Large Language
+Model Prompts through Visual Programming. arXiv:2203.06566 [cs.HC] https:
+//arxiv.org/abs/2203.06566
+[58] Tongshuang Wu, Michael Terry, and Carrie J. Cai. 2021. AI Chains: Transparent
+and Controllable Human-AI Interaction by Chaining Large Language Model
+Prompts. CoRR abs/2110.01691 (2021). arXiv:2110.01691 https://arxiv.org/abs/
+2110.01691
+[59] Shuhong Xiao, Yunnong Chen, Jiazhi Li, Liuqing Chen, Lingyun Sun, and Tingting
+Zhou. 2024. Prototype2Code: End-to-end Front-end Code Generation from UI
+Design Prototypes. arXiv:2405.04975 [cs.SE] https://arxiv.org/abs/2405.04975
+[60] Rui Yang, Lin Song, Yanwei Li, Sijie Zhao, Yixiao Ge, Xiu Li, and Ying Shan. 2023.
+GPT4Tools: Teaching Large Language Model to Use Tools via Self-instruction.
+arXiv preprint arXiv:2305.18752 (2023). https://arxiv.org/pdf/2305.18752
+[61] Ann Yuan, Andy Coenen, Emily Reif, and Daphne Ippolito. 2022. Wordcraft: Story
+Writing With Large Language Models. In Proceedings of the 27th International
+Conference on Intelligent User Interfaces (Helsinki, Finland) (IUI ’22). Association
+for Computing Machinery, New York, NY, USA, 841–852. https://doi.org/10.
+1145/3490099.3511105
+[62] Sukmin Yun, Haokun Lin, Rusiru Thushara, Mohammad Qazim Bhat, Yongxin
+Wang, Zutao Jiang, Mingkai Deng, Jinhong Wang, Tianhua Tao, Junbo Li, Haonan
+Li, Preslav Nakov, Timothy Baldwin, Zhengzhong Liu, Eric P. Xing, Xiaodan Liang,
+and Zhiqiang Shen. 2024. Web2Code: A Large-scale Webpage-to-Code Dataset
+and Evaluation Framework for Multimodal LLMs. arXiv:2406.20098 [cs.CV]
+https://arxiv.org/abs/2406.20098
+A Few-shot Examples for the Design Matrix
+OKCupid
+PersonXIdea
+Single person
+PersonXGrounding
+- Difficulty in finding potential partners who meet specific criteria
+like race, religion, age, or occupation.
+- Challenges in efficiently filtering through dating apps to locate
+compatible matches.
+- Need for an application that streamlines the process by allowing
+users to set precise criteria and receive curated suggestions.
+ApproachXIdea
+Searchable Database to allow people to search for people based on
+specified criteria
+ApproachXGrounding
+- Ensure the database includes comprehensive filters such as age,
+gender, sex, religion, and occupation to meet users’ specific search
+criteria.
+- Develop a robust and scalable search algorithm that efficiently
+handles large datasets and returns accurate results based on the
+selected filters.
+- Implement user-friendly search and filtering interfaces that make
+it easy for users to apply multiple criteria and refine their search
+results.
+InteractionXIdea
+Faceted Browsing
+InteractionXGrounding
+- Provide users with multiple facet filters, including age, gender,
+religion, occupation, and location, to refine their search effectively.
+- Ensure the UI dynamically updates search results in real-time as
+users adjust their facet filters, offering immediate feedback.
+- Design intuitive navigation with clear options to reset filters,
+switch criteria, and save searches, using checkboxes, sliders, and
+dropdowns for ease of use.
+Tinder
+PersonXIdea
+Single person PersonXGrounding
+- Users often struggle to find matches that meet their physical pref￾erences quickly and efficiently.
+- The abundance of profiles makes it challenging to identify those
+that align with specific looks or appearances.
+- A streamlined approach to swiping and filtering by appearance
+would help users connect with potential matches faster, focusing
+on visual attraction. ApproachXIdea
+Lower the cognitive load by providing less information, making it
+easier to judge potential matches quickly ApproachXGrounding
+- Limit the displayed information to essential details, such as a single
+profile photo and a brief tagline, to encourage snap judgments.
+- Focus on visual appeal as the primary matching criterion, reducing
+the need for users to sift through extensive profiles.
+- Use an algorithm to prioritize matches based on visual preferences
+and minimal data inputs, streamlining the matching process. Inter￾actionXIdea
+Card Swipe InteractionXGrounding
+- Each card should prominently feature a large profile photo, as
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+visual appeal is the primary factor in this interaction.
+- Include minimal text, such as the person’s name, age, and a short
+tagline or fun fact, to provide just enough context without over￾whelming the user.
+- Add simple icons or buttons for actions like "Like" or "Pass," en￾suring that users can quickly swipe or tap to make their choice.
+Coffee Meets Bagel
+PersonXIdea
+Single person
+PersonXGrounding
+- Users who are looking for serious relationships prefer fewer, high￾quality matches over endless swiping.
+- The overwhelming number of potential matches on other apps
+can make it difficult to focus on finding a meaningful connection.
+- An app designed for serious dating should streamline the process
+by offering a curated selection of potential partners, reducing time
+spent on the app. ApproachXIdea: Lower the cognitive load by
+having less matches to make more intentional judgements
+ApproachXGrounding
+- Present a select number of potential matches each day to prevent
+decision fatigue and promote thoughtful consideration.
+- Display key information like shared interests, compatibility indi￾cators, and mutual friends to aid decision-making without over￾whelming the user.
+- Prioritize quality over quantity, ensuring that each match is rele￾vant to the user’s preferences and relationship goals.
+InteractionXIdea
+Feed with 5 options to date InteractionXGrounding
+- The daily message should include a concise profile summary for
+each of the five matches, highlighting essential details such as name,
+age, occupation, and a short personal note or shared interest.
+- Include compatibility scores or commonalities (e.g., mutual friends,
+hobbies) to help users quickly assess each match’s potential.
+- Provide clear action buttons within the message to either like, pass,
+or start a conversation, making it easy for users to engage with
+their daily options.
+B Few-shot Examples for the Project
+Specification
+Music Recommendation App
+Application Layout:
+- Create a clean, simple interface divided into two main sections:
+"Discover" and "Favorites."
+- The "Discover" section would have a large area that changes dy￾namically to display song details with each swipe (song name, artist,
+album, genre, and description).
+- It would also have ’like’, ’dislike’ and ’skip’ buttons, which will
+work with simple clicks.
+- The ’Favorites’ section would be a list of all liked songs.
+User Interactions:
+- The user can click to swipe a song left (dislike), right (like), or
+down (skip).
+- The user can click on a song to save to favorites once liked. - The
+user can navigate between "Discover" and "Favorites" sections via
+top navigation tabs.
+Inputs and Logic:
+- The app will use the user’s interactions (likes, dislikes, skips) as
+inputs to an ML model (implemented using GPT) to evolve its music
+recommendations in real-time.
+- On initial use, ask the user for favorite genres, artists, or songs to
+kickstart the ML algorithm.
+- The user’s interaction with each song (whether they like, dislike,
+or skip it) will further tailor the recommendations.
+- The saved favorite songs will be stored
+- There is no need to create placeholder data for music, as GPT will
+return the music recommendations.
+Outfit Generator App
+Application Layout:
+- Create a clean, minimalist interface with a prominent central area
+for displaying outfit recommendations.
+- Divide the interface into three main sections: "Outfit Recommen￾dations," "Wardrobe," and "Saved Outfits."
+- The "Outfit Recommendations" section should display swipeable
+cards with visual representations of the recommended outfits, along
+with relevant tags (season, occasion, style).
+- The "Wardrobe" section should allow users to input their clothing
+items, categorized by type (tops, bottoms, dresses, etc.).
+- The "Saved Outfits" section should display a grid of liked outfits
+for future reference.
+User Interactions:
+- Users can swipe left by clicking no, or right by clicking yes on
+the outfit recommendation cards to dislike or like the outfit, respec￾tively.
+- Users can click on individual clothing items in the "Wardrobe"
+section to add or remove them from their virtual wardrobe.
+- Users can click on a liked outfit in the "Saved Outfits" section to
+view its details or remove it from the saved list.
+Inputs and Logic:
+- The app will use the user’s initial wardrobe inputs and style pref￾erences (gathered through a brief questionnaire) to kickstart the
+GPT-powered outfit recommendation algorithm.
+- The algorithm will consider factors like season, occasion, and the
+user’s wardrobe items to generate outfit recommendations.
+- The user’s interactions (likes, dislikes) with the recommended
+outfits will be used as feedback to refine and personalize the algo￾rithm’s recommendations over time.
+- The liked outfits will be saved in the "Saved Outfits" section for
+future reference.
+- Create placeholder data for the initial wardrobe.
+Plant Watering Tracker
+Application Layout:
+- Create a clean and intuitive interface with a prominent section for
+the "Watering Calendar."
+- Divide the interface into three main sections: "Watering Calendar,"
+"Plant List," and "Watering Reminders."
+- The "Watering Calendar" section should display a monthly calen￾dar view with visual indicators for scheduled watering days.
+- The "Plant List" section should allow users to add and manage
+their plant collection, including details like species, pot size, and
+watering requirements.
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+- The "Watering Reminders" section should display upcoming wa￾tering tasks and allow users to set notification preferences.
+User Interactions:
+- Users can click on specific dates in the "Watering Calendar" to
+schedule or modify watering tasks for individual plants or groups.
+- Users can click on plants in the "Plant List" to view or edit their
+details, including watering schedules.
+- Users can set notification preferences (email, push notifications,
+etc.) for upcoming watering tasks in the "Watering Reminders"
+section.
+Inputs and Logic:
+- The app will use the user’s initial plant inputs (species, pot size,
+etc.) to determine baseline watering requirements for each plant.
+- An algorithm (implemented using GPT) will analyze factors like
+plant type, pot size, and environmental conditions (temperature,
+humidity, etc.) to generate adaptive watering schedules.
+- The algorithm will learn from the user’s interactions (manually
+adjusting watering schedules, plant health feedback) to refine its
+recommendations over time.
+- The app will send reminders based on the user’s scheduled water￾ing tasks and notification preferences.
+- Create placeholder data for the user’s current plants.
+C Prompt and Few-shot Examples for
+Placeholder Data
+You are generating fake JSON data for a UI that a user wants to
+create. The spec should give instructions as to what data needs to
+be generated.
+For example, for this spec:
+"Application Layout:
+- Create a clean, minimalist interface with a prominent central area
+for displaying outfit recommendations.
+- Divide the interface into three main sections: "Outfit Recommen￾dations," "Wardrobe," and "Saved Outfits."
+- The "Outfit Recommendations" section should display swipeable
+cards with visual representations of the recommended outfits, along
+with relevant tags (season, occasion, style).
+- The "Wardrobe" section should allow users to input their clothing
+items, categorized by type (tops, bottoms, dresses, etc.).
+- The "Saved Outfits" section should display a grid of liked outfits
+for future reference.
+User Interactions:
+- Users can swipe left by clicking no, or right by clicking yes on
+the outfit recommendation cards to dislike or like the outfit, respec￾tively.
+- Users can click on individual clothing items in the "Wardrobe"
+section to add or remove them from their virtual wardrobe.
+- Users can click on a liked outfit in the "Saved Outfits" section to
+view its details or remove it from the saved list.
+Inputs and Logic:
+- The app will use the user’s initial wardrobe inputs and style pref￾erences (gathered through a brief questionnaire) to kickstart the
+GPT-powered outfit recommendation algorithm.
+- The algorithm will consider factors like season, occasion, and the
+user’s wardrobe items to generate outfit recommendations.
+- The user’s interactions (likes, dislikes) with the recommended
+outfits will be used as feedback to refine and personalize the algo￾rithm’s recommendations over time.
+- The liked outfits will be saved in the "Saved Outfits" section for
+future reference.
+- Create placeholder data for initial wardrobe." we only want to
+generate fake data for the INITIAL wardrobe, not the outfit recom￾mendations.
+Also, consider the user in this situation, and generate data tai￾lored to the user if necessary. The application is for person_idea,
+with these details: person_grounding
+Please generate a JSON array of fake data with appropriate fields.
+Here is an example:
+Input: I want to create a UI that visualizes a beauty store’s in￾ventory... It should have the fields ‘title‘, ‘description‘, ‘price‘, ‘dis￾countPercentage‘, ‘rating‘, ‘stock‘, ‘brand‘, ‘category‘
+System result:
+[
+{{
+"id": 11,
+"title": "perfume Oil",
+"description": "Mega Discount",
+"price": 13,
+"discountPercentage": 8.4,
+"rating": 4.26,
+"stock": 65,
+"brand": "Impression of Acqua Di Gio",
+"category": "fragrances",
+}},
+{{
+"id": 12,
+"title": "perfume Oil",
+"description": "Half Off",
+"price": 15,
+"discountPercentage": 12.3,
+"rating": 3.46,
+"stock": 2343,
+"brand": "Victoria Secret",
+"category": "fragrances",
+}},
+]
+Please follow these rules while creating the JSON array
+1. Please only return the JSON array and nothing else.
+2. Array length should be length 10-20.
+3. Please ensure that the generated data makes sense.
+D Few-shot Examples for a Stepwise Plan Given
+Spec
+Spec
+Application Layout
+- Create a clean, minimalist interface with a prominent central area
+for displaying outfit recommendations.
+- Divide the interface into three main sections: "Outfit Recommen￾dations," "Wardrobe," and "Saved Outfits."
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+- The "Outfit Recommendations" section should display swipeable
+cards with visual representations of the recommended outfits, along
+with relevant tags (season, occasion, style).
+- The "Wardrobe" section should allow users to input their clothing
+items, categorized by type (tops, bottoms, dresses, etc.).
+- The "Saved Outfits" section should display a grid of liked outfits
+for future reference.
+User Interactions:
+- Users can swipe left by clicking no, or right by clicking yes on
+the outfit recommendation cards to dislike or like the outfit, respec￾tively.
+- Users can click on individual clothing items in the "Wardrobe"
+section to add or remove them from their virtual wardrobe.
+- Users can click on a liked outfit in the "Saved Outfits" section to
+view its details or remove it from the saved list.
+Inputs and Logic:
+- The app will use the user’s initial wardrobe inputs and style pref￾erences (gathered through a brief questionnaire) to kickstart the
+GPT-powered outfit recommendation algorithm.
+- The algorithm will consider factors like season, occasion, and the
+user’s wardrobe items to generate outfit recommendations.
+- The user’s interactions (likes, dislikes) with the recommended
+outfits will be used as feedback to refine and personalize the algo￾rithm’s recommendations over time.
+- The liked outfits will be saved in the "Saved Outfits" section for
+future reference.
+- Create placeholder data for the initial wardrobe.
+Plan
+1. Set up the React application and create the main layout with the
+three sections: ’Outfit Recommendations’, ’Wardrobe’, and ’Saved
+Outfits’. Read in the placeholder data from the endpoint.
+2. Implement the ’Outfit Recommendations’ section with swipeable
+cards using MUI components. Create placeholder data for initial
+outfit recommendations.
+3. Implement the ’Wardrobe’ section with a list of clothing items
+categorized by type (tops, bottoms, dresses, etc.). Allow users to
+add or remove items from their virtual wardrobe.
+4. Implement the ’Saved Outfits’ section with a grid layout to display
+liked outfits. Allow users to view outfit details or remove outfits
+from the saved list.
+5. Integrate GPT to generate outfit recommendations based on
+the user’s wardrobe and style preferences. Implement the logic to
+handle user interactions (likes, dislikes) and refine the recommen￾dations accordingly.
+E Prompt for a Basic Code Generation
+The entire app will be in one index.html file. It will be written
+entirely in HTML, Javascript, and CSS. The design should not incor￾porate routes. Everything should exist within one page. No need
+for design mockups, wireframes, or external dependencies.
+The entire app will be written using React and MUI. Load MUI from
+the CDN. Here is an example:
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,
+initial-scale=1.0">
+<title>React App with MUI and Hooks</title>
+<!-- Load React and ReactDOM from CDN -->
+<script src="https://unpkg.com/react@18/umd/
+react.development.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/
+umd/react-dom.development.js" crossorigin></script>
+<!-- Babel for JSX transformation -->
+<script src="https://unpkg.com/@babel/standalone/
+babel.min.js"></script>
+<!-- Load MUI from CDN -->
+<link rel="stylesheet" href="https://fonts.googleapis
+.com/css?family=Roboto:300,400,500,700&display=swap" />
+<script src="https://unpkg.com/@mui/material@
+5.0.0-rc.1/umd/material-ui.development.js" crossorigin>
+</script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const {
+Button,
+Container,
+Typography,
+TextField,
+} = MaterialUI;
+const { useState, useEffect } = React;
+function App() {
+const [count, setCount] = useState(0);
+const [name, setName] = useState('');
+useEffect(() => {
+document.title = \`Count: \${count}\`;
+}, [count]);
+return (
+<Container>
+<Typography variant="h2" component="h1"
+gutterBottom>
+Hello, React with Material-UI and Hooks!
+</Typography>
+<Typography variant="h5">
+Count: {count}
+</Typography>
+<Button variant="contained" color="primary"
+onClick={() => setCount(count + 1)}>
+Increment
+</Button>
+<TextField
+label="Name"
+value={name}
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+onChange={(e) => setName(e.target.value)}
+variant="outlined"
+margin="normal"
+fullWidth
+/>
+<Typography variant="h6">
+Name: {name}
+</Typography>
+</Container>
+);
+}
+const rootElement = document.getElementById('root');
+const root = ReactDOM.createRoot(rootElement);
+root.render(<App />);
+</script>
+</body>
+</html>
+- DO NOT DELETE PREVIOUS CODE. DO NOT RETURN A CODE
+SNIPPET. RETURN THE ENTIRE CODE. Only ADD to existing code
+to implement the task properly. DO NOT COMMENT PARTS OF
+THE CODE OUT AND WRITE /*...rest of the code */ or something
+similar. DO NOT COMMENT ANY PARTS OF THE CODE OUT.
+DO NOT COMMENT ANY PARTS OF THE CODE OUT FROM
+PREVIOUS CODES.
+- DO NOT COMMENT /* Other sections remain the same */. ALL
+THE CODE MUST EXIST. ALL YOU ARE DOING IS ADDING FUNC￾TIONALITY. ADDING FUNCTIONALITY - DO NOT REMOVE
+ANY PREVIOUS CODE.
+- The entire file should be less than 420 lines of code. MUST BE
+LESS THAN 420 LINES OF CODE.
+- DO NOT LOAD ANYTHING ELSE IN THE CDN. Specifically, DO
+NOT USE: MaterialUI Icon, Material UI Lab.
+- Do not return separate code files. All the components should be
+in one code file and returned.
+- Do not type import statements. Assume that MUI and react are
+already imported libraries, so to use the components simply do
+so like this: const {Button, Container, Typography, TextField } =
+MaterialUI; or const { useState, useEffect } = React;
+- DO NOT USE THESE MUI COMPONENTS: Calendar, DatePicker,
+TimePicker, SwipeableViews, SwipeableViewsVirtualizer, Fade, Mop￾bileStepper as they do not exist.
+F Few-shot Example for Self-Invoking GPT
+try {{
+const response = await fetch('https://api.openai.com/v1
+/chat/completions', {{
+method: 'POST',
+headers: {{
+'Content-Type': 'application/json',
+'Authorization': `Bearer {openai_api_key}`
+}},
+body: JSON.stringify({{
+model: 'gpt-4',
+messages: [
+{{
+role: 'system',
+content: 'You are a helpful assistant providing
+clothing recommendations based on user preferences.'
+}},
+{{
+role: 'user',
+content: `
+Based on the following preferences, provide a list
+of recommended clothing items in the following JSON
+format:
+[
+{{
+"id": 6,
+"itemName": "Striped T-Shirt",
+"description": "A classic striped t-shirt made
+of 100% cotton.",
+"imageUrl": "https://example.com/striped￾tshirt.jpg",
+"size": "M",
+"brand": "H&M",
+"price": 19.99
+}},
+...
+]
+Preferences: XYX
+Ensure the JSON is valid and adheres strictly to
+this format. Do not type any additional text,
+only provide the JSON.`
+}}
+]
+}})
+}});
+const result = await response.json();
+const parsedData = JSON.parse(result.choices[0].message.
+content);
+setRecommendations(parsedData);
+}} catch (err) {{
+setError(err.message);
+}} finally {{
+setLoading(false);
+}}
+G Few-shot Example for Self-Invoking OpenAI
+for Images
+try:
+response = await fetch('https://api.openai.com/v1/chat
+/completions', {{
+'method': 'POST',
+'headers': {{
+'Content-Type': 'application/json',
+'Authorization': 'Bearer {openai_api_key}'
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+}},
+'body': json.dumps({{
+'model': 'gpt-4',
+'messages': [
+{{
+'role': 'system',
+'content': 'You are a helpful assistant
+providing grocery recommendations based on
+dietary preferences and restrictions.'
+}},
+{{
+'role': 'user',
+'content': \"\"\"
+Based on the following dietary preferences
+and restrictions, provide a list of
+recommended grocery items in the following
+JSON format:
+[
+{{
+"name": "Organic Quinoa",
+"description": "A gluten-free,
+high-protein grain.",
+"category": "Grains",
+"nutritionalInfo": {{
+"calories": 120,
+"fat": 2.1,
+"protein": 4.4,
+"carbs": 21.3
+}},
+"compatibility": "Vegan, Gluten-Free,
+Vegetarian"
+}},
+...
+]
+Preferences and Restrictions: {{preferences}}
+Ensure the JSON is valid and adheres strictly
+to this format. Do not type any additional
+text, only provide the JSON.
+\"\"\"
+}}
+]
+}})
+}})
+result = await response.json()
+parsed_data = json.loads(result['choices'][0]['message']
+['content'])
+# Fetch images for each recommendation
+for item in parsed_data:
+image_response = await fetch('https://api.openai.com/
+v1/images/generations', {{
+'method': 'POST',
+'headers': {{
+'Content-Type': 'application/json',
+'Authorization': 'Bearer {openai_api_key}'
+}},
+'body': json.dumps({{
+'prompt': f"An image of {{item['name']}},
+a {{item['category']}} item.",
+'n': 1,
+'size': "256x256"
+}})
+}})
+image_result = await image_response.json()
+item['imageUrl'] = image_result['data'][0]['url']
+set_recommendations(parsed_data)
+except Exception as err:
+print(err)
+set_error(str(err))
+finally:
+set_loading(False)
+H Prompt for Iteration Within Steps to Debug
+User Message
+Please fix the problem that the user describes: {problem}
+System Message
+A coding task has been implemented for a project we are working
+on. For context, this is the project description: {spec}. The task was
+this: {task }. This is the faked_data: {faked_data}. However, the task
+was not implemented fully correctly. The user explains what is
+wrong in the problem {problem}. There is already existing code in
+the index.html file. Using the existing code {task_code}. Please fix
+the problem. PLEASE DO NOT DELETE EXISTING CODE. ONLY
+FIX THE BUG. Return the FULL CODE NEEDED TO HAVE THE
+APP WORK, INSIDE THE INDEX.HTML file.
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+I Design Matrix for Usage Scenario
+Person:Idea
+1. Non-native
+speakers
+interested in
+Chinese culture
+2. Visual
+learners
+struggling with
+language
+memorization
+3. Travel
+enthusiasts
+planning a trip
+to China
+4. Retired adult
+wanting to
+expand
+linguistic skills
+5. Busy
+university
+student wanting
+to study Chinese
+in his free time
+6. Travel
+enthusiasts
+planning a trip
+to China
+Person:Grounding
+- Confusion arises due to unfamiliarity with Chinese characters
+and their complex structure, slowing the learning process.
+- Difficulty in linking characters to their corresponding
+meaning or pronunciation, hindering vocabulary acquisition.
+- Traditional memorization methods offer little aid to visual
+learners who could better recall information through imagery.
+Approach:Idea (1)
+1. Pictorial
+spaced
+repetition
+learning
+2. Visual
+storytelling for
+language
+acquisition
+3. Cognitive load
+theory for
+efficient
+memorization
+Approach:Grounding (1)
+- Implement the spaced repetition system (SRS) algorithm to
+schedule review times according to each user’s progress,
+allowing items to reappear before they’re likely to be forgotten.
+- Incorporate visual images representing Chinese characters or
+words, enhancing the memory association between visual cues
+and corresponding meanings.
+- Integrate regular reviews into the learning process, which are
+fine-tuned according to the user’s performance, to further
+solidify memory and retention.
+- Leverage cognitive science principles such as interleaving
+(mixing similar tasks) and retrieval practice (recalling an item
+from memory), to increase learning effectiveness.
+Approach:Idea (2)
+1. Pictorial
+spaced
+repetition
+learning
+2. Visual
+storytelling for
+language
+acquisition
+3. Cognitive load
+theory for
+efficient
+memorization
+Approach:Grounding (2)
+- Integrate visual aids, such as illustrations or animations, that
+correlate with each word’s meaning to enhance understanding
+and recall.
+- Develop an algorithm that links related words and images
+together in a meaningful story, promoting stronger memory
+associations.
+- Make use of GPT to generate context-rich sentences or
+mini-stories, helping to create a narrative around each word or
+character.
+- Ensure design of the learning material caters to visual
+learners with a focus on vibrant, engaging, and contextually
+relevant graphical representations.
+Interaction:Idea
+1. Simple guess￾and-review quiz
+interface
+2. Visual
+dictionary
+flashcard
+interface
+3. Image-based
+language
+learning game
+interface
+Interaction:Grounding
+- The quiz interface should present the Chinese character or
+word along with its corresponding image.
+- The user then attempts to guess its meaning. If they respond
+accurately, the item is pushed back into the review cycle based
+on the SRS algorithm.
+- If the guess is incorrect, the correct meaning is displayed, and
+the item is scheduled for another review sooner.
+- Users should have a clear view of their progress and a way to
+navigate to previously learned words for self-study.
+J Spec for Usage Scenario
+Application Layout:
+- Divide the interface into three main sections: "Flashcards," "Quiz,"
+and "Progress."
+- The "Flashcards" section displays the Chinese character/word
+along with its corresponding image for visual association.
+- The "Quiz" section presents the character/word and image, prompt￾ing the user to input the meaning.
+- The "Progress" section shows the user’s performance metrics, such
+as accuracy rate and words mastered.
+User Interactions:
+- In the "Flashcards" section, users can click through the flashcards
+to study the character/word and its associated image.
+- In the "Quiz" section, users can type in their answer for the dis￾played character/word and image.
+- Users can click a "Show Answer" button to reveal the correct mean￾ing if they are unsure.
+
+--- PAGE ---
+
+CHI ’25, April 26-May 1, 2025, Yokohama, Japan Ma et al.
+- Users can navigate between the "Flashcards," "Quiz," and "Progress"
+sections using tabs or buttons.
+Inputs and Logic:
+- The app will use a pre-generated dataset of Chinese characters/-
+words, their meanings, and associated images.
+- The spaced repetition system (SRS) algorithm will determine the
+optimal interval for reviewing each character/word based on the
+user’s performance.
+- Correctly answered items in the "Quiz" section will have their
+review interval increased (pushed further back in the review cycle).
+- Incorrectly answered items will have their review interval de￾creased (scheduled for more frequent review).
+- The app will track the user’s progress, such as the number of
+words mastered and accuracy rates, and display this information in
+the "Progress" section.
+- Incorporate cognitive science principles like interleaving (mixing
+different types of content) and retrieval practice (actively recalling
+information) into the "Quiz" section to enhance learning effective￾ness.
+By combining visual associations with images, spaced repetition,
+and interactive quizzes, this UI aims to provide an engaging and
+effective way for non-Chinese speaking students to learn and retain
+Chinese characters and vocabulary.
+K Placeholder Data for Usage Scenario
+[
+{
+"id": 1,
+"chinese": "我学习中文",
+"meaning": "I study Chinese",
+"imagePath": "images/studying.jpg"
+},
+{
+"id": 2,
+"chinese": "你好吗?",
+"meaning": "How are you?",
+"imagePath": "images/greeting.jpg"
+},
+{
+"id": 3,
+"chinese": "这是一本书",
+"meaning": "This is a book",
+"imagePath": "images/book.jpg"
+},
+{
+"id": 4,
+"chinese": "我喜欢吃苹果",
+"meaning": "I like to eat apples",
+"imagePath": "images/apple.jpg"
+},
+{
+"id": 5,
+"chinese": "今天天气很好",
+"meaning": "The weather is nice today",
+"imagePath": "images/sunny.jpg"
+},
+{
+"id": 6,
+"chinese": "我们去公园吧",
+"meaning": "Let's go to the park",
+"imagePath": "images/park.jpg"
+},
+{
+"id": 7,
+"chinese": "这个房间很大",
+"meaning": "This room is big",
+"imagePath": "images/room.jpg"
+},
+{
+"id": 8,
+"chinese": "我喜欢听音乐",
+"meaning": "I like to listen to music",
+"imagePath": "images/music.jpg"
+},
+{
+"id": 9,
+"chinese": "我们去看电影吧",
+"meaning": "Let's go watch a movie",
+"imagePath": "images/movie.jpg"
+},
+{
+"id": 10,
+"chinese": "我想买一件新衣服",
+"meaning": "I want to buy a new piece of clothing",
+"imagePath": "images/shopping.jpg"
+},
+{
+"id": 11,
+"chinese": "我们去吃晚饭吧",
+"meaning": "Let's go eat dinner",
+"imagePath": "images/dinner.jpg"
+},
+{
+"id": 12,
+"chinese": "这个城市很繁华",
+"meaning": "This city is bustling",
+"imagePath": "images/city.jpg"
+},
+{
+"id": 13,
+"chinese": "我喜欢旅游",
+"meaning": "I like to travel",
+"imagePath": "images/travel.jpg"
+},
+{
+"id": 14,
+"chinese": "我们去运动吧",
+"meaning": "Let's go exercise",
+"imagePath": "images/exercise.jpg"
+},
+
+--- PAGE ---
+
+DynEx: Dynamic Code Synthesis with Structured Design Exploration for Accelerated Exploratory Programming CHI ’25, April 26-May 1, 2025, Yokohama, Japan
+{
+"id": 15,
+"chinese": "这个项目很有趣",
+"meaning": "This project is interesting",
+"imagePath": "images/project.jpg"
+}
+]
+L Plan for Usage Scenario
+(1) Set up the React application and create the main layout with
+the three sections: ’Flashcards’, ’Quiz’, and ’Progress’. Read in
+the pre-generated dataset of Chinese characters/words, their
+meanings, and associated images from the data endpoint.
+(2) Implement the ’Flashcards’ section with a display for the
+Chinese character/word and its corresponding image. Allow
+users to click through the flashcards.
+(3) Implement the ’Quiz’ section with a display for the Chinese
+character/word and its associated image. Allow users to input
+their answer and reveal the correct meaning. Integrate the
+spaced repetition system (SRS) algorithm to determine the
+optimal review interval for each character/word based on
+the user’s performance.
+(4) Implement the ’Progress’ section to display the user’s perfor￾mance metrics, such as accuracy rate and words mastered.
+Incorporate cognitive science principles like interleaving
+and retrieval practice into the ’Quiz’ section.
+(5) Call GPT to generate images for the Chinese characters/-
+words and associate them with the corresponding entries
+in the dataset. Display these images in the ’Flashcards’ and
+’Quiz’ sections.
+Received 20 February 2007; revised 12 March 2009; accepted 5 June 2009

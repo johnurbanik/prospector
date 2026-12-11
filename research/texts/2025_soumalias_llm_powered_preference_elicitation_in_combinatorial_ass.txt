@@ -1,0 +1,1563 @@
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+Ermis Soumalias * 1 Yanchen Jiang * 2 Kehang Zhu * 2 Michael Curry 3 Sven Seuken 1 David C. Parkes 2
+Abstract
+We study the potential of large language models
+(LLMs) as proxies for humans to simplify prefer￾ence elicitation (PE) in combinatorial assignment.
+While traditional PE methods rely on iterative
+queries to capture preferences, LLMs offer a one￾shot alternative with reduced human effort. We
+propose a framework for LLM proxies that can
+work in tandem with SOTA ML-powered prefer￾ence elicitation schemes. Our framework handles
+the novel challenges introduced by LLMs, such as
+response variability and increased computational
+costs. We experimentally evaluate the efficiency
+of LLM proxies against human queries in the well￾studied course allocation domain, and we investi￾gate the model capabilities required for success.
+We find that our approach improves allocative
+efficiency by up to 20%, and these results are ro￾bust across different LLMs and to differences in
+quality and accuracy of reporting.
+1. Introduction
+Preference elicitation (PE) is essential for effective decision￾making in high-dimensional settings. PE methods aim to
+balance two objectives: minimizing the cognitive burden
+on users by limiting the number of queries they ask, and
+maximizing the information obtained about user preferences
+for subsequent decision-making. The problem of PE arises
+across many domains. In this work, we focus on PE in
+combinatorial assignment (combinatorial auctions, combi￾natorial course allocation, etc.).
+The combinatorial assignment doamins suffers from the
+curse of dimensionality (i.e., the bundle space grows expo￾nentially in the number of items). Moreover, Nisan & Segal
+(2006) proved that, for arbitrary value functions, achieving
+*Equal contribution 1Department of Informatics, University
+of Zurich and ETH AI Center 2Harvard University 3Department
+of Computer Science, University of Illinois Chicago. Corre￾spondence to: Ermis Soumalias <ermis@if.uzh.ch>, Yanchen
+Jiang <yanchen jiang@g.harvard.edu>, Kehang Zhu <ke￾hangzhu@gmail.com>.
+full efficiency in combinatorial auctions requires an expo￾nential number of bids. To address this, most mechanisms
+in practice restrict users to report their preferences through
+structured languages. However, this limits the users’ ability
+to fully articulate their preferences (Nisan, 2000; Sandholm
+& Suri, 2000; Fujishima et al., 1999). Thus, the focus has
+shifted towards iterative mechanisms, where bidders interact
+with the mechanism over a series of rounds, providing only
+a limited amount of information in each round with the aim
+of maximizing the efficiency of the final allocation.
+In this work, we focus on the course allocation problem,
+a well-studied combinatorial assignment problem (Budish,
+2011; Budish & Kessler, 2021). In this problem, an educa￾tional institution must assign courses to students who often
+have combinatorial preferences over course bundles, and
+there is limited seat availability in each course. Budish et al.
+(2017) introduced the Course Match (CM) mechanism, a sig￾nificant improvement over previously existing approaches.
+CM has since been adopted by leading institutions such as
+Wharton at the University of Pennsylvania and Columbia
+Business School. However, CM’s reporting language is both
+restrictive and cognitively demanding. As a result, students
+often make reporting errors, which negatively impact the
+mechanism’s performance (Budish & Kessler, 2021). The
+iterative MLCM mechanism proposed by Soumalias et al.
+(2024b) addresses these limitations by allowing users to
+answer adaptively chosen comparison queries (CQs). This
+alleviates reporting errors and leads to significant efficiency
+gains. While CQs are easy for students to answer, a long se￾quence of iterative queries can still pose a cognitive burden,
+and students remain inherently limited by the mechanism’s
+reporting language.
+We study the use of LLMs as proxies, answering queries for
+humans guided by a small amount of textual human input,
+with the goal of both reducing the reporting burden for the
+users and allowing a richer expression of preferences. For
+instance, consider the following illustrative description of
+preferences:
+“I prefer to take courses that are scheduled as
+closely together as possible so I can have an extra
+day off. If courses have a laboratory section, I
+strongly prefer that it be in the morning. Course A
+and Course B complement each other, and I would
+1
+arXiv:2502.10308v1 [cs.AI] 14 Feb 2025
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+prefer to take them together to save time and effort.
+I do not want to take Course D and E together as
+they cover similar topics. Nonetheless, I need at
+least one of them to fulfill my requirements...”
+The textual description encodes combinatorial information
+about preferences without requiring commitment to any
+reporting language up-front, and it allows the students to
+easily express preferences over whole categories of courses
+(rather than labeling each one). It also provides a more
+natural elicitation process for students, who may find it
+easier to express their preferences in free text rather than
+answering tens of CQs.
+Our aim is to create a framework enabling a mechanism that
+requires structured input to also leverage such useful yet
+imprecise natural language input.
+A proxy-based approach to preference elicitation has been
+explored previously, demonstrating the potential of LLMs
+to simulate human responses (Horton, 2023; Manning et al.,
+2024; Park et al., 2024). We establish that natural language
+input can be used within SOTA mechanisms for combina￾torial assignment. Our framework takes into account the
+unique properties of LLMs by using carefully-chosen ac￾quisition functions to generate queries to the LLM proxy,
+chain of thought to improve the accuracy of the answer, and
+a noise-robust loss to incorporate that information. In exten￾sive experiments, we verify the significance of all of these
+decisions, and demonstrate the robustness of our approach
+to different LLM architectures and differences in the detail
+and accuracy of preference reporting. Using only a one-shot
+natural language input per agent, our framework improves
+allocative efficiency in realistic scenarios by up to 20%.
+2. Prior work
+In this section, we include prior work with a focus on the
+central course allocation problem and on LLMs. For a more
+comprehensive discussion of prior work on PE and machine
+learning in mechanism design, please see Appendix A.
+The course allocation problem The course allocation
+problem is a combinatorial assignment problem, motivated
+by the real-world challenge of assigning courses in busi￾ness schools, where students compete for limited seats to
+build their schedules. (Budish et al., 2017). Early methods
+for performing course assignments at business schools in￾cluded a draft and a bidding-based mechanism (Sonmez & ¨
+Unver ¨ , 2010; Brams & Straffin Jr, 1979); however, these
+created incentives for strategic manipulation and resulted
+in poor outcomes. As a combinatorial assignment problem,
+course allocation is subject to several impossibility results
+ruling out mechanisms with simultaneous good properties:
+most notably, combinatorial assignment mechanisms that
+are ex-post Pareto efficient and strategyproof must be dicta￾torships (Papai ´ , 2001; Hatfield, 2009).
+To escape this impossibility result, Budish (2011) proposed
+a mechanism that satisfies slightly relaxed versions of each
+of these desiderata: approximate competitive equilibrium
+from equal incomes (A-CEEI). At a high level, A-CEEI
+simulates a competitive equilibrium form equal incomes,
+but the market need not exactly clear, and students may have
+slightly different initial endowments of money.
+Budish et al. (2017) introduced Course Match (CM), a prac￾tical instantiation of A-CEEI tailored to the course alloca￾tion problem. In CM, students report their value for each
+course, as well as positive or negative pairwise interactions
+between courses (because the users make these reports via
+graphical user interface, this is called the “GUI language” or
+“GUI”). CM treats these reports as reliably reflecting student
+preferences, and uses them to heuristically search for an
+assignment of courses that constitutes an A-CEEI. CM has
+been successfully adopted at many leading institutions such
+as the Wharton School at the University of Pennsylvania
+and Columbia Business School (University of Pennsylvania;
+Columbia Business School).
+Machine Learning-powered Course Match Prior to
+CM’s adoption by Wharton, Budish & Kessler (2021) con￾ducted a lab experiment comparing it againt the previously
+used mechanism, the Bidding Points Auction. Students
+were happier with their allocation under CM and perceived
+it as more fair, leading to CM’s adoption in practice. At
+the same time, Budish & Kessler (2021) found that students
+seemed to have trouble with CM’s reporting language: they
+make limited use of its features, and they sometimes even
+appear to make outright errors. Motivated by this problem,
+Soumalias et al. (2024b) incorporated machine learning
+(ML) into the CM pipeline. While they start with the same
+user interface, they also ask students to answer pairwise
+CQs, which are easier for students. These CQs, combined
+with the reports submitted in the GUI language, are used to
+train neural network models of student preferences, which
+guide both query generation and the final allocation process.
+Language models as proxies for humans A growing
+body of research explores employing LLMs as proxies for
+human participants in social and economic studies. Horton
+(2023) provided an early demonstration of this approach by
+studying how LLM agents, endowed with carefully elicited
+human preferences, could generate interview responses that
+closely mirrored those given by human subjects. Building
+on this work, Park et al. (2024) investigated whether LLM￾based proxies could replicate qualitative interview responses
+as accurately as real participants. They found that LLM
+proxies matched human responses with an 85% accuracy,
+suggesting substantial potential for LLMs to substitute for
+2
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+human participants in certain contexts.
+Subsequent work expanded the scope of LLM agents to
+broader social and economic scenarios. For example, Brand
+et al. (2023) and Manning et al. (2024) studied how these
+models perform in auctions, negotiations, and marketing
+environments, providing further evidence that LLMs can ef￾fectively mimic human decision-making. More recently, re￾searchers have applied LLMs as autonomous pricing agents
+for companies (Fish et al., 2024) and as synthetic partici￾pants in auction design (Zhu et al., 2024).
+In concurrent work, Huang et al. (2025) explore the use of
+LLMs as proxies in combinatorial allocation domains, in
+contrast to our focus on large-scale combinatorial assign￾ment. This distinction introduces a different set of chal￾lenges, resulting in a different framework for PE.
+Mechanism Design for LLMs. A related area pioneered
+by Dutting et al. ¨ (2024) is that of mechanism design for
+LLMs. In this setting, agents—typically advertisers—
+compete to influence an LLM’s reply to a user’s query,
+aiming to better represent their interests. Soumalias et al.
+(2024a) introduce a truthful mechanism based on impor￾tance sampling that converges to the optimal distribution.
+Hajiaghayi et al. (2024) leverage retrieval-augmented gen￾eration to create an auction where a pre-generated ads are
+probabilistically retrieved for each discourse segment, ac￾cording to both their bid and relevance. Bergemann et al.
+(2024) explore an extension of this problem in which agents
+possess both private types and signals.
+3. Preference Elicitation Framework
+We build on the MLCM mechanism (Soumalias et al.,
+2024b), which initializes a cardinal ML model of each stu￾dent’s value function based on her GUI reports. Following
+the Bradley-Terry model (Bradley & Terry, 1952), this car￾dinal model is further trained using the student’s responses
+to pairwise comparison queries (CQs). In MLCM, the CQs
+are determined by a specialized acquisition function that
+maintains an ordinal list of schedules based on the student’s
+previous answers. Finally, an A-CEEI is calculated, treating
+each student’s ML model as her value function.
+We extend MLCM by designing a framework that allows stu￾dents to provide one-shot natural language input, enabling
+an LLM proxy to answer CQs on their behalf. This approach
+lets students express their preferences naturally and elimi￾nates the need for iterative interaction with the mechanism.
+Additionally, the LLM proxy can handle a large number of
+CQs without imposing any cognitive burden on the student,
+unlocking potential efficiency gains. While our implementa￾tion focuses on course allocation, in Section 6.3 we discuss
+its applicability to other combinatorial allocation settings.
+3.1. Noise Robust Loss
+LLM responses provide a valuable but inherently noisy
+signal for PE. To combat this this issue, we leverage the
+noise-robust generalized cross-entropy (GCE) loss (Zhang
+& Sabuncu, 2018) instead of the conventional binary cross
+entropy loss when training student models on pairwise CQs.
+This allows us to handle the LLM noise effectively, as for￾malized in the following result:
+Proposition 3.1. In our framework, as long as the LLM
+proxy accuracy is over 50%, the student’s true valuation
+function is a minimizer of the training loss in the noisy
+dataset produced by the LLM proxy.
+Proof. The proof is deferred to Appendix B.
+Remark 3.2. In our experiments in Section 5, for all LLM
+architectures tested, the LLM proxy accuracy is over 71%
+(see Table 4 as well as Appendix C.1). The proposition is
+thus relevant to our system’s real-world performance. In
+Section 5.7 we show the practical significance of GCE, as it
+doubles the effectiveness of our framework over BCE.
+3.2. Comparison Query Generation
+Although LLM proxies can respond to any number of
+queries without a cognitive cost to the student, each re￾sponse still imposes a computational cost to the mechanism.
+Thus, the choice of the acquisition function that selects the
+CQs is vital to both reduce computational costs and improve
+allocative efficiency.
+Although we do not fine-tune language models, our prefer￾ence learning problem from comparison queries has many
+similarities to reinforcement learning from human feedback
+(RLHF) (Bai et al., 2022); (1) We use CQs, and there is
+an inherent connection between our loss function and the
+Bradley-Terry model (see Appendix B.2 for details) (2)
+For each element of each CQ, we can choose among an
+enormous set of possible elements. (3) We face a similar
+Bayesian Optimization task; our goal is not to improve learn￾ing performance in itself. Rather, our goal is to maximize
+the student’s true value for the bundle she receives under
+her final trained model. This is similar to RLHF, where the
+goal is to maximize the user’s expected satisfaction with the
+generated answers (Bai et al., 2022).
+Given this connection to RLHF, we draw on recent work
+exploring different acquisition functions for this task
+(Dwaracherla et al., 2024). Because the best-performing
+acquisition functions in that line of research also leverage
+epistemic uncertainty, we create epistemic Monotone Value
+Neural Networks (eMVNNs), an extension of MVNNs (Weis￾steiner et al., 2022a) that can also represent the epistemic
+uncertainty of the network. MVNNs are a specialized ar￾chitecture for combinatorial allocation that incorporates at
+3
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+Figure 1. A schematic flowchart comparing Soumalias et al. (2024c) with the LLM proxy algorithm in this paper.
+a structural level the prior information that value functions
+are monotone and that the value of the empty bundle is zero.
+The best performance is achieved when queries are gener￾ated using Double Thompson Sampling, with uncertainty
+captured by the eMVNN. For more details on MVNNs and
+our eMVNNS, please see Appendices B.3 and B.4.
+Remark 3.3. Section 5.8 demonstrates the practical sig￾nificance of modeling epistemic uncertainty and choosing
+the appropriate acquisition function, as they double perfor￾mance versus all tested alternatives.
+4. Large Language Models
+In this section, we describe our use of LLMs: what infor￾mation they are given, and how we generate outputs. We
+emphasize that we use LLMs for two distinct purposes. The
+first and main purpose is as a proxy to answer CQs based on
+free-text preference descriptions provided by the students;
+these LLM proxies are part of our framework and would be
+used if it were actually deployed (Section 4.1). The second
+is as a surrogate student to generate free-text preference de￾scriptions from some underlying utility model; these are part
+of our experimental methodology, but would not be used if
+the mechanism were actually deployed—instead, real stu￾dents would produce free-text preference descriptions based
+on their actual preferences (Section 4.2).
+4.1. LLMs as Proxies for Comparison Queries
+Given students’ textual input, LLMs can extract underly￾ing preferences and answer CQs in place of the student,
+reducing cognitive load. However, in our experiments, we
+observed that directly prompting LLMs to answer CQs of￾ten leads to inaccuracies, particularly due to hallucinations
+when the input text is long and contains many courses.
+To address this issue, we implemented a structured chain-of￾thought (CoT) reasoning approach (Wei et al., 2022). The
+reasoning process guides the LLM step by step: first recall￾ing the items in the bundle, then systematically addressing
+key components such as preferences, complements, and
+substitutes, before arriving at a final choice. This approach
+reduces hallucinations and improves the accuracy of the
+LLM’s responses. Note that real students do not have to
+perform any CoT, as this is done by their LLM proxy.
+We designed a structured template using XML tags to or￾ganize the reasoning process into sections. A sketch of the
+template follows, where ellipses (‘...’) indicated omitted
+details for brevity:
+<PREFERENCES>
+Bundle A: [Recall the courses in the bundle and list
+matching preferences. e.g. ...]
+Bundle B: [...]
+</PREFERENCES>
+<COMPLEMENTS> [...] </COMPLEMENTS>
+<SUBSTITUTES> [...] </SUBSTITUTES>
+<REASONING> [...] </REASONING>
+<CHOICE> Bundle X </CHOICE>
+The full template, along with examples and detailed expla￾nations, is provided in Appendix C.3. An experimental
+analysis showing the importance of CoT is in Section 5.5.
+4.2. Simulated Student Responses
+We also use LLMs to simulate how students might describe
+their preferences in free text before answering CQs. In our
+experiments, Llama-3.1 8b (Dubey et al., 2024)
+1
+is given
+numerical utilities (including complements and substitutes)
+1
+In Section 5.6 we test our framework with various LLM archi￾tectures and observe similarly strong results.
+4
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+from Soumalias et al. (2024b) and instructed to write a first￾person narrative that omits explicit numbers. The LLM
+was instructed to adopt the role of a student describing
+their preferences qualitatively, avoiding direct numerical
+outputs. A sketch of the template follows, where ellipses
+(‘...’) indicated omitted details for brevity:
+Please act as a student describing their course
+preferences for the upcoming semester.
+Write a detailed, first-person paragraph about
+your preferences based on the following informa￾tion: [...]
+Aim for qualitatively detailed description and
+avoid saying exact numerical values [...]
+The full prompt template is in Appendix C.2, with a simu￾lated student response example in Appendix C.4. Further
+experiments (Appendix C.5) show the framework remains
+effective with when responses are made more concise.
+5. Experiments
+In this section, we experimentally evaluate our LLM￾powered PE framework.
+5.1. Experiment Setup
+We use the Course Allocation Simulator from Soumalias
+et al. (2024b) because it offers a unique combination of
+extensive preference data and validated error rates from
+real lab experiments. Specifically, its configuration closely
+mirrors the results in Budish & Kessler (2021), matching
+both the frequency and severity of student mistakes within
+a 1% margin. To focus solely on learning performance, we
+set all course capacities to infinity, ensuring that each stu￾dent can receive any combination of five courses. In line
+with our LLM-based design (Sections 4.1 and 4.2), we first
+convert each synthetic student’s cardinal preferences into a
+free-text description using Llama-3.1. These narratives are
+then passed to the LLM proxy, which answers comparison
+queries by interpreting the student’s stated preferences. Fur￾ther implementation details, including our hyperparameter
+optimization (HPO) protocol, are provided in Appendix D.2.
+5.2. Efficiency Results
+In Figure 2a we plot the student’s allocated bundle value
+against the number of CQs answered by her proxy LLM.2
+We normalize the value of the bundle each student receives
+by the bundle that the student would have received based
+on her initial GUI reports. Our results demonstrate that,
+2Note that in our framework, each student provides only a
+single piece of natural language input in a one-shot manner. Thus,
+the x-axis reflects the computational cost for the mechanism rather
+than the cognitive effort required from the student.
+with just one natural language input from the student, our
+framework increases allocative value by 19.3%. Further￾more, the student prefers her allocation under our frame￾work in 74% percent of the cases. For context, in this same
+simulation, MLCM, the SOTA mechanism for course allo￾cation, increases allocative efficiency by 14.2% using 20
+student-answered CQs. This highlights the effectiveness
+of our framework in improving allocation outcomes with
+significantly lower student effort.
+5.3. Learning Performance
+Metric Whole Test Set Top 10% Quantile
+Before After Before After
+MAEC 46.14 30.69 51.23 27.96
+KT 0.266 0.389 0.121 0.283
+MSEC 3475 1942 4172 1500
+R2
+C −0.62 0.22 −2.50 0.14
+Table 1. Comparison of learning metrics before and after applying
+our framework. Each metric is reported for the whole test set
+and the top 10% quantile in terms of student value. Shown are
+averages over 100 runs. Winners based on a paired t-test with
+α = 1% marked in gray.
+To assess our framework’s impact on the generalization
+performance of a student’s ML model, in Figure 2b we plot
+(MAEC ), a shift invariant measure of the mean absolute
+error against the number of LLM-answered CQs.
+We focus on a shift-invariant regression metric because the
+allocation algorithm assigns to each student the bundle with
+the highest predicted value–based on her ML model–that is
+attainable for her. Thus, learning a student’s value function
+up to a constant shift suffices, since it results in the same
+(optimal) allocation as the true value function under any
+set of constraints. Similarly, we focus on the student’s
+top quantile of bundles, as these are the most critical for
+ensuring high-value allocations. Our results demonstrate
+that our framework leads to an immediate and significant
+reduction in MAEC , nearly halving its original value.
+In Table 1, we further analyze the impact of our framework
+on the generalization performance of a student’s ML model
+using both rank-based and shift-invariant learning metrics.
+We report results for the top quantile to assess performance
+in the most consequential part of the bundle space, as well
+as across the entire bundle space to measure overall general￾ization. In Appendix D.3 we present an expanded version of
+this table and find similarly strong results for more quantiles.
+Table 1 demonstrates that our framework—using just a sin￾gle natural language input from the student—substantially
+enhances all learning metrics, both rank-based and shift￾invariant. This improvement is even more pronounced in
+5
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+0 50 100 150 200 250 300
+Elicited CQs
+90
+100
+110
+120
+Normalized Allocated Bundle Value
+(a) Normalized allocated bundle
+0 50 100 150 200 250 300
+Elicited CQs
+25
+30
+35
+40
+45
+50
+MAE - Centered (Top 10% Quantile)
+(b) Centered MAE.
+Figure 2. Comparison of (a) normalized allocated bundle value and (b) centered MAE, both as functions of the number of LLM-answered
+CQs. Shown are averages over 100 instances including 95% CIs.
+the top quantile, the most critical region from a Bayesian
+optimization perspective. Moreover, the performance gains
+achieved by our framework are statistically significant at the
+α = 1% confidence level for all metrics and quantiles.
+Taken together, our results in Sections 5.2 and 5.3 show that
+our LLM-powered PE framework leads to vastly improved
+learning performance and allocative efficiency.
+5.4. Robustness to Students’ Mistakes
+In this section, we evaluate our framework’s performance
+when changing the severity of the students’ mistakes in the
+GUI language. To do this, we multiply all parameters af￾fecting their mistake profile in the simulator by a constant γ.
+For γ > 1, students make more mistakes than in the default
+profile, and for γ < 1 the opposite is true. Importantly, we
+do not change any of the hyperparameters of our framework
+compared to their optimized values for our default setting.
+In Table 3, we present the normalized allocation value, and
+percentage of instances where our framework increases al￾locative value (over just the GUI reports) as a function of
+the mistake multiplier. We observe that our framework im￾proves average allocation even for γ = 0.5. Importantly,
+mistakes do not scale linearly; in that case, students make
+about half the amount of mistakes reported in Budish &
+Kessler (2021), and the severity of those mistakes is re￾duced by over 80% (Soumalias et al., 2024b, Section 7.4).
+Overall, these results demonstrate that our framework is
+robust to varying mistake severity, consistently improving
+allocation outcomes even under significantly reduced or
+amplified error profiles.
+5.5. Evaluating the Effectiveness of Chain of Thought
+In this section, we evaluate the effectiveness of CoT prompt￾ing. We compare using our framework with and without the
+CoT reasoning teamplate introduced in Section 4.1.
+Table 2 reveals that incorporating CoT significantly im￾proves performance across all metrics: the accuracy of the
+LLM proxy increases from 59% to 72%, and the normalized
+allocated bundle values show statistically significant gains
+(visualized in Figure 3). Without CoT, despite using opti￾mal hyperparameters, performance improvements remain
+statistically insignificant. This comprehensive improvement
+in accuracy is further illustrated in Figure 8 (Appendix C.6),
+demonstrating the critical role of CoT reasoning in enhanc￾ing performance.
+0 50 100 150 200 250 300
+Elicited CQs
+80
+90
+100
+110
+120
+Allocated Bundle Value (%)
+With CoT
+Without CoT
+No Improvement (100%)
+Figure 3. Comparison of the normalized allocated bundle value
+with and without the Chain-of-Thought (CoT) reasoning approach
+using LLaMA 3.1 8b model. The use of CoT results in a statisti￾cally significant improvement in the allocated bundle value.
+5.6. LLM architecture ablation test
+In this section, we evaluate our framework’s robustness to
+LLM architectural variations. As detailed in Section 4, our
+experiments employ two distinct LLMs: the LLM proxy
+used by our framework to finetune the student’s ML model
+(Section 4.1), and the LLM simulating student textual input
+6
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+Version Normalized % of Runs P-value Accuracy
+Value ± CI Better Worse (%)
+w/ CoT 119.34 ± 6.50 74 26 6.8e-8 72.3
+w/o CoT 103.34 ± 6.71 60 40 3.3e-1 59.6
+Table 2. Allocated bundle values, statistical significance, and LLM
+accuracy with and without CoT.
+.
+Noise Normalized % of Runs P-value
+Mult. Value ± CI Better Worse
+0.5 103.93 ± 6.76 52 48 0.132
+0.75 108.66 ± 7.31 66 34 0.013
+0.9 106.08 ± 8.22 54 46 0.079
+1 119.34 ± 6.46 74 26 3.41e-8
+1.1 113.05 ± 8.39 66 34 0.002
+1.25 122.64 ± 8.12 74 26 9.37e-7
+Table 3. Normalized allocated bundle value with our framework
+as a function of the noise multiplier used. Shows are averages
+over 100 runs over 100 runs for the default noise level and 50
+runs for all others, including 95% CIs. We also show the % of
+cases where our framework improves a student’s allocation, and
+the significance of these results.
+to our framework (Section 4.2).
+Table 4 presents performance results across different LLM
+architectures for both student simulation and CQ answering.
+The results demonstrate remarkable consistency: allocation
+value improves by 19–22% (with high statistical signifi￾cance) across all configurations, with student allocations
+improving in 80–82% of cases. This robust performance
+stems from consistently high CQ accuracy (72–75%) by the
+LLM proxy across all configurations. As expected, commer￾cial, larger models outperform open-sourced smaller models,
+though we primarily use the latter for cost efficiency. These
+findings demonstrate our framework’s adaptability to both
+architectural variations and diverse natural language inputs,
+with further analysis of CQ accuracy sensitivity presented
+in Section 5.9.
+5.7. Comparing BCE against GCE
+In this section, we study the effect of the GCE loss in im￾proving our framework’s performance. We compare allo￾cation value under the default model parametrization (Ap￾pendix D.2) with a version using standard binary cross￾entropy (BCE) loss. Both versions were allocated the same
+compute time for hyperparameter optimization (HPO), as
+detailed in Appendix D.2.
+Similar to our main results in Section 5.2, in Figure 2a we
+plot the student’s allocated bundle value, as a function of
+0 50 100 150 200 250 300
+Elicited CQs
+80
+90
+100
+110
+120
+Allocated Bundle Value (%)
+GCE
+BCE
+No Improvement (100%)
+Figure 4. Normalized allocated bundle value as a function of the
+number of LLM-answered CQs. We compare GCE versus BCE as
+the training loss for the LLM-answered CQs. Shown are averages
+over 50 instances including 95% CIs.
+the number of CQs answered by the student’s LLM proxy.
+We observe that for any number of CQs, GCE outperforms
+BCE. Importantly, GCE increases allocation value by an
+average of 19.3% using 300 CQs, while BCE only achieves
+an increase of 8.3%, and GCE has a much more significant
+p-value (6.84 × 10−8
+).
+5.8. Comparing Different Acquisition Functions
+In this section, we evaluate the importance of the acquisition
+function in our framework’s performance. We compare the
+allocation value across different acquisition functions, using
+the default parametrization of our framework as described in
+Appendix D.2, while varying only the acquisition function
+responsible for selecting the CQs.
+Table 5 highlights the effectiveness of Double Thomp￾son Sampling, which doubles the improvement in alloca￾tion value compared to the second-best acquisition func￾tion—from 10.95% to 19.34%. Notably, Double Thomp￾son Sampling is also recognized as a superior acquisition
+function in RLHF settings (Dwaracherla et al., 2024). In￾terestingly, all other acquisition functions tested, including
+random selection, exhibit nearly identical performance.
+5.9. LLM Accuracy Robustness Test
+In this section, we evaluate our framework’s robustness to
+variations in the accuracy of the proxy LLM. Given the
+consistently high performance (72–75%) of tested LLM
+architectures (Section 5.6), we employ simulated LLMs to
+explore a broader accuracy range. Specifically, for each CQ
+chosen by the acquisition function, we provide the correct
+reply with probability equal to the simulated LLM accu￾7
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+LLM LLM Allocation Value % Better CQ Accuracy P-value
+Surrogate Proxy ± CI (%)
+ChatGPT ChatGPT 120.67 ± 8.44 82 72.11 9.84e-6
+LLaMA ChatGPT 121.72 ± 8.76 82 73.70 8.38e-6
+LLaMA LLaMA 119.34 ± 6.50 74 71.69 6.8e-8
+Table 4. LLM-powered PE framework performance under different LLM architectures. Each setup involves one LLM acting as a surrogate
+student, simulating the student’s natural language input to the mechanism and another LLM proxy answering CQs based on the input. We
+report the normalized allocated bundle value, the percentage of instances where our framework improves allocative efficiency, the CQ
+accuracy of the CQ answerer LLM, and the statistical significance of the allocated bundle value results (p-value). Shown are averages over
+at least 50 runs for each configuration, including 95% confidence intervals (CIs).
+Acqu. Normalized % Runs P-value
+Function Value ± CI Better Worse
+DoubleTS 119.34 ± 6.50 74 26 6.8e-8
+Infomax 110.51 ± 8.05 66 34 0.014
+Boltzmann 110.95 ± 8.86 60 40 0.019
+Random 109.86 ± 9.00 64 36 0.037
+Table 5. Normalized allocated bundle value with our framework for
+various acquisition functions. Shows are averages including 95%
+CIs. We also show the % of cases where our framework improves
+a student’s allocation, and the significance of these results.
+racy, assuming i.i.d. mistakes.3
+Importantly, for this test,
+we do not perform HPO, but instead use the values for all
+hyperparameters determined in our default setting.
+Table 6 demonstrates our framework’s robustness: it contin￾ues to improve allocation value even when LLM accuracy
+drops to 60%. This robustness is particularly noteworthy
+given that all tested LLMs maintain 72–75% accuracy (Sec￾tion 5.6). For comparison, the state-of-the-art mechanism
+by Soumalias et al. (2024b) loses half its efficacy with just
+16% student error rate in CQ answers.4
+6. Discussion and Conclusion
+6.1. Limitations of the Language Model
+Despite the clear benefits of using large language models
+(LLMs) to elicit preferences and answer comparison queries
+(CQs), we will discuss two important limitations here. First,
+while the model frequently demonstrates solid general rea￾soning skills, we have observed gaps in its quantitative
+reasoning: when comparisons hinge on numerical trade-offs
+or multi-attribute scoring, the model’s accuracy can suffer.
+Improving the model’s ability to precisely handle numerical
+3
+Figure 5 motivates this choice, as the LLM accuracy remains
+roughly constant throughout the process.
+4
+In their mechanism, the CQs are answered by real students,
+and prior work suggests that near-perfect accuracy by real students
+can generally be assumed.
+LLM CQ Normalized % of Runs P-value
+Accuracy Value ± CI Better Worse
+70% 126.50 ± 1.79 84.5 14.6 2.6e-135
+65% 118.03 ± 1.85 71.9 27.6 7.5e-70
+60% 104.29 ± 1.75 52.9 47.1 8.93e-7
+55% 85.76 ± 1.65 26.1 73.9 1.0
+Table 6. Normalized allocated bundle value with our framework
+for various levels of simulated LLM accuracy. Shows are averages
+over 1000 runs including 95% CIs. We also show the % of cases
+where our framework improves a student’s allocation, and the
+significance of these results.
+relationships is a key challenge for future research.
+Second, although LLMs can effectively understand user
+preferences in a broad, qualitative sense, their grasp of pars￾ing user requests and assigning ordinal value among diverse
+items may remain imperfect. Nonetheless, we anticipate that
+continued advancements in language model architectures
+and fine-tuning techniques will help bridge this gap.
+6.2. Cost Considerations
+A further practical concern with current LLMs is the cost
+associated with their use. In our experiments, each student
+required roughly 300 comparison queries, amounting to an
+average of 0.1 million input tokens and nearly the same
+amount of output tokens in the CoT response. At scale,
+these token counts could become prohibitively expensive,
+especially for advanced models with higher per-token pric￾ing. Luckily, our experiments show that we are not reliant
+on advanced models, and even using open-sourced models
+with smaller parameter sizes like LLaMA 3.1 8b, we are
+still able to achieve significant results.
+Encouragingly, both the capabilities and cost structures of
+LLMs are rapidly evolving. For instance, in a pilot study
+using the GPT-o1 model (Zhong et al., 2024), we observed a
+substantial increase in CQ accuracy to over 80%. However,
+this experiment was halted due to the model’s high price.
+These developments suggest that, as the LLM ecosystem
+8
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+becomes more competitive, overall costs will likely decrease
+without sacrificing reasoning quality.
+6.3. Applications Beyond Course Allocation
+Although our experiments focus on the course allocation do￾main, the same LLM-based one-shot preference elicitation
+approach naturally extends to a wide array of settings in
+which agents have complex preferences over combinatorial
+outcomes. Our framework is broadly applicable to other iter￾ative combinatorial allocation mechanisms that use trained
+ML models to guide query generation, such as MLCA,
+ML-CCA, and BOCA (Brero et al., 2021; Soumalias et al.,
+2024b; Weissteiner et al., 2023); as detailed in Section 5.3,
+our framework improves the generalization of agents’ ML
+models, particularly in critical regions shown to enhance
+allocative outcomes (Soumalias et al., 2025).
+Incorporating LLM proxies into mechanisms offers a unique
+opportunity to streamline the elicitation process by reduc￾ing the time and cognitive effort required from participants,
+while also leading to more effective and equitable alloca￾tions. As LLMs continue to improve in both capability
+and affordability, they present a promising new approach
+for making mechanisms more practical and accessible in
+real-world applications.
+Broader Impact
+Our framework improves allocative value, while also reduc￾ing cognitive load on the participating agents. This has the
+potential of making complicated mechanisms more efficient,
+fair and accessible. The course assignment mechanism of
+Budish et al. (2017) was carefully tested before adoption
+to ensure that it actually improved student welfare and to
+understand its limitations. The same would be essential for
+any future improvements to the mechanism, such as our
+LLM proxy technique. We therefore see the potential for
+a positive broader impact on this and other problems, and
+expect that before any mechanism based on our work were
+deployed, it would in fact be studied carefully.
+References
+Ausubel, L. M. and Baranov, O. A practical guide to
+the combinatorial clock auction. Economic Journal,
+127(605):F334–F350, 2017.
+Ausubel, L. M., Cramton, P., and Milgrom, P. The clock￾proxy auction: A practical combinatorial auction design.
+In Cramton, P., Shoham, Y., and Steinberg, R. (eds.),
+Combinatorial Auctions, pp. 115–138. MIT Press, 2006.
+Bai, Y., Jones, A., Ndousse, K., Askell, A., Chen, A., Das￾Sarma, N., Drain, D., Fort, S., Ganguli, D., Henighan,
+T., Joseph, N., Kadavath, S., Kernion, J., Conerly, T.,
+El-Showk, S., Elhage, N., Hatfield-Dodds, Z., Hernandez,
+D., Hume, T., Johnston, S., Kravec, S., Lovitt, L., Nanda,
+N., Olsson, C., Amodei, D., Brown, T., Clark, J., McCan￾dlish, S., Olah, C., Mann, B., and Kaplan, J. Training
+a Helpful and Harmless Assistant with Reinforcement
+Learning from Human Feedback, April 2022.
+Balcan, M. F., Constantin, F., Iwata, S., and Wang, L. Learn￾ing valuation functions. In Conference on Learning The￾ory, pp. 4–1. JMLR Workshop and Conference Proceed￾ings, 2012.
+Bergemann, D., Bojko, M., Dutting, P., Leme, R. P., Xu, H., ¨
+and Zuo, S. Data-driven mechanism design: Jointly elic￾iting preferences and information, 2024. URL https:
+//arxiv.org/abs/2412.16132.
+Blum, A., Jackson, J., Sandholm, T., and Zinkevich, M.
+Preference elicitation and query learning. Journal of
+Machine Learning Research, 5:649–667, 2004.
+Bradley, R. A. and Terry, M. E. Rank analysis of incom￾plete block designs: I. the method of paired comparisons.
+Biometrika, 39(3/4):324–345, 1952.
+Brams, S. J. and Straffin Jr, P. D. Prisoners’ dilemma and
+professional sports drafts. The American Mathematical
+Monthly, 86(2):80–88, 1979.
+Brand, J., Israeli, A., and Ngwe, D. Using gpt for mar￾ket research. Harvard Business School Marketing Unit
+Working Paper, (23-062), 2023.
+Brero, G., Lubin, B., and Seuken, S. Probably approxi￾mately efficient combinatorial auctions via machine learn￾ing. In Proceedings of the 31st AAAI Conference on
+Artificial Intelligence, 2017.
+Brero, G., Lubin, B., and Seuken, S. Combinatorial auctions
+via machine learning-based preference elicitation. In
+Proceedings of the 27th International Joint Conference
+on Artificial Intelligence, 2018.
+Brero, G., Lubin, B., and Seuken, S. Machine learning￾powered iterative combinatorial auctions. arXiv preprint
+arXiv:1911.08042, Jan 2021.
+Budish, E. The combinatorial assignment problem: Ap￾proximate competitive equilibrium from equal incomes.
+Journal of Political Economy, 119(6):1061–1103, 2011.
+Budish, E. and Kessler, J. B. Can market participants report
+their preferences accurately (enough)? Management
+Science, 2021.
+Budish, E., Cachon, G. P., Kessler, J. B., and Othman, A.
+Course match: A large-scale implementation of approx￾imate competitive equilibrium from equal incomes for
+9
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+combinatorial allocation. Operations Research, 65(2):
+314–336, 2017.
+Columbia Business School. Course Match (Registration) |
+Students. https://students.business.columbia.edu/records￾registration/course-match-registration.
+Conitzer, V. Eliciting single-peaked preferences using com￾parison queries. In Proceedings of the 6th international
+joint conference on Autonomous agents and multiagent
+systems, pp. 1–8, 2007.
+Daskalakis, C., Gemp, I., Jiang, Y., Leme, R. P., Papadim￾itriou, C., and Piliouras, G. Charting the shapes of sto￾ries with game theory. arXiv preprint arXiv:2412.05747,
+2024.
+Deng, S., Wang, Y., and Savani, R. From natural language
+to extensive-form game representations. arXiv preprint
+arXiv:2501.17282, 2025.
+Dubey, A., Jauhri, A., Pandey, A., Kadian, A., Al-Dahle,
+A., Letman, A., Mathur, A., Schelten, A., Yang, A., Fan,
+A., et al. The llama 3 herd of models. arXiv preprint
+arXiv:2407.21783, 2024.
+Dutting, P., Feng, Z., Narasimhan, H., Parkes, D., and Ravin- ¨
+dranath, S. S. Optimal auctions through deep learning:
+Advances in differentiable economics. J. ACM, 2023.
+An earlier version appeared in Proceedings of the 36th
+International Conference on Machine Learning. ICML
+2019.
+Dutting, P., Mirrokni, V., Paes Leme, R., Xu, H., and Zuo, ¨
+S. Mechanism design for large language models. In
+Proceedings of the ACM Web Conference 2024, WWW
+’24, pp. 144–155, New York, NY, USA, 2024. Associa￾tion for Computing Machinery. ISBN 9798400701719.
+doi: 10.1145/3589334.3645511. URL https://doi.
+org/10.1145/3589334.3645511.
+Dwaracherla, V., Asghari, S. M., Hao, B., and Roy, B. V.
+Efficient exploration for llms, June 2024.
+Feng, Z., Narasimhan, H., and Parkes, D. C. Deep learning
+for revenue-optimal auctions with budgets. In Proceed￾ings of the 17th International Conference on Autonomous
+Agents and Multiagent Systems, pp. 354–362, 2018.
+Fish, S., Gonczarowski, Y. A., and Shorrer, R. I. Algorith￾mic collusion by large language models. arXiv preprint
+arXiv:2404.00806, 2024.
+Fujishima, Y., Leyton-Brown, K., and Shoham, Y. Taming
+the computational complexity of combinatorial auctions:
+Optimal and approximate approaches. In IJCAI, vol￾ume 99, pp. 548–553, 1999.
+Ghosh, A., Manwani, N., and Sastry, P. Making risk
+minimization tolerant to label noise. Neurocomput.,
+160(C):93–107, July 2015. ISSN 0925-2312. doi:
+10.1016/j.neucom.2014.09.081. URL https://doi.
+org/10.1016/j.neucom.2014.09.081.
+Golowich, N., Narasimhan, H., and Parkes, D. C. Deep
+learning for multi-facility location mechanism design. In
+Proceedings of the Twenty-seventh International Joint
+Conference on Artificial Intelligence and the Twenty-third
+European Conference on Artificial Intelligence, pp. 261–
+267, 2018.
+Hajiaghayi, M., Lahaie, S., Rezaei, K., and Shin, S. Ad auc￾tions for llms via retrieval augmented generation, 2024.
+URL https://arxiv.org/abs/2406.09459.
+Hatfield, J. W. Strategy-proof, efficient, and nonbossy quota
+allocations. Social Choice and Welfare, 33(3):505–515,
+2009.
+Horton, J. J. Large language models as simulated economic
+agents: What can we learn from homo silicus? Technical
+report, National Bureau of Economic Research, 2023.
+Huang, D., Marmolejo-Coss´ıo, F., Lock, E., and Parkes,
+D. Accelerated Preference Elicitation with LLM-Based
+Proxies, January 2025.
+Kuo, K., Ostuni, A., Horishny, E., Curry, M. J., Doo￾ley, S., Chiang, P.-y., Goldstein, T., and Dickerson,
+J. P. Proportionnet: Balancing fairness and revenue
+for auction design with deep learning. arXiv preprint
+arXiv:2010.06398, 2020.
+Lahaie, S. M. and Parkes, D. C. Applying learning algo￾rithms to preference elicitation. In Proceedings of the 5th
+ACM Conference on Electronic Commerce, 2004.
+Lock, E., Goldberg, P. W., and Marmolejo-Coss´ıo, F. Learn￾ing strong substitutes demand via queries. ACM Transac￾tions on Economics and Computation, 10(2):1–22, 2022.
+Manning, B. S., Zhu, K., and Horton, J. J. Automated
+social science: Language models as scientist and subjects.
+Technical report, National Bureau of Economic Research,
+2024.
+Mensfelt, A., Stathis, K., and Trencsenyi, V. Autoformal￾ization of game descriptions using large language models.
+arXiv preprint arXiv:2409.12300, 2024a.
+Mensfelt, A., Stathis, K., and Trencsenyi, V. Autoformal￾izing and simulating game-theoretic scenarios using llm￾augmented agents. arXiv preprint arXiv:2412.08805,
+2024b.
+10
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+Nisan, N. Bidding and allocation in combinatorial auctions.
+In Proceedings of the 2nd ACM Conference on Electronic
+Commerce, pp. 1–12, 2000.
+Nisan, N. and Segal, I. The communication requirements
+of efficient allocations and supporting prices. Journal of
+Economic Theory, 129(1):192–224, 2006.
+Papai, S. Strategyproof and nonbossy multiple assignments. ´
+Journal of Public Economic Theory, 3(3):257–271, 2001.
+Park, J. S., Zou, C. Q., Shaw, A., Hill, B. M., Cai, C.,
+Morris, M. R., Willer, R., Liang, P., and Bernstein, M. S.
+Generative agent simulations of 1,000 people. arXiv
+preprint arXiv:2411.10109, 2024.
+Ravindranath, S. S., Feng, Z., Li, S., Ma, J., Kominers, S. D.,
+and Parkes, D. C. Deep learning for two-sided matching.
+arXiv preprint arXiv:2107.03427, 2021.
+Ravindranath, S. S., Jiang, Y., and Parkes, D. C. Data mar￾ket design through deep learning. In Oh, A., Naumann,
+T., Globerson, A., Saenko, K., Hardt, M., and Levine, S.
+(eds.), Advances in Neural Information Processing Sys￾tems, volume 36, pp. 6662–6689. Curran Associates, Inc.,
+2023. URL https://proceedings.neurips.
+cc/paper_files/paper/2023/file/
+1577ea3eaf8dacb99f64e4496c3ecddf-Paper-Conference.
+pdf.
+Sandholm, T. and Suri, S. Improved algorithms for opti￾mal winner determination in combinatorial auctions and
+generalizations. In AAAI/IAAI, pp. 90–97, 2000.
+Sonmez, T. and ¨ Unver, M. U. Course bidding at business ¨
+schools. International Economic Review, 51(1):99–123,
+2010.
+Soumalias, E., Curry, M. J., and Seuken, S. Truthful
+aggregation of llms with an application to online ad￾vertising, 2024a. URL https://arxiv.org/abs/
+2405.05905.
+Soumalias, E., Zamanlooy, B., Weissteiner, J., and Seuken,
+S. Machine learning-powered course allocation. In
+Proceedings of the 25th ACM Conference on Eco￾nomics and Computation, EC ’24, pp. 1099, New
+York, NY, USA, 2024b. Association for Computing
+Machinery. ISBN 9798400707049. doi: 10.1145/
+3670865.3673573. URL https://doi.org/10.
+1145/3670865.3673573.
+Soumalias, E., Heiss, J., Weissteiner, J., and Seuken, S.
+Prices, bids, values: One ml-powered combinatorial auc￾tion to rule them all, 2025. URL https://arxiv.
+org/abs/2411.09355.
+Soumalias, E. N., Weissteiner, J., Heiss, J., and Seuken, S.
+Machine learning-powered combinatorial clock auction.
+Proceedings of the AAAI Conference on Artificial Intel￾ligence, 38(9):9891–9900, Mar. 2024c. doi: 10.1609/
+aaai.v38i9.28850. URL https://ojs.aaai.org/
+index.php/AAAI/article/view/28850.
+Tacchetti, A., Strouse, D., Garnelo, M., Graepel, T., and
+Bachrach, Y. A neural architecture for designing truthful
+and efficient auctions. arXiv preprint arXiv:1907.05181,
+2019.
+University of Pennsylvania. Course Match.
+Wang, T., Jiang, Y., and Parkes, D. C. Gemnet: Menu￾based, strategy-proof multi-bidder auctions through deep
+learning. In Proceedings of the 25th ACM Conference
+on Economics and Computation, EC ’24, pp. 1100,
+New York, NY, USA, 2024. Association for Comput￾ing Machinery. ISBN 9798400707049. doi: 10.1145/
+3670865.3673454. URL https://doi.org/10.
+1145/3670865.3673454.
+Wei, J., Wang, X., Schuurmans, D., Bosma, M., Xia, F., Chi,
+E., Le, Q. V., Zhou, D., et al. Chain-of-thought prompting
+elicits reasoning in large language models. Advances in
+neural information processing systems, 35:24824–24837,
+2022.
+Weissteiner, J. and Seuken, S. Deep learning—powered
+iterative combinatorial auctions. Proceedings of the
+AAAI Conference on Artificial Intelligence, 34(02):
+2284–2293, Apr. 2020. doi: 10.1609/aaai.v34i02.
+5606. URL https://ojs.aaai.org/index.
+php/AAAI/article/view/5606.
+Weissteiner, J., Heiss, J., Siems, J., and Seuken, S.
+Monotone-value neural networks: Exploiting prefer￾ence monotonicity in combinatorial assignment. In
+Proceedings of the Thirty-First International Joint Con￾ference on Artificial Intelligence, IJCAI-22, pp. 541–
+548. International Joint Conferences on Artificial Intelli￾gence Organization, 7 2022a. doi: 10.24963/ijcai.2022/
+77. URL https://doi.org/10.24963/ijcai.
+2022/77. Main Track.
+Weissteiner, J., Wendler, C., Seuken, S., Lubin, B., and
+Puschel, M. Fourier analysis-based iterative combina- ¨
+torial auctions. In Proceedings of the Thirty-First In￾ternational Joint Conference on Artificial Intelligence,
+IJCAI-22, pp. 549–556. International Joint Conferences
+on Artificial Intelligence Organization, 7 2022b. doi:
+10.24963/ijcai.2022/78. URL https://doi.org/
+10.24963/ijcai.2022/78. Main Track.
+Weissteiner, J., Heiss, J., Siems, J., and Seuken, S. Bayesian
+optimization-based combinatorial assignment. Proceed￾11
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+ings of the AAAI Conference on Artificial Intelligence, 37,
+2023.
+Zhang, H. and Conitzer, V. Learning the valuations of a k￾demand agent. In International Conference on Machine
+Learning, pp. 11066–11075. PMLR, 2020.
+Zhang, Z. and Sabuncu, M. Generalized Cross Entropy Loss
+for Training Deep Neural Networks with Noisy Labels.
+In Advances in Neural Information Processing Systems,
+volume 31. Curran Associates, Inc., 2018.
+Zhong, T., Liu, Z., Pan, Y., Zhang, Y., Zhou, Y., Liang, S.,
+Wu, Z., Lyu, Y., Shu, P., Yu, X., et al. Evaluation of
+openai o1: Opportunities and challenges of agi. arXiv
+preprint arXiv:2409.18486, 2024.
+Zhu, K., Horton, J. J., Jiang, Y., Parkes, D. C., and Shah,
+A. V. Evidence from the synthetic laboratory: Language
+models as auction participants, 2024. Presented at the
+NeurIPS 2024 Workshop on Behavioral Machine Learn￾ing.
+12
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+A. More Prior Work
+Preference elicitation and learning theory Blum et al. (2004) and Lahaie & Parkes (2004) frame the preference elicitation
+problem in terms of learning theory, adapting tools for learning boolean functions from few queries to the problem of
+learning valuation functions. Many other works build in the same direction (Conitzer, 2007; Balcan et al., 2012; Zhang &
+Conitzer, 2020; Lock et al., 2022).
+Iterative auctions with machine learning Some auctions ask for bids in multiple rounds, such as the combinatorial clock
+auction (CCA) (Ausubel et al., 2006), which generated over USD 20 billion in revenue from high-stakes spectrum auctions
+between 2012 and 2014 (Ausubel & Baranov, 2017).
+More sophisticated iterative mechanisms attempt to make optimal queries to maximize allocative efficiency while minimizing
+the reporting burden on participants. Brero et al. (2017; 2018) introduced this technique, using support vector regression to
+model bidders’ value functions. Brero et al. (2021) generalized these techniques and applied them to a realistic combinatorial
+domain motivated by spectrum auctions, and showed better allocative efficiency than the CCA.
+Other authors have improved on this work by using neural networks (Weissteiner & Seuken, 2020), by learning value
+functions in the Fourier domain (Weissteiner et al., 2022b), by imposing monotonicity constraints on the neural network
+value functions (Weissteiner et al., 2022a), and by using estimations of uncertainty to choose queries in an active learning
+style (Weissteiner et al., 2023). More recently, this framework has been adapted to use demand queries instead of value
+queries, similar to the interaction paradigm of the CCA (Soumalias et al., 2024c). Soumalias et al. (2025) showed how both
+query types can be leveraged to create the most efficient ICA to date.
+Machine learning for mechanism design Machine learning, particularly deep learning, has been increasingly applied to
+mechanism design. Dutting et al. ¨ (2023) introduced deep neural networks for auction design, improving representational
+flexibility. This approach, termed differentiable economics, has since been extended to budget-constrained bidders (Feng
+et al., 2018), payment minimization (Tacchetti et al., 2019), multi-facility location (Golowich et al., 2018), fairness-revenue
+trade-offs (Kuo et al., 2020), two-sided matching (Ravindranath et al., 2021), and data markets (Ravindranath et al., 2023).
+Structural advancements, such as Wang et al. (2024), achieve exact strategy-proofness rather than approximate incentive
+compatibility. Unlike the present work, this line of work focuses on searching through the space of mechanisms, rather than
+using ML for preference elicitation in a fixed mechanism. Moreover, these methods primarily address settings with additive
+and unit-demand valuations, leaving problems with combinatorial allocations, such as the course allocation problem, largely
+unaddressed.
+LLMs for Translating Natural-Language Descriptions to Formal Game Models A related thread of research explores
+how LLMs can interpret free-form textual narratives and translate them into formal, game-theoretic structures (Daskalakis
+et al., 2024; Mensfelt et al., 2024a;b; Deng et al., 2025). Mensfelt et al. (2024a;b) map textual inputs to logic-based
+representations of smaller or simultaneous-move games, Daskalakis et al. (2024) address more complex, story-like sequences
+by constructing extensive-form games that allow subsequent equilibrium analysis, and Deng et al. (2025) translate game
+descriptions in natural language into game-theoretic extensive-form representations. While these works focus on different
+problem settings than course allocation, they illustrate broader opportunities for harnessing LLMs to extract actionable,
+structured information from informal descriptions—an approach that aligns with our use of free-text inputs to inform
+combinatorial assignments.
+B. Details from Section 3
+B.1. Ommited Proofs
+Proposition 3.1 Proof. Ghosh et al. (2015) showed that, under uniform label noise with a noise rate η ≤
+c−1
+c
+, where c is the
+number of classes, the minimizer of a symmetric loss function over a noiseless dataset is also the minimizer of the same
+loss function over a noisy dataset. Since c = 2 in our case, label noise is inherently uniform and this requirement becomes
+η ≤ 0.5.
+The GCE loss is known to be symmetric (Zhang & Sabuncu, 2018), so the student’s true valuation function minimizes the
+GCE loss on the noisy dataset generated by the LLM responses.
+13
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+Algorithm 1 Mixed training for regression model M
+Input: {Xreg, yreg}, {Xclass, yclass}
+Parameters: epochs treg, learning rate ηreg, regularization parameter λreg, epochs tclass, learning rate ηclass, regularization
+parameter λclass
+Output: Parameters of trained ML model M
+1: θ0 ← initialize parameters of the ML model M
+2: for i = 1 to treg do
+3: lossreg ← 0
+4: for each (x, y) in {Xreg, yreg} do
+5: yˆ ← Mθi−1 (x)
+6: lossreg ← lossreg + lreg(y, yˆ) + λreg Pθ
+2
+i−1
+7: end for
+8: θi ← ADAM(θi−1, lossreg, ηreg)
+9: end for
+10: for i = treg + 1 to treg + tclass do
+11: lossclass ← 0
+12: for each ((x1, x2), y) in {Xclass, yclass} do
+13: yˆ1 ← Mθi−1 (x1)
+14: yˆ2 ← Mθi−1 (x2)
+15: yˆ ← 1
+1+e−(ˆy1−yˆ2)
+16: lossclass ← lossclass + lclass(y, yˆ) + λclass Pθ
+2
+i−1
+17: end for
+18: θi ← ADAM(θi−1, lossclass, ηclass)
+19: end for
+20: return θtreg+tclass
+B.2. Mixed Training Algorithm and Connection to the Bradley-Terry Model
+In this section, we reprint the training algorithm of Soumalias et al. (2024b) for integrating GUI reports (regression data)
+and CQs (ordinal data) into the training of MVNNs.
+The core idea of Algorithm 1 is to first train the ML model on the student’s GUI reports, and then finetune that training on
+her CQ responses. During the regression phase, the algorithm uses a typical regression loss, which compares the real-valued
+output of the model, M(·), to the inferred value from the student’s GUI input for a particular schedule (Line 1).
+In contrast, for CQs, we transform the model’s real-valued outputs for two schedules, x1 and x2, using the sigmoid function
+f(x) = 1
+1+e−x . This yields a predicted probability within the [0, 1] range, where 1
+1+e−(ˆy1−yˆ2)
+represents the likelihood that
+the student finds schedule x1 preferable to schedule x2 (Line 1). Note that this predicted probability is exactly the one
+under the Bradley-Terry model (Bradley & Terry, 1952). This predicted probability is then compared with the actual binary
+preference expressed by the student: 1 if she preferred x1, and 0 otherwise (Line 1).
+The training process runs for a total of treg + tclass epochs, after which the final set of parameters is returned (Line 1).
+B.3. Monotone Value Neural Networks (MVNNs)
+In this section, we reporting the original definition of MVNNs introduced in Weissteiner et al. (2022a):
+Definition B.1 (MVNN). An MVNN Mi
+: X → R≥0 for agent i ∈ N is defined as
+Mi(x) := Wi,Kiφ0,ti,Ki−1
+
+. . . φ0,ti,1 (Wi,1
+(Dx) + b
+i,1
+). . .
+(1)
+• Ki + 2 ∈ N is the number of layers (Ki hidden layers),
+• {φ0,ti,k }
+Ki−1
+k=1 are the MVNN-specific activation functions with cutoff t
+i,k > 0, called bounded ReLU (bReLU):
+φ0,ti,k (·) := min(t
+i,k
+, max(0, ·)) (2)
+14
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+• Wi
+:= (Wi,k)
+Ki
+k=1 with Wi,k ≥ 0 and b
+i
+:= (b
+i,k)
+Ki−1
+k=1 with b
+i,k ≤ 0 are the non-negative weights and non-positive
+biases of dimensions d
+i,k × d
+i,k−1
+and d
+i,k, whose parameters are stored in θ = (Wi
+, bi
+).
+• D := diag 
+1
+c1
+, . . . ,
+1
+cm
+
+is the linear normalization layer that ensures Dx ∈ [0, 1] and is not trainable.
+Remark B.2 (Initiaization). We always use the initialization scheme from Weissteiner et al. (2023, Section 3.2 and
+Appednix E), which offers crucial advantages over standard initialization schemes as discussed in Weissteiner et al. (2023,
+Section 3.2 and Appednix E).
+B.4. Epistemic MVNNs (eMVNNs)
+In this section, we introduce Epistemic MVNNs (eMVNNs), which extend the standard MVNN architecture by incorporating
+an ensemble-based method to estimate epistemic uncertainty. Epistemic uncertainty reflects the model’s lack of knowledge
+about certain regions of the input space and is crucial for guiding active learning and preference elicitation tasks. We
+formally define Epistemic MVNNs below.
+Definition B.3 (Epistemic MVNNs). An Epistemic MVNN for agent i ∈ N is defined as an ensemble of M independently
+initialized MVNNs, denoted by {M(j)
+i
+: X → R≥0}M
+j=1, where each network is defined as in Definition B.1. For a given
+bundle x ∈ X , the prediction distribution is represented by the set of outputs from the ensemble:
+ME
+i
+(x) = {M(j)
+i
+(x) : j = 1, . . . , M}.
+The mean prediction and epistemic uncertainty are defined as follows:
+1. Mean prediction:
+yˆi(x) = 1
+M
+X
+M
+j=1
+M(j)
+i
+(x),
+2. Epistemic uncertainty:
+σ
+2
+i
+(x) = 1
+M
+X
+M
+j=1
+
+M(j)
+i
+(x) − yˆi(x)
+2
+.
+Here, σi(x) denotes the standard deviation of the ensemble’s predictions and serves as a measure of epistemic uncertainty.
+Remark B.4. Motivated by the connection of our problem to RLHF highlighted in Section 3, we use M = 10 following
+(Dwaracherla et al., 2024).
+Remark B.5. Note that the mean prediction of an eMVNN preserves the structural properties of MVNNs. Specifically:
+• Zero value for the empty bundle: Since each MVNN in the ensemble is designed to map the empty bundle to zero,
+the mean prediction, as a convex combination of these outputs, also assigns a zero value to the empty bundle.
+• Monotonicity: Each MVNN is a monotone function by construction, as its weights are constrained to be non-negative.
+The mean of monotone functions is itself monotone, ensuring that the mean prediction of the eMVNN is also monotone.
+15
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+C. Details of LLM Proxies
+C.1. Accuracy of LLM CQs over rounds
+0 50 100 150 200 250 300
+Elicited CQs
+40
+50
+60
+70
+80
+90
+100
+LLM CQ Accuracy %
+Mean
+Figure 5. LLM CQ accuracy (evaluated using LLaMA 3.1 as the language model) as a function of the number CQs already answered by
+the LLM. Note that later CQs are expected to be both more informative and harder to answer, as they are generated based on an acquisition
+function that takes into account both the current ML model, and its epistemic uncertainty. Nonetheless, accuracy remains high even with
+many queries. Shown are averages over 100 instances including 95% CIs.
+In Figure 5, we observe that the LLM proxy accuracy remains relatively constant throught the ML model’s finetuning on
+CQs. Note that CQs are not chosen independently; instead, queries are chosen based on acquisition functions (Dwaracherla
+et al., 2024) that take into account both the student’s ML model and its epistemic uncertainty. Thus, later queries are
+expected to be more informative and harder to answer since the student’s value model has been already improved based on
+the previous queries.
+C.2. Student Preference Conversion Prompt
+Please act as a student describing their course preferences for the upcoming semester.
+Write a detailed, first-person paragraph about your preferences based on the
+following information:
+Course Preferences (ordered from highest to lowest value within each tier):
+High Priority Courses:
+{format_tier_courses(high_pref)}
+Medium Priority Courses:
+{format_tier_courses(medium_pref)}
+Lower Priority Courses:
+{format_tier_courses(low_pref)}
+Course Relationships:
+16
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+Overlapping Content (Substitutes) - These are courses that HARMS YOU when taken together
+compared to taking only one, and the more the worse:
+{chr(10).join(f"- {group}" for group in substitute_groups)}
+Complementary Courses (Complements) - These are courses that BENEFITS YOU HARMS YOU when
+taken together compared to taking only one, and the more the better:
+{chr(10).join(f"- {group}" for group in complement_groups)}
+Additional Constraints:
+- Budget Constraint: {student.budget:.2f}
+{f"- Time Gap Penalty: {student.timegap_penalty}" if student.timegap_penalty != 0 else ""}
+{f"- Overload Penalty: {student.overload_penalty}" if student.overload_penalty != 0 else
+""}
+Please write a natural, detailed explanation of these preferences as if you were the
+student. Include:
+1. Your strongest course interests, explaining them in order of preference within each
+priority tier
+2. How you’re thinking about course combinations, discussing specific synergies and
+overlaps:
+- When describing overlapping courses, explain how much the overlap affects your
+interest
+- When describing complementary courses, explain how much additional value you see in
+taking them together
+3. Your overall strategy for course selection, considering both your budget constraints
+and the strength of course relationships
+4. Any specific scheduling or workload considerations
+Keep the tone conversational and authentic to how a student would describe their course
+preferences. Make sure to reference both your relative preferences within each tier
+and the specific impacts of course combinations on your overall academic plan. Your
+response should be three paragraph: the first paragraph should list all the top and
+medium tier courses you want to pick, and any courses that comes with each that might
+be complementary (good) or subtitutes (bad). The second paragraph should clearly and
+detailedly state ALL OF THE bundles of courses that are complements and bundles of
+courses that are substitutes for you; for each, explain how much it hurts you when
+you take different numbers of courses from that bundle. You should cover all the
+complement bundles and substitute bundles given to you - leave nothing out. The thrid
+paragraph concludes and highlights other concerns. Aim for qualitatively detailed
+description and avoid saying exact numerical values in the output (e.g. it’s fine to
+say ’taking x and x together is suboptimal, taking x, x and x together even more
+suboptimal, and taking x,x,x, and x together should really be avoided, (so on so
+forth until the size of the complement/substitute set).’, but not fine to say ’My
+value for course 16 is 102.45’, or ’x and x together decreases my utility by 43%
+"""
+C.3. Comparison Query Prompt
+Based on these student preferences:
+{student_preferences_text}
+Compare:
+Bundle A: {format_bundle(bundle1)}
+Bundle B: {format_bundle(bundle2)}
+to choose the better bundle.
+Please ignore budget constraint if it’s mentioned in the preference - pretend it doesn’t
+exist.
+Your response must use these EXACT tags below, and ONLY include the tags, end your
+response after that. The text between tags should be concise.
+17
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+’’’
+<PREFERENCES>
+Bundle A: [First recall the courses in Bundle, then list matching preferences, e.g.
+Bundle A contains Courses X, X, (list all courses in Bundle A). Course X is high
+preference, Course X is mid preference, Course X is low preference]
+Bundle B: [First recall the courses in Bundle, then list matching preferences, e.g.
+Bundle B contains Courses X, X, (list all courses in Bundle B). Course X is high
+preference, Course X is mid preference, Course X is low preference]
+</PREFERENCES>
+<COMPLEMENTS>
+Bundle A: [First recall the courses in Bundle, then list complementary relationships with
+magnitudes or "None", e.g. Bundle A contains Courses X, X, (list all courses in
+Bundle A). Course X and Course X are complements which helps moderately when taken
+together, Course X, Course X, and Course X are complements and helps significantly
+when taken together]
+Bundle B: [First recall the courses in Bundle, then list complementary relationships with
+magnitudes or "None", e.g. Bundle B contains Courses X, X, (list all courses in
+Bundle B). Course X and Course X are complements which helps moderately when taken
+together, Course X, Course X, and Course X are complements and helps significantly
+when taken together]
+</COMPLEMENTS>
+<SUBSTITUTES>
+Bundle A: [First recall the courses in Bundle, then list substitute relationships with
+magnitudes or "None", e.g. Bundle A contains Courses X, X, (list all courses in
+Bundle A). Course X and Course X are substitutes which harms moderately when taken
+together, Course X, Course X, and Course X are substitutes and harms significantly
+when taken together]
+Bundle B: [First recall the courses in Bundle, then list substitute relationships with
+magnitudes or "None", e.g. Bundle B contains Courses X, X, (list all courses in
+Bundle B). Course X and Course X are substitutes which harms moderately when taken
+together, Course X, Course X, and Course X are substitutes and harms significantly
+when taken together]
+</SUBSTITUTES>
+<REASONING>
+[Provide your concise reasoning in a few sentences, e.g. From the above, in terms of
+preferences, Bundle X is better. In terms of the presence and magnitude of
+complements, Bundle X is better. In terms of magnitude and precense of substitutes,
+bundle X is better. Considering the tradeoffs, Bundle X is better.]
+</REASONING>
+<CHOICE>Bundle X</CHOICE>
+’’’
+C.4. Example of A Synthetic Student
+Course Preferences (ordered from highest to lowest value within each tier):
+High Priority Courses:
+1. Course 20 (value: 117.96)
+2. Course 19 (value: 115.30)
+Medium Priority Courses:
+Lower Priority Courses:
+1. Course 21 (value: 56.26)
+2. Course 7 (value: 55.99)
+3. Course 14 (value: 55.73)
+4. Course 17 (value: 55.71)
+5. Course 25 (value: 54.02)
+6. Course 2 (value: 52.66)
+18
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+7. Course 22 (value: 52.37)
+8. Course 3 (value: 52.07)
+9. Course 6 (value: 51.39)
+10. Course 8 (value: 50.80)
+11. Course 16 (value: 50.80)
+12. Course 1 (value: 49.36)
+13. Course 9 (value: 46.22)
+14. Course 13 (value: 45.73)
+15. Course 23 (value: 45.31)
+16. Course 15 (value: 45.18)
+17. Course 18 (value: 43.96)
+18. Course 4 (value: 43.71)
+19. Course 24 (value: 42.64)
+20. Course 5 (value: 42.55)
+21. Course 10 (value: 42.34)
+22. Course 12 (value: 41.71)
+23. Course 11 (value: 40.76)
+Course Relationships:
+Overlapping Content (Substitutes) - These are courses that HARMS YOU when taken together
+compared to taking only one, and the more the worse:
+- Courses 19, 13, 16 overlap in content. Taking any two reduces their combined value by
+40%
+- Courses 20, 25, 3, 17, 11 overlap in content. Taking any two reduces their combined
+value by 40%
+Complementary Courses (Complements) - These are courses that BENEFITS YOU HARMS YOU when
+taken together compared to taking only one, and the more the better:
+- Courses 19, 12 complement each other. Taking any two increases their combined value by
+40%
+- Courses 20, 12, 5, 9 complement each other. Taking any two increases their combined
+value by 40%
+Additional Constraints:
+- Budget Constraint: 1.00
+C.5. Synthetic Student Response and Effect of Conciseness on Performance
+C.5.1. NATURAL LANGUAGE DESCRIPTIONS OF PREFERENCES
+The natural language descriptions provided by the student are a critical component of our framework. Below is an example
+of a detailed, baseline response using the prompt in Section C.2:
+“I’ve got a pretty clear idea of what I’m looking for in the upcoming semester. For high-priority courses, I’m really set on
+taking Course 25 and Course 15 - both of these courses are at the top of my list, and I think they’d be a great foundation for
+the semester. In terms of medium-priority courses, I’d love to take Course 10, Course 24, Course 14, Course 21, Course 5,
+Course 4, Course 7, Course 3, Course 22, Course 19, Course 1, Course 23, Course 13, Course 16, Course 8, Course 12,
+Course 18, Course 2, Course 17, Course 9, Course 6, Course 20, and Course 11. I’m not as attached to these courses, but I
+think they’d all be great additions to my schedule. Some of these courses have potential complements or substitutes, though -
+for example, Course 25, Course 5, Course 1, Course 19, and Course 24 all overlap in content, which means taking any two
+of these courses reduces their combined value by a significant amount, and taking all five would be really suboptimal. On
+the other hand, Course 25, Course 3, Course 11, and Course 22 complement each other, so taking any two of these courses
+increases their combined value, and taking all four would be a real bonus.
+When it comes to course combinations, I’m thinking about both the complements and substitutes. The overlapping courses I
+mentioned earlier are definitely something to watch out for - taking any two of Course 25, Course 5, Course 1, Course 19,
+and Course 24 together is suboptimal, taking any three is even worse, and taking all five is basically a no-go. On the other
+hand, taking any two of Course 25, Course 3, Course 11, and Course 22 together is a good thing, and taking all four would
+be even better. I’m also aware that Course 15, Course 12, and Course 4 overlap in content, which means taking any two
+of these courses together is suboptimal, and taking all three is really suboptimal. However, taking any two of Course 15,
+Course 17, and Course 23 together is a good thing, and taking all three would be even better. I’m trying to balance out my
+19
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+course load to make the most of these relationships - I don’t want to take too many courses that overlap in content, but I also
+want to take advantage of the complements.
+Overall, my strategy for course selection is to prioritize my high-priority courses and then try to balance out my medium￾priority courses to take advantage of the complements and avoid the substitutes. I’m also thinking about my budget
+constraint - I don’t want to take on too much of a financial burden, so I’m trying to be mindful of the costs associated with
+each course. In terms of scheduling and workload, I’m a bit concerned about how I’ll fit everything in - I’ve got a lot of
+courses on my list, and I don’t want to overload myself. I’m hoping to work with my advisor to figure out a schedule that
+makes sense and allows me to make the most of my course load.”
+This comprehensive response effectively conveys the student’s preferences and provides sufficient detail to inform our
+mechanism. However, in practice, students might not always provide responses at this level of detail. To understand how
+response conciseness impacts our framework’s performance, we introduce two alternative levels of brevity:
+• Moderately Brief: Responses are prompted to be limited to approximately 180 words. While the LLM may not always
+adhere exactly to this constraint, the intent is to capture a moderately detailed response.
+• Highly Brief: Responses are prompted to be limited to approximately 80 words. Again, the LLM might not strictly
+follow this word limit, but the responses are qualitatively much shorter and less detailed.
+These levels are tested by asking the LLM proxy simulating student responses to adhere to the respective word constraints.
+Below are examples of the moderately brief and highly brief responses:
+Moderately Brief (∼180 words): “I’m really interested in taking Course 21, as it has the highest value among all the
+options. If I can’t take it, my next choice would be Course 13. I also want to take Course 8, which is my only medium-priority
+course. Within the lower-priority tier, I’m interested in Course 6, Course 16, and Course 2. I’m aware that Course 13 and
+Course 3 have overlapping content, so taking both would be suboptimal. Similarly, taking Course 21, Course 11, Course 2,
+and Course 18 together would also be suboptimal. On the other hand, taking Course 13, Course 8, Course 24, and Course 5
+together would be beneficial, as it would increase the combined value. The same applies to taking Course 21, Course 12,
+Course 8, Course 5, and Course 22 together.
+In terms of bundles, I’d like to avoid taking Course 13 and Course 3 together, as it would be suboptimal. Taking both would
+be bad, taking all three (Course 13, Course 3, and Course 2) would be even worse, and taking all four (Course 13, Course 3,
+Course 2, and Course 10) would be really bad. I’d also like to avoid taking Course 21, Course 11, Course 2, and Course
+18 together, as it would be suboptimal. Taking any two would be bad, taking all three would be worse, and taking all four
+would be really bad. On the other hand, taking Course 13, Course 8, Course 24, and Course 5 together would be beneficial,
+as it would increase the combined value.”
+Highly Brief (∼80 words): “My top priority courses are Course 11 and Course 18. I’m interested in Course 19, Course 16,
+and Course 22, but they’re not as crucial. I also consider Course 21, Course 13, and Course 20 as potential options. For
+Course 6, Course 25, and Course 5, I’m not as enthusiastic. Course 23 and Course 2 are decent choices, but I’m not sure
+about Course 17, Course 15, and Course 1. Course 8 and Course 3 are somewhat appealing, but Course 9 and Course 24
+are less desirable. Course 14, Course 12, Course 7, and Course 4 are not my first choices.”
+These variations allow us to test the robustness of our framework when students provide less detailed descriptions.
+C.5.2. IMPACT OF BREVITY ON VALUE AND CORRECTNESS
+Table 7 summarizes the performance for each level of brevity, including normalized allocated bundle values, correctness
+rates, and statistical significance metrics. The correctness rates show only minor differences between the baseline (72.3%),
+moderately brief (71.7%), and highly brief (68.04%) versions. However, these differences in correctness significantly impact
+the normalized allocated bundle value, dropping from 119% for the baseline to 110% for the moderately brief version and
+106% for the highly brief version. Notably, while the moderately brief version still demonstrates statistically significant
+improvement, the highly brief version does not.
+We evaluate the framework’s performance by measuring both the normalized allocated bundle value and the correctness of
+the LLM in answering comparison queries. Figure 6 plots the changes in normalized allocated bundle value as the number
+of elicited CQs increases, while Figure 7 shows the correctness of the LLM at answering comparison queries.
+20
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+Brevity Level Normalized Value CQ Correctness % of Runs P-value
+± CI % Better Worse
+Baseline 119.34 ±6.50 72.3 74 26 6.84 × 10−8
+Moderately Brief 110.35 ±8.52 71.7 58 42 0.021
+Highly Brief 106.54 ±8.29 68.04 52 48 0.129
+Table 7. Summary of performance metrics for varying levels of brevity.
+0 50 100 150 200 250 300
+Elicited CQs
+80
+90
+100
+110
+120
+Allocated Bundle Value (%)
+Brevity Level
+Baseline
+Moderately Brief
+Highly Brief
+No Improvement (100%)
+Figure 6. Normalized allocated bundle value as a function of elicited CQs for different brevity levels.
+C.5.3. DISCUSSION
+These results suggest that our framework is robust to a degree when students provide less detailed responses. However, as
+the level of brevity increases, the framework’s performance deteriorates. This is intuitive since the mechanism relies on the
+student’s textual descriptions to answer comparison queries accurately. To mitigate this, incentivizing students to provide
+thorough responses or leveraging more advanced language models with better correctness guarantees can help maintain high
+performance.
+C.6. Additional Figures
+In this section, we present supplementary analyses and results that provide additional insights into our experimental findings.
+Figure 8 demonstrates the impact of Chain-of-Thought (CoT) reasoning on the LLM’s accuracy in processing constraint
+queries. This analysis complements our main results by showing the direct relationship between CoT implementation and
+improved model performance.
+C.7. Discussion
+These results suggest that our framework is robust to a degree when students provide less detailed responses. However, as
+the level of conciseness increases, the framework’s performance deteriorates. This is intuitive since the mechanism relies on
+the student’s textual descriptions to answer comparison queries accurately. To mitigate this, incentivizing students to provide
+thorough responses or leveraging more advanced language models with better correctness guarantees can help maintain high
+performance.
+21
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+0 50 100 150 200 250 300
+Elicited CQs
+55
+60
+65
+70
+75
+80
+LLM Correct Probability
+Brevity Level
+Mean (Baseline)
+Mean (Highly Brief)
+Mean (Moderately Brief)
+Figure 7. Correctness rate of the LLM at answering comparison queries for different brevity levels.
+C.8. Examples of comparison query output
+The following is a correct answer for one CQ.
+<PREFERENCES> Bundle A: Bundle A contains Courses 1, 9, 12, 22, 24. Course 22 is high
+preference, Course 9 is low preference, Courses 1, 12, 24 are not mentioned in
+preferences. Bundle B: Bundle B contains Courses 8, 9, 12, 16, 22. Course 22 is high
+preference, Course 9 is low preference, Courses 8, 12, 16 are not mentioned in
+preferences. </PREFERENCES>
+<COMPLEMENTS> Bundle A: Bundle A contains Courses 1, 9, 12, 22, 24. Course 22 and Course
+12 are complements which helps significantly when taken together, Course 9 and Course
+22 are complements which helps moderately when taken together. Bundle B: Bundle B
+contains Courses 8, 9, 12, 16, 22. Course 22 and Course 12 are complements which
+helps significantly when taken together, Course 9 and Course 16 are complements which
+helps significantly when taken together. </COMPLEMENTS>
+<SUBSTITUTES> Bundle A: Bundle A contains Courses 1, 9, 12, 22, 24. Course 22 and Course
+12 are substitutes which harms moderately when taken together, Course 9 and Course 12
+are substitutes which harms moderately when taken together. Bundle B: Bundle B
+contains Courses 8, 9, 12, 16, 22. Course 22 and Course 12 are substitutes which
+harms moderately when taken together, Course 9 and Course 12 are substitutes which
+harms moderately when taken together. </SUBSTITUTES>
+<REASONING> From the above, in terms of preferences, both bundles are similar since both
+contain high and low preference courses. In terms of the presence and magnitude of
+complements, Bundle B is better as it has two significant complements. In terms of
+magnitude and presence of substitutes, both bundles are similar. Considering the
+tradeoffs, Bundle B is better. </REASONING>
+<CHOICE>Bundle B</CHOICE>
+The following is an incorrect answer for the CQ. The difference between the two bundles is minimal, and the LLM simply
+compared the number of areas where each bundle excels.
+<PREFERENCES> Bundle A: Bundle A contains Courses 9, 12, 14, 17, 21. Course 14 is high
+22
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+0 50 100 150 200 250 300
+Elicited CQs
+50
+55
+60
+65
+70
+75
+80
+LLM Correct Probability
+Mean (with CoT)
+Mean (without CoT)
+Figure 8. Comparison of the LLM Correct Probability with and without the Chain-of-Thought (CoT) reasoning approach using LLaMA
+3.1 8b model. The use of CoT increases the correctness probability from 59% to over 70%, enabling the pipeline to achieve statistically
+significant value improvements.
+preference, Course 9 is low preference. Bundle B: Bundle B contains Courses 2, 14,
+17, 21, 22. Course 14 and Course 22 are high preference. </PREFERENCES>
+<COMPLEMENTS> Bundle A: Bundle A contains Courses 9, 12, 14, 17, 21. Course 14 and
+Course 9 are complements which helps significantly when taken together. Course 12 and
+Course 14 are complements which helps significantly when taken together. Bundle B:
+Bundle B contains Courses 2, 14, 17, 21, 22. Course 14 and Course 22 are complements
+which helps significantly when taken together. </COMPLEMENTS>
+<SUBSTITUTES> Bundle A: Bundle A contains Courses 9, 12, 14, 17, 21. Course 14 and
+Course 12 are substitutes which harms moderately when taken together. Bundle B:
+Bundle B contains Courses 2, 14, 17, 21, 22. Course 14 and Course 22 are substitutes
+which harms significantly when taken together. </SUBSTITUTES>
+<REASONING> From the above, in terms of preferences, Bundle B is better. In terms of the
+presence and magnitude of complements, Bundle A is better. In terms of magnitude and
+presence of substitutes, Bundle A is better. Considering the tradeoffs, Bundle A is
+better. </REASONING>
+<CHOICE>Bundle A</CHOICE>
+23
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+D. Details from Section 5
+D.1. Neural Network Architecture and Training Algorithm Details
+Similar to Soumalias et al. (2024b), for the baseline architecture of the student’s ML model, we used MVNNs (Weissteiner
+et al., 2022a). These are a special neural network architecture designed to model monotone value functions in combinatorial
+assignment problem. The training algorithm that we used to integerate both the student’s GUI reports and the LLM-answered
+CQs is the algorithm proposed in Soumalias et al. (2024b), as that algorithm was designed to trained on exactly the same
+dataset types as we have.
+D.2. Hyperparameter Optimization (HPO)
+In this section, we describe our hyperparameter optimization (HPO) methodology and the parameter ranges used.
+Given the computational cost of querying LLMs, we employed simulated LLMs during the HPO process. First, we measured
+the accuracy of our default LLM architecture (as shown in Figure 5). During HPO, we simulated LLM responses by
+providing both correct and incorrect answers with probabilities that reflected the measured accuracy, assuming i.i.d. mistakes
+across queries.
+The training algorithm described in Soumalias et al. (2024b) begins by training a student’s ML model on her reports in
+the mechanism’s original language, creating a cardinal dataset from those reports. The model is then fine-tuned based on
+student-answered CQs. In our framework, however, LLMs perform this task instead of students. Therefore, we optimized
+hyperparameters related to training on CQs and the acquisition function responsible for selecting which CQs the LLM
+answers.
+Our optimization goal was to maximize the student’s allocated bundle value, which serves as the primary performance
+metric. For each configuration tested, we ran separate instances and averaged performance over 10 runs, using different
+seeds from those employed in the experiments presented in Section 5.
+The best-performing configuration and the full range of hyperparameters are provided in Table 8.
+Hyperparameter HPO-Range Winning Configuration
+LLM CQ Batch Size [1, 2, 4, 8, 16, 32] 1
+LLM CQ Epochs [2, 5, 10, 20, 50, 100, 200, 500, 1000] 10
+LLM CQ Learning Rate (0.0001, 0.1) 0.01
+LLM CQ Weight Decay [0, 1e-8, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1] 0.01
+LLM CQ Gradient Clipping [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10] 0.2
+LLM Generalized Cross Entropy q (0.001, 1.0) 0.3
+LLM CQs [200, 300, 500] 500
+LLM Acquisition Function [Boltzmann, Infomax, Random, Double TS] Double TS
+Table 8. HPO ranges and winning parameters for our framework.
+D.3. Detailed Learning Experiments
+In this section, we report a more detailed version of Table 1 from section Section 5.3.
+We observe that our framework causes a dramatic improvement in learning performance for all metrics and quantiles tested.
+24
+
+--- PAGE ---
+
+LLM-Powered Preference Elicitation in Combinatorial Assignment
+Metric Whole Test Set Top 10% Quantile Top 5% Quantile
+Before After Before After Before After
+MAEC 46.14 30.69 51.23 27.96 51.15 26.19
+KT 0.266 0.389 0.121 0.283 0.102 0.258
+MSEC 3475 1942 4172 1500 4139.6 1309.4
+R2
+C −0.62 0.22 −2.50 0.14 −3.52 0.11
+Table 9. Comparison of learning metrics before and after the LLM-elicited CQs. Each metric is reported for the whole test set, the top
+10% quantile, and the top 5% quantile in terms of student value. Metrics include MAE, Kendall’s Tau (KT), Mean Squared Error Centered
+(MSE-C), and R-squared centered (R
+2
+C ). Shown are averages over 100 runs. Winners based on a paired t-test with α = 1% are marked in
+grey.
+25

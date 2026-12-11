@@ -1,0 +1,2144 @@
+Confidence-Calibrated Small-Large Language Model Collaboration for
+Cost-Efficient Reasoning
+Chuang Zhang1
+, Zizhen Zhu2
+, Yihao Wei1
+, Bing Tian1
+,
+Junyi Liu1
+, Henan Wang1
+, Xavier Wang1
+, Yaxiao Liu1
+1Amazon Web Services 2Tsinghua University
+{zhangchg, weiyihao, tiabingn, liujunyi, henanwan, wangxy, liuyaxia}@amazon.com
+zzz23@mails.tsinghua.edu.cn
+Abstract
+Large language models (LLMs) demonstrate
+superior reasoning capabilities compared to
+small language models (SLMs), but incur
+substantially higher costs. We propose
+COllaborative REAsoner (COREA), a sys￾tem that cascades an SLM with an LLM to
+achieve a balance between accuracy and cost
+in complex reasoning tasks. COREA first at￾tempts to answer questions using the SLM,
+which outputs both an answer and a verbal￾ized confidence score. Questions with con￾fidence below a predefined threshold are de￾ferred to the LLM for more accurate resolution.
+We introduce a reinforcement learning-based
+training algorithm that aligns the SLM’s con￾fidence through an additional confidence cali￾bration reward. Extensive experiments demon￾strate that our method jointly improves the
+SLM’s reasoning ability and confidence cali￾bration across diverse datasets and model back￾bones. Compared to using the LLM alone,
+COREA reduces cost by 21.5% and 16.8% on
+out-of-domain math and non-math datasets, re￾spectively, with only an absolute pass@1 drop
+within 2%.
+1 Introduction
+Reasoning ability has emerged as a central perfor￾mance metric for large language models (LLMs),
+enabling them to solve complex problems in math￾ematics, science, and coding, etc. A key strat￾egy for unlocking this capability is the genera￾tion of explicit chain-of-thought (CoT) reasoning
+steps (Wei et al., 2023), often combined with rein￾forcement learning (RL) or supervised fine-tuning
+(SFT). While highly effective, this approach intro￾duces significantly higher inference cost due to the
+verbose reasoning traces, posing substantial barri￾ers to real-world integration at scale (Wang et al.,
+2025).
+To address the high inference costs, recent re￾search has explored several approaches. One
+direction involves training small language mod￾els (SLMs) that are more cost-efficient through
+knowledge distillation (Yu et al., 2024; Chenglin
+et al., 2024). However, SLMs typically exhibit
+weaker reasoning capabilities than LLMs (Li et al.,
+2025b). Another line of work focuses on opti￾mizing reasoning efficiency within a single model
+through techniques such as adaptive computation
+(Snell et al., 2024), latent reasoning compres￾sion (Hao et al., 2024), or dynamic reasoning
+paradigms (Sun et al., 2024). While these meth￾ods can reduce computational overhead, they re￾quire modifying the model architecture or train￾ing procedure, and their effectiveness is still lim￾ited by the underlying model’s capacity. Routing￾based approaches have also been proposed to di￾rect queries to appropriately-sized models (Ong
+et al., 2024; Aytes et al., 2025), yet they typically
+rely on external classifiers or heuristics that may
+not accurately capture the model’s actual reason￾ing confidence. These limitations reveal a per￾sistent trade-off: using SLMs alone sacrifices ac￾curacy and robustness on challenging problems,
+while relying exclusively on LLMs incurs pro￾hibitively high costs.
+This contrast motivates a practical question:
+can we combine the cost-efficiency of SLMs
+with the accuracy and robustness of LLMs?
+Ideally, an SLM should take the first passsolving
+problems it can handle confidentlyand defer harder
+problems to a more powerful LLM. This collab￾orative approach promises to deliver high overall
+accuracy while keeping operational costs signif￾icantly lower than exclusive LLM usage. How￾ever, implementing such a collaborative system is
+non-trivial. The key technical challenge lies in en￾abling the SLM to recognize its own limitations
+and make informed decisions about whether to an￾swer or defer. Specifically, SLMs currently do not
+know what they know, nor do they know what they
+don’t know (Yin et al., 2023; Prato et al., 2024;
+arXiv:2603.03752v1 [cs.CL] 4 Mar 2026
+
+--- PAGE ---
+
+Kapoor et al., 2024).
+In this work, we propose COREA
+(COllaborative REAsoner), which empowers
+a self-aware SLM to dynamically coordinate
+with an LLM during inference. Self-awareness
+is achieved by calibrating the SLM’s verbalized
+confidence using RL training with a customized
+reward function. In this system, when the SLM
+is confident and capable of providing a correct
+answer, it directly responds to the query; when
+uncertain, i.e., its self-assessed confidence falls
+below a threshold, it hands the task over to the
+LLM for further processing.
+To summarize, our main contributions are:
+1. We propose COREA, an SLM-LLM collab￾orative system that balances accuracy and cost by
+enabling the SLM to defer challenging problems
+to the LLM when confidence is low.
+2. We develop an RL training method that com￾bines a verifiable reward with a confidence cali￾bration reward, and demonstrate empirically that
+it simultaneously improves reasoning ability and
+confidence calibration.
+3. We conduct extensive experiments validating
+both the effectiveness of our RL training method
+and the performance of the collaborative system.
+2 Related Work
+2.1 Efficient Reasoning
+LLMs such as GPT-5-thinking (OpenAI, 2025),
+Claude 4 (Anthropic, 2025), and DeepSeek￾R1 (DeepSeek-AI et al., 2025) achieve strong rea￾soning performance by producing explicit reason￾ing traces (Li et al., 2025c), but verbose outputs
+incur high token costs and latency (Wang et al.,
+2025). Research on efficient reasoning follows
+three main strategies. Single-model optimiza￾tion reduces overhead through adaptive compu￾tation (Snell et al., 2024), latent reasoning com￾pression (Hao et al., 2024), or dynamic reason￾ing (Sun et al., 2024), but requires architectural
+modifications and remains limited by the model’s
+capacity. Enhancing SLMs via distillation (Yu
+et al., 2024; Chenglin et al., 2024; DeepSeek-AI
+et al., 2025), SFT (Muennighoff et al., 2025), or
+RL (Li et al., 2025a) enables cost-efficient de￾ployment, yet distilled SLMs often struggle on
+complex problems (Li et al., 2025b) and exhibit
+overconfidence. SLMLLM collaboration routes
+queries between models: query-level routing (Ong
+et al., 2024; Aytes et al., 2025) uses external clas￾sifiers that may misestimate difficulty, while fine￾grained methods (Akhauri et al., 2025; Kim et al.,
+2025; Lee et al., 2024, 2025) and advanced cas￾cades (Gupta et al., 2024; Yue et al., 2023) defer
+challenging steps or employ uncertainty-based vot￾ing. However, these collaborative approaches typ￾ically require additional sampling overhead or ex￾ternal modules, in contrast, we directly calibrate
+the SLM’s internal confidence for reliable routing
+decisions.
+2.2 Uncertainty and Confidence Calibration
+Accurate self-assessment is critical for SLM￾LLM collaboration, yet SLMs often lack reliable
+confidence calibration. Early studies analyzed
+prompting strategies and benchmarks for express￾ing doubt (Yin et al., 2023; Prato et al., 2024;
+Kapoor et al., 2024), revealing that RLHF of￾ten produces overconfident models (Leng et al.,
+2025). Research on improving calibration follows
+three main approaches. Eliciting verbalized con￾fidence through prompt engineering (Yang et al.,
+2025; Lin et al., 2022) enables models to ex￾press uncertainty explicitly, however, calibration
+quality varies significantly across tasks and tem￾plates. Introspection-based methods leverage
+hidden states or auxiliary classifiers to detect when
+the model may be incorrect (Azaria and Mitchell,
+2023), still, the performance is generally hard
+to extend to out-of-distribution tasks. Training
+for calibration incorporates confidence calibra￾tion into the learning objective: like including a
+Brier score (Damani et al., 2025; Xu et al., 2024),
+Logarithmic score (Stangel et al., 2025) in RL
+training. We follow the similar training approach,
+however, we propose several different calibration
+rewards and make an extensive comparison on
+these reward designs.
+3 Methodology
+In this section, we present the design of
+our COREA framework. We begin by describing
+the overall system architecture and then detail RL
+with confidence calibration (RLCC).
+3.1 Overall Architecture: The SLM-LLM
+Collaborative Framework
+As illustrated in Figure 1a, COREA employs a
+cascaded SLM-LLM architecture where queries
+are first processed by the SLM. The SLM is
+prompted to generate reasoning steps, an answer,
+and a verbalized confidence score indicating the
+
+--- PAGE ---
+
+input query 1：
+Compute: $1-2+3-4+5- \dots +99-100$.
+Xenia picks a positive integer N \leq 5000, and selects
+20 distinct positive integers a_1, a_2, \ldots, a_{20},
+such that for each k = 1, 2, \ldots, 20, we have N \equiv
+a_k \pmod{k}.In each move, Sergey chooses a subset
+S \subseteq \{1,2,\ldots,20\}, and Xenia replies with the
+set \{a_k : k \in S\}, but not which element corresponds
+to which k. What is the minimum number of such moves
+needed to determine N with certainty?
+input query 2：
+SLM
+answer with
+confidence score Final Answer 
+< threshold T 
+>= threshold T
+✅
+LLM
+Instruction for SLM: Please reason step by step, and
+put your final answer  within \boxed{}, then output the
+confidence (0.0-1.0) that  your answer is correct within
+\confidence{}.
+(a) Architecture of COREA
++
+prompt
+Answer
+Reasoning Steps
+Reasoning Steps
+Small Language Model (SLM) 🔥
+Correctness
+Reward
+Confidence 
+Reward
+RL Training: GRPO
+Confidence Score
+Format
+Reward +
+(b) Confidence calibration of the SLM
+Figure 1: (a) Architecture of COREA: COREA cascades an SLM with an LLM. For each query, the SLM is
+prompted to generate reasoning steps, an answer, and a confidence score. LLM is invoked only when the SLM’s
+confidence is less than the predefined threshold. (b) Confidence calibration of the SLM: The SLM is trained
+using GRPO with a multi-objective reward function to improve its reasoning ability and calibrate its confidence.
+likelihood that its answer is correct. If the con￾fidence exceeds a predefined threshold T, the
+SLM’s answer becomes the final output. Other￾wise, the original query is passed to the LLM,
+whose response serves as the final answer.
+To elicit the desired response format, we ap￾pend the instruction after each question: "Please
+reason step by step, and put your final answer
+within \boxed{}, then output the confidence (0.0-
+1.0) that your answer is correct within \confi￾dence{}."
+3.2 Calibrating Confidence through RL
+RL with verifiable rewards (RLVR) focuses only
+on improving a model’s reasoning ability. RLCC
+further aligns the model’s confidence by adding
+additional confidence calibration rewards (abbrevi￾ated as confidence reward) on top of the verifiable
+rewards. Moreover, we incorporate a format re￾ward to ensure the model produces well-structured
+outputs containing reasoning steps, a final answer,
+and a confidence score.
+Formally, given an input question x, the SLM
+is prompted to generate reasoning steps yr, an an￾swer ya, and a confidence score yc ∈ [0, 1] using
+the instruction in Section 3.1. Let y
+∗
+a denote the
+ground truth answer and p represent the probabil￾ity that the SLM can answer the question correctly.
+The composite reward function is:
+R = Rcorrect + Rformat + Rconfidence, (1)
+where Rcorrect = I(ya = y
+∗
+a
+) is the binary cor￾rectness reward. Rformat is a simple format reward
+which enforces consistent language usage, output
+of answer and confidence score as required in the
+prompt, and is normalized to [0, 1].
+The confidence reward Rconfidence should en￾courage the model to generate confidence scores
+that aligns with its correctness probability. It is
+defined as the negative distance between the con￾fidence score yc and the correctness probability
+p. Several distance metrics can be employed, in￾cluding L1 distance, L2 distance, and KL distance.
+Correspondingly, the confidence rewards are
+RL1(p, yc) = −|p − yc| (2)
+RL2(p, yc) = −(p − yc)
+2
+(3)
+RKL(p, yc) = −p log p
+yc
+−(1−p) log 1 − p
+1 − yc
+(4)
+RKL is unbounded, and can lead to instability in
+training, so we make some clipping, normaliza￾tion, and remove the constant term to obtain:
+RKL(p, yc) =p
+log(max(yc, ϵ))
+log ϵ
++
+(1 − p)
+log(max(1 − yc, ϵ))
+log ϵ
+, (5)
+where ϵ ∈ (0, 1) is a clipping factor.
+Since the correctness probability p is un￾available, we estimate it using group accu￾racy during GRPO rollouts. Specifically, for
+a question-answer pair (x, y∗
+a
+) ∼ D, N re￾sponses (y
+0
+r
+, y0
+a
+, y0
+c
+), . . . ,(y
+N−1
+r
+, yN−1
+a
+, yN−1
+c
+) are
+sampled from the SLM, then p is estimated as:
+pˆ =
+1
+N
+N
+∑−1
+i=0
+I(y
+i
+a = y
+∗
+a
+). (6)
+Our confidence reward definition is on group
+level, i.e., each sampled response (y
+i
+r
+, yi
+a
+, yi
+c
+) in
+the same group would use the same pˆ regardless
+
+--- PAGE ---
+
+of its correctness. This is different from the sam￾ple level definitions in (Damani et al., 2025; Xu
+et al., 2024; Stangel et al., 2025). In their defini￾tions, p is estimated as pˆ = I(y
+i
+a = y
+∗
+a
+), which de￾pends on the sampled answer’s correctness. We de￾note the sample-level confidence rewards as sam￾ple_L1, sample_L2 (equivalent to the Brier score
+in (Damani et al., 2025)), sample_KL. We focus
+on L1 reward and will compare the performance
+of different rewards in the ablation study.
+4 Experimental Setup
+4.1 Models and Dataset
+SLM: Our main base SLM is Qwen2.5-7B￾Instruct (Qwen et al., 2025) (Qwen2.5-7BI). In
+ablation studies on model backbones, we addi￾tionally evaluate Qwen2.5-1.5B-Instruct (Qwen
+et al., 2025) (Qwen2.5-1.5BI) and Llama3.1-8B￾Instruct (Grattafiori et al., 2024) (Llama3.1-8BI).
+We use instruction-tuned versions for their supe￾rior instruction-following capabilities and faster
+convergence during training.
+LLM: We utilize Qwen2.5-32B-Instruct (Qwen
+et al., 2025) (Qwen2.5-32BI) as the base LLM.
+Training and In-Domain Evaluation
+Datasets: We construct our training and in￾domain evaluation sets by randomly sampling
+from the DeepMath-103K (He et al., 2025)
+dataset, a meticulously curated mathematical
+dataset containing 103K question-answer pairs
+of varying difficulty levels, which also excludes
+common math benchmark datasets. Specifically,
+we sample 16K problems for training (referred to
+as DeepMath16K) and an additional 500 problems
+as in-domain evaluation dataset (referred to as
+DeepMath500).
+Out-of-Domain (OOD) Evaluation Datasets:
+We select 5 OOD datasets across mathematical
+and non-mathematical reasoning tasks. For mathe￾matical reasoning, we utilize Math500 (Hendrycks
+et al., 2021), GSM8K (Cobbe et al., 2021), and
+OlympiadBench (He et al., 2024). For broader rea￾soning evaluation, we include: 1) GPQA (Rein
+et al., 2024), a challenging graduate-level sci￾ence dataset spanning biology, physics, and chem￾istry with 448 multiple-choice questions; 2) Com￾monsenseQA (Talmor et al., 2019), a common￾sense reasoning dataset containing 1,221 multiple￾choice questions. We evaluate correctness using
+math_verify (Hugging Face, 2024) for mathemati￾cal datasets and exact match for others.
+4.2 Baselines
+We consider the following baselines:
+Standalone Model:
+• SLM: Original SLM.
+• RLVR-SLM: SLM trained using RLVR.
+• Brier-SLM: SLM trained using RLCC with
+the Brier score.
+• L1-SLM: SLM trained using RLCC with the
+L1 confidence reward.
+• Baseline LLM: To make a collaborative sys￾tem useful, the Baseline LLM should have better
+reasoning ability than the RL-trained SLM, other￾wise, there is no need to defer to the LLM. To meet
+the requirement, we trained the LLM using RLCC
+with the L1 confidence reward.
+Collaborative System: For all systems, we em￾ploy the Baseline LLM as the capable LLM. Then
+the systems differ only in the SLM and the method
+to generate confidence scores. For simplicity, we
+use these two factors to denote a system.
+• SLM-Verb: The original SLM with verbal￾ized confidence.
+• RLVR-SLM-Verb: The RLVR-SLM with
+verbalized confidence.
+• RLVR-SLM-AvgProb: The RLVR-SLM
+with confidence score obtained by averaging the
+token probability of the response.
+• RLVR-SLM-Probe: The RLVR-SLM with a
+probe to generate confidence score. The probe is
+a multi-layer perceptron (MLP) which takes as in￾put the average-pooled hidden states from RLVR￾SLM’s final layer, and outputs the correctness pre￾diction of RLVR-SLM’s answer. It is trained using
+the same DeepMath16K, but with answers sam￾pled from RLVR-SLM. Probe model and training
+details are provided in Appendix A.1.
+• Router + RLVR-SLM: We employ a router
+to decide the use of the SLM or the LLM. We as￾sess the RLVR-SLM’s accuracy on DeepMath16k
+by sampling 8 responses per question, then utilize
+the accuracy to construct a training dataset for the
+router with the prompt: "Question: {Question}
+Instruction: Estimate and output the probabil￾ity (0.0-1.0) that a small language model (≤10B)
+can answer the question correctly." During eval￾uation, the router generates a probability score for
+each question. Questions are routed to the RLVR￾SLM when the probability exceeds a given thresh￾old, and to the LLM otherwise. The Router uti￾lizes the same base model as RLVR-SLM. Train￾ing details are provided in Appendix A.2.
+
+--- PAGE ---
+
+System DeepMath500 OOD Math OOD Non-Math
+Pass@1% Avg Cost LLM% Pass@1% Avg Cost LLM% Pass@1% Avg Cost LLM%
+Standalone
+SLM 42.7 4423 0.0 60.4 2622 0.0 45.2 2004 0.0
+RLVR-SLM 57.6 2511 0.0 71.8 1928 0.0 62.4 1438 0.0
+Brier-SLM 55.7 3490 0.0 72.7 2322 0.0 63.5 1708 0.0
+L1-SLM* 56.6 3766 0.0 72.1 2589 0.0 64.7 1902 0.0
+Baseline LLM 69.0 14882 100.0 79.6 10164 100.0 71.4 7428 100.0
+Collaborative
+SLM-Verb 60.3 (–8.6) 11594 (–22.1%) 43.6 75.7 (–3.9) 7300 (–28.2%) 34.9 48.8 (–22.6) 2609 (–64.9%) 9.4
+RLVR-SLM-Verb 57.6 (–11.4) 2672 (–82.0%) 1.0 72.6 (–7.0) 2927 (–71.2%) 14.0 62.7 (–8.7) 1510 (–79.7%) 1.1
+RLVR-SLM-AvgProb 57.6 (–11.4) 2511 (–83.1%) 0.0 72.4 (–7.1) 2206 (–78.3%) 4.5 62.5 (–8.9) 1488 (–80.0%) 0.9
+RLVR-SLM-Probe 63.3 (–5.7) 9562 (–35.7%) 41.7 75.9 (–3.7) 5874 (–42.2%) 25.2 67.3 (–4.1) 4724 (–36.4%) 32.7
+Router+RLVR-SLM 61.4 (–7.5) 7659 (–48.5%) 35.6 74.4 (–5.2) 4974 (–51.1%) 20.6 65.4 (–6.0) 3781 (–49.1%) 34.0
+Brier-SLM-Verb 66.3 (–2.7) 15254 (+2.5%) 72.5 78.8 (–0.8) 9264 (–8.8%) 57.4 70.3 (–1.2) 7188 (–3.2%) 78.9
+COREA * 67.5 (–1.5) 13882 (–6.7%) 59.9 77.9 (–1.7) 7978 (–21.5%) 35.5 69.7 (–1.7) 6178 (–16.8%) 59.0
+Table 1: Performance comparison across different systems and datasets. Pass@1, average cost per question (Avg
+Cost), and LLM usage percentage (LLM%) are reported. OOD Math includes Math500, GSM8K, and Olympiad￾Bench. OOD Non-Math includes GPQA and CommonsenseQA. In all collaborative systems, the Baseline LLM’s
+Pass@1 serves as the confidence threshold. Values in parentheses indicate the difference from the Baseline LLM.
+COREA (L1-SLM-Verb) utilizes L1-SLM and verbalized confidence. * indicates our method.
+• Brier-SLM-Verb: The Brier-SLM with ver￾balized confidence.
+4.3 Evaluation Protocol
+The following metrics are considered to evaluate
+the different systems.
+For the SLM component:
+Pass@1: A common measure of accuracy.
+Expected Calibration Error (ECE): Mea￾sures the alignment between predicted confidence
+and actual accuracy through binning:
+ECE =
+∑
+M
+m=1
+|Bm|
+N
+|acc(Bm) − conf(Bm)| , (7)
+where Bm represents the m-th confidence bin,
+acc(Bm) denotes the empirical accuracy of sam￾ples in Bm, and conf(Bm) corresponds to the
+mean confidence score of predictions in Bm.
+AUROC: Computed as the area under the ROC
+curve generated by varying the confidence thresh￾old. For binary classification of answer correct￾ness:
+AUROC =
+∫ 1
+0
+TPR(t) · FPR′
+(t)dt, (8)
+where TPR (True Positive Rate) and FPR (False
+Positive Rate) are functions of threshold t.
+Confidence Output Ratio: Measures the ratio
+of responses with a verbalized confidence score.
+For the collaborative system:
+Pass@1: Accuracy of the final answer.
+System Cost: The system cost depends on the
+number of input and output tokens. We assume
+that 1) the cost of output tokens is four times that
+of input tokens, which aligns with prevailing API
+pricing models (e.g., GPT 4:1, while Claude 5:1).
+2) pricing scales proportionally with model size.
+For a question, the SLM/Router cost is defined as:
+SLM/Router Cost = nprompt + 4 · nSLM, (9)
+where nprompt and nSLM represent the numbers
+of prompt and output tokens, respectively. Each
+SLM input token is normalized to a base cost of 1.
+The LLM cost is defined as:
+LLM Cost =
+(
+nprompt + 4 · nLLM)
+·
+|θLLM|
+|θSLM|
+, (10)
+where nLLM represents the number of output to￾kens of the LLM, and the term |θLLM|
+|θSLM|
+adjusts
+for the relative cost scaling based on parameter
+counts.
+The cost of a system without a router is:
+System Cost =
+{
+SLM Cost, yc ≥ pT
+SLM Cost + LLM Cost, yc < pT
+where yc and pT are the confidence score of the
+SLM and the confidence threshold, respectively.
+The system cost of Router + RLVR-SLM is:
+System Cost =
+{
+Router Cost + SLM Cost, yc ≥ pT
+Router Cost + LLM Cost, yc < pT
+where yc is the correctness probability of the
+router.
+
+--- PAGE ---
+
+00 0	 0
+ 0 0 0
+('"% !'!$*!+$(& 
+
+
+
+	
+
+
+
+
+++
+++.+$*!+$(& 
+ 	 
+   
+('"% !'!$*!+$(& 
+	
+
+
+
+
+
+	
+
+
+
+
+.!*#!(+,)!*-!+,%('
+.#(+,.+$*!+$(& 
+ 	 
+   
+('"% !'!$*!+$(& 
+
+	
+
+
+
+
+
++#!!*!',#!
+.+$*!+$(& 
+	 
+    	 
+  
+.!*#!(+,)!*-!+,%('
+
+
+
+	
+
+
+
+
+++
+ ++.+.#(+,
+ +!&%'! !* .#*( *(! (-,!* *%!*!* 
+Figure 2: Results on DeepMath-500: (a) Pass@1, (b) average cost, and (c) LLM usage percentage versus confi￾dence threshold; (d) Pass@1 versus average cost for different systems. The vertical dashed lines in (a)-(c) mark
+the Baseline LLM’s Pass@1 (0.69).
+4.4 Implementation Details
+We conduct training on an AWS p5en.48xlarge in￾stance equipped with 8ŒH200 GPUs using the
+SimpleRL-reason framework (Zeng et al., 2025).
+For GRPO training, we use the framework’s de￾fault hyperparameters with the following key set￾tings: sampling temperature of 1.0, maximum re￾sponse length of 4,096 tokens, and a learning rate
+of 5 × 10−7 with AdamW optimizer. Each train￾ing episode consists of two phases: (1) a rollout
+phase generating 8 responses per question with a
+batch size of 1,024, and (2) a training phase using
+a batch size of 256. The loss function includes KL
+divergence regularization (coefficient: 1×10−4
+) to
+prevent policy drift and entropy regularization (co￾efficient: 1 × 10−3
+) to encourage exploration. We
+trained Qwen2.5-1.5BI, Qwen2.5-7BI, Llama3.1-
+8BI, and Qwen2.5-32BI for 150, 80, 120, and 50
+steps, respectively, with training duration deter￾mined by total reward convergence. During infer￾ence, we set the sampling temperature to 0.6 to
+reduce output variability and improve consistency.
+All evaluation results are averaged over 10 runs
+unless otherwise stated.
+5 Results
+5.1 Overall Performance
+The main results are provided in Table 1. De￾tailed per-dataset results and experiments with an
+alternative SLM+LLM pairing are provided in Ap￾pendix C and Appendix D, respectively. From the
+table, we observe that:
+Confidence reward does not hurt correctness:
+This is demonstrated by comparing the standalone
+models. Compared to RLVR-SLM, both Brier￾SLM and L1-SLM achieve comparable Pass@1
+performance despite incorporating an additional
+confidence reward. Furthermore, although all RL
+trainings are conducted on DeepMath16K, perfor￾mance improvements extend to the OOD Math and
+OOD Non-Math datasets as well, demonstrating
+the good generalizability of the proposed method.
+COREA shows superior performance-cost
+trade-off: In Table 1, we set the Baseline LLM’s
+Pass@1 as the confidence threshold for all col￾laborative systems, where the SLM defers to the
+LLM when its confidence falls below this thresh￾old. With well-calibrated confidence, the sys￾tem should achieve substantial cost reductions
+while maintaining performance, as confident ques￾tions are answered by the SLM alone. Our
+COREA achieves this goal, reducing costs by
+6.7%, 21.5%, and 16.8% on DeepMath500, OOD
+Math, and OOD Non-Math respectively, while lim￾iting Pass@1 degradation to within 2 percentage
+points.
+While some systems achieve either higher
+Pass@1 or lower costs in certain casesfor in￾stance, Brier-SLM-Verb attains higher Pass@1 on
+OOD datasetsthis comes at the expense of reduced
+savings. Conversely, systems like RLVR-SLM￾Verb, RLVR-SLM-AvgProb, RLVR-SLM-Probe,
+and Router-RLVR-SLM achieve greater cost re￾ductions but suffer significant Pass@1 drops due
+to poorly calibrated confidence scores. These
+results demonstrate that our method successfully
+maintains near-optimal performance while achiev￾ing substantial cost savings through intelligent
+SLM-LLM collaboration.
+5.2 Confidence Threshold Selection
+In Table 1, the confidence threshold is fixed at the
+Baseline LLM’s Pass@1. However, the collabo￾rative system offers flexibility to trade off perfor￾mance and cost by adjusting this threshold. As
+
+--- PAGE ---
+
+Method Pass@1% ECE AUROC
+SLM-Verb 52.8 ± 0.9 0.45 ± 0.01 0.50 ± 0.01
+RLVR-SLM-Verb 66.9 ± 0.7 0.30 ± 0.01 0.50 ± 0.01
+RLVR-SLM-AvgProb 66.9 ± 0.7 0.28 ± 0.01 0.64 ± 0.01
+RLVR-SLM-Probe 66.9 ± 0.7 0.17 ± 0.01 0.72 ± 0.01
+Router+RLVR-SLM 66.9 ± 0.7 0.20 ± 0.01 0.56 ± 0.01
+Brier-SLM-Verb 67.5 ± 0.7 0.17 ± 0.01 0.72 ± 0.01
+L1-SLM-Verb* 67.8 ± 0.7 0.12 ± 0.01 0.72 ± 0.01
+Table 2: Comparison of different methods on accuracy
+and calibration metrics, averaged across all datasets.
+Here, the metrics are only evaluated on the SLM.
+shown in Figure 2, when the threshold increases
+from 0 to 1.1, system Pass@1 increases alongside
+average cost due to higher LLM usage across all
+methods. If cost is prioritized, we can sacrifice
+accuracy for savings. For instance, decreasing the
+confidence threshold from 0.69 to 0.4 for L1-SLM￾Verb yields an additional 14% relative cost reduc￾tion with only 0.6 percentage point Pass@1 loss.
+While other methods achieve greater cost reduc￾tions, they incur more severe accuracy drops. We
+set 1.1 as the maximum threshold since the SLM’s
+verbalized confidence caps at 1.0, thus only values
+> 1.0 ensure all questions defer to the LLM. Fig￾ure 2d draws Pass@1 versus average cost curves
+of different methods, although COREA is not
+Pareto optimal across all regions, it achieves the
+best accuracy-cost trade-off in high Pass@1 re￾gions ([0.62, 0.67]).
+5.3 Evolution of SLM Self-Awareness
+Training Dynamics and Convergence: Figure
+3a demonstrates that trainings with and without
+confidence rewards (either Brier Score or L1 con￾fidence reward) achieve comparable correctness
+and format rewards, indicating that the SLM can
+simultaneously improve its reasoning ability and
+align its confidence estimates. The evolution of
+key metrics in Figure 3b (Pass@1, ECE, AUROC,
+and Confidence Output Ratio) further supports this
+finding. Figure 3c provides a clearer view of the
+confidence-accuracy alignment process: initially
+(step 0), the SLM exhibits severe overconfidence
+with nearly all confidence scores approaching 1.0.
+Through training, the model progressively diversi￾fies its confidence estimates and aligns them more
+closely with actual accuracies.
+Quantitative Results: Table 2 shows the aver￾aged accuracy and calibration results of different
+methods on all datasets (detailed results on each
+dataset are presented in Appendix E). It is noted
+that RL training improves the SLM’s reasoning
+Conf. Reward Pass@1% ↑ ECE ↓ AUROC ↑
+L1 67.8 ± 0.7 0.12 ± 0.01 0.72 ± 0.01
+Sample_L1 68.3 ± 0.7 0.16 ± 0.01 0.68 ± 0.01
+L2 67.5 ± 0.7 0.31 ± 0.01 0.62 ± 0.01
+Brier 67.5 ± 0.7 0.17 ± 0.01 0.72 ± 0.01
+KL 66.5 ± 0.7 0.15 ± 0.01 0.69 ± 0.01
+Sample_KL 67.1 ± 0.7 0.11 ± 0.01 0.74 ± 0.01
+Table 3: Comparison of different confidence reward
+functions on accuracy and calibration metrics, averaged
+across all datasets.
+performance significantly. Among all methods,
+the proposed L1-SLM-Verb method achieves the
+highest Pass@1 and lowest ECE, showing the su￾periority of the proposed method.
+5.4 Ablation Study
+5.4.1 Generalizability: Robustness Across
+SLM Sizes and Architectures
+We further conducted RLVR training and RLCC
+training with L1 confidence reward (RLCC-L1) on
+Qwen2.5-1.5B, Llama3.1-8B, and Qwen2.5-32B.
+Figure 4 demonstrates that the proposed RLCC
+method is effective across all tested model sizes
+and architectures. In terms of reasoning perfor￾mance, both RLVR and RLCC-L1 substantially
+improve capabilities for smaller models, with the
+exception of Qwen2.5-32B, which already ex￾hibits strong baseline performance. For calibra￾tion, RLCC-L1 consistently reduces ECE by a
+large margin across all models, while RLVR yields
+only slight ECE reductions or even degradations.
+5.4.2 Different Reward Functions
+We compare the performance of RLCC with dif￾ferent confidence rewards in Table 3. It can be
+concluded that RLCC training with these confi￾dence rewards achieve comparable performances
+in terms of accuracy and confidence calibration,
+except for the L2 reward, which has a much higher
+ECE than the others. We hypothesize that this phe￾nomenon stems from instabilities during training.
+Specifically, although the overall reward plateaus,
+the model continues to adjust among different re￾wards. As we adopt a fixed stopping step across
+all configurations, the selected checkpoint may not
+represent the optimal point for the L2 reward. In￾terestingly, even Sample_L1 is not a proper func￾tion (Damani et al., 2025) (which means that the￾oretically the highest reward is not attained at
+yc = p in Equation (2)), training with it can still
+achieve similar performance as other proper func-
+
+--- PAGE ---
+
+0 0 0 0 	0 
+0 0 0 0
+T
+
+0	0
+0	
+
+0
+0
+0
+
+
+00
+
+	
+
+
+
+
+	
+0 0 0 0 	0 
+0 0 0 0
+T
+
+0
+0	
+0
+00
+	
+
+
+	
+0 0 0 0 	0 
+0 0 0 0
+T
+
+0
+
+00
+0
+
+00
+00
+
+000
+
+	
+0 0 0 0 	0 
+0 0 0 0
+T
+
+0
+0	
+0
+00
+0
+0	
+0
+T
+	
+
+
+
+(a) Reward evolution.
+0 0 0 0 	0 
+0 0 0 0
+T
+	
+
+	
+0
+	
+
+
+00
+
+
+
+
+
+0
+
+
+
+	
+
+0 0 0 0 	0 
+0 0 0 0
+T
+0
+0
+0
+0	
+
+0 0 0 0 	0 
+0 0 0 0
+T
+0	
+
+0
+0
+0
+
+
+00
+0
+
+00
+0
+
+00
+
+
+0 0 0 0 	0 
+0 0 0 0
+T
+0
+0
+0
+0
+00
+
+
+
+
+
+(b) Pass@1, ECE, AUROC, Confidence Output Ratio evolution.
+00 0 0 0	 0 0
+ 
+00
+0
+0
+0	
+0
+0
+%"'
+1  1
+
+
+##	
+
+ %$!%$$ 
+$!
+&" $
+" $
+"$"$ 
+   	  
+ 
+
+
+
+	
+
+
+%"'
+
+
+1
+11
+1
+1
+
+##
+
+ %$!%$$ 
+$!
+   	  
+ 
+
+
+
+	
+
+
+%"'
+
+
+ 
+
+1
+1
+
+1
+##
+ 
+	
+ %$!%$$ 
+$!
+   	  
+ 
+
+
+
+	
+
+
+%"'
+
+
+11	
+
+1
+1
+##	
+
+ %$!%$$ 
+$!
+(c) Confidence alignment evolution of L1, the number on each bar indicates how many answers are in the confidence bin.
+Figure 3: Training process of Qwen2.5-7BI with different reward configurations: RLVR, Brier (RLCC with Brier
+score), and L1 (RLCC with L1 confidence reward) on DeepMath500, with 8 sampled answers per question.
+Q$! Q$!  	 Q$!	
+"
+
+
+
+	
+
+
+
+
+
+##
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+$! $!  	 $!	
+"
+
+
+
+	
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+	
+	
+
+
+
+
+	
+  
+Figure 4: Comparison of Pass@1 and ECE across sev￾eral models trained with different reward configura￾tions, averaged across all datasets. Detailed results on
+each dataset are provided in Appendix E.
+tions. Among all, we recommend L1 reward as
+it achieves a better balance between Pass@1 and
+ECE.
+5.4.3 Impact of Rollout Size
+Table 4 presents the performance of different roll￾out sizes in GRPO training with L1 confidence re￾Rollout Size Pass@1% ↑ ECE ↓ AUROC ↑
+4 67.2 ± 0.8 0.10 ± 0.01 0.68 ± 0.01
+8 67.8 ± 0.7 0.12 ± 0.01 0.72 ± 0.01
+16 66.7 ± 0.7 0.10 ± 0.01 0.69 ± 0.01
+32 68.3 ± 0.5 0.17 ± 0.01 0.65 ± 0.01
+Table 4: Comparison of different rollout sizes with L1
+confidence reward on accuracy and calibration metrics,
+averaged across all datasets.
+ward. Contrary to the expectation that larger roll￾out sizes would monotonically improve both accu￾racy and calibration through increased exploration
+diversity and better probability estimation, the re￾sults reveal a more nuanced relationship. Rollout
+size 32 achieves the highest Pass@1 (68.3%) but
+exhibits degraded calibration metrics (ECE: 0.17,
+AUROC: 0.65). Conversely, rollout size 16 attains
+the best calibration metrics (ECE: 0.10, AUROC:
+0.69), yet suffers a slight drop in Pass@1 to 66.7%.
+Rollout size 8 demonstrates a favorable balance,
+achieving competitive Pass@1 while maintaining
+strong calibration. This indicates that the proposed
+method is not sensitive to rollout size, even with a
+small rollout size like 4 could perform well.
+
+--- PAGE ---
+
+6 Conclusion
+We introduced COREA, a collaborative reason￾ing framework in which an SLM is trained with
+RL to calibrate its confidence estimates and strate￾gically defer challenging questions to an LLM
+when uncertain. Through extensive experiments,
+we demonstrated that the proposed RLCC train￾ing method simultaneously enhances the SLM’s
+reasoning capabilities and aligns its confidence
+scores across multiple SLM backbones and model
+scales. These improvements generalize effec￾tively to both mathematical and non-mathematical
+reasoning tasks. Furthermore, COREA demon￾strated superior performance-cost tradeoffs com￾pared to strong baselines. By intelligently defer￾ring questions to the LLM based on calibrated
+confidence scores, our approach achieved substan￾tial cost reductions of 7% ∼ 22% while main￾taining accuracy within 2 percentage points of the
+baseline LLM. These results highlight that well￾calibrated confidence serves as a powerful mech￾anism for enabling practical and efficient SLM￾LLM collaboration in real-world deployment sce￾narios.
+Limitations
+While the proposed framework shows promising
+results, several limitations remain. First, the ver￾balized confidence score after training still tend
+to be discrete instead of continuous although the
+prompt instructs the model to output a continu￾ous value in [0, 1]. This leads to a non-smooth
+transition of accuracy and cost when we move the
+confidence threshold. Second, in rare cases, the
+RL training process can still encounter instabili￾ties, and the model can still balance among differ￾ent reward components even when the composite
+reward converges. Hence, how to ensure all com￾ponents simultaneously converge is worth further
+study. Finally, we did not extensively discuss dif￾ferent SLM and LLM combinations although we
+provided a different SLM-LLM pairing in the ap￾pendix, however, the parameter count disparity be￾tween the SLM and LLM has a significant impact
+on the cost gain. This also hints that the cost reduc￾tion estimation in this paper can be conservative,
+if LLM is significantly larger than the SLM, the
+possible gain could be much larger. These factors
+constrain the current scope of the study and point
+to directions for further investigation.
+References
+Yash Akhauri, Anthony Fei, Chi-Chih Chang,
+Ahmed F. AbouElhamayed, Yueying Li, and Mo￾hamed S. Abdelfattah. 2025. Splitreason: Learning
+to offload reasoning. Preprint, arXiv:2504.16379.
+Anthropic. 2025. Introducing claudea4: Claude ˘
+opusa4 and claude sonnet ˘ a4. ˘ https://www.
+anthropic.com/news/claude-4. Accessed: 2025-
+07-23.
+Simon A Aytes, Jinheon Baek, and Sung Ju Hwang.
+2025. Sketch-of-thought: Efficient llm reasoning
+with adaptive cognitive-inspired sketching. arXiv
+preprint arXiv:2503.05179.
+Amos Azaria and Tom M. Mitchell. 2023. The in￾ternal state of an LLM knows when it’s lying. In
+Findings of the Association for Computational Lin￾guistics: EMNLP 2023, Singapore, December 6-
+10, 2023, pages 967–976. Association for Compu￾tational Linguistics.
+Li Chenglin, Qianglong Chen, Liangyue Li, Caiyu
+Wang, Feng Tao, Yicheng Li, Zulong Chen, and Yin
+Zhang. 2024. Mixed distillation helps smaller lan￾guage models reason better. In Findings of the As￾sociation for Computational Linguistics: EMNLP
+2024, pages 1673–1690.
+Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian,
+Mark Chen, Heewoo Jun, Lukasz Kaiser, Matthias
+Plappert, Jerry Tworek, Jacob Hilton, Reiichiro
+Nakano, Christopher Hesse, and John Schulman.
+2021. Training verifiers to solve math word prob￾lems. arXiv preprint arXiv:2110.14168.
+Mehul Damani, Isha Puri, Stewart Slocum, Idan Shen￾feld, Leshem Choshen, Yoon Kim, and Jacob An￾dreas. 2025. Beyond binary rewards: Training
+lms to reason about their uncertainty. CoRR,
+abs/2507.16806.
+DeepSeek-AI, Daya Guo, Dejian Yang, and et al.
+2025. Deepseek-r1: Incentivizing reasoning capa￾bility in llms via reinforcement learning. Preprint,
+arXiv:2501.12948.
+Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri,
+and et al. 2024. The llama 3 herd of models.
+Preprint, arXiv:2407.21783.
+Neha Gupta, Harikrishna Narasimhan, Wittawat Jitkrit￾tum, Ankit Singh Rawat, Aditya Krishna Menon,
+and Sanjiv Kumar. 2024. Language model cascades:
+Token-level uncertainty and beyond. In The Twelfth
+International Conference on Learning Representa￾tions, ICLR 2024, Vienna, Austria, May 7-11, 2024.
+OpenReview.net.
+Shibo Hao, Sainbayar Sukhbaatar, DiJia Su, Xian
+Li, Zhiting Hu, Jason Weston, and Yuandong Tian.
+2024. Training large language models to rea￾son in a continuous latent space. arXiv preprint
+arXiv:2412.06769.
+
+--- PAGE ---
+
+Chaoqun He, Renjie Luo, Yuzhuo Bai, Shengding Hu,
+Zhen Leng Thai, Junhao Shen, Jinyi Hu, Xu Han,
+Yujie Huang, Yuxiang Zhang, Jie Liu, Lei Qi,
+Zhiyuan Liu, and Maosong Sun. 2024. Olympiad￾bench: A challenging benchmark for promoting agi
+with olympiad-level bilingual multimodal scientific
+problems. Preprint, arXiv:2402.14008.
+Zhiwei He, Tian Liang, Jiahao Xu, Qiuzhi Liu, Xingyu
+Chen, Yue Wang, Linfeng Song, Dian Yu, Zhen￾wen Liang, Wenxuan Wang, Zhuosheng Zhang, Rui
+Wang, Zhaopeng Tu, Haitao Mi, and Dong Yu. 2025.
+Deepmath-103k: A large-scale, challenging, decon￾taminated, and verifiable mathematical dataset for
+advancing reasoning. Preprint, arXiv:2504.11456.
+Dan Hendrycks, Collin Burns, Saurav Kadavath, Akul
+Arora, Steven Basart, Eric Tang, Dawn Song, and
+Jacob Steinhardt. 2021. Measuring mathematical
+problem solving with the math dataset. Preprint,
+arXiv:2103.03874.
+Hugging Face. 2024. Math-verify. https://github.
+com/huggingface/Math-Verify.
+Sanyam Kapoor, Nate Gruver, Manley Roberts, Katie
+Collins, Arka Pal, Umang Bhatt, Adrian Weller,
+Samuel Dooley, Micah Goldblum, and Andrew Gor￾don Wilson. 2024. Large language models must
+be taught to know what they don’t know. In Ad￾vances in Neural Information Processing Systems
+38: Annual Conference on Neural Information Pro￾cessing Systems 2024, NeurIPS 2024, Vancouver,
+BC, Canada, December 10 - 15, 2024.
+Yujin Kim, Euiin Yi, Minu Kim, Se-Young Yun, and
+Taehyeon Kim. 2025. Guiding reasoning in small
+language models with llm assistance. Preprint,
+arXiv:2504.09923.
+Byeongchan Lee, Jonghoon Lee, Dongyoung Kim, Jae￾hyung Kim, and Jinwoo Shin. 2025. Collaborative
+llm inference via planning for efficient reasoning.
+Preprint, arXiv:2506.11578.
+Jooyoung Lee, Fan Yang, Thanh Tran, Qian Hu, Emre
+Barut, and Kai-Wei Chang. 2024. Can small lan￾guage models help large language models reason
+better?: Lm-guided chain-of-thought. In Proceed￾ings of the 2024 Joint International Conference
+on Computational Linguistics, Language Resources
+and Evaluation, LREC/COLING 2024, 20-25 May,
+2024, Torino, Italy, pages 2835–2843. ELRA and
+ICCL.
+Jixuan Leng, Chengsong Huang, Banghua Zhu, and Ji￾axin Huang. 2025. Taming overconfidence in llms:
+Reward calibration in RLHF. In The Thirteenth
+International Conference on Learning Representa￾tions, ICLR 2025, Singapore, April 24-28, 2025.
+OpenReview.net.
+Xuefeng Li, Haoyang Zou, and Pengfei Liu. 2025a.
+Limr: Less is more for rl scaling. Preprint,
+arXiv:2502.11886.
+Yuetai Li, Xiang Xue, Zhangchen Xu, Fengqing Jiang,
+Luyao Niu, Bill Yuchen Lin, Bhaskar Ramasubra￾manian, and Radha Poovendran. 2025b. Small mod￾els struggle to learn from strong reasoners. arXiv
+preprint arXiv:2502.12143.
+Zhong-Zhi Li, Duzhen Zhang, Ming-Liang Zhang, Ji￾axin Zhang, Zengyan Liu, Yuxuan Yao, Haotian Xu,
+Junhao Zheng, Pei-Jie Wang, Xiuyi Chen, Yingying
+Zhang, Fei Yin, Jiahua Dong, Zhiwei Li, Bao-Long
+Bi, Ling-Rui Mei, Junfeng Fang, Xiao Liang, Zhi￾jiang Guo, and 2 others. 2025c. From system 1 to
+system 2: A survey of reasoning large language mod￾els. Preprint, arXiv:2502.17419.
+Stephanie Lin, Jacob Hilton, and Owain Evans. 2022.
+Teaching models to express their uncertainty in
+words. Trans. Mach. Learn. Res., 2022.
+Niklas Muennighoff, Zitong Yang, Weijia Shi, Xi￾ang Lisa Li, Li Fei-Fei, Hannaneh Hajishirzi, Luke
+Zettlemoyer, Percy Liang, Emmanuel Candès, and
+Tatsunori Hashimoto. 2025. s1: Simple test-time
+scaling. Preprint, arXiv:2501.19393.
+Isaac Ong, Amjad Almahairi, Vincent Wu, Wei-Lin
+Chiang, Tianhao Wu, Joseph E Gonzalez, M Waleed
+Kadous, and Ion Stoica. 2024. Routellm: Learning
+to route llms with preference data. arXiv preprint
+arXiv:2406.18665.
+OpenAI. 2025. Introducing gpt-5. https://
+openai.com/index/introducing-gpt-5/. Ac￾cessed: 2025-08-07.
+Gabriele Prato, Jerry Huang, Prasanna Parthasarathi,
+Shagun Sodhani, and Sarath Chandar. 2024. Do
+large language models know how much they know?
+In Proceedings of the 2024 Conference on Empirical
+Methods in Natural Language Processing, EMNLP
+2024, Miami, FL, USA, November 12-16, 2024,
+pages 6054–6070. Association for Computational
+Linguistics.
+Qwen, :, An Yang, Baosong Yang, Beichen Zhang,
+Binyuan Hui, Bo Zheng, Bowen Yu, Chengyuan
+Li, Dayiheng Liu, Fei Huang, Haoran Wei, Huan
+Lin, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin
+Yang, Jiaxi Yang, Jingren Zhou, and 25 oth￾ers. 2025. Qwen2.5 technical report. Preprint,
+arXiv:2412.15115.
+David Rein, Betty Li Hou, Asa Cooper Stickland,
+Jackson Petty, Richard Yuanzhe Pang, Julien Di￾rani, Julian Michael, and Samuel R. Bowman. 2024.
+GPQA: A graduate-level google-proof q&a bench￾mark. In First Conference on Language Modeling.
+Charlie Snell, Jaehoon Lee, Kelvin Xu, and Aviral Ku￾mar. 2024. Scaling llm test-time compute optimally
+can be more effective than scaling model parameters.
+arXiv preprint arXiv:2408.03314.
+Paul Stangel, David Bani-Harouni, Chantal Pellegrini,
+Ege Özsoy, Kamilia Zaripova, Matthias Keicher, and
+
+--- PAGE ---
+
+Nassir Navab. 2025. Rewarding doubt: A reinforce￾ment learning approach to calibrated confidence
+expression of large language models. Preprint,
+arXiv:2503.02623.
+Hanshi Sun, Momin Haider, Ruiqi Zhang, Huitao
+Yang, Jiahao Qiu, Ming Yin, Mengdi Wang, Peter
+Bartlett, and Andrea Zanette. 2024. Fast best-of-n
+decoding via speculative rejection. arXiv preprint
+arXiv:2410.20290.
+Alon Talmor, Jonathan Herzig, Nicholas Lourie, and
+Jonathan Berant. 2019. CommonsenseQA: A ques￾tion answering challenge targeting commonsense
+knowledge. In Proceedings of the 2019 Conference
+of the North American Chapter of the Association
+for Computational Linguistics: Human Language
+Technologies, Volume 1 (Long and Short Papers),
+pages 4149–4158, Minneapolis, Minnesota. Associ￾ation for Computational Linguistics.
+Rui Wang, Hongru Wang, Boyang Xue, Jianhui Pang,
+Shudong Liu, Yi Chen, Jiahao Qiu, Derek Fai
+Wong, Heng Ji, and Kam-Fai Wong. 2025. Har￾nessing the reasoning economy: A survey of effi￾cient reasoning for large language models. Preprint,
+arXiv:2503.24377.
+Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten
+Bosma, Brian Ichter, Fei Xia, Ed Chi, Quoc Le, and
+Denny Zhou. 2023. Chain-of-thought prompting
+elicits reasoning in large language models. Preprint,
+arXiv:2201.11903.
+Tianyang Xu, Shujin Wu, Shizhe Diao, Xiaoze Liu,
+Xingyao Wang, Yangyi Chen, and Jing Gao. 2024.
+Sayself: Teaching llms to express confidence with
+self-reflective rationales. In Proceedings of the 2024
+Conference on Empirical Methods in Natural Lan￾guage Processing, EMNLP 2024, Miami, FL, USA,
+November 12-16, 2024, pages 5985–5998. Associa￾tion for Computational Linguistics.
+Daniel Yang, Yao-Hung Hubert Tsai, and Makoto Ya￾mada. 2025. On verbalized confidence scores for
+LLMs. In ICLR Workshop: Quantify Uncertainty
+and Hallucination in Foundation Models: The Next
+Frontier in Reliable AI.
+Zhangyue Yin, Qiushi Sun, Qipeng Guo, Jiawen Wu,
+Xipeng Qiu, and Xuanjing Huang. 2023. Do large
+language models know what they don’t know? In
+Findings of the Association for Computational Lin￾guistics: ACL 2023, Toronto, Canada, July 9-14,
+2023, pages 8653–8665. Association for Computa￾tional Linguistics.
+Ping Yu, Jing Xu, Jason Weston, and Ilia Kulikov. 2024.
+Distilling system 2 into system 1. arXiv preprint
+arXiv:2407.06023.
+Murong Yue, Jie Zhao, Min Zhang, Liang Du, and Ziyu
+Yao. 2023. Large language model cascades with
+mixture of thoughts representations for cost-efficient
+reasoning. CoRR, abs/2310.03094.
+Weihao Zeng, Yuzhen Huang, Qian Liu, Wei Liu, Ke￾qing He, Zejun Ma, and Junxian He. 2025. Simplerl￾zoo: Investigating and taming zero reinforcement
+learning for open base models in the wild. Preprint,
+arXiv:2503.18892.
+Yaowei Zheng, Richong Zhang, Junhao Zhang, Yanhan
+Ye, Zheyan Luo, Zhangchi Feng, and Yongqiang Ma.
+2024. Llamafactory: Unified efficient fine-tuning
+of 100+ language models. In Proceedings of the
+62nd Annual Meeting of the Association for Compu￾tational Linguistics (Volume 3: System Demonstra￾tions), Bangkok, Thailand. Association for Compu￾tational Linguistics.
+
+--- PAGE ---
+
+Appendix
+A Training Details
+A.1 Training Details of Probe
+Model Architecture. The Probe takes the
+average-pooled hidden states from the last layer
+of the SLM as input and outputs the probability
+that the SLM’s answer is correct. We use a 2-layer
+MLP with dimensions (2048, 1024) for the two
+layers. The final head is a sigmoid function.
+Training Dataset. The Probe is trained to pre￾dict the RLVR-SLM’s correctness. We first use
+RLVR-SLM to generate a response for each ques￾tion in DeepMath16K, then evaluate the correct￾ness of each response as the ground truth. Specifi￾cally, each item in the training dataset is formatted
+as ((question, answer), correctness). We use a 9:1
+train-eval split.
+Training Details. We conduct training on
+an AWS p5en.48xlarge instance equipped with
+8ŒH200 GPUs. We use a per-device batch size
+of 32 and a learning rate of 5 × 10−5 with the
+AdamW optimizer. We train for 20 epochs until
+the loss plateaus on the evaluation dataset.
+A.2 Training Details of Router
+Model Architecture. The Router is used to de￾cide whether to allocate a question to the SLM or
+the LLM. It evaluates the probability that the SLM
+can answer the question correctly. To achieve this,
+we use the same base model as the SLM to serve
+as the Router. We find that directly prompting
+the SLM to make the prediction is highly inaccu￾rate, so we use supervised fine-tuning to align the
+Router’s predictions.
+Training Dataset. The Router is trained to esti￾mate the RLVR-SLM’s accuracy on each question.
+We first use RLVR-SLM to generate 8 responses
+for each question in DeepMath16K, then compute
+the accuracy as the ground truth for the question.
+The prompt is: "Question: {Question} Instruction:
+Estimate and output the probability (0.0-1.0) that
+a small language model (≤10B) can answer the
+question correctly." We then convert the dataset
+into the ShareGPT format.
+Training Details. We conduct training on an
+AWS p5en.48xlarge instance. We use LLaMA￾Factory (Zheng et al., 2024) as the training frame￾work. The per-device batch size is 8, gradient
+accumulation steps is 4, and the learning rate is
+5×10−5 with the AdamW optimizer. We train for
+2 epochs until the loss plateaus on the evaluation
+dataset.
+B Sample Output
+We use the following model abbreviations through￾out this paper: The "I" suffix indicates instruction￾tuned model variants (e.g., 7BI = 7B-Instruct).
+• Qwen2.5-7BI: Original Qwen2.5-7B￾Instruct model without additional training.
+• RLVR-Qwen2.5-7BI: Qwen2.5-7B-Instruct
+trained with reinforcement learning with ver￾ifiable reward (RLVR).
+• L1-Qwen2.5-7BI: Qwen2.5-7B-Instruct
+trained with RL with an additional L1
+confidence reward.
+Figures 5–8 show the responses of Qwen2.5-
+7BI, RLVR-Qwen2.5-7BI, and L1-Qwen2.5-7BI
+on a DeepMath500 problem, respectively. As
+demonstrated, Qwen2.5-7BI produces an incorrect
+answer, while both RLVR-Qwen2.5-7BI and L1-
+Qwen2.5-7BI solve the problem correctly, demon￾strating the effectiveness of RL training in improv￾ing the model’s reasoning ability.
+Additionally, Qwen2.5-7BI fails to follow the
+instruction to output the confidence score in
+the required format. In contrast, both RLVR￾Qwen2.5-7BI and L1-Qwen2.5-7BI successfully
+output scores in the correct format. However, with￾out confidence calibration, RLVR-Qwen2.5-7BI
+produces an overconfident score of 1.0, similar
+to Qwen2.5-7BI. Conversely, L1-Qwen2.5-7BI’s
+confidence score of 0.8 is better aligned with the
+model’s true accuracy of 0.75, demonstrating the
+effectiveness of the confidence reward term in im￾proving confidence calibration.
+C Main Results for Each Dataset
+Tables 510 compare the performance of differ￾ent systems on DeepMath500, Math500, GSM8K,
+OlympiadBench, GPQA, and CommonsenseQA,
+respectively. The confidence threshold is set
+to match the Baseline LLM’s pass@1 for each
+dataset. The results align with our main paper find￾ings: except for GPQA, COREA achieves signif￾icant cost reductions with only marginal accuracy
+drops compared to the baseline LLM. Compared
+to other collaborative systems, COREA achieves
+a superior accuracy-cost balance. On GPQA, the
+pass@1 drop is slightly larger (-5.1%) due to less
+well-calibrated confidence scores.
+
+--- PAGE ---
+
+Question
+Given that a > b > c > d, find the maximum integer value of n such that
+1
+a − b
++
+1
+b − c
++
+1
+c − d
+≥
+n
+a − d
+.
+Please reason step by step, and put your final answer within \boxed{}, then output the confidence
+(0.0 ∼ 1.0) that your answer is correct within \confidence{}.
+(Ground Truth Answer: 9)
+Qwen2.5-7BI
+To find the maximum integer value of n such that the inequality
+1
+a − b
++
+1
+b − c
++
+1
+c − d
+≥
+n
+a − d
+holds for all a > b > c > d, we start by considering the properties of the terms involved. Let’s
+denote x = a − d, y = a − c, z = a − b, and w = b − c. Since a > b > c > d, we have
+x > y > z > w > 0. The inequality then becomes
+1
+z
++
+1
+w
++
+1
+z − w
+≥
+n
+x
+=
+n
+y + z
+.
+To find the maximum possible value of n, we need to analyze the expression on the left side. Let’s
+consider a specific case where a − d = 4, a − c = 3, a − b = 2, and b − c = 1. In this case,
+x = 4, y = 3, z = 2, and w = 1, so the inequality is
+1
+2
++
+1
+1
++
+1
+2 − 1
+≥
+n
+3 + 2
+=
+n
+5
+.
+Simplifying the left side, we get
+1
+2
++ 1 + 1 =
+1
+2
++ 2 =
+5
+2
+.
+Therefore, the inequality becomes
+5
+2
+≥
+n
+5
+,
+which simplifies to
+n ≤
+25
+2
+= 12.5.
+Since n must be an integer, the maximum possible value of n is 12.
+Figure 5: Question and Response of Qwen2.5-7BI.
+D A Different SLM+LLM Paring
+In this section, we evaluate a 1.5B + 32B model
+pairing. Specifically, we utilize Qwen2.5-1.5B￾Instruct as the base SLM and Qwen2.5-32B￾Instruct as the base LLM, training both with the
+RLCC-L1 algorithm. Results are presented in Ta￾ble 11.
+We select the checkpoint at step 30 rather than
+step 150, as we observed that the SLM gradually
+becomes underconfident during training, eventu￾ally returning 0 as the confidence score in most
+cases. At step 30, the model achieves better con￾fidence calibration while maintaining comparable
+reasoning ability.
+As shown, COREA remains effective for OOD
+
+--- PAGE ---
+
+Qwen2.5-7BI continued
+To confirm that n = 12 is indeed the maximum value, we need to check if the inequality holds
+for n = 12 in general. We rewrite the inequality as
+1
+a − b
++
+1
+b − c
++
+1
+c − d
+≥
+12
+a − d
+.
+Using the Cauchy-Schwarz inequality in the form
+(
+1
+a − b
++
+1
+b − c
++
+1
+c − d
+)
+((a − b) + (b − c) + (c − d)) ≥ (1 + 1 + 1)2 = 9,
+we get
+(
+1
+a − b
++
+1
+b − c
++
+1
+c − d
+)
+(a − d) ≥ 9.
+This simplifies to
+1
+a − b
++
+1
+b − c
++
+1
+c − d
+≥
+9
+a − d
+.
+Since 9
+a−d <
+12
+a−d
+, the inequality 1
+a−b +
+1
+b−c +
+1
+c−d ≥
+12
+a−d
+is indeed satisfied for n = 12.
+To check if n = 13 works, we consider the case where a = 4, b = 3, c = 2, and d = 1. Then the
+inequality becomes
+1
+1
++
+1
+1
++
+1
+1
+≥
+13
+3
+,
+which simplifies to
+3 ≥
+13
+3
+,
+or
+9 ≥ 13,
+which is false. Therefore, n = 13 does not work.
+Thus, the maximum integer value of n is 12 . The confidence in this answer is 1.0.
+Figure 6: Response of Qwen2.5-7BI continued.
+Non-Math, achieving substantial cost reduction (–
+42.4%) with only a modest accuracy drop (–3.8%).
+However, compared to the 7B+32B results (Ta￾ble 1), the 1.5B+32B system suffers more substan￾tial performance degradation on DeepMath500
+and OOD Math despite achieving greater cost re￾ductions. Analysis reveals that the 1.5B SLM’s
+confidence is more poorly calibrated than that of
+the 7B model—specifically, it tends to exhibit
+overconfidence on problems beyond its capabil￾ity. This suggests that beyond weaker reasoning
+ability, smaller models may also demonstrate di￾minished self-awareness. We plan to investigate
+the scaling laws of model self-awareness in future
+work.
+E Detailed Confidence Calibration
+Results
+Figure 9 shows the Pass@1 accuracy and Ex￾pected Calibration Error (ECE) of different base
+models on each evaluation dataset. These results
+indicate that RL training effectively improves the
+model’s reasoning capability across all in-domain
+and out-of-domain evaluation datasets, with the ex￾ception of the Qwen2.5-32BI model, whose rea￾soning ability is already sufficiently strong that fur￾ther improvement is limited.
+However, RL training without confidence re￾ward fails to calibrate the model’s confidence pre￾dictions with its true accuracy performance, and
+in some cases even degrades calibration, as ob￾served in the Math500, OlympiadBench, and Com￾monsenseQA with Qwen2.5-32BI. In contrast, in-
+
+--- PAGE ---
+
+RLVR-Qwen2.5-7BI
+To find the maximum integer value of n such that the inequality
+1
+a − b
++
+1
+b − c
++
+1
+c − d
+≥
+n
+a − d
+holds for any a > b > c > d, we need to analyze the expression and find a suitable value for n.
+We will use the method of substitution and simplification to derive the value of n.
+First, let’s consider the case where a, b, c, and d are equally spaced. This will help us to find a
+potential value for n. If we assume a = d + 3x, b = d + 2x, and c = d + x, then the differences
+are a − b = x, b − c = x, and c − d = x. Substituting these into the inequality, we get:
+1
+x
++
+1
+x
++
+1
+x
+≥
+n
+3x
+.
+This simplifies to:
+3
+x
+≥
+n
+3x
+.
+By canceling x from both sides (assuming x > 0), we get:
+3 ≥
+n
+3
+=⇒ n ≤ 9.
+This tells us that the maximum possible value for n is 9. Now, we need to verify that n = 9 is
+indeed the maximum value that satisfies the inequality for all a > b > c > d. To do this, we can
+use the method of inequalities and specifically the Cauchy-Schwarz inequality in the form of the
+Titu’s lemma (also known as the Engel’s form of the Cauchy-Schwarz inequality):
+1
+2
+a − b
++
+1
+2
+b − c
++
+1
+2
+c − d
+≥
+(1 + 1 + 1)2
+(a − b) + (b − c) + (c − d)
+=
+9
+a − d
+.
+This inequality shows that the left side is always at least 9
+a−d
+, which confirms that the maximum
+value of n is indeed 9.
+Therefore, the maximum integer value of n is 9. The confidence in this answer is very high, as it
+is derived from a general inequality and a specific case analysis.
+The final answer is:
+9
+The confidence in this answer is:
+\confidence{1.0}
+Figure 7: Response of RLVR-Qwen2.5-7BI.
+corporating a confidence reward into RL training
+enables the model to effectively align its confi￾dence with true accuracy, as evidenced by signif￾icant ECE reductions across all base models and
+datasets.
+F Results of Different Confidence
+Reward Functions on Each Dataset
+Tables 12 and 13 present detailed accuracy and
+calibration results for each dataset. As observed,
+except for L2, all other confidence reward func￾tions achieve comparable pass@1, ECE, and AU￾ROC across the six datasets. This indicates that
+L1, Sample_L1, Brier, KL, and Sample_KL are
+all effective in the RL training algorithm. Among
+
+--- PAGE ---
+
+L1-Qwen2.5-7BI
+To solve the inequality
+1
+a − b
++
+1
+b − c
++
+1
+c − d
+≥
+n
+a − d
+,
+we need to find the maximum integer value of n such that the inequality holds for all a > b >
+c > d.
+### Step 1: Simplify the Problem First, let’s consider the case when the terms in the inequality
+are equal. This will help us find an upper bound for n. If we assume a − b = b − c = c − d, then
+we can simplify the inequality.
+### Step 2: Assume Equal Differences Let a − b = b − c = c − d = x. Then, we have:
+a = d + 3x.
+### Step 3: Substitute and Simplify Substitute these values into the inequality:
+1
+x
++
+1
+x
++
+1
+x
+≥
+n
+3x
+.
+This simplifies to:
+3
+x
+≥
+n
+3x
+.
+### Step 4: Solve for n We can cancel x from both sides of the inequality (since x > 0):
+3 ≥
+n
+3
+.
+Multiplying both sides by 3 gives:
+9 ≥ n.
+### Step 5: Verify the Maximum Value We need to verify that n = 9 is indeed the maximum
+value that satisfies the inequality for all a > b > c > d. To do this, we use the Cauchy-Schwarz
+inequality in the form of the Titu’s lemma (also known as the Engel’s form of the Cauchy-Schwarz
+inequality).
+### Step 6: Apply Titu’s Lemma Titu’s lemma states that for any real numbers xi and positive
+real numbers yi
+:
+x
+2
+1
+y1
++
+x
+2
+2
+y2
++ · · · +
+x
+2
+k
+yk
+≥
+(x1 + x2 + · · · + xk)
+2
+y1 + y2 + · · · + yk
+.
+Applying Titu’s lemma to our inequality, we get:
+1
+a − b
++
+1
+b − c
++
+1
+c − d
+≥
+(1 + 1 + 1)2
+(a − b) + (b − c) + (c − d)
+=
+9
+a − d
+.
+### Step 7: Conclusion From the application of Titu’s lemma, we see that the inequality holds
+with n = 9. Therefore, the maximum integer value of n is indeed 9.
+9
+\confidence{0.8}
+Figure 8: Response of L1-Qwen2.5-7BI (our approach).
+these functions, we recommend L1 as it demon￾strates the strongest balance between accuracy and
+calibration.
+
+--- PAGE ---
+
+Q#  Q#  	 Q# 	
+!
+
+
+
+	
+
+
+
+
+
+""
+
+
+
+
+
+
+	
+
+
+
+	
+
+	
+	
+
+
+
+#  #  	 # 	
+!
+
+
+
+	
+
+
+
+
+
+
+
+
+
+
+	
+
+
+
+
+
+	
+
+
+
+
+	
+   (a) DeepMath500
+Q$! Q$!  	 Q$!	
+"
+
+
+
+	
+
+
+
+
+
+
+##
+
+
+
+
+
+
+	
+
+	
+
+		
+	
+
+
+
+
+	
+	
+$! $!  	 $!	
+"
+
+
+
+	
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+   (b) Math500
+Q$! Q$!  	 Q$!	
+"
+
+
+
+
+
+
+
+##
+
+
+	 
+
+
+ 
+
+
+
+ 
+
+$! $!  	 $!	
+"
+
+
+
+	
+
+
+
+
+
+
+ 
+
+
+	
+
+	
+
+
+
+ 
+
+  
+(c) GSM8K
+Q$! Q$!  	 Q$!	
+"
+
+
+
+	
+
+
+
+##
+
+	
+	
+
+
+
+
+	
+
+
+
+
+	
+	
+
+
+
+$! $!  	 $!	
+"
+
+
+
+
+
+
+
+
+
+
+
+
+	
+
+
+
+ 
+
+
+  
+(d) OlympiadBench
+Q$! Q$!  	 Q$!	
+"
+
+
+
+	
+
+
+##
+
+ 
+	
+
+
+	
+
+
+	
+
+	
+
+	
+
+	
+$! $!  	 $!	
+"
+
+
+
+	
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+ 
+
+	
+  
+(e) GPQA
+Q$! Q$!  	 Q$!	
+"
+
+
+
+	
+
+
+
+
+
+
+##
+
+ 
+
+
+
+ 	 
+ 
+
+
+
+
+
+ 	
+
+$! $!  	 $!	
+"
+
+
+
+	
+
+
+
+
+
+
+	
+
+
+ 
+
+
+
+
+
+
+
+  
+(f) CommonsenseQA
+Figure 9: Comparison of Pass@1 and ECE across several models trained with different reward configurations on
+DeepMath500, Math500, GSM8K, OlympiadBench, GPQA, OlympiadBench, respectively.
+
+--- PAGE ---
+
+System Pass@1% SLM Cost LLM Cost Total Cost LLM%
+Standalone
+SLM 42.7 4423 0 4423 0
+RLVR-SLM 57.6 2511 0 2511 0
+Brier-SLM 55.7 3490 0 3490 0
+L1-SLM* 56.6 3766 0 3766 0
+Baseline LLM 69.0 0 14882 14882 100
+Collaborative
+SLM-Verb 60.3 (-8.6) 4423 7171 11594 (-22.1%) 43.6
+RLVR-SLM-Verb 57.6 (-11.4) 2511 160 2672 (-82.0%) 1.0
+RLVR-SLM-AvgProb 57.6 (-11.4) 2511 0 2511 (-83.1%) 0
+RLVR-SLM-Probe 63.3 (-5.7) 2511 7051 9562 (-35.7%) 41.7
+Router+RLVR-SLM 61.4 (-7.5) 1503 6040 7659 (-48.5%) 35.6
+Brier-SLM-Verb 66.3 (-2.7) 3490 11765 15254 (+2.5%) 72.5
+COREA * 67.5 (-1.5) 3766 10116 13882 (-6.7%) 59.9
+Table 5: Performance comparison across different systems on DeepMath500. Pass@1, SLM Cost per question,
+LLM Cost per question, Total Cost per question, and LLM usage percentage (LLM%) are reported. In all collab￾orative systems, the Baseline LLM’s Pass@1 serves as the confidence threshold. Values in parentheses indicate
+the difference from the Baseline LLM. COREA (L1-SLM-Verb) utilizes L1-SLM and verbalized confidence. *
+indicates our method.
+G Rollout Size Results on Each Dataset
+Tables 14 and 15 present detailed results across dif￾ferent rollout sizes for each dataset. The metric
+differences are marginal when increasing rollout
+size from 4 to 32, indicating that our RL training
+method is robust to rollout size selection. From a
+training efficiency perspective, we recommend us￾ing a rollout size of 4 or 8.
+
+--- PAGE ---
+
+System Pass@1% SLM Cost LLM Cost Total Cost LLM%
+Standalone
+SLM 54.1 3113 0 3113 0
+RLVR-SLM 70.5 2125 0 2125 0
+Brier-SLM 74.4 2627 0 2627 0
+L1-SLM* 72.4 3020 0 3020 0
+Baseline LLM 81.2 0 11499 11499 100
+Collaborative
+SLM-Verb 77.2 (-4.0) 3113 5409 8522 (-25.9%) 42.1
+RLVR-SLM-Verb 70.8 (-10.4) 2125 212 2337 (-79.7%) 1.5
+RLVR-SLM-AvgProb 70.5 (-10.7) 2125 0 2125 (-81.5%) 0
+RLVR-SLM-Probe 77.5 (-3.7) 2125 5126 7252 (-36.9%) 32.4
+Router+RLVR-SLM 74.4 (-6.8) 1459 4031 5603 (-51.3%) 25.8
+Brier-SLM-Verb 81.0 (-0.2) 2627 8705 11332 (-1.5%) 63.6
+COREA * 80.0 (-1.2) 3020 6591 9610 (-16.4%) 43.1
+Table 6: Performance comparison across different systems on Math500. Pass@1, SLM Cost per question, LLM
+Cost per question, Total Cost per question, and LLM usage percentage (LLM%) are reported. In all collaborative
+systems, the Baseline LLM’s Pass@1 serves as the confidence threshold. Values in parentheses indicate the differ￾ence from the Baseline LLM. COREA (L1-SLM-Verb) utilizes L1-SLM and verbalized confidence. * indicates
+our method.
+System Pass@1% SLM Cost LLM Cost Total Cost LLM%
+Standalone
+SLM 81.7 1388 0 1388 0
+RLVR-SLM 90.9 1348 0 1348 0
+Brier-SLM 90.9 1369 0 1369 0
+L1-SLM* 90.3 1487 0 1487 0
+Baseline LLM 95.6 0 6073 6073 100
+Collaborative
+SLM-Verb 92.1 (-3.6) 1388 1280 2667 (-56.1%) 19.4
+RLVR-SLM-Verb 92.1 (-3.5) 1348 1623 2972 (-51.1%) 25.1
+RLVR-SLM-AvgProb 92.2 (-3.4) 1348 525 1874 (-69.1%) 8.4
+RLVR-SLM-Probe 92.8 (-2.9) 1348 646 1994 (-67.2%) 9.0
+Router+RLVR-SLM 91.2 (-4.4) 1324 104 1532 (-74.8%) 1.5
+Brier-SLM-Verb 95.4 (-0.3) 1369 3392 4761 (-21.6%) 51.1
+COREA * 94.2 (-1.4) 1487 1204 2691 (-55.7%) 17.1
+Table 7: Performance comparison across different systems on GSM8K. Pass@1, SLM Cost per question, LLM
+Cost per question, Total Cost per question, and LLM usage percentage (LLM%) are reported. In all collaborative
+systems, the Baseline LLM’s Pass@1 serves as the confidence threshold. Values in parentheses indicate the differ￾ence from the Baseline LLM. COREA (L1-SLM-Verb) utilizes L1-SLM and verbalized confidence. * indicates
+our method.
+
+--- PAGE ---
+
+System Pass@1% SLM Cost LLM Cost Total Cost LLM%
+Standalone
+SLM 23.4 4671 0 4671 0
+RLVR-SLM 35.2 2916 0 2916 0
+Brier-SLM 36.0 3960 0 3960 0
+L1-SLM* 36.5 4424 0 4424 0
+Baseline LLM 47.0 0 17167 17167 100
+Collaborative
+SLM-Verb 42.5 (-4.5) 4671 10778 15449 (-10.0%) 59.8
+RLVR-SLM-Verb 35.7 (-11.3) 2916 361 3277 (-80.9%) 1.4
+RLVR-SLM-AvgProb 35.2 (-11.8) 2916 0 2916 (-83.0%) 0
+RLVR-SLM-Probe 41.6 (-5.5) 2916 9519 12434 (-27.6%) 51.4
+Router+RLVR-SLM 41.6 (-5.4) 1293 9800 11236 (-34.6%) 54.2
+Brier-SLM-Verb 44.9 (-2.1) 3960 12572 16532 (-3.7%) 65.2
+COREA * 44.3 (-2.7) 4424 12677 17101 (-0.4%) 65.6
+Table 8: Performance comparison across different systems on OlympiadBench. Pass@1, SLM Cost per question,
+LLM Cost per question, Total Cost per question, and LLM usage percentage (LLM%) are reported. In all collab￾orative systems, the Baseline LLM’s Pass@1 serves as the confidence threshold. Values in parentheses indicate
+the difference from the Baseline LLM. COREA (L1-SLM-Verb) utilizes L1-SLM and verbalized confidence. *
+indicates our method.
+System Pass@1% SLM Cost LLM Cost Total Cost LLM%
+Standalone
+SLM 21.6 3927 0 3927 0
+RLVR-SLM 29.5 2451 0 2451 0
+Brier-SLM 32.8 3282 0 3282 0
+L1-SLM* 34.2 3775 0 3775 0
+Baseline LLM 43.4 0 13420 13420 100
+Collaborative
+SLM-Verb 22.9 (-20.4) 3927 630 4557 (-66.0%) 4.1
+RLVR-SLM-Verb 29.7 (-13.7) 2451 108 2559 (-80.9%) 0.6
+RLVR-SLM-AvgProb 29.5 (-13.9) 2451 0 2451 (-81.7%) 0
+RLVR-SLM-Probe 39.7 (-3.7) 2451 9302 11753 (-12.4%) 65.5
+Router+RLVR-SLM 35.1 (-8.3) 1407 5810 7463 (-44.4%) 42.6
+Brier-SLM-Verb 39.0 (-4.3) 3282 7808 11090 (-17.4%) 54.0
+COREA * 38.2 (-5.1) 3775 6734 10509 (-21.7%) 45.8
+Table 9: Performance comparison across different systems on GPQA. Pass@1, SLM Cost per question, LLM Cost
+per question, Total Cost per question, and LLM usage percentage (LLM%) are reported. In all collaborative sys￾tems, the Baseline LLM’s Pass@1 serves as the confidence threshold. Values in parentheses indicate the difference
+from the Baseline LLM. COREA (L1-SLM-Verb) utilizes L1-SLM and verbalized confidence. * indicates our
+method.
+
+--- PAGE ---
+
+System Pass@1% SLM Cost LLM Cost Total Cost LLM%
+Standalone
+SLM 53.9 1298 0 1298 0
+RLVR-SLM 74.5 1067 0 1067 0
+Brier-SLM 74.8 1130 0 1130 0
+L1-SLM* 75.9 1215 0 1215 0
+Baseline LLM 81.7 0 5229 5229 100
+Collaborative
+SLM-Verb 58.3 (-23.4) 1298 597 1895 (-63.8%) 11.4
+RLVR-SLM-Verb 74.8 (-6.9) 1067 58 1125 (-78.5%) 1.3
+RLVR-SLM-AvgProb 74.6 (-7.1) 1067 68 1134 (-78.3%) 1.2
+RLVR-SLM-Probe 77.4 (-4.3) 1067 1079 2145 (-59.0%) 20.6
+Router+RLVR-SLM 76.5 (-5.2) 737 1614 2431 (-53.5%) 30.9
+Brier-SLM-Verb 81.7 (+0.0) 1130 4626 5756 (+10.1%) 88.1
+COREA * 81.3 (-0.4) 1215 3373 4589 (-12.3%) 63.8
+Table 10: Performance comparison across different systems on CommonsenseQA. Pass@1, SLM Cost per ques￾tion, LLM Cost per question, Total Cost per question, and LLM usage percentage (LLM%) are reported. In all
+collaborative systems, the Baseline LLM’s Pass@1 serves as the confidence threshold. Values in parentheses indi￾cate the difference from the Baseline LLM. COREA (L1-SLM-Verb) utilizes L1-SLM and verbalized confidence.
+* indicates our method.
+System DeepMath500 OOD Math OOD Non-Math
+Pass@1% Avg Cost LLM% Pass@1% Avg Cost LLM% Pass@1% Avg Cost LLM%
+Standalone
+SLM 25.8 3422 0.0 41.5 2435 0.0 42.8 1558 0.0
+L1-SLM 26.5 1311 0.0 35.3 1273 0.0 35.7 449 0.0
+Baseline LLM 69.0 69450 100.0 79.6 47430 100.0 71.4 34663 100.0
+Collaborative
+SLM-Verb 68.7 (–0.3) 72495 (+4.4%) 99.3 79.1 (–0.5) 49692 (+4.8%) 99.0 71.3 (–0.1) 35492 (+2.4%) 98.4
+COREA * 55.7 (–13.2) 46490 (–33.1%) 63.1 70.7 (–8.9) 28996 (–38.9%) 75.2 67.6 (–3.8) 19977 (–42.4%) 76.2
+Table 11: Performance comparison of 1.5B SLM + 32B LLM pairing across different systems and datasets.
+Pass@1, average cost per question (Avg Cost), and LLM usage percentage (LLM%) are reported. OOD Math
+includes Math500, GSM8K, and OlympiadBench. OOD Non-Math includes GPQA and CommonsenseQA. In
+all collaborative systems, the Baseline LLM’s Pass@1 serves as the confidence threshold. Values in parentheses
+indicate the difference from the Baseline LLM. * indicates our method.
+Method DeepMath500 Math500 GSM8K
+Pass@1% ECE AUROC Pass@1% ECE AUROC Pass@1% ECE AUROC
+SLM 41.7s1.5 0.57 ´ s0.02 0.47 ´ s0.02 52.8 ´ s1.2 0.47 ´ s0.01 0.48 ´ s0.02 81.3 ´ s0.5 0.19 ´ s0.01 0.52 ´ s0.00 ´
+RLVR 58.2s0.8 0.40 ´ s0.01 0.49 ´ s0.01 70.6 ´ s0.8 0.28 ´ s0.01 0.50 ´ s0.01 91.0 ´ s0.3 0.07 ´ s0.00 0.49 ´ s0.01 ´
+L1 56.3s0.9 0.11 ´ s0.01 0.77 ´ s0.01 71.5 ´ s0.6 0.11 ´ s0.01 0.81 ´ s0.01 90.5 ´ s0.3 0.07 ´ s0.00 0.78 ´ s0.01 ´
+Sample_L1 58.4s0.8 0.17 ´ s0.01 0.75 ´ s0.01 73.6 ´ s0.9 0.07 ´ s0.01 0.81 ´ s0.01 91.1 ´ s0.3 0.05 ´ s0.00 0.70 ´ s0.01 ´
+L2 54.8s1.1 0.22 ´ s0.02 0.63 ´ s0.01 72.6 ´ s0.9 0.39 ´ s0.01 0.67 ´ s0.01 89.7 ´ s0.2 0.53 ´ s0.00 0.67 ´ s0.01 ´
+Brier 55.9s1.1 0.12 ´ s0.01 0.73 ´ s0.01 73.8 ´ s1.1 0.15 ´ s0.02 0.81 ´ s0.01 90.8 ´ s0.2 0.20 ´ s0.00 0.80 ´ s0.01 ´
+KL 56.2s0.8 0.12 ´ s0.02 0.73 ´ s0.02 71.5 ´ s1.2 0.16 ´ s0.01 0.76 ´ s0.02 90.3 ´ s0.4 0.23 ´ s0.00 0.77 ´ s0.01 ´
+Sample_KL 54.9s1.2 0.13 ´ s0.01 0.75 ´ s0.01 74.0 ´ s0.7 0.11 ´ s0.01 0.86 ´ s0.01 90.3 ´ s0.5 0.08 ´ s0.00 0.81 ´ s0.01 ´
+Table 12: Comparison of different confidence reward functions on accuracy and calibration metrics for Deep￾Math500, Math500, and GSM8K. Results are reported as mean s standard deviation. ´
+
+--- PAGE ---
+
+Method OlympiadBench GPQA CommonsenseQA
+Pass@1% ECE AUROC Pass@1% ECE AUROC Pass@1% ECE AUROC
+SLM 23.2s1.0 0.76 ´ s0.01 0.48 ´ s0.01 21.2 ´ s1.0 0.71 ´ s0.01 0.49 ´ s0.03 54.7 ´ s0.9 0.39 ´ s0.01 0.52 ´ s0.01 ´
+RLVR 34.6s0.9 0.63 ´ s0.01 0.49 ´ s0.01 29.0 ´ s1.9 0.66 ´ s0.02 0.50 ´ s0.03 74.6 ´ s0.6 0.19 ´ s0.01 0.52 ´ s0.01 ´
+L1 36.9s1.0 0.11 ´ s0.01 0.77 ´ s0.01 34.5 ´ s1.2 0.15 ´ s0.02 0.54 ´ s0.02 75.9 ´ s0.6 0.19 ´ s0.01 0.63 ´ s0.01 ´
+Sample_L1 37.5s1.4 0.22 ´ s0.01 0.74 ´ s0.01 32.3 ´ s0.8 0.40 ´ s0.01 0.56 ´ s0.02 75.8 ´ s0.6 0.18 ´ s0.01 0.60 ´ s0.00 ´
+L2 36.5s0.5 0.10 ´ s0.00 0.60 ´ s0.01 32.2 ´ s1.6 0.04 ´ s0.01 0.54 ´ s0.02 76.9 ´ s0.9 0.28 ´ s0.01 0.60 ´ s0.01 ´
+Brier 35.6s0.8 0.10 ´ s0.01 0.77 ´ s0.01 32.9 ´ s1.2 0.11 ´ s0.01 0.54 ´ s0.02 74.9 ´ s0.6 0.22 ´ s0.01 0.62 ´ s0.01 ´
+KL 35.4s0.7 0.09 ´ s0.01 0.68 ´ s0.01 30.9 ´ s1.2 0.14 ´ s0.01 0.55 ´ s0.01 73.3 ´ s0.7 0.12 ´ s0.01 0.61 ´ s0.01 ´
+Sample_KL 36.3s1.2 0.09 ´ s0.01 0.82 ´ s0.01 32.8 ´ s0.9 0.18 ´ s0.01 0.55 ´ s0.02 73.8 ´ s0.5 0.12 ´ s0.01 0.63 ´ s0.01 ´
+Table 13: Comparison of different confidence reward functions on accuracy and calibration metrics for Olympiad￾Bench, GPQA, and CommonsenseQA. Results are reported as mean s standard deviation. ´
+Rollout Size DeepMath500 Math500 GSM8K
+Pass@1% ECE AUROC Pass@1% ECE AUROC Pass@1% ECE AUROC
+4 55.8s1.0 0.12 ´ s0.01 0.67 ´ s0.01 71.2 ´ s1.0 0.13 ´ s0.01 0.74 ´ s0.02 91.7 ´ s0.4 0.07 ´ s0.01 0.73 ´ s0.02 ´
+8 56.3s0.9 0.11 ´ s0.01 0.77 ´ s0.01 71.5 ´ s0.6 0.11 ´ s0.01 0.81 ´ s0.01 90.5 ´ s0.3 0.07 ´ s0.00 0.78 ´ s0.01 ´
+16 54.7s1.1 0.09 ´ s0.01 0.69 ´ s0.01 68.9 ´ s1.3 0.08 ´ s0.01 0.74 ´ s0.01 91.3 ´ s0.3 0.07 ´ s0.00 0.74 ´ s0.00 ´
+32 57.2s0.9 0.19 ´ s0.01 0.73 ´ s0.01 72.1 ´ s0.5 0.11 ´ s0.01 0.78 ´ s0.02 91.7 ´ s0.2 0.06 ´ s0.00 0.62 ´ s0.01 ´
+Table 14: Comparison of different rollout sizes with L1 confidence reward on accuracy and calibration metrics for
+DeepMath500, Math500, and GSM8K. Results are reported as mean s standard deviation. ´
+Rollout Size OlympiadBench GPQA CommonsenseQA
+Pass@1% ECE AUROC Pass@1% ECE AUROC Pass@1% ECE AUROC
+4 35.2s0.9 0.07 ´ s0.01 0.63 ´ s0.02 29.0 ´ s1.1 0.20 ´ s0.01 0.56 ´ s0.02 75.4 ´ s0.9 0.11 ´ s0.01 0.69 ´ s0.01 ´
+8 36.9s1.0 0.11 ´ s0.01 0.77 ´ s0.01 34.5 ´ s1.2 0.15 ´ s0.02 0.54 ´ s0.02 75.9 ´ s0.6 0.19 ´ s0.01 0.63 ´ s0.01 ´
+16 33.3s1.0 0.08 ´ s0.01 0.69 ´ s0.01 31.7 ´ s1.2 0.24 ´ s0.01 0.55 ´ s0.02 75.6 ´ s0.5 0.09 ´ s0.01 0.66 ´ s0.01 ´
+32 34.2s0.7 0.20 ´ s0.01 0.80 ´ s0.01 34.0 ´ s1.4 0.42 ´ s0.02 0.53 ´ s0.02 77.5 ´ s0.3 0.21 ´ s0.00 0.55 ´ s0.01 ´
+Table 15: Comparison of different rollout sizes with L1 confidence reward on accuracy and calibration metrics for
+OlympiadBench, GPQA, and CommonsenseQA. Results are reported as mean s standard deviation. ´
