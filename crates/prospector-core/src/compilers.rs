@@ -1,10 +1,18 @@
 //! Dual-Target Compilers: Human Domain Report & Simonian-Modular Agent Execution Bundle.
+//!
+//! Phase 2.1b adds flexible open output formats ([`OutputFormat`]) so a
+//! compiled graph can render as a recipe card, an option shortlist, a game
+//! design doc, an assertion-evidence slide plan, a system spec, a decision
+//! memo, or a custom-labelled document — not only an engineering spec. The
+//! [`AgentExecutionBundle`] is now strictly opt-in (`--format agent-bundle`
+//! or `--target agent`); non-agent formats never force it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::epistemic::ExpandedChoice;
 use crate::models::{DecisionStatus, ProspectGraph, ScenarioTest};
+use crate::morphology::{MorphologicalField, MorphologicalPropagationResult};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentModuleTask {
@@ -138,7 +146,941 @@ pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Flexible open output formats (Phase 2.1b)
+// ---------------------------------------------------------------------------
+
+/// Requested human-facing output format for `session finalize --format`.
+///
+/// `Custom(String)` carries the caller's own label verbatim: any unknown
+/// format string is treated as a custom format instead of an error, so
+/// users can ask for e.g. `--format "wedding_run_of_show"` and still get a
+/// clean, tailored markdown document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutputFormat {
+    Auto,
+    Recipe,
+    Shortlist,
+    Gdd,
+    Slides,
+    Spec,
+    Decision,
+    AgentBundle,
+    Custom(String),
+}
+
+impl OutputFormat {
+    /// Parse a CLI format string (case-insensitive, `_`/`-` tolerant).
+    /// Unknown non-empty strings become [`OutputFormat::Custom`].
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::Auto);
+        }
+        if let Some(rest) = trimmed.strip_prefix("custom:").or_else(|| trimmed.strip_prefix("Custom:")) {
+            let name = rest.trim();
+            if name.is_empty() {
+                return Err("invalid format 'custom:': custom format requires a name after 'custom:' (e.g. --format custom:WeddingPlan)".to_string());
+            }
+            return Ok(Self::Custom(name.to_string()));
+        }
+        if trimmed.eq_ignore_ascii_case("custom") {
+            return Err("invalid format 'custom': custom format requires a name (e.g. --format custom:WeddingPlan)".to_string());
+        }
+        let key = trimmed.to_ascii_lowercase().replace('_', "-");
+        Ok(match key.as_str() {
+            "auto" => Self::Auto,
+            "recipe" | "cooking" | "meal" | "dish" => Self::Recipe,
+            "shortlist" | "restaurant-shortlist" | "restaurant" | "ranked-shortlist"
+            | "options" => Self::Shortlist,
+            "gdd" | "game-design" | "game-design-doc" | "game" | "design-doc" => Self::Gdd,
+            "slides" | "slide" | "deck" | "presentation" | "slide-plan" => Self::Slides,
+            "spec" | "specification" | "system-spec" | "engineering-spec" => Self::Spec,
+            "decision" | "decision-memo" | "memo" => Self::Decision,
+            "agent" | "agent-bundle" | "agent-execution-bundle" | "bundle" => Self::AgentBundle,
+            _ => Self::Custom(trimmed.to_string()),
+        })
+    }
+
+    /// Stable slug for this format (custom formats return their label).
+    pub fn slug(&self) -> String {
+        match self {
+            Self::Auto => "auto".to_string(),
+            Self::Recipe => "recipe".to_string(),
+            Self::Shortlist => "shortlist".to_string(),
+            Self::Gdd => "gdd".to_string(),
+            Self::Slides => "slides".to_string(),
+            Self::Spec => "spec".to_string(),
+            Self::Decision => "decision".to_string(),
+            Self::AgentBundle => "agent-bundle".to_string(),
+            Self::Custom(label) => label.clone(),
+        }
+    }
+}
+
+/// Infer a sensible format from domain/title/vision keywords when the
+/// caller asked for [`OutputFormat::Auto`]. Auto never forces the agent
+/// bundle: agent bundles are strictly opt-in.
+pub fn detect_output_format(graph: &ProspectGraph) -> OutputFormat {
+    let hay = format!(
+        "{} {} {} {}",
+        graph.domain_id, graph.title, graph.vision_statement, graph.id
+    )
+    .to_ascii_lowercase();
+    let has = |needle: &str| hay.contains(needle);
+    if has("recipe") || has("dinner") || has("meal") || has("dish") || has("cooking") || has("dinner_party") {
+        OutputFormat::Recipe
+    } else if has("game") || has("gdd") || has("playtest") || has("indie game") {
+        OutputFormat::Gdd
+    } else if graph.domain_id.contains("presentation") || has("slide") || has("deck") || has("pitch") {
+        OutputFormat::Slides
+    } else if has("shortlist") || has("restaurant") {
+        OutputFormat::Shortlist
+    } else if graph.domain_id.contains("hardware") || has("sensor") || has("spec") {
+        OutputFormat::Spec
+    } else {
+        OutputFormat::Decision
+    }
+}
+
+/// One feasible morphological configuration, ranked for shortlists and
+/// "recommended configuration" slots in formatted reports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedConfiguration {
+    pub choices: Vec<(String, String)>,
+    /// Upper-envelope option-cost draw per border id.
+    pub border_upper: BTreeMap<String, f64>,
+    /// Hard-border ids whose upper draw exceeds the ceiling.
+    pub border_violations: Vec<String>,
+}
+
+impl RankedConfiguration {
+    pub fn signature(&self) -> String {
+        self.choices.iter().map(|(d, o)| format!("{d}={o}")).collect::<Vec<_>>().join(" | ")
+    }
+}
+
+/// The single morphology survival computation for one render: bounded,
+/// component-factored propagation ([`MorphologicalField::propagate_bounded_fast`])
+/// instead of exhaustive propagate_with per section. Callers thread the
+/// result through every section so a render performs ZERO redundant
+/// propagation calls (P1-3).
+pub fn morph_survival(graph: &ProspectGraph) -> Option<MorphologicalPropagationResult> {
+    graph.morphology.as_ref().map(|f| {
+        f.propagate_bounded_fast(
+            &graph.morphology_commitments.locked,
+            false,
+            &graph.morphology_commitments.nogoods,
+        )
+    })
+}
+
+fn survival_or_compute(
+    survival: Option<&MorphologicalPropagationResult>,
+    morph: &MorphologicalField,
+    graph: &ProspectGraph,
+) -> MorphologicalPropagationResult {
+    match survival {
+        Some(s) => s.clone(),
+        None => morph.propagate_bounded_fast(
+            &graph.morphology_commitments.locked,
+            false,
+            &graph.morphology_commitments.nogoods,
+        ),
+    }
+}
+
+/// Hard node-visit budget for [`ranked_configurations`] DFS: heavily
+/// pruned / infeasible fields abort promptly instead of hanging,
+/// returning whatever feasible configurations were found so far.
+pub const MAX_RANKED_CONFIG_VISITS: usize = 10_000;
+
+/// Enumerate feasible configurations (respecting locks and logical/
+/// empirical incompatibilities + nogoods), rank them by hard-border
+/// violations then by normalised upper-envelope cost, and return the top
+/// `limit`. Per-dimension options are pre-filtered by surviving brave
+/// sets (an infeasible dimension returns empty immediately) and sorted
+/// cheapest-first by total option cost so low-cost configurations are
+/// found first; enumeration stops at [`MAX_RANKED_CONFIG_VISITS`] node
+/// visits or a few hundred feasible configurations, whichever is first.
+pub fn ranked_configurations(graph: &ProspectGraph, limit: usize) -> Vec<RankedConfiguration> {
+    ranked_configurations_with_survival(graph, limit, None)
+}
+
+pub fn ranked_configurations_with_survival(
+    graph: &ProspectGraph,
+    limit: usize,
+    survival: Option<&MorphologicalPropagationResult>,
+) -> Vec<RankedConfiguration> {
+    let Some(field) = &graph.morphology else { return Vec::new() };
+    if field.dimensions.is_empty() || limit == 0 { return Vec::new(); }
+    let locked = &graph.morphology_commitments.locked;
+    // Brave pre-filter: options in no surviving configuration can never
+    // appear in a ranked one - and an empty brave set proves the whole
+    // field infeasible without any DFS at all.
+    let feas_owned = survival_or_compute(survival, field, graph);
+    let feas = &feas_owned;
+    let cost_total = |dim: &str, opt: &str| -> f64 {
+        graph.morphology_commitments.option_costs.iter()
+            .filter(|c| c.dimension == dim && c.option == opt)
+            .map(|c| c.upper)
+            .sum()
+    };
+    let mut domains: Vec<Vec<String>> = Vec::with_capacity(field.dimensions.len());
+    for d in &field.dimensions {
+        let base: Vec<String> = match locked.get(&d.id) {
+            Some(opt) if d.options.contains(opt) => vec![opt.clone()],
+            _ => d.options.clone(),
+        };
+        let brave: Option<&Vec<String>> = feas.brave_viable_options.get(&d.id);
+        let mut filtered: Vec<String> = match brave {
+            Some(viable) => base.into_iter().filter(|o| viable.contains(o)).collect(),
+            None => base,
+        };
+        if filtered.is_empty() { return Vec::new(); }
+        // Cheapest-first ordering (stable for equal costs).
+        let mut indexed: Vec<(usize, String)> = filtered.drain(..).enumerate().collect();
+        indexed.sort_by(|a, b| {
+            cost_total(&d.id, &a.1).partial_cmp(&cost_total(&d.id, &b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        domains.push(indexed.into_iter().map(|(_, o)| o).collect());
+    }
+    let dim_ids: Vec<&str> = field.dimensions.iter().map(|d| d.id.as_str()).collect();
+    let mut found: Vec<RankedConfiguration> = Vec::new();
+    let mut current: Vec<(String, String)> = Vec::with_capacity(dim_ids.len());
+
+    fn conflicts(graph: &ProspectGraph, current: &[(String, String)], cand: &(String, String)) -> bool {
+        if let Some(field) = &graph.morphology {
+            for r in &field.incompatibilities {
+                if r.layer == crate::morphology::ConsistencyLayer::Normative { continue; }
+                let a = (&r.dim_a, &r.opt_a);
+                let b = (&r.dim_b, &r.opt_b);
+                if (cand.0.as_str(), cand.1.as_str()) == (a.0.as_str(), a.1.as_str())
+                    && current.iter().any(|c| c.0 == *b.0 && c.1 == *b.1)
+                {
+                    return true;
+                }
+                if (cand.0.as_str(), cand.1.as_str()) == (b.0.as_str(), b.1.as_str())
+                    && current.iter().any(|c| c.0 == *a.0 && c.1 == *a.1)
+                {
+                    return true;
+                }
+            }
+        }
+        graph.morphology_commitments.nogoods.iter().any(|ng| {
+            ng.options.iter().any(|o| o.dimension == cand.0 && o.option == cand.1)
+                && ng.options.iter().all(|o| {
+                    (o.dimension == cand.0 && o.option == cand.1)
+                        || current.iter().any(|c| c.0 == o.dimension && c.1 == o.option)
+                })
+        })
+    }
+
+    fn dfs(
+        graph: &ProspectGraph,
+        idx: usize,
+        domains: &[Vec<String>],
+        dim_ids: &[&str],
+        current: &mut Vec<(String, String)>,
+        found: &mut Vec<RankedConfiguration>,
+        visits: &mut usize,
+    ) {
+        *visits += 1;
+        if *visits > MAX_RANKED_CONFIG_VISITS || found.len() >= 512 { return; }
+        if idx == domains.len() {
+            let mut border_upper: BTreeMap<String, f64> = BTreeMap::new();
+            for cost in &graph.morphology_commitments.option_costs {
+                if current.iter().any(|(d, o)| d == &cost.dimension && o == &cost.option) {
+                    *border_upper.entry(cost.border_id.clone()).or_default() += cost.upper;
+                }
+            }
+            let mut border_violations = Vec::new();
+            for b in &graph.resource_borders {
+                if let Some(upper) = border_upper.get(&b.id) {
+                    let limit_val = if b.hard_limit { b.ceiling } else { b.stretch_ceiling.unwrap_or(b.ceiling) };
+                    if *upper > limit_val && !border_violations.contains(&b.id) {
+                        border_violations.push(b.id.clone());
+                    }
+                }
+            }
+            found.push(RankedConfiguration { choices: current.clone(), border_upper, border_violations });
+            return;
+        }
+        for opt in &domains[idx] {
+            let cand = (dim_ids[idx].to_string(), opt.clone());
+            if !conflicts(graph, current, &cand) {
+                current.push(cand);
+                dfs(graph, idx + 1, domains, dim_ids, current, found, visits);
+                current.pop();
+                if found.len() >= 512 || *visits > MAX_RANKED_CONFIG_VISITS { return; }
+            }
+        }
+    }
+
+    let mut visits: usize = 0;
+    dfs(graph, 0, &domains, &dim_ids, &mut current, &mut found, &mut visits);
+    let ceiling_of = |border_id: &str| -> f64 {
+        graph.resource_borders.iter().find(|b| b.id == border_id)
+            .map_or(1.0, |b| if b.hard_limit { b.ceiling } else { b.stretch_ceiling.unwrap_or(b.ceiling) }.abs().max(f64::MIN_POSITIVE))
+    };
+    found.sort_by(|a, b| {
+        a.border_violations.len().cmp(&b.border_violations.len()).then_with(|| {
+            let score = |c: &RankedConfiguration| -> f64 {
+                c.border_upper.iter().map(|(bid, up)| up / ceiling_of(bid)).sum()
+            };
+            score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    found.truncate(limit);
+    found
+}
+
+fn none_or(lines: Vec<String>) -> Vec<String> {
+    if lines.is_empty() { vec!["- None recorded yet.".to_string()] } else { lines }
+}
+
+/// Grounded synthesis block shared by every human-facing format:
+/// Locked Decisions & Rationale, Ruled-Out Options & Why, Active Gates /
+/// Wait Rules, Open Challenges, and Research Spikes — all derived from the
+/// graph (locks, eliminations, incompatibilities, temporal links, seams,
+/// arguments, deferred probes), never invented prose.
+pub fn synthesis_lines(graph: &ProspectGraph) -> Vec<String> {
+    let survival = morph_survival(graph);
+    synthesis_lines_with_survival(graph, survival.as_ref())
+}
+
+pub fn synthesis_lines_with_survival(
+    graph: &ProspectGraph,
+    survival: Option<&MorphologicalPropagationResult>,
+) -> Vec<String> {
+    let mut out: Vec<String> = vec![
+        "## Synthesis".to_string(), String::new(),
+        "### Locked Decisions & Rationale".to_string(), String::new(),
+    ];
+    let mut locked_lines: Vec<String> = Vec::new();
+    for (dim, opt) in &graph.morphology_commitments.locked {
+        locked_lines.push(format!("- **{dim} = {opt}** (locked morphology commitment)"));
+    }
+    for module in &graph.modules {
+        for dec in &module.decisions {
+            if dec.status == DecisionStatus::Locked {
+                let sel = dec.selected.as_deref().unwrap_or("UNRESOLVED");
+                let rationale = if dec.rationale.trim().is_empty() { String::new() } else { format!(" — rationale: {}", dec.rationale.trim()) };
+                locked_lines.push(format!("- **{}** = `{sel}`{rationale}", dec.title));
+            }
+        }
+    }
+    if locked_lines.is_empty()
+        && let Some(top) = ranked_configurations_with_survival(graph, 1, survival).first()
+    {
+        locked_lines.push(format!(
+            "- No dimension is locked yet; the leading feasible configuration is `{}`.",
+            top.signature()
+        ));
+    }
+    out.extend(none_or(locked_lines));
+    out.push(String::new());
+    out.push("### Ruled-Out Options & Why".to_string());
+    out.push(String::new());
+    let mut ruled: Vec<String> = Vec::new();
+    for ng in &graph.non_goals {
+        ruled.push(format!("- Excluded scope (non-goal): {ng}"));
+    }
+    if let Some(morph) = &graph.morphology {
+        let feas_owned = survival_or_compute(survival, morph, graph);
+        let feas = &feas_owned;
+        for dim in &morph.dimensions {
+            let viable: BTreeSet<&str> = feas.brave_viable_options.get(&dim.id)
+                .map(|v| v.iter().map(String::as_str).collect()).unwrap_or_default();
+            let eliminated: Vec<&str> = dim.options.iter().map(String::as_str).filter(|o| !viable.contains(o)).collect();
+            if !eliminated.is_empty() {
+                ruled.push(format!("- **{}**: ruled out [{}] (incompatible with locks/rules above)", dim.label, eliminated.join(", ")));
+            }
+        }
+        for r in &morph.incompatibilities {
+            ruled.push(format!(
+                "- Incompatible pair: {}={} x {}={} ({:?}) — {}",
+                r.dim_a, r.opt_a, r.dim_b, r.opt_b, r.layer, r.reason
+            ));
+        }
+    }
+    for ng in &graph.morphology_commitments.nogoods {
+        let opts: Vec<String> = ng.options.iter().map(|o| format!("{}={}", o.dimension, o.option)).collect();
+        ruled.push(format!("- Nogood ({:?}): [{}] may not co-occur — {}", ng.layer, opts.join(", "), ng.reason));
+    }
+    out.extend(none_or(ruled));
+    out.push(String::new());
+    out.push("### Active Gates / Wait Rules".to_string());
+    out.push(String::new());
+    let mut gates: Vec<String> = Vec::new();
+    for b in &graph.resource_borders {
+        if b.hard_limit {
+            gates.push(format!("- Hard gate: **{}** <= {} {} (`{}`)", b.label, b.ceiling, b.unit, b.id));
+        } else if let Some(stretch) = b.stretch_ceiling {
+            gates.push(format!("- Elastic gate: **{}** <= {} {} (stretch {}) (`{}`)", b.label, b.ceiling, b.unit, stretch, b.id));
+        } else {
+            gates.push(format!("- Target gate: **{}** <= {} {} (`{}`)", b.label, b.ceiling, b.unit, b.id));
+        }
+    }
+    for link in &graph.temporal_links {
+        let kind = match link.kind {
+            crate::solvers::stnu::LinkKind::Requirement => "Requirement gate",
+            crate::solvers::stnu::LinkKind::Contingent => "WAIT / observe before proceeding",
+        };
+        gates.push(format!(
+            "- {kind}: `{}` {} -> {} in [{:.1}, {:.1}]",
+            link.id, link.source_event, link.target_event, link.lower, link.upper
+        ));
+    }
+    for sc in graph.scenarios.iter().filter(|s| s.is_veto_invariant) {
+        gates.push(format!("- Veto invariant `{}`: when *{}* -> **{}**", sc.id, sc.stimulus, sc.expected_outcome));
+    }
+    out.extend(none_or(gates));
+    out.push(String::new());
+    out.push("### Open Challenges".to_string());
+    out.push(String::new());
+    let mut open: Vec<String> = Vec::new();
+    for module in &graph.modules {
+        for arg in &module.arguments {
+            for u in arg.undercutters.iter().chain(arg.rebutters.iter()) {
+                open.push(format!("- Undercutter on '{}' [{}]: {}", truncate_words(&arg.claim, 90), module.id, u));
+            }
+        }
+        for dec in &module.decisions {
+            if dec.status != DecisionStatus::Locked {
+                open.push(format!("- Unresolved decision in {}: {} [{:?}]", module.id, dec.title, dec.status));
+            }
+        }
+    }
+    for seam in &graph.seams {
+        if let Some(tension) = &seam.unresolved_tension {
+            open.push(format!("- Seam tension {} ({} <-> {}): {}", seam.id, seam.source_module_id, seam.target_module_id, tension));
+        }
+    }
+    for sc in graph.scenarios.iter().filter(|s| !s.is_veto_invariant) {
+        open.push(format!("- Open boundary scenario `{}`: when *{}* -> **{}**", sc.id, sc.stimulus, sc.expected_outcome));
+    }
+    out.extend(none_or(open));
+    out.push(String::new());
+    out.push("### Research Spikes".to_string());
+    out.push(String::new());
+    let mut spikes: Vec<String> = Vec::new();
+    for module in &graph.modules {
+        for dec in &module.decisions {
+            if dec.status == DecisionStatus::DeferredToSpike {
+                spikes.push(format!("- Spike (deferred decision `{}` in {}): resolve '{}' before locking.", dec.id, module.id, dec.title));
+            }
+        }
+    }
+    for resp in &graph.probe_history {
+        if resp.choice == ExpandedChoice::DeferToSpike
+            && let Some(q) = &resp.spike_question
+        {
+            spikes.push(format!("- Spike (probe `{}`): {}", resp.probe_id, q));
+        }
+    }
+    if spikes.is_empty() {
+        for module in &graph.modules {
+            for arg in &module.arguments {
+                for u in &arg.undercutters {
+                    spikes.push(format!("- Verify (undercutter on '{}'): {}", truncate_words(&arg.claim, 90), u));
+                }
+            }
+        }
+    }
+    out.extend(none_or(spikes));
+    out
+}
+
+fn truncate_words(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max { flat } else { format!("{}…", flat.chars().take(max.saturating_sub(1)).collect::<String>()) }
+}
+
+fn dimension_lines(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(morph) = &graph.morphology {
+        let feas_owned = survival_or_compute(survival, morph, graph);
+        let feas = &feas_owned;
+        for dim in &morph.dimensions {
+            let viable = feas.brave_viable_options.get(&dim.id).map(|v| v.join(", ")).unwrap_or_default();
+            let locked = graph.morphology_commitments.locked.get(&dim.id)
+                .map_or(String::new(), |o| format!(" locked={o}"));
+            lines.push(format!("- **{}** (`{}`): viable [{}]{}", dim.label, dim.id, viable, locked));
+        }
+    }
+    lines
+}
+
+fn border_lines(graph: &ProspectGraph) -> Vec<String> {
+    graph.resource_borders.iter().map(|b| {
+        let kind = if b.hard_limit { "Hard Cap" } else { "Elastic Target" };
+        format!("- **{}:** <= {} {} (*{}*)", b.label, b.ceiling, b.unit, kind)
+    }).collect()
+}
+
+fn scenario_lines(graph: &ProspectGraph) -> Vec<String> {
+    graph.scenarios.iter().map(|sc| {
+        let tag = if sc.is_veto_invariant { " [VETO INVARIANT]" } else { "" };
+        format!("- **`{}`{tag}:** When *{}* -> **{}**", sc.id, sc.stimulus, sc.expected_outcome)
+    }).collect()
+}
+
+fn top_configuration_lines(graph: &ProspectGraph, limit: usize, survival: Option<&MorphologicalPropagationResult>) -> Vec<String> {
+    ranked_configurations_with_survival(graph, limit, survival).iter().enumerate().map(|(i, c)| {
+        let mut line = format!("{}. `{}`", i + 1, c.signature());
+        if !c.border_upper.is_empty() {
+            let draws: Vec<String> = c.border_upper.iter().map(|(bid, up)| {
+                let b = graph.resource_borders.iter().find(|x| &x.id == bid);
+                match b {
+                    Some(b) => format!("{bid} upper {up:.2} {} (ceiling {})", b.unit, b.ceiling),
+                    None => format!("{bid} upper {up:.2}"),
+                }
+            }).collect();
+            line.push_str(&format!(" — border draws: {}", draws.join("; ")));
+        }
+        if !c.border_violations.is_empty() {
+            line.push_str(&format!(" — VETO CHECK FAILED on hard border(s): {}", c.border_violations.join(", ")));
+        }
+        line
+    }).collect()
+}
+
+fn finish(lines: Vec<String>) -> String {
+    lines.join("\n").trim().to_string() + "\n"
+}
+
+fn render_recipe(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> String {
+    let mut lines = vec![
+        format!("# Recipe: {}", graph.title), String::new(),
+        format!("- **Domain:** `{}` | **Phase:** `{:?}`", graph.domain_id, graph.phase),
+    ];
+    if !graph.vision_statement.is_empty() {
+        lines.push(String::new());
+        lines.push(graph.vision_statement.clone());
+    }
+    lines.push(String::new());
+    lines.push("## Ingredients & Components".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(dimension_lines(graph, survival)));
+    for module in &graph.modules {
+        lines.push(format!("- **{}** (`{}`): {}", module.name, module.id, module.purpose));
+    }
+    lines.push(String::new());
+    lines.push("## Steps (sequence & timing)".to_string());
+    lines.push(String::new());
+    if graph.temporal_links.is_empty() && graph.modules.is_empty() {
+        lines.push("- None recorded yet — add modules or lead/prep-time links as steps.".to_string());
+    } else {
+        let mut step = 1usize;
+        for link in &graph.temporal_links {
+            lines.push(format!(
+                "{step}. `{}` -> `{}` in [{:.1}, {:.1}] ({:?}, `{}`) — allow this lead/prep window; do not start the dependent step before it can complete.",
+                link.source_event, link.target_event, link.lower, link.upper, link.kind, link.id
+            ));
+            step += 1;
+        }
+        for module in &graph.modules {
+            lines.push(format!("{step}. Prepare **{}** (`{}`): {}", module.name, module.id, module.purpose));
+            step += 1;
+            for dec in &module.decisions {
+                if dec.status == DecisionStatus::Locked
+                    && let Some(sel) = &dec.selected
+                {
+                    lines.push(format!("   - Locked choice for '{}': `{sel}`", dec.title));
+                }
+            }
+        }
+    }
+    lines.push(String::new());
+    lines.push("## Constraint Checks".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(border_lines(graph)));
+    for w in graph.check_resource_borders() {
+        lines.push(format!("- WARNING: {w}"));
+    }
+    for sc in graph.scenarios.iter().filter(|s| s.is_veto_invariant) {
+        lines.push(format!("- Veto check `{}`: when *{}* -> **{}**", sc.id, sc.stimulus, sc.expected_outcome));
+    }
+    let tops = top_configuration_lines(graph, 1, survival);
+    if !tops.is_empty() {
+        lines.push(format!("- Leading feasible combination: {}", tops[0]));
+    }
+    lines.push(String::new());
+    lines.extend(synthesis_lines_with_survival(graph, survival));
+    finish(lines)
+}
+
+fn render_shortlist(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> String {
+    let mut lines = vec![
+        format!("# Shortlist: {}", graph.title), String::new(),
+        "Ranked feasible picks with veto checks. A pick that fails a hard-border veto check is ranked last and labelled, never silently recommended.".to_string(), String::new(),
+        "## Ranked Picks".to_string(), String::new(),
+    ];
+    let picks = top_configuration_lines(graph, 5, survival);
+    if picks.is_empty() {
+        lines.push("- No morphological configuration recorded yet.".to_string());
+        for module in &graph.modules {
+            for dec in &module.decisions {
+                if !dec.candidates.is_empty() {
+                    lines.push(format!("- **{}**: candidates [{}]", dec.title, dec.candidates.join(", ")));
+                }
+            }
+        }
+    } else {
+        lines.extend(picks);
+    }
+    lines.push(String::new());
+    lines.push("## Veto Checks".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(border_lines(graph)));
+    for w in graph.check_resource_borders() {
+        lines.push(format!("- WARNING: {w}"));
+    }
+    lines.extend(scenario_lines(graph).into_iter().filter(|_| true).collect::<Vec<_>>().iter().map(|s| format!("- Check: {s}")));
+    if let Some(morph) = &graph.morphology {
+        for r in &morph.incompatibilities {
+            lines.push(format!(
+                "- Veto pair: {}={} x {}={} ({:?}) — {}",
+                r.dim_a, r.opt_a, r.dim_b, r.opt_b, r.layer, r.reason
+            ));
+        }
+    }
+    lines.push(String::new());
+    lines.extend(synthesis_lines_with_survival(graph, survival));
+    finish(lines)
+}
+
+fn render_gdd(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> String {
+    let mut lines = vec![
+        format!("# Game Design Doc: {}", graph.title), String::new(),
+        format!("- **Domain:** `{}` | **Phase:** `{:?}`", graph.domain_id, graph.phase),
+    ];
+    if !graph.vision_statement.is_empty() {
+        lines.push(String::new());
+        lines.push("## Fantasy & Vision".to_string());
+        lines.push(String::new());
+        lines.push(graph.vision_statement.clone());
+    }
+    lines.push(String::new());
+    lines.push("## Core Loop".to_string());
+    lines.push(String::new());
+    let mut step = 1usize;
+    if graph.modules.is_empty() && graph.temporal_links.is_empty() {
+        lines.push("- No core-loop steps recorded yet — concrete contrasting archetypes and a short completable loop should be playtested before locking genre labels.".to_string());
+    }
+    for module in &graph.modules {
+        lines.push(format!("{step}. **{}** (`{}`): {}", module.name, module.id, module.purpose));
+        step += 1;
+    }
+    for link in &graph.temporal_links {
+        lines.push(format!("{step}. `{}` -> `{}` in [{:.1}, {:.1}] ({:?})", link.source_event, link.target_event, link.lower, link.upper, link.kind));
+        step += 1;
+    }
+    lines.push(String::new());
+    lines.push("## Mechanics & Systems".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(dimension_lines(graph, survival)));
+    for module in &graph.modules {
+        for dec in &module.decisions {
+            let sel = dec.selected.as_deref().unwrap_or("UNRESOLVED");
+            lines.push(format!("- **{}** [{:?}]: `{sel}`", dec.title, dec.status));
+        }
+    }
+    let tops = top_configuration_lines(graph, 3, survival);
+    if !tops.is_empty() {
+        lines.push(String::new());
+        lines.push("## Leading Archetype Configurations".to_string());
+        lines.push(String::new());
+        lines.extend(tops);
+    }
+    lines.push(String::new());
+    lines.push("## Boundary Playtest Scenarios".to_string());
+    lines.push(String::new());
+    if graph.scenarios.is_empty() {
+        lines.push("- No playtest boundary scenario recorded yet — add concrete stuck/failed/timed-out cases where the loop must respond kindly.".to_string());
+    } else {
+        lines.extend(scenario_lines(graph));
+    }
+    lines.push(String::new());
+    lines.push("## Scope Borders".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(border_lines(graph)));
+    lines.push(String::new());
+    lines.extend(synthesis_lines_with_survival(graph, survival));
+    finish(lines)
+}
+
+fn render_slides(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> String {
+    let mut lines = vec![
+        format!("# Assertion-Evidence Slide Plan: {}", graph.title), String::new(),
+        "One assertion per slide; evidence and backup live under each claim (Garner & Alley).".to_string(), String::new(),
+    ];
+    let mut slide = 1usize;
+    let push_slide = |lines: &mut Vec<String>, slide: &mut usize, assertion: &str, evidence: &[String], visual: &str, backup: &[String]| {
+        lines.push(format!("## Slide {} — {}", *slide, assertion));
+        lines.push(String::new());
+        lines.push(format!("- **Assertion:** {assertion}"));
+        for e in evidence {
+            lines.push(format!("- **Evidence:** {e}"));
+        }
+        lines.push(format!("- **Visual:** {visual}"));
+        for b in backup {
+            lines.push(format!("- **Backup / Q&A:** {b}"));
+        }
+        lines.push(String::new());
+        *slide += 1;
+    };
+    let opening = if graph.vision_statement.is_empty() { graph.title.clone() } else { graph.vision_statement.clone() };
+    push_slide(&mut lines, &mut slide, &truncate_words(&opening, 140), &dimension_lines(graph, survival), "Title visual + one-line takeaway", &[]);
+    for module in graph.modules.iter().take(6) {
+        let mut evidence: Vec<String> = Vec::new();
+        if !module.aggregate_summary.is_empty() {
+            evidence.push(format!("{}: {}", module.name, module.aggregate_summary));
+        }
+        for arg in &module.arguments {
+            evidence.push(format!("Claim: {}", arg.claim));
+        }
+        for dec in &module.decisions {
+            evidence.push(format!("Decision [{:?}] {} = {}", dec.status, dec.title, dec.selected.as_deref().unwrap_or("UNRESOLVED")));
+        }
+        let backup: Vec<String> = module.arguments.iter().flat_map(|a| a.undercutters.iter().cloned()).collect();
+        push_slide(
+            &mut lines, &mut slide,
+            &truncate_words(&module.purpose, 140),
+            &evidence,
+            "Diagram or table for this subsystem / section",
+            &backup,
+        );
+    }
+    let mut constraint_backup: Vec<String> = graph.scenarios.iter().map(|s| format!("Scenario {}: {} -> {}", s.id, s.stimulus, s.expected_outcome)).collect();
+    constraint_backup.extend(graph.check_resource_borders());
+    push_slide(
+        &mut lines, &mut slide,
+        "Constraints, vetoes and gates bound what we can claim",
+        &border_lines(graph),
+        "Border / budget chart with hard caps marked",
+        &constraint_backup,
+    );
+    let mut closing_backup: Vec<String> = Vec::new();
+    for module in &graph.modules {
+        for arg in &module.arguments {
+            closing_backup.extend(arg.undercutters.iter().map(|u| format!("Undercutter to answer live: {u}")));
+        }
+    }
+    push_slide(
+        &mut lines, &mut slide,
+        "Decision requested and next gated steps",
+        &top_configuration_lines(graph, 1, survival),
+        "Decision box + gated timeline",
+        &closing_backup,
+    );
+    lines.extend(synthesis_lines_with_survival(graph, survival));
+    finish(lines)
+}
+
+fn render_spec(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> String {
+    let mut lines = vec![
+        format!("# System Specification: {}", graph.title), String::new(),
+        format!("- **Domain:** `{}` | **Phase:** `{:?}`", graph.domain_id, graph.phase),
+    ];
+    lines.push(String::new());
+    lines.push("## 1. Vision & Scope".to_string());
+    lines.push(String::new());
+    lines.push(if graph.vision_statement.is_empty() { "No vision statement recorded.".to_string() } else { graph.vision_statement.clone() });
+    if !graph.non_goals.is_empty() {
+        lines.push(String::new());
+        lines.push("### Non-Goals".to_string());
+        for ng in &graph.non_goals { lines.push(format!("- {ng}")); }
+    }
+    lines.push(String::new());
+    lines.push("## 2. Requirements & Resource Borders".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(border_lines(graph)));
+    for w in graph.check_resource_borders() {
+        lines.push(format!("- WARNING: {w}"));
+    }
+    lines.push(String::new());
+    lines.push("## 3. Architecture (Modules & Seams)".to_string());
+    lines.push(String::new());
+    if graph.modules.is_empty() {
+        lines.push("- No modules recorded yet.".to_string());
+    }
+    for module in &graph.modules {
+        lines.push(format!("### {} (`{}`)", module.name, module.id));
+        lines.push(format!("*{}*", module.purpose));
+        if !module.aggregate_summary.is_empty() {
+            lines.push(format!("- **Interface Summary:** {}", module.aggregate_summary));
+        }
+        for dec in &module.decisions {
+            lines.push(format!("- **Decision [{:?}] {}:** `{}`", dec.status, dec.title, dec.selected.as_deref().unwrap_or("UNRESOLVED")));
+        }
+        for arg in &module.arguments {
+            lines.push(format!("- **Assertion:** {}", arg.claim));
+        }
+        lines.push(String::new());
+    }
+    for seam in &graph.seams {
+        lines.push(format!("- **Seam `{}`** ({} <-> {}): {} [{:?}]", seam.id, seam.source_module_id, seam.target_module_id, seam.interface_contract, seam.coupling_strength));
+    }
+    lines.push(String::new());
+    lines.push("## 4. Recommended Configuration".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(top_configuration_lines(graph, 3, survival)));
+    lines.push(String::new());
+    lines.push("## 5. Morphological Options".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(dimension_lines(graph, survival)));
+    lines.push(String::new());
+    lines.push("## 6. Acceptance Scenarios".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(scenario_lines(graph)));
+    lines.push(String::new());
+    lines.extend(synthesis_lines_with_survival(graph, survival));
+    finish(lines)
+}
+
+fn render_decision(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> String {
+    let mut lines = vec![
+        format!("# Decision Memo: {}", graph.title), String::new(),
+        format!("- **Domain:** `{}` | **Phase:** `{:?}`", graph.domain_id, graph.phase),
+    ];
+    if !graph.vision_statement.is_empty() {
+        lines.push(String::new());
+        lines.push(graph.vision_statement.clone());
+    }
+    lines.push(String::new());
+    lines.push("## Recommendation".to_string());
+    lines.push(String::new());
+    let tops = top_configuration_lines(graph, 3, survival);
+    if tops.is_empty() {
+        let locked: Vec<String> = graph.morphology_commitments.locked.iter().map(|(d, o)| format!("{d}={o}")).collect();
+        if locked.is_empty() {
+            lines.push("- No recommendation is locked yet; the synthesis below records what is settled and what remains open.".to_string());
+        } else {
+            lines.push(format!("- Locked commitments: {}", locked.join(" | ")));
+        }
+    } else {
+        lines.extend(tops);
+    }
+    lines.push(String::new());
+    lines.push("## Rationale & Constraint Checks".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(border_lines(graph)));
+    for w in graph.check_resource_borders() {
+        lines.push(format!("- WARNING: {w}"));
+    }
+    lines.extend(scenario_lines(graph));
+    lines.push(String::new());
+    lines.extend(synthesis_lines_with_survival(graph, survival));
+    finish(lines)
+}
+
+fn render_custom(graph: &ProspectGraph, label: &str, survival: Option<&MorphologicalPropagationResult>) -> String {
+    let mut lines = vec![
+        format!("# {}: {}", label, graph.title), String::new(),
+        format!("- **Format:** `{label}` | **Domain:** `{}` | **Phase:** `{:?}`", graph.domain_id, graph.phase),
+    ];
+    if !graph.vision_statement.is_empty() {
+        lines.push(String::new());
+        lines.push("## Overview".to_string());
+        lines.push(String::new());
+        lines.push(graph.vision_statement.clone());
+    }
+    lines.push(String::new());
+    lines.push("## Recommended Configuration".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(top_configuration_lines(graph, 3, survival)));
+    lines.push(String::new());
+    lines.push("## Constraints & Veto Checks".to_string());
+    lines.push(String::new());
+    lines.extend(none_or(border_lines(graph)));
+    lines.extend(scenario_lines(graph));
+    lines.push(String::new());
+    lines.push("## Details".to_string());
+    lines.push(String::new());
+    lines.extend(dimension_lines(graph, survival));
+    for module in &graph.modules {
+        lines.push(format!("- **{}** (`{}`): {}", module.name, module.id, module.purpose));
+        for dec in &module.decisions {
+            lines.push(format!("  - Decision [{:?}] {} = `{}`", dec.status, dec.title, dec.selected.as_deref().unwrap_or("UNRESOLVED")));
+        }
+    }
+    lines.push(String::new());
+    lines.extend(synthesis_lines_with_survival(graph, survival));
+    finish(lines)
+}
+
+fn render_agent_bundle_markdown(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> String {
+    let bundle = compile_agent_bundle(graph);
+    let mut lines = vec![
+        format!("# Agent Execution Bundle: {}", bundle.title), String::new(),
+        "Markdown summary of the machine-readable agent bundle (JSON via `--target agent` / `--format agent-bundle` in the CLI).".to_string(), String::new(),
+    ];
+    for task in &bundle.module_tasks {
+        lines.push(format!("## {} (`{}`)", task.module_name, task.module_id));
+        lines.push(format!("*{}*", task.purpose));
+        if !task.aggregate_interface_contract.is_empty() {
+            lines.push(format!("- **Interface:** {}", task.aggregate_interface_contract));
+        }
+        for (k, v) in &task.locked_decisions {
+            lines.push(format!("- Locked: {k} = {v}"));
+        }
+        for veto in &task.veto_invariants {
+            lines.push(format!("- Veto: {veto}"));
+        }
+        lines.push(String::new());
+    }
+    if !bundle.research_spikes.is_empty() {
+        lines.push("## Research Spikes".to_string());
+        lines.push(String::new());
+        for spike in &bundle.research_spikes {
+            lines.push(format!("- `{}`: {}", spike.source_id, spike.question));
+        }
+        lines.push(String::new());
+    }
+    lines.extend(synthesis_lines_with_survival(graph, survival));
+    finish(lines)
+}
+
+/// Render `graph` in the requested [`OutputFormat`] as clean markdown.
+/// [`OutputFormat::Auto`] is resolved via [`detect_output_format`];
+/// [`OutputFormat::AgentBundle`] renders a markdown summary here (the CLI
+/// prints the JSON bundle for that format).
+pub fn render_output_format(graph: &ProspectGraph, format: &OutputFormat) -> String {
+    let effective = if *format == OutputFormat::Auto { detect_output_format(graph) } else { format.clone() };
+    // P1-3: computed ONCE here and threaded through every section.
+    let survival = morph_survival(graph);
+    let survival = survival.as_ref();
+    match effective {
+        OutputFormat::Auto => render_decision(graph, survival),
+        OutputFormat::Recipe => render_recipe(graph, survival),
+        OutputFormat::Shortlist => render_shortlist(graph, survival),
+        OutputFormat::Gdd => render_gdd(graph, survival),
+        OutputFormat::Slides => render_slides(graph, survival),
+        OutputFormat::Spec => render_spec(graph, survival),
+        OutputFormat::Decision => render_decision(graph, survival),
+        OutputFormat::AgentBundle => render_agent_bundle_markdown(graph, survival),
+        OutputFormat::Custom(label) => render_custom(graph, &label, survival),
+    }
+}
+
+/// Alias for [`render_output_format`] (formatted human report).
+pub fn compile_formatted_report(graph: &ProspectGraph, format: &OutputFormat) -> String {
+    render_output_format(graph, format)
+}
+
+/// Alias for [`render_output_format`] taking a parsed format reference.
+pub fn compile_human_report_with_format(graph: &ProspectGraph, format: &OutputFormat) -> String {
+    render_output_format(graph, format)
+}
+
 pub fn compile_human_report(graph: &ProspectGraph) -> String {
+    // P1-3: ONE bounded survival computation for the whole render,
+    // threaded through the morphology section and the synthesis block.
+    let survival = morph_survival(graph);
     let mut lines = vec![
         format!("# {}", graph.title),
         String::new(),
@@ -178,11 +1120,8 @@ pub fn compile_human_report(graph: &ProspectGraph) -> String {
     if let Some(morph) = &graph.morphology {
         // Honour locks + n-ary eliminations: locked/eliminated options must
         // not be reported as viable (they are commitments, not possibilities).
-        let feas = morph.propagate_with(
-            &graph.morphology_commitments.locked,
-            false,
-            &graph.morphology_commitments.nogoods,
-        );
+        let feas_owned = survival_or_compute(survival.as_ref(), morph, graph);
+        let feas = &feas_owned;
         lines.push(String::new());
         lines.push("## Morphological Solution Space (Feasibility-First CCA)".to_string());
         lines.push(String::new());
@@ -209,6 +1148,12 @@ pub fn compile_human_report(graph: &ProspectGraph) -> String {
             ));
         }
     }
+
+    // Grounded synthesis (Phase 2.1b): locked/ruled-out/gates/open/spikes
+    // derived from the graph so the human report answers "what was decided
+    // and why" crisply instead of leaving the reader to re-derive it.
+    lines.push(String::new());
+    lines.extend(synthesis_lines_with_survival(graph, survival.as_ref()));
 
     if !graph.modules.is_empty() {
         lines.push(String::new());
@@ -249,5 +1194,297 @@ pub fn compile_human_report(graph: &ProspectGraph) -> String {
         }
     }
 
+    // Temporal links are first-class gates in formatted outputs; surface
+    // them in the default human report too when present.
+    if !graph.temporal_links.is_empty() {
+        lines.push(String::new());
+        lines.push("## Temporal Links (Lead / Prep / Wait Windows)".to_string());
+        lines.push(String::new());
+        for link in &graph.temporal_links {
+            lines.push(format!(
+                "- `{}` {} -> {} [{:.1}, {:.1}] ({:?})",
+                link.id, link.source_event, link.target_event, link.lower, link.upper, link.kind
+            ));
+        }
+    }
+
     lines.join("\n").trim().to_string() + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ArgumentNode, DecisionNode, DecisionStatus, DoorKind, Module, ResourceBorder, ScenarioTest, WorkspacePhase};
+    use crate::morphology::{ChoiceRef, ConsistencyLayer, CrossConsistencyRule, MorphologicalDimension, MorphologicalField, NaryIncompatibility, OptionCost};
+    use crate::solvers::stnu::{LinkKind, TemporalLink};
+
+    fn sample_graph() -> ProspectGraph {
+        let dim = |id: &str, opts: &[&str]| MorphologicalDimension {
+            id: id.to_string(), label: id.to_string(),
+            options: opts.iter().map(|s| s.to_string()).collect(),
+        };
+        ProspectGraph {
+            id: "fmt-test".to_string(), title: "Test Graph".to_string(), domain_id: "hardware-design".to_string(),
+            vision_statement: "A test system.".to_string(), non_goals: vec!["No cellular modem".to_string()],
+            phase: WorkspacePhase::PossibilitySpace,
+            modules: vec![Module {
+                id: "mod1".to_string(), name: "Main Module".to_string(), purpose: "Do the main thing.".to_string(),
+                aggregate_summary: "Main interface".to_string(), phase: WorkspacePhase::PossibilitySpace,
+                decisions: vec![DecisionNode {
+                    id: "d1".to_string(), title: "Power choice".to_string(), door_kind: DoorKind::OneWay,
+                    status: DecisionStatus::Locked, candidates: vec!["lisocl2".to_string(), "lipo".to_string()],
+                    selected: Some("lisocl2".to_string()), rationale: "Survives cold.".to_string(),
+                    volatility_rank: 1, priority_rank: 1, veto_condition: None,
+                }],
+                arguments: vec![ArgumentNode {
+                    id: "a1".to_string(), claim: "LiSOCl2 survives winter.".to_string(), grounds: vec![],
+                    warrant: "Hybrid cap buffers bursts.".to_string(), rebutters: vec![],
+                    undercutters: vec!["Verify leakage at +60C.".to_string()], supports: vec![],
+                }],
+                resource_draws: BTreeMap::new(),
+            }],
+            seams: vec![],
+            resource_borders: vec![ResourceBorder {
+                provisional: false, id: "bom".to_string(), label: "Unit BOM".to_string(), ceiling: 30.0,
+                unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None,
+            }],
+            morphology: Some(MorphologicalField {
+                dimensions: vec![
+                    dim("cell", &["lisocl2", "lipo", "coin"]),
+                    dim("radio", &["lora", "ble"]),
+                ],
+                incompatibilities: vec![CrossConsistencyRule {
+                    dim_a: "cell".to_string(), opt_a: "coin".to_string(),
+                    dim_b: "radio".to_string(), opt_b: "lora".to_string(),
+                    layer: ConsistencyLayer::Empirical, reason: "coin cannot source LoRa".to_string(),
+                }],
+            }),
+            morphology_commitments: crate::morphology::MorphologyCommitments {
+                locked: BTreeMap::from([("radio".to_string(), "lora".to_string())]),
+                nogoods: vec![NaryIncompatibility {
+                    options: vec![ChoiceRef { dimension: "cell".to_string(), option: "lipo".to_string() }],
+                    layer: ConsistencyLayer::Empirical, reason: "lipo ruled out by lock test".to_string(),
+                }],
+                option_costs: vec![
+                    OptionCost { dimension: "cell".to_string(), option: "lisocl2".to_string(), border_id: "bom".to_string(), lower: 5.0, upper: 6.0 },
+                    OptionCost { dimension: "cell".to_string(), option: "coin".to_string(), border_id: "bom".to_string(), lower: 0.1, upper: 0.2 },
+                    OptionCost { dimension: "radio".to_string(), option: "lora".to_string(), border_id: "bom".to_string(), lower: 4.0, upper: 5.0 },
+                ],
+            },
+            temporal_links: vec![TemporalLink {
+                id: "fab".to_string(), source_event: "order".to_string(), target_event: "arrive".to_string(),
+                lower: 14.0, upper: 28.0, kind: LinkKind::Contingent,
+            }],
+            scenarios: vec![ScenarioTest {
+                id: "sc_cold".to_string(), module_id: None, stimulus: "TX burst at -20C".to_string(),
+                context: "winter".to_string(), expected_outcome: "no brownout".to_string(), is_veto_invariant: true,
+            }],
+            probe_history: vec![],
+        }
+    }
+
+    #[test]
+    fn output_format_parsing_and_custom_fallback() {
+        assert_eq!(OutputFormat::parse("recipe").unwrap(), OutputFormat::Recipe);
+        assert_eq!(OutputFormat::parse("GDD").unwrap(), OutputFormat::Gdd);
+        assert_eq!(OutputFormat::parse("agent-bundle").unwrap(), OutputFormat::AgentBundle);
+        assert_eq!(OutputFormat::parse("").unwrap(), OutputFormat::Auto);
+        assert_eq!(OutputFormat::parse("wedding_run_of_show").unwrap(), OutputFormat::Custom("wedding_run_of_show".to_string()));
+        assert_eq!(OutputFormat::parse("custom:My Plan").unwrap(), OutputFormat::Custom("My Plan".to_string()));
+        assert!(OutputFormat::parse("custom:").is_err(), "empty custom name must be rejected");
+        assert!(OutputFormat::parse("custom:   ").is_err(), "blank custom name must be rejected");
+        assert!(OutputFormat::parse("custom").is_err(), "bare 'custom' without a name must be rejected");
+        assert_eq!(OutputFormat::Recipe.slug(), "recipe");
+    }
+
+    #[test]
+    fn auto_detects_recipe_gdd_slides_and_spec() {
+        let mut g = sample_graph();
+        assert_eq!(detect_output_format(&g), OutputFormat::Spec);
+        g.domain_id = "general".to_string();
+        g.title = "Saturday Dinner Party".to_string();
+        assert_eq!(detect_output_format(&g), OutputFormat::Recipe);
+        g.title = "My Indie Game".to_string();
+        assert_eq!(detect_output_format(&g), OutputFormat::Gdd);
+        g.domain_id = "presentation-decks".to_string();
+        g.title = "Quarterly Pitch".to_string();
+        assert_eq!(detect_output_format(&g), OutputFormat::Slides);
+    }
+
+    #[test]
+    fn human_report_has_grounded_synthesis() {
+        let report = compile_human_report(&sample_graph());
+        for heading in ["## Synthesis", "### Locked Decisions & Rationale", "### Ruled-Out Options & Why",
+                        "### Active Gates / Wait Rules", "### Open Challenges", "### Research Spikes"] {
+            assert!(report.contains(heading), "missing {heading}:\n{report}");
+        }
+        assert!(report.contains("radio = lora"), "{report}");
+        assert!(report.contains("Survives cold"), "{report}");
+        assert!(report.contains("coin"), "{report}");
+        assert!(report.contains("Verify leakage"), "{report}");
+    }
+
+    #[test]
+    fn formatted_outputs_are_tailored() {
+        let g = sample_graph();
+        let recipe = render_output_format(&g, &OutputFormat::Recipe);
+        assert!(recipe.contains("## Ingredients & Components"), "{recipe}");
+        assert!(recipe.contains("## Steps (sequence & timing)"), "{recipe}");
+        assert!(recipe.contains("## Constraint Checks"), "{recipe}");
+        assert!(recipe.contains("### Ruled-Out Options & Why"), "{recipe}");
+
+        let shortlist = render_output_format(&g, &OutputFormat::Shortlist);
+        assert!(shortlist.contains("## Ranked Picks"), "{shortlist}");
+        assert!(shortlist.contains("cell=lisocl2"), "{shortlist}");
+        // coin x lora is incompatible and radio is locked to lora: coin
+        // never appears as a ranked pick (it may appear in Veto Checks).
+        let picks_section = shortlist.split("## Veto Checks").next().unwrap_or("");
+        assert!(!picks_section.contains("cell=coin"), "{shortlist}");
+
+        let gdd = render_output_format(&g, &OutputFormat::Gdd);
+        assert!(gdd.contains("## Core Loop"), "{gdd}");
+        assert!(gdd.contains("## Mechanics & Systems"), "{gdd}");
+        assert!(gdd.contains("## Boundary Playtest Scenarios"), "{gdd}");
+
+        let slides = render_output_format(&g, &OutputFormat::Slides);
+        assert!(slides.contains("Assertion-Evidence Slide Plan"), "{slides}");
+        assert!(slides.contains("## Slide 1"), "{slides}");
+
+        let spec = render_output_format(&g, &OutputFormat::Spec);
+        assert!(spec.contains("## 4. Recommended Configuration"), "{spec}");
+
+        let decision = render_output_format(&g, &OutputFormat::Decision);
+        assert!(decision.contains("## Recommendation"), "{decision}");
+
+        let custom = render_output_format(&g, &OutputFormat::Custom("Wedding Run of Show".to_string()));
+        assert!(custom.contains("Wedding Run of Show"), "{custom}");
+        assert!(custom.contains("## Synthesis"), "{custom}");
+
+        let auto = render_output_format(&g, &OutputFormat::Auto);
+        assert!(auto.contains("# System Specification"), "{auto}");
+    }
+
+    #[test]
+    fn ranked_configurations_respect_locks_and_incompatibilities() {
+        let ranked = ranked_configurations(&sample_graph(), 5);
+        assert!(!ranked.is_empty());
+        for c in &ranked {
+            assert!(c.choices.contains(&("radio".to_string(), "lora".to_string())), "{c:?}");
+            assert!(!c.choices.contains(&("cell".to_string(), "coin".to_string())), "{c:?}");
+            assert!(!c.choices.contains(&("cell".to_string(), "lipo".to_string())), "{c:?}");
+        }
+        assert_eq!(ranked[0].choices[0], ("cell".to_string(), "lisocl2".to_string()));
+    }
+
+    fn many_dim_graph(n_dims: usize, locked_first: bool) -> ProspectGraph {
+        let mut g = sample_graph();
+        let dims: Vec<MorphologicalDimension> = (0..n_dims).map(|i| MorphologicalDimension {
+            id: format!("d{i}"), label: format!("d{i}"),
+            options: vec!["o0".to_string(), "o1".to_string(), "o2".to_string(), "o3".to_string()],
+        }).collect();
+        g.morphology = Some(MorphologicalField { dimensions: dims, incompatibilities: vec![] });
+        g.morphology_commitments.locked.clear();
+        g.morphology_commitments.nogoods.clear();
+        g.morphology_commitments.option_costs.clear();
+        if locked_first { g.morphology_commitments.locked.insert("d0".to_string(), "o0".to_string()); }
+        g
+    }
+
+    #[test]
+    fn ranked_infeasible_last_dim_returns_empty_fast() {
+        // 12x4 field (16.7M formal configs) whose last dimension is
+        // entirely incompatible with the locked first option: brave
+        // pre-filter must prove infeasibility immediately.
+        let mut g = many_dim_graph(12, true);
+        let rules: Vec<CrossConsistencyRule> = (0..4).map(|i| CrossConsistencyRule {
+            dim_a: "d0".to_string(), opt_a: "o0".to_string(),
+            dim_b: "d11".to_string(), opt_b: format!("o{i}"),
+            layer: ConsistencyLayer::Empirical, reason: "locked o0 blocks every d11 option".to_string(),
+        }).collect();
+        g.morphology.as_mut().unwrap().incompatibilities = rules;
+        let started = std::time::Instant::now();
+        let ranked = ranked_configurations(&g, 5);
+        let elapsed = started.elapsed();
+        assert!(ranked.is_empty(), "infeasible field must rank nothing: {ranked:?}");
+        assert!(elapsed < std::time::Duration::from_millis(50), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn ranked_cheapest_last_option_found_first() {
+        // Options listed most-expensive first; the cheapest (listed last
+        // in each dimension) must be ranked configuration #1.
+        let mut g = many_dim_graph(3, false);
+        g.resource_borders[0].ceiling = 1_000.0;
+        for dim in ["d0", "d1", "d2"] {
+            for (opt, cost) in [("o0", 30.0), ("o1", 20.0), ("o2", 10.0), ("o3", 1.0)] {
+                g.morphology_commitments.option_costs.push(OptionCost {
+                    dimension: dim.to_string(), option: opt.to_string(), border_id: "bom".to_string(),
+                    lower: cost - 0.5, upper: cost,
+                });
+            }
+        }
+        let ranked = ranked_configurations(&g, 5);
+        assert!(!ranked.is_empty());
+        for (dim, opt) in &ranked[0].choices {
+            assert_eq!(opt, "o3", "cheapest-last {dim} should win, got {dim}={opt}");
+        }
+    }
+
+    #[test]
+    fn ranked_visit_budget_bounds_dead_end_search() {
+        // Cheapest d0 option dead-ends against every d11 option: naive DFS
+        // would wander 4^10 subtrees; the 10k visit budget aborts fast.
+        let mut g = many_dim_graph(12, false);
+        g.morphology_commitments.option_costs.push(OptionCost {
+            dimension: "d0".to_string(), option: "o0".to_string(), border_id: "bom".to_string(), lower: 0.1, upper: 0.2,
+        });
+        let rules: Vec<CrossConsistencyRule> = (0..4).map(|i| CrossConsistencyRule {
+            dim_a: "d0".to_string(), opt_a: "o0".to_string(),
+            dim_b: "d11".to_string(), opt_b: format!("o{i}"),
+            layer: ConsistencyLayer::Empirical, reason: "cheap d0 blocks d11".to_string(),
+        }).collect();
+        g.morphology.as_mut().unwrap().incompatibilities = rules;
+        let started = std::time::Instant::now();
+        let ranked = ranked_configurations(&g, 5);
+        let elapsed = started.elapsed();
+        // Budget abort returns promptly (whatever was found); it must not hang.
+        assert!(elapsed < std::time::Duration::from_millis(50), "took {elapsed:?}");
+        assert!(ranked.len() <= 5);
+        let _ = ranked;
+    }
+
+    #[test]
+    fn compile_infeasible_12x4_field_completes_under_100ms() {
+        // P1-3 regression (Opus round-2): 12 dims x 4 options (16.7M formal
+        // configs), last dims infeasible via binary incompatibilities
+        // forming ONE giant component. Previously every section called
+        // exhaustive propagate_with independently (>120s end-to-end);
+        // now one bounded survival computation per render threads through.
+        let mut g = many_dim_graph(12, false);
+        let mut rules = Vec::new();
+        for i in 0..11 {
+            for a in ["o0", "o1", "o2", "o3"] {
+                for b in ["o0", "o1", "o2", "o3"] {
+                    rules.push(CrossConsistencyRule {
+                        dim_a: format!("d{i}"), opt_a: a.to_string(),
+                        dim_b: format!("d{}", i + 1), opt_b: b.to_string(),
+                        layer: ConsistencyLayer::Empirical, reason: "adjacent dims fully incompatible".to_string(),
+                    });
+                }
+            }
+        }
+        g.morphology.as_mut().unwrap().incompatibilities = rules;
+        let started = std::time::Instant::now();
+        let report = compile_human_report(&g);
+        let human_elapsed = started.elapsed();
+        assert!(human_elapsed < std::time::Duration::from_millis(100), "compile_human_report took {human_elapsed:?}");
+        assert!(report.contains("## Synthesis"), "{report}");
+        assert!(report.contains("0 / 16777216"), "infeasible count expected: {report}");
+        let started = std::time::Instant::now();
+        let shortlist = compile_human_report_with_format(&g, &OutputFormat::Shortlist);
+        let shortlist_elapsed = started.elapsed();
+        assert!(shortlist_elapsed < std::time::Duration::from_millis(100), "shortlist took {shortlist_elapsed:?}");
+        assert!(shortlist.contains("## Ranked Picks"), "{shortlist}");
+        assert!(shortlist.contains("## Synthesis"), "{shortlist}");
+    }
 }

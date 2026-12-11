@@ -7,11 +7,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use prospector_core::compilers::{compile_agent_bundle, compile_human_report};
+use prospector_core::compilers::{OutputFormat, compile_agent_bundle, compile_human_report, render_output_format};
 use prospector_core::domains::{DomainPack, load_domain_packs, parse_domain_pack};
 use prospector_core::elicitation::{
     ElicitationSessionState, GraphDiff, apply_turn, build_turn0_prompt, build_turn_prompt,
-    init_session,
+    init_session, refresh_session,
 };
 use prospector_core::morphology::{
     ChoiceRef, ConsistencyLayer, CrossConsistencyRule, MorphologicalDimension, MorphologicalField,
@@ -278,11 +278,11 @@ fn print_usage() {
            prospector domains [dir]                   List starter domain packs\n\
            prospector demo [--target human|agent]     Compile built-in hardware demo graph\n\
            prospector demo --check [--json]           Run all solver kernels on the built-in demo\n\
-           prospector compile <file.json> [--target human|agent]\n\
+           prospector compile <file.json> [--target human|agent] [--format <...>]\n\
            prospector check <file.json> [--json]      Unified feasibility / conflict / DSM / STNU check\n\
-           prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock> [--model <m>] --out <state.json>\n\
-           prospector session step --state <state.json> --answer <text> --provider <...> [--model <m>]\n\
-           prospector session finalize --state <state.json> --target <human|agent|both>\n"
+           prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock|openai-compat> [--model <m>] [--base-url <url>] [--api-key <k>] [--bundle <n>] --out <state.json>\n\
+           prospector session step --state <state.json> --answer <text> --provider <...> [--model <m>] [--base-url <url>] [--bundle <n>]\n\
+           prospector session finalize --state <state.json> --target <human|agent|both> [--format <auto|recipe|shortlist|gdd|slides|spec|decision|agent-bundle|custom:...>] [--polish --provider <...>]\n"
     );
 }
 
@@ -345,7 +345,7 @@ fn main() -> ExitCode {
                 .map(|w| w[1].as_str())
                 .unwrap_or("human");
             let graph = sample_hardware_graph();
-            emit_compiled(&graph, target)
+            emit_compiled(&graph, target, flag_value(&args, "--format"))
         }
         "compile" => {
             let Some(path) = args.get(1) else {
@@ -361,7 +361,7 @@ fn main() -> ExitCode {
                 .map_err(|e| e.to_string())
                 .and_then(|s| serde_json::from_str::<ProspectGraph>(&s).map_err(|e| e.to_string()))
             {
-                Ok(graph) => emit_compiled(&graph, target),
+                Ok(graph) => emit_compiled(&graph, target, flag_value(&args, "--format")),
                 Err(e) => {
                     eprintln!("error: {e}");
                     ExitCode::FAILURE
@@ -453,12 +453,40 @@ fn save_state(path: &str, state: &ElicitationSessionState) -> Result<(), String>
     fs::write(path, format!("{json}\n")).map_err(|e| format!("writing state '{path}': {e}"))
 }
 
+/// Build an LLM provider from CLI flags, falling back to session-stored
+/// provider/model/base_url (session step/finalize inherit init settings).
+fn make_provider(args: &[String], fallback_provider: Option<String>, fallback_model: Option<String>, fallback_base_url: Option<String>) -> Result<LlmProvider, String> {
+    let provider_raw = flag_value(args, "--provider").or(fallback_provider).unwrap_or_else(|| "pi".to_string());
+    let model = flag_value(args, "--model").or(fallback_model);
+    let base_url = flag_value(args, "--base-url").or(fallback_base_url);
+    let api_key = flag_value(args, "--api-key");
+    if base_url.is_none() && api_key.is_none() {
+        LlmProvider::new(&provider_raw, model)
+    } else {
+        LlmProvider::new_with(&provider_raw, model, base_url, api_key)
+    }
+}
+
+/// Parse `--bundle <n>` (orthogonal probes per turn, default 3, clamped 1..=5).
+fn parse_bundle_size(args: &[String]) -> Result<Option<usize>, String> {
+    match flag_value(args, "--bundle") {
+        None => Ok(None),
+        Some(raw) => {
+            let n: usize = raw.parse().map_err(|_| format!("invalid --bundle '{raw}' (expected 1-5)"))?;
+            if !(1..=5).contains(&n) { return Err(format!("invalid --bundle {n} (expected 1-5)")); }
+            Ok(Some(n))
+        }
+    }
+}
+
 fn emit_selection(state: &ElicitationSessionState, turn: usize, state_path: &str) -> ExitCode {
     let issues: Vec<String> = state.diagnostics.as_ref().map(|d| d.issues.clone()).unwrap_or_default();
     let payload = serde_json::json!({
         "status": if state.stopped { "stop" } else { "probe" },
         "turn": turn,
         "probe": state.pending_probe,
+        "probe_bundle": state.pending_probe_bundle,
+        "bundle_size": state.probe_bundle_size,
         "stop_reason": state.stop_reason,
         "divergence": state.divergence,
         "diagnostics_issues": issues,
@@ -487,20 +515,29 @@ fn session_command(rest: &[String]) -> ExitCode {
 fn session_init(args: &[String]) -> ExitCode {
     let domain_raw = flag_value(args, "--domain").unwrap_or_else(|| "general".to_string());
     let Some(goal) = flag_value(args, "--goal") else { return fail("missing --goal <text>"); };
-    let provider_raw = flag_value(args, "--provider").unwrap_or_else(|| "pi".to_string());
-    let model = flag_value(args, "--model");
     let out = flag_value(args, "--out").unwrap_or_else(|| "prospector-session.json".to_string());
+    let bundle_size = match parse_bundle_size(args) { Ok(b) => b, Err(e) => return fail(e) };
     let pack = match resolve_domain_pack(&domain_raw, flag_value(args, "--domains-dir")) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
     let canonical = pack.as_ref().map_or_else(|| canonical_domain(&domain_raw), |p| p.id.clone());
-    let provider = match LlmProvider::new(&provider_raw, model.clone()) { Ok(p) => p, Err(e) => return fail(e) };
+    let provider = match make_provider(args, None, None, None) { Ok(p) => p, Err(e) => return fail(e) };
+    let model = provider.model.clone();
     let prompt = build_turn0_prompt(&goal, &canonical, pack.as_ref());
     let diff: GraphDiff = match provider.complete_json(&prompt) { Ok(d) => d, Err(e) => return fail(e) };
     let mut state = match init_session(goal, pack, diff) { Ok(s) => s, Err(e) => return fail(e) };
     state.provider = provider.kind_name().to_string();
     state.model = model;
+    state.base_url = provider.base_url();
+    if let Some(n) = bundle_size {
+        state.probe_bundle_size = n;
+        // Re-select the first turn bundle at the requested size.
+        let selection = refresh_session(&mut state);
+        if let Some(last) = state.turn_history.last_mut() {
+            last.recommended_probe_id = selection.probe.as_ref().map(|p| p.id.clone());
+        }
+    }
     if let Err(e) = save_state(&out, &state) { return fail(e); }
     emit_selection(&state, 0, &out)
 }
@@ -516,18 +553,43 @@ fn session_step(args: &[String]) -> ExitCode {
         let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
         return emit_selection(&state, turn, &out_path);
     }
-    let provider_raw = flag_value(args, "--provider").unwrap_or_else(|| if state.provider.is_empty() { "pi".to_string() } else { state.provider.clone() });
-    let model = flag_value(args, "--model").or_else(|| state.model.clone());
-    let provider = match LlmProvider::new(&provider_raw, model.clone()) { Ok(p) => p, Err(e) => return fail(e) };
+    let fallback_provider = if state.provider.is_empty() { None } else { Some(state.provider.clone()) };
+    let provider = match make_provider(args, fallback_provider, state.model.clone(), state.base_url.clone()) { Ok(p) => p, Err(e) => return fail(e) };
+    let model = provider.model.clone();
+    match parse_bundle_size(args) { Ok(Some(n)) => state.probe_bundle_size = n, Ok(None) => {}, Err(e) => return fail(e) }
     let prompt = build_turn_prompt(&state, &answer);
     let diff: GraphDiff = match provider.complete_json(&prompt) { Ok(d) => d, Err(e) => return fail(e) };
     let _selection = apply_turn(&mut state, &answer, diff);
     state.provider = provider.kind_name().to_string();
     state.model = model;
+    state.base_url = provider.base_url().or_else(|| state.base_url.clone());
     let out_path = flag_value(args, "--out").unwrap_or_else(|| state_path.clone());
     if let Err(e) = save_state(&out_path, &state) { return fail(e); }
     let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
     emit_selection(&state, turn, &out_path)
+}
+
+/// Optional LLM-assisted polish for human-facing finalize output. Only
+/// runs when `--polish` or an explicit `--provider`/`--base-url` is given
+/// on finalize and the provider is live (never mock); any failure falls
+/// back to the deterministic report with a stderr warning.
+fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String) -> String {
+    let requested = args.iter().any(|a| a == "--polish")
+        || flag_value(args, "--provider").is_some()
+        || flag_value(args, "--base-url").is_some();
+    if !requested { return report; }
+    let fallback_provider = if state.provider.is_empty() { None } else { Some(state.provider.clone()) };
+    let provider = match make_provider(args, fallback_provider, state.model.clone(), state.base_url.clone()) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("warning: finalize polish skipped ({e}); using deterministic report"); return report; }
+    };
+    if provider.kind_name() == "mock" { return report; }
+    let prompt = format!("Polish the following Prospector report into a crisp, well-structured document. Preserve EVERY fact, name, number, locked decision, ruled-out option, gate and spike exactly; reorganise and tighten prose only. Return ONLY the polished markdown, no preamble.\n\n{report}");
+    match provider.complete(&prompt) {
+        Ok(polished) if !polished.trim().is_empty() => format!("{}\n", polished.trim()),
+        Ok(_) => report,
+        Err(e) => { eprintln!("warning: finalize polish failed ({e}); using deterministic report"); report }
+    }
 }
 
 fn session_finalize(args: &[String]) -> ExitCode {
@@ -535,8 +597,24 @@ fn session_finalize(args: &[String]) -> ExitCode {
     let target = flag_value(args, "--target").unwrap_or_else(|| "human".to_string());
     let state = match load_state(&state_path) { Ok(s) => s, Err(e) => return fail(e) };
     let graph = &state.graph;
+    // `--format` (Phase 2.1b): flexible open output formats take precedence
+    // over --target; agent-bundle prints the JSON bundle; auto resolves via
+    // compilers::detect_output_format (recipe/gdd/slides/spec/decision).
+    if let Some(format_raw) = flag_value(args, "--format") {
+        let format = match OutputFormat::parse(&format_raw) { Ok(f) => f, Err(e) => return fail(e) };
+        match format {
+            OutputFormat::AgentBundle => match serde_json::to_string_pretty(&compile_agent_bundle(graph)) {
+                Ok(s) => { println!("{s}"); return ExitCode::SUCCESS; }
+                Err(e) => return fail(e),
+            },
+            other => {
+                print!("{}", maybe_polish(args, &state, render_output_format(graph, &other)));
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
     match target.as_str() {
-        "human" => { print!("{}", compile_human_report(graph)); ExitCode::SUCCESS }
+        "human" => { print!("{}", maybe_polish(args, &state, compile_human_report(graph))); ExitCode::SUCCESS }
         "agent" => match serde_json::to_string_pretty(&compile_agent_bundle(graph)) {
             Ok(s) => { println!("{s}"); ExitCode::SUCCESS }
             Err(e) => fail(e),
@@ -571,7 +649,19 @@ fn emit_check(graph: &ProspectGraph, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn emit_compiled(graph: &ProspectGraph, target: &str) -> ExitCode {
+fn emit_compiled(graph: &ProspectGraph, target: &str, format_raw: Option<String>) -> ExitCode {
+    if let Some(raw) = format_raw {
+        match OutputFormat::parse(&raw) {
+            Ok(OutputFormat::AgentBundle) => {
+                return match serde_json::to_string_pretty(&compile_agent_bundle(graph)) {
+                    Ok(json) => { println!("{json}"); ExitCode::SUCCESS }
+                    Err(e) => fail(e),
+                };
+            }
+            Ok(other) => { print!("{}", render_output_format(graph, &other)); return ExitCode::SUCCESS; }
+            Err(e) => return fail(e),
+        }
+    }
     match target {
         "human" => {
             print!("{}", compile_human_report(graph));

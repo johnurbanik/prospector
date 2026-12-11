@@ -44,6 +44,13 @@ use crate::workspace_solver::{BorderState, BorderStatus, WorkspaceDiagnostics, W
 /// Minimum Plan-Decision EIG (bits) for a probe to be worth asking.
 pub const MIN_PLAN_EIG_BITS: f64 = 1e-6;
 
+/// Default number of orthogonal probes bundled into one turn (Phase 2.1b:
+/// matches `/grill-me`'s per-turn question bandwidth while staying
+/// structured and non-redundant). Overridable via `--bundle <n>`.
+pub const DEFAULT_PROBE_BUNDLE_SIZE: usize = 3;
+
+fn default_bundle_size() -> usize { DEFAULT_PROBE_BUNDLE_SIZE }
+
 // ---------------------------------------------------------------------------
 // Typed epistemic moves & probe cards
 // ---------------------------------------------------------------------------
@@ -272,6 +279,9 @@ pub struct SessionTurn {
     /// Free-text user answer this turn (empty for the Turn-0 enumeration).
     #[serde(default)] pub user_answer: String,
     #[serde(default)] pub probe_id: Option<String>,
+    /// All probe ids asked this turn, including bundled orthogonal probes
+    /// beyond the primary `probe_id` (Phase 2.1b bundling).
+    #[serde(default)] pub probe_ids: Vec<String>,
     #[serde(default)] pub probe_kind: Option<ElicitationMoveKind>,
     /// Normalised answer token fed to the `eig` posterior filter, if derivable.
     #[serde(default)] pub observation_answer: Option<String>,
@@ -293,10 +303,23 @@ pub struct ElicitationSessionState {
     #[serde(default)] pub goal: String,
     #[serde(default)] pub provider: String,
     #[serde(default)] pub model: Option<String>,
+    /// OpenAI-compatible base URL when provider=openai-compat (persisted so
+    /// `session step` inherits it; api keys are never persisted).
+    #[serde(default)] pub base_url: Option<String>,
     #[serde(default)] pub pending_probe: Option<ProbeCard>,
+    /// Orthogonal probes bundled with `pending_probe` for this turn
+    /// (pending probe first). Empty when nothing is pending.
+    #[serde(default)] pub pending_probe_bundle: Vec<ProbeCard>,
+    /// How many orthogonal probes to bundle per turn (default 3).
+    #[serde(default = "default_bundle_size")]
+    pub probe_bundle_size: usize,
     /// LLM-proposed candidate probes awaiting scoring (merged with deterministic synthesis).
     #[serde(default)] pub candidate_probes: Vec<ProbeCard>,
     #[serde(default)] pub stopped: bool,
+    /// Scenario ids the user themselves stated/confirmed in a Turn-t
+    /// answer. Confirmed veto scenarios are never re-queued as Tier-0
+    /// probes asking the user to re-confirm their own words.
+    #[serde(default)] pub confirmed_scenario_ids: Vec<String>,
     #[serde(default)] pub stop_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub divergence: Option<f64>,
 }
@@ -305,8 +328,8 @@ impl ElicitationSessionState {
     pub fn new(graph: ProspectGraph, goal: impl Into<String>) -> Self {
         Self {
             graph, hypotheses: Vec::new(), turn_history: Vec::new(), diagnostics: None,
-            domain_pack: None, goal: goal.into(), provider: String::new(), model: None,
-            pending_probe: None, candidate_probes: Vec::new(), stopped: false, stop_reason: None, divergence: None,
+            domain_pack: None, goal: goal.into(), provider: String::new(), model: None, base_url: None,
+            pending_probe: None, pending_probe_bundle: Vec::new(), probe_bundle_size: DEFAULT_PROBE_BUNDLE_SIZE, candidate_probes: Vec::new(), stopped: false, confirmed_scenario_ids: Vec::new(), stop_reason: None, divergence: None,
         }
     }
 
@@ -322,6 +345,9 @@ impl ElicitationSessionState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeSelection {
     pub probe: Option<ProbeCard>,
+    /// Orthogonal probes bundled with `probe` for this turn (up to the
+    /// session bundle size, default 3); `probe` is first when present.
+    pub probe_bundle: Vec<ProbeCard>,
     pub ranked: Vec<ProbeCard>,
     pub stopped: bool,
     pub stop_reason: String,
@@ -335,6 +361,55 @@ pub struct ProbeSelection {
 
 fn dim_exists(graph: &ProspectGraph, dim: &str, opt: &str) -> bool {
     graph.morphology.as_ref().is_some_and(|f| f.dimensions.iter().any(|d| d.id == dim && d.options.iter().any(|o| o == opt)))
+}
+
+fn scenario_tokens(text: &str) -> BTreeSet<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(str::to_string)
+        .collect()
+}
+
+fn scenario_norm_text(text: &str) -> String {
+    text.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Duplicate-scenario detection (P1-4): same normalized stimulus/outcome
+/// text (substring match) or token-set Jaccard >= 0.6 over
+/// stimulus+expected_outcome. Catches an LLM re-emitting the same veto
+/// under a fresh id on a later turn.
+fn scenarios_duplicate(a: &ScenarioTest, b: &ScenarioTest) -> bool {
+    let stim = |s: &ScenarioTest| scenario_norm_text(&s.stimulus);
+    let outc = |s: &ScenarioTest| scenario_norm_text(&s.expected_outcome);
+    let (sa, sb) = (stim(a), stim(b));
+    if sa.len() >= 8 && sb.len() >= 8 && (sb.contains(&sa) || sa.contains(&sb)) { return true; }
+    let (oa, ob) = (outc(a), outc(b));
+    if oa.len() >= 8 && ob.len() >= 8 && (ob.contains(&oa) || oa.contains(&ob)) { return true; }
+    let ta: BTreeSet<String> = scenario_tokens(&a.stimulus).union(&scenario_tokens(&a.expected_outcome)).cloned().collect();
+    let tb: BTreeSet<String> = scenario_tokens(&b.stimulus).union(&scenario_tokens(&b.expected_outcome)).cloned().collect();
+    if ta.is_empty() || tb.is_empty() { return false; }
+    let inter = ta.intersection(&tb).count() as f64;
+    let union = ta.union(&tb).count() as f64;
+    union > 0.0 && inter / union >= 0.6
+}
+
+fn find_duplicate_scenario<'a>(existing: &'a [ScenarioTest], cand: &ScenarioTest) -> Option<&'a ScenarioTest> {
+    existing.iter().find(|s| s.id != cand.id && scenarios_duplicate(s, cand))
+}
+
+fn scenario_confirmed(state: &ElicitationSessionState, scenario_id: &str) -> bool {
+    state.confirmed_scenario_ids.iter().any(|id| id == scenario_id)
+}
+
+/// STNU-flavoured probe detection (id or prose mentions STNU / WAIT gate /
+/// contingent lead). Such probes are gated on graphs that actually have
+/// temporal links.
+fn is_stnu_probe(probe: &ProbeCard) -> bool {
+    let hay = format!("{} {} {} {} {}", probe.id, probe.question, probe.rationale, probe.option_a_label, probe.option_b_label).to_ascii_lowercase();
+    probe.id.to_ascii_lowercase().contains("stnu")
+        || hay.contains("stnu")
+        || hay.contains("wait gate")
 }
 
 /// Apply a (sanitised) graph diff cleanly: upsert/merge by id everywhere,
@@ -440,8 +515,16 @@ fn apply_graph_diff_inner(graph: &mut ProspectGraph, raw: &GraphDiff, turn0: boo
     }
     for sc in &diff.scenarios_add {
         if sc.id.trim().is_empty() { continue; }
-        if let Some(existing) = graph.scenarios.iter_mut().find(|x| x.id == sc.id) { *existing = sc.clone(); } else { graph.scenarios.push(sc.clone()); }
-        summary.push(format!("scenario+ {}", sc.id));
+        if let Some(existing) = graph.scenarios.iter_mut().find(|x| x.id == sc.id) {
+            *existing = sc.clone();
+            summary.push(format!("scenario~ {}", sc.id));
+        } else if let Some(dup) = find_duplicate_scenario(&graph.scenarios, sc) {
+            let dup_id = dup.id.clone();
+            summary.push(format!("skip duplicate scenario {} (same stimulus/outcome as {dup_id})", sc.id));
+        } else {
+            graph.scenarios.push(sc.clone());
+            summary.push(format!("scenario+ {}", sc.id));
+        }
     }
     for l in &diff.temporal_links_add {
         if !l.lower.is_finite() || !l.upper.is_finite() || l.lower > l.upper { summary.push(format!("skip temporal_link {} (invalid bounds)", l.id)); continue; }
@@ -460,6 +543,22 @@ pub fn apply_diff(state: &mut ElicitationSessionState, diff: &GraphDiff) -> Vec<
     // drives border provisional marking in apply_graph_diff_inner.
     let turn0 = state.turn_history.is_empty();
     let mut summary = apply_graph_diff_inner(&mut state.graph, diff, turn0);
+    // P1-4: scenarios stated by the user in a Turn-t answer are already
+    // confirmed - never re-queue them as Tier-0 "must this hold?" probes.
+    // (Turn-0 LLM-guessed scenarios stay unconfirmed until probed.)
+    if !turn0 {
+        for sc in &diff.scenarios_add {
+            let canonical: Option<String> = if state.graph.scenarios.iter().any(|s| s.id == sc.id) {
+                Some(sc.id.clone())
+            } else {
+                find_duplicate_scenario(&state.graph.scenarios, sc).map(|s| s.id.clone())
+            };
+            if let Some(cid) = canonical && !state.confirmed_scenario_ids.contains(&cid) {
+                state.confirmed_scenario_ids.push(cid.clone());
+                summary.push(format!("scenario_confirmed {cid} (user-stated Turn-t)"));
+            }
+        }
+    }
     let mut d = diff.clone();
     sanitize_diff(&mut d);
     if let Some(replacement) = &d.hypotheses_replace && !replacement.is_empty() {
@@ -596,7 +695,7 @@ pub fn init_session(goal: impl Into<String>, pack: Option<DomainPack>, turn0: Gr
     if ensure_possibility_space(&mut state) { summary.push("fallback: seeded morphological dimensions (Turn-0 diff had none)".to_string()); }
     if ensure_hypotheses(&mut state) { summary.push(format!("fallback: synthesised {} archetype hypotheses", state.hypotheses.len())); }
     state.turn_history.push(SessionTurn {
-        turn: 0, user_answer: String::new(), probe_id: None, probe_kind: None,
+        turn: 0, user_answer: String::new(), probe_id: None, probe_ids: vec![], probe_kind: None,
         observation_answer: None, diff_summary: summary, diagnostics_summary: vec![], recommended_probe_id: None,
     });
     let selection = refresh_session(&mut state);
@@ -612,7 +711,7 @@ pub fn init_session(goal: impl Into<String>, pack: Option<DomainPack>, turn0: Gr
 // ---------------------------------------------------------------------------
 
 fn diff_schema_hint() -> &'static str {
-    "GraphDiff JSON keys: title, vision_statement, non_goals_add[str], dimensions_add[{id,label,options[str]}], incompatibilities_add[{dim_a,opt_a,dim_b,opt_b,layer:\"logical|empirical|normative\",reason}], nogoods_add[{options:[{dimension,option}],layer,reason}], option_costs_add[{dimension,option,border_id,lower,upper}], locked_add{dim:option}, borders_add/borders_update[{id,label,ceiling,unit,hard_limit,stretch_ceiling|null}], modules_add[{id,name,purpose,aggregate_summary,phase:\"possibility_space|commitment_space\",decisions[],arguments[],resource_draws{}}], arguments_add[{module_id,argument{id,claim,grounds[],warrant,rebutters[],undercutters[],supports[]}}], seams_add[{id,source_module_id,target_module_id,interface_contract,coupling_strength,unresolved_tension}], scenarios_add[{id,module_id|null,stimulus,context,expected_outcome,is_veto_invariant}], temporal_links_add[{id,source_event,target_event,lower,upper,kind:\"requirement|contingent\"}], hypotheses_add/hypotheses_replace[{id,prior,winning_plan,answer_model{}}], probes[{id,kind:\"space_splitter|hidden_warrant|expanded_tradeoff|tension_cloud|boundary_scenario\",question,rationale,option_a_label,option_b_label,target_ids[],cognitive_cost}], notes[str]}. Omit unused keys. Use EXACTLY these key spellings (no dimension_id/option_id/amount/description variants). EXAMPLE fragment: {\"dimensions_add\":[{\"id\":\"power\",\"label\":\"Power\",\"options\":[\"aa_cell\",\"solar\"]}],\"option_costs_add\":[{\"dimension\":\"power\",\"option\":\"aa_cell\",\"border_id\":\"unit_bom_usd\",\"lower\":2,\"upper\":3}],\"borders_add\":[{\"id\":\"unit_bom_usd\",\"label\":\"Unit BOM\",\"ceiling\":30,\"unit\":\"USD\",\"hard_limit\":true,\"stretch_ceiling\":null}],\"modules_add\":[{\"id\":\"power_mod\",\"name\":\"Power\",\"purpose\":\"Energy\",\"aggregate_summary\":\"rail\",\"phase\":\"possibility_space\",\"decisions\":[],\"arguments\":[],\"resource_draws\":{}}],\"scenarios_add\":[{\"id\":\"sc1\",\"module_id\":null,\"stimulus\":\"cold start\",\"context\":\"winter\",\"expected_outcome\":\"no brownout\",\"is_veto_invariant\":false}],\"hypotheses_replace\":[{\"id\":\"h1\",\"prior\":1,\"winning_plan\":\"power=aa_cell\",\"answer_model\":{}}]}"
+    "GraphDiff JSON keys: title, vision_statement, non_goals_add[str], dimensions_add[{id,label,options[str]}], incompatibilities_add[{dim_a,opt_a,dim_b,opt_b,layer:\"logical|empirical|normative\",reason}], nogoods_add[{options:[{dimension,option}],layer,reason}], option_costs_add[{dimension,option,border_id,lower,upper}], locked_add{dim:option}, borders_add/borders_update[{id,label,ceiling,unit,hard_limit,stretch_ceiling|null}], modules_add[{id,name,purpose,aggregate_summary,phase:\"possibility_space|commitment_space\",decisions[],arguments[],resource_draws{}}], arguments_add[{module_id,argument{id,claim,grounds[],warrant,rebutters[],undercutters[],supports[]}}], seams_add[{id,source_module_id,target_module_id,interface_contract,coupling_strength,unresolved_tension}], scenarios_add[{id,module_id|null,stimulus,context,expected_outcome,is_veto_invariant}], temporal_links_add[{id,source_event,target_event,lower,upper,kind:\"requirement|contingent\"}], hypotheses_add/hypotheses_replace[{id,prior,winning_plan,answer_model{}}], probes[{id,kind:\"space_splitter|hidden_warrant|expanded_tradeoff|tension_cloud|boundary_scenario\",question,rationale,option_a_label,option_b_label,target_ids[],cognitive_cost}], notes[str]}. Omit unused keys. Use EXACTLY these key spellings (no dimension_id/option_id/amount/description variants). EXAMPLE fragment: {\"dimensions_add\":[{\"id\":\"power\",\"label\":\"Power\",\"options\":[\"aa_cell\",\"solar\"]}],\"option_costs_add\":[{\"dimension\":\"power\",\"option\":\"aa_cell\",\"border_id\":\"unit_bom_usd\",\"lower\":2,\"upper\":3}],\"borders_add\":[{\"id\":\"unit_bom_usd\",\"label\":\"Unit BOM\",\"ceiling\":30,\"unit\":\"USD\",\"hard_limit\":true,\"stretch_ceiling\":null}],\"modules_add\":[{\"id\":\"power_mod\",\"name\":\"Power\",\"purpose\":\"Energy\",\"aggregate_summary\":\"rail\",\"phase\":\"possibility_space\",\"decisions\":[],\"arguments\":[],\"resource_draws\":{}}],\"scenarios_add\":[{\"id\":\"sc1\",\"module_id\":null,\"stimulus\":\"cold start\",\"context\":\"winter\",\"expected_outcome\":\"no brownout\",\"is_veto_invariant\":false}],\"hypotheses_replace\":[{\"id\":\"h1\",\"prior\":1,\"winning_plan\":\"power=aa_cell\",\"answer_model\":{}},{\"id\":\"h2\",\"prior\":1,\"winning_plan\":\"power=solar\",\"answer_model\":{}}],\"temporal_links_add\":[{\"id\":\"fab_lead\",\"source_event\":\"order\",\"target_event\":\"arrive\",\"lower\":14,\"upper\":28,\"kind\":\"contingent\"}]}"
 }
 
 /// Compact Turn-0 Possibility Enumeration prompt, grounded in a domain pack:
@@ -649,8 +748,11 @@ pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>
     let _ = writeln!(out, "\nREQUIREMENTS:");
     let _ = writeln!(out, "- Propose 4-6 orthogonal dimensions total: use EVERY seed dimension above, plus invented orthogonal dimensions (schedule/logistics/fabrication path, operating context/environment extremes, failure modes, reversibility) until you reach at least 4. At least one dimension must cover schedule/logistics and at least one must cover the operating environment (adapt both to this domain).");
     let _ = writeln!(out, "- Each dimension: 2-4 concrete options (short snake_case ids). Include at least 2 contrarian wildcards overall: non-obvious options that break the obvious framing (e.g. a hybrid, a deferred/parallel path, or a deliberately opposite archetype).");
-    let _ = writeln!(out, "- Add at most 4 cross-consistency incompatibilities, only where options are genuinely incompatible (layer logical=impossible, empirical=physically/economically unlikely, normative=merely disliked). Reasons under 12 words.");
-    let _ = writeln!(out, "- Include EVERY default border above in borders_add with a provisional numeric ceiling inferred from the goal (hard_limit as given; elastic borders may set stretch_ceiling above ceiling). Add at most 4 option_costs_add entries where an option obviously draws on a border; omit option_costs entirely rather than emitting malformed entries.");
+    let _ = writeln!(out, "- Add cross-consistency incompatibilities wherever options genuinely clash: layer=\"logical\" for impossible combinations, layer=\"empirical\" for physically/economically/schedule-implausible combinations (e.g. an option whose draw busts a border, that cannot operate in the environment, or whose lead time squeezes the deadline), layer=\"normative\" only for merely disliked combinations. Aim for at least 2-3 incompatibilities across dimensions where such clashes exist, plus a nogoods_add entry for any genuine 3-way clash (three options that are pairwise fine but impossible together). Reasons under 12 words.");
+    let _ = writeln!(out, "- OPTION_COSTS ARE REQUIRED (not optional): for EVERY dimension option that draws on an active/default border, emit option_costs_add entries {{dimension,option,border_id,lower,upper}} against that border — cover at least one costed option per dimension and every option you expect to be a serious contender, using plausible numeric ranges inferred from the goal. The solver can only catch budget/schedule/environment clashes on options that carry costs, so an option with no cost entry is invisible to border checking. Omit a cost entry only for options that genuinely draw nothing on any border.");
+    let _ = writeln!(out, "- TEMPORAL_LINKS ARE REQUIRED whenever the goal implies any lead time, prep time, build/fabrication window, cooking/resting time, waiting period or deadline: emit temporal_links_add {{id,source_event,target_event,lower,upper,kind}} for each such window (kind=\"contingent\" for nature/vendor-controlled lead times, kind=\"requirement\" for prep/hold/deadline windows you control). Link prep steps to the events they must precede so squeezed schedules surface as solver conflicts, not surprises.");
+    let _ = writeln!(out, "- CONSTRAINTS MUST BECOME GRAPHDIFF, never prose-only: transcribe every constraint stated in or clearly implied by the goal directly into structured diff fields — hard numeric limits to borders_add with hard_limit=true; vetoes/non-negotiables to scenarios_add with is_veto_invariant=true AND (where they forbid specific option combinations) incompatibilities_add/nogoods_add eliminating those combinations; explicit exclusions to non_goals_add; timing windows to temporal_links_add; resource draws to option_costs_add. Do NOT leave a stated constraint or veto only inside vision_statement prose: if it is not in a structured field, the solver cannot enforce it.");
+    let _ = writeln!(out, "- Include EVERY default border above in borders_add with a provisional numeric ceiling inferred from the goal (hard_limit as given; elastic borders may set stretch_ceiling above ceiling).");
     let _ = writeln!(out, "- Optionally add at most 2 Simonian modules (sub-assemblies with purposes) and at most 2 boundary scenarios (concrete edge cases with expected outcomes). Omit either rather than inventing malformed entries.");
     let _ = writeln!(out, "- Be concise: short snake_case option ids, brief strings everywhere, compact JSON. Quality of dimensions/borders/hypotheses matters more than volume.");
     let _ = writeln!(out, "- Provide hypotheses_replace with 3-6 archetype hypotheses: {{id, prior>0, winning_plan}} where winning_plan is the archetype signature \"dim=opt|dim=opt|...\" over your dimensions (answer_model may be {{}}).");
@@ -699,7 +801,7 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
         None => { let _ = writeln!(out, "- (no morphological field yet)"); }
     }
     let _ = writeln!(out, "GRAPH_BORDERS:");
-    for b in &graph.resource_borders { let _ = writeln!(out, "- {} {} <= {:.2} {} hard={}", b.id, one_line(&b.label), b.ceiling, b.unit, b.hard_limit); }
+    for b in &graph.resource_borders { let _ = writeln!(out, "- {} {} <= {:.2} {} hard={} provisional={} stretch_ceiling={}", b.id, one_line(&b.label), b.ceiling, b.unit, b.hard_limit, b.provisional, fmt_opt_f64(b.stretch_ceiling)); }
     let _ = writeln!(out, "GRAPH_MODULES:");
     for m in &graph.modules {
         let decisions: Vec<String> = m.decisions.iter().map(|d| format!("{}={:?}({})", d.id, d.status, d.selected.as_deref().unwrap_or("unresolved"))).collect();
@@ -752,8 +854,8 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
     if diag.issues.is_empty() { let _ = writeln!(out, "- none"); }
     for issue in &diag.issues { let _ = writeln!(out, "- {}", truncate(issue, 300)); }
     let _ = writeln!(out, "\nINSTRUCTIONS:");
-    let _ = writeln!(out, "- Incorporate USER_ANSWER: lock dimensions it clearly selects (locked_add), add borders/ceilings it states (borders_add upsert by id), record new constraints as incompatibilities/option_costs, tensions as scenarios_add or argument undercutters. If the answer names option ids from GRAPH_DIMENSIONS (e.g. 'PreferA — integrated_single_point'), locked_add MUST map the probed dimension to the first option id named for that dimension. If answer says roughly-equal/depends/defer, do NOT force a lock; record a scenario or spike question instead.");
-    let _ = writeln!(out, "- Propose 1-3 candidate probes in `probes`, preferring tension_cloud for QuickXplain conflicts, boundary_scenario for STNU squeezes, hidden_warrant for open challenges, expanded_tradeoff for border tail risks, space_splitter for wide-open dimensions. The Rust solver re-scores and may replace them.");
+    let _ = writeln!(out, "- Incorporate USER_ANSWER by converting stated constraints DIRECTLY into structured GraphDiff constraints — never leave them as prose scenarios alone: (a) a stated veto / non-negotiable / allergy-style prohibition => scenarios_add with is_veto_invariant=true AND incompatibilities_add (layer logical/empirical) or nogoods_add eliminating every option combination that would violate it; (b) a stated non-goal/exclusion => non_goals_add; (c) a stated budget/schedule/environment/time cap or ceiling => borders_add/borders_update upsert by id with hard_limit=true for hard caps; (d) a stated lead time, prep time, bake/build window, hold or wait => temporal_links_add (kind contingent for externally-controlled lead times, requirement for controlled prep/deadline windows); (e) a stated or clearly-implied resource draw of a named option => option_costs_add for that option against the active border it draws on; (f) a clear selection => locked_add. If the answer names option ids from GRAPH_DIMENSIONS (e.g. 'PreferA — integrated_single_point'), locked_add MUST map the probed dimension to the first option id named for that dimension. If the answer reveals two named options cannot co-occur (resource, environment, schedule or method clash), emit incompatibilities_add for that pair. If answer says roughly-equal/depends/defer, do NOT force a lock; record a scenario or spike question instead. Also: if the user says they are 'not sure' / 'roughly equal' about an abstract label (genre, style, category), do NOT re-ask the abstract label — propose concrete contrasting archetypes or boundary scenarios (expanded_tradeoff / boundary_scenario probes with vivid, specific options) so latent preferences can surface through concrete choices.");
+    let _ = writeln!(out, "- Propose up to 3 orthogonal candidate probes in `probes` (they may be bundled into one turn): PRIORITISE unasked veto scenarios (boundary_scenario with is_veto_invariant targets), active QuickXplain conflicts (tension_cloud) and provisional-border calibration (expanded_tradeoff on a provisional/unconfirmed border) AHEAD of secondary dimension re-splits (space_splitter on an already-probed dimension), so budget/schedule/environment/veto cruxes always surface within a 5-turn budget. Within that priority, prefer tension_cloud for QuickXplain conflicts, boundary_scenario for STNU squeezes and veto invariants, hidden_warrant for open challenges, expanded_tradeoff for border tail risks, space_splitter for wide-open dimensions. The Rust solver re-scores, re-prioritises and may replace them.");
     let _ = writeln!(out, "OUTPUT FORMAT:\n{}\nReturn ONLY a single JSON object (a GraphDiff). No prose, no markdown fences.", diff_schema_hint());
     out
 }
@@ -886,9 +988,19 @@ fn assign_splitter_answers(hyps: &[Hypothesis], dim: &str, side_a: &[String]) ->
     out
 }
 
+/// Every probe id already asked, including bundled orthogonal probes
+/// recorded in `SessionTurn::probe_ids` beyond the primary `probe_id`.
+fn asked_probe_ids(state: &ElicitationSessionState) -> BTreeSet<String> {
+    let mut asked = BTreeSet::new();
+    for t in &state.turn_history {
+        if let Some(id) = &t.probe_id { asked.insert(id.clone()); }
+        for id in &t.probe_ids { asked.insert(id.clone()); }
+    }
+    asked
+}
+
 fn already_asked(state: &ElicitationSessionState, base: &str) -> bool {
-    state.turn_history.iter().filter_map(|t| t.probe_id.as_deref())
-        .any(|id| id == base || id.starts_with(&format!("{base}-")))
+    asked_probe_ids(state).iter().any(|id| id == base || id.starts_with(&format!("{base}-")))
 }
 
 /// Stable key for a set of surviving options (set semantics: order-free).
@@ -912,7 +1024,78 @@ fn splitter_probe_id(dim: &str, surviving: &[String]) -> String {
 
 fn splitter_asked(state: &ElicitationSessionState, dim: &str, surviving: &[String]) -> bool {
     let key = splitter_probe_id(dim, surviving);
-    state.turn_history.iter().filter_map(|t| t.probe_id.as_deref()).any(|id| id == key)
+    asked_probe_ids(state).contains(&key)
+}
+
+/// True when this splitter targets a dimension already split once (a
+/// secondary re-split of a narrowed surviving set, not a first split).
+fn is_resplit(state: &ElicitationSessionState, probe: &ProbeCard) -> bool {
+    if probe.kind != ElicitationMoveKind::SpaceSplitter { return false; }
+    let Some(dim) = &probe.target_dimension else { return false };
+    let prefix = format!("space_splitter-{}-", slugify(dim));
+    asked_probe_ids(state).iter().any(|id| id.starts_with(&prefix) && id != &probe.id)
+}
+
+/// Probe priority tiers (Phase 2.1b): unasked veto scenarios, active
+/// QuickXplain/TensionCloud conflicts and STNU schedule cruxes are tier 0;
+/// first-time space splitters tier 1; provisional-border calibration and
+/// other border/warrant diagnostics tier 2; secondary dimension re-splits
+/// last (tier 4). Cruxes therefore always surface within a 5-turn budget
+/// (and, bundled, usually within the first turn or two).
+fn probe_priority_tier(state: &ElicitationSessionState, diag: &WorkspaceDiagnostics, probe: &ProbeCard) -> u8 {
+    match probe.kind {
+        ElicitationMoveKind::TensionCloud => 0,
+        ElicitationMoveKind::BoundaryScenario => {
+            // Confirmed (user-stated) vetoes are never Tier-0 again, and
+            // STNU probes only rank as cruxes on graphs with temporal links.
+            let is_veto = probe.target_ids.iter().any(|t| state.graph.scenarios.iter().any(|s| &s.id == t && s.is_veto_invariant && !scenario_confirmed(state, &s.id)));
+            let is_stnu = is_stnu_probe(probe) && !state.graph.temporal_links.is_empty();
+            if is_veto || is_stnu { 0 } else { 3 }
+        }
+        ElicitationMoveKind::SpaceSplitter => if is_resplit(state, probe) { 4 } else { 1 },
+        ElicitationMoveKind::ExpandedTradeoff => {
+            let is_provisional = probe.target_ids.iter().any(|t| state.graph.resource_borders.iter().any(|b| &b.id == t && b.provisional));
+            let is_at_risk = probe.target_ids.iter().any(|t| diag.resource_borders.iter().any(|b| &b.id == t && matches!(b.state, BorderState::Overrun | BorderState::TailRisk | BorderState::Stretch)));
+            if is_provisional || is_at_risk { 2 } else { 3 }
+        }
+        ElicitationMoveKind::HiddenWarrant => {
+            let has_open = probe.target_ids.iter().any(|t| diag.arguments.iter().any(|a| &a.id == t && !a.open_challenges.is_empty()));
+            if has_open { 2 } else { 3 }
+        }
+    }
+}
+
+/// Order probes by priority tier (stable within a tier, preserving the
+/// incoming EIG ranking).
+fn order_by_priority(state: &ElicitationSessionState, diag: &WorkspaceDiagnostics, probes: &[ProbeCard]) -> Vec<ProbeCard> {
+    let mut indexed: Vec<(u8, usize, ProbeCard)> = probes.iter().enumerate()
+        .map(|(i, p)| (probe_priority_tier(state, diag, p), i, p.clone())).collect();
+    indexed.sort_by_key(|(tier, i, _)| (*tier, *i));
+    indexed.into_iter().map(|(_, _, p)| p).collect()
+}
+
+/// Build a bundle of up to `size` orthogonal probes: no two share the same
+/// target dimension or the same (kind, target-set) identity. The first
+/// probe in `ordered` is always bundle head.
+pub fn build_probe_bundle(ordered: &[ProbeCard], size: usize) -> Vec<ProbeCard> {
+    let limit = if size == 0 { DEFAULT_PROBE_BUNDLE_SIZE } else { size };
+    let mut bundle: Vec<ProbeCard> = Vec::new();
+    let mut seen_dims: BTreeSet<String> = BTreeSet::new();
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+    for probe in ordered {
+        if bundle.len() >= limit { break; }
+        if bundle.iter().any(|p| p.id == probe.id) { continue; }
+        let dim_key = probe.target_dimension.clone()
+            .unwrap_or_else(|| probe.target_ids.join(","));
+        let mut targets = probe.target_ids.clone();
+        targets.sort();
+        let key = format!("{}|{}|{}", probe.kind.slug(), dim_key, targets.join(","));
+        if !seen_keys.insert(key) { continue; }
+        if let Some(dim) = &probe.target_dimension
+            && !seen_dims.insert(dim.clone()) { continue; }
+        bundle.push(probe.clone());
+    }
+    bundle
 }
 
 /// Deterministically synthesise candidate probes from solver diagnostics
@@ -943,7 +1126,7 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
         }
     }
     // 2. BoundaryScenario from STNU squeeze / wait rules.
-    if let Some(t) = &diag.temporal && (!t.squeezed_contingencies.is_empty() || !t.wait_rules.is_empty() || !t.dynamically_controllable) && !already_asked(state, "boundary_scenario-stnu-squeeze") {
+    if !graph.temporal_links.is_empty() && let Some(t) = &diag.temporal && (!t.squeezed_contingencies.is_empty() || !t.wait_rules.is_empty() || !t.dynamically_controllable) && !already_asked(state, "boundary_scenario-stnu-squeeze") {
             let mut evidence: Vec<String> = t.squeezed_contingencies.iter().map(|s| format!("squeezed {} declared [{:.1},{:.1}] allowed [{:.1},{:.1}]", s.link_id, s.declared.0, s.declared.1, s.allowed.0, s.allowed.1)).collect();
             evidence.extend(t.wait_rules.iter().map(|w| w.description.clone()));
             if let Some(r) = &t.violation_reason { evidence.push(r.clone()); }
@@ -984,17 +1167,32 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
         ));
     }
     // 4. ExpandedTradeoff from the worst border state, or calibration of any
-    // provisional (unconfirmed) border ceiling.
+    // provisional (unconfirmed) border ceiling. Up to two distinct borders
+    // are synthesised so calibration of a second provisional border can
+    // ride along in the same turn bundle.
     let is_provisional = |b: &BorderStatus| graph.resource_borders.iter().find(|x| x.id == b.id).is_some_and(|x| x.provisional);
-    let border_pick = [BorderState::Overrun, BorderState::TailRisk, BorderState::Stretch].iter()
-        .flat_map(|want| diag.resource_borders.iter().filter(move |b| &b.state == want))
-        .find(|b| !already_asked(state, &format!("expanded_tradeoff-{}", slugify(&b.id))))
-        .or_else(|| diag.resource_borders.iter().find(|b| is_provisional(b) && !already_asked(state, &format!("expanded_tradeoff-{}", slugify(&b.id)))));
-    if let Some(b) = border_pick {
+    let mut border_picks: Vec<&BorderStatus> = Vec::new();
+    for want in [BorderState::Overrun, BorderState::TailRisk, BorderState::Stretch] {
+        for b in diag.resource_borders.iter().filter(|b| b.state == want) {
+            if border_picks.len() < 2 && !border_picks.iter().any(|p| p.id == b.id) && !already_asked(state, &format!("expanded_tradeoff-{}", slugify(&b.id))) {
+                border_picks.push(b);
+            }
+        }
+    }
+    for b in diag.resource_borders.iter().filter(|b| is_provisional(b)) {
+        if border_picks.len() < 2 && !border_picks.iter().any(|p| p.id == b.id) && !already_asked(state, &format!("expanded_tradeoff-{}", slugify(&b.id))) {
+            border_picks.push(b);
+        }
+    }
+    for b in border_picks {
         let provisional = is_provisional(b);
         let calibration = provisional && !matches!(b.state, BorderState::Overrun | BorderState::TailRisk | BorderState::Stretch);
         let a_label = format!("Keep {} ceiling ({:.2} {}); swap a cheaper/simpler option", b.label, b.ceiling, b.unit);
-        let b_label = if b.hard_limit { format!("Raise {} ceiling (accept the budget change)", b.label) } else { format!("Use stretch ceiling ({:.2} {})", b.stretch_ceiling.unwrap_or(b.ceiling), b.unit) };
+        let b_label = match (b.hard_limit, b.stretch_ceiling) {
+            (_, Some(stretch)) if !b.hard_limit => format!("Use stretch ceiling ({:.2} {})", stretch, b.unit),
+            (true, Some(stretch)) => format!("Raise {} ceiling toward stretch ({:.2} {})", b.label, stretch, b.unit),
+            _ => format!("Raise {} ceiling (accept the budget change)", b.label),
+        };
         let question = if calibration {
             format!("Confirm the {} ceiling ({:.2} {}): it is currently a provisional, unconfirmed value — keep it, or move it?", b.label, b.ceiling, b.unit)
         } else {
@@ -1017,11 +1215,21 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
             assign_border_answers(graph, hyps, &b.id, b.ceiling),
         ));
     }
-    // 5. BoundaryScenario from an unprobed graph scenario.
-    for sc in &graph.scenarios {
+    // 5. BoundaryScenarios from unprobed graph scenarios: veto-invariant
+    // scenarios first (they are tier-0 cruxes), then the first ordinary
+    // scenario — up to two, so a veto and a second boundary case can bundle.
+    // Confirmed (user-stated) scenarios and near-duplicates of an already
+    // emitted scenario are never re-queued (P1-4 duplicate veto spam).
+    let mut scenario_order: Vec<&ScenarioTest> = graph.scenarios.iter().filter(|s| s.is_veto_invariant).collect();
+    scenario_order.extend(graph.scenarios.iter().filter(|s| !s.is_veto_invariant));
+    let mut scenarios_emitted = 0usize;
+    let mut emitted_scenarios: Vec<&ScenarioTest> = Vec::new();
+    for sc in scenario_order {
+        if scenarios_emitted >= 2 { break; }
+        if scenario_confirmed(state, &sc.id) { continue; }
+        if emitted_scenarios.iter().any(|e| scenarios_duplicate(e, sc)) { continue; }
         let base = format!("boundary_scenario-{}", slugify(&sc.id));
-        let asked = state.turn_history.iter().filter_map(|t| t.probe_id.as_deref()).any(|id| id == base || id.starts_with(&format!("{base}-")));
-        if asked { continue; }
+        if already_asked(state, &base) { continue; }
         probes.push(base_probe(
             base, ElicitationMoveKind::BoundaryScenario,
             format!("Boundary case: when {} — must the outcome '{}' hold as a veto invariant?", truncate(&sc.stimulus, 200), truncate(&sc.expected_outcome, 160)),
@@ -1031,7 +1239,8 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
             vec![format!("scenario {} context: {}", sc.id, truncate(&sc.context, 160))],
             BTreeMap::new(),
         ));
-        break;
+        emitted_scenarios.push(sc);
+        scenarios_emitted += 1;
     }
     // 6. SpaceSplitters over wide-open morphological dimensions.
     if let Some(field) = &graph.morphology {
@@ -1099,8 +1308,8 @@ fn sanitized_observations(hyps: &[Hypothesis], obs: &[Observation]) -> Vec<Obser
 /// with `eig_bits` / `plan_eig_bits` / `eig_per_cost`. Already-asked probes
 /// are dropped. With no hypotheses, synthesis urgency order is preserved.
 pub fn score_probes(state: &ElicitationSessionState, candidates: Vec<ProbeCard>) -> Vec<ProbeCard> {
-    let asked: BTreeSet<&str> = state.turn_history.iter().filter_map(|t| t.probe_id.as_deref()).collect();
-    let mut cards: Vec<ProbeCard> = candidates.into_iter().filter(|c| !asked.contains(c.id.as_str())).collect();
+    let asked = asked_probe_ids(state);
+    let mut cards: Vec<ProbeCard> = candidates.into_iter().filter(|c| !asked.contains(&c.id)).collect();
     for c in &mut cards { c.sanitize(); }
     if state.hypotheses.is_empty() || cards.is_empty() { return cards; }
     let mut hyps = state.hypotheses.clone();
@@ -1167,23 +1376,57 @@ fn has_unprobed_cruxes(state: &ElicitationSessionState, diag: &WorkspaceDiagnost
         }
     }
     for sc in &state.graph.scenarios {
-        if sc.is_veto_invariant && !already_asked(state, &format!("boundary_scenario-{}", slugify(&sc.id))) {
+        if sc.is_veto_invariant && !scenario_confirmed(state, &sc.id) && !already_asked(state, &format!("boundary_scenario-{}", slugify(&sc.id))) {
             return true;
         }
+    }
+    if let Some(conflict) = diag.conflicts.first() {
+        let tension_base = format!("tension_cloud-{}", conflict.members.iter().map(|m| slugify(&m.id.to_string())).collect::<Vec<_>>().join("-"));
+        if !already_asked(state, &tension_base) { return true; }
+    }
+    if !state.graph.temporal_links.is_empty()
+        && let Some(t) = &diag.temporal
+        && (!t.squeezed_contingencies.is_empty() || !t.wait_rules.is_empty() || !t.dynamically_controllable)
+        && !already_asked(state, "boundary_scenario-stnu-squeeze")
+    {
+        return true;
     }
     false
 }
 
-/// Is this synthesized card a crux probe (unprobed splitter / provisional-
-/// border calibration / unasked veto scenario)? Used to guarantee a
-/// candidate exists whenever STOP is suppressed by unprobed cruxes.
+/// Is this synthesized card a crux probe (tension / STNU / unprobed
+/// splitter / provisional- or at-risk-border calibration / unasked veto
+/// scenario)? Used to guarantee a candidate exists whenever STOP is
+/// suppressed by unprobed cruxes.
 fn is_crux_probe(state: &ElicitationSessionState, probe: &ProbeCard) -> bool {
     match probe.kind {
         ElicitationMoveKind::SpaceSplitter => true,
+        ElicitationMoveKind::TensionCloud => true,
         ElicitationMoveKind::ExpandedTradeoff => probe.target_ids.iter().any(|t| state.graph.resource_borders.iter().any(|b| &b.id == t && b.provisional)),
-        ElicitationMoveKind::BoundaryScenario => probe.target_ids.iter().any(|t| state.graph.scenarios.iter().any(|s| &s.id == t && s.is_veto_invariant)),
-        _ => false,
+        ElicitationMoveKind::BoundaryScenario => (is_stnu_probe(probe) && !state.graph.temporal_links.is_empty())
+            || probe.target_ids.iter().any(|t| state.graph.scenarios.iter().any(|s| &s.id == t && s.is_veto_invariant && !scenario_confirmed(state, &s.id))),
+        ElicitationMoveKind::HiddenWarrant => false,
     }
+}
+
+fn finish_probe_selection(state: &mut ElicitationSessionState, chosen: ProbeCard, ranked: Vec<ProbeCard>, divergence: f64, plan_mass: BTreeMap<String, f64>) -> ProbeSelection {
+    let bundle = build_probe_bundle(&ranked, state.probe_bundle_size);
+    for probe in &bundle { merge_predicted(state, probe); }
+    state.pending_probe = Some(chosen.clone());
+    state.pending_probe_bundle = bundle.clone();
+    state.stopped = false;
+    state.stop_reason = None;
+    state.divergence = Some(divergence);
+    ProbeSelection { probe: Some(chosen), probe_bundle: bundle, ranked, stopped: false, stop_reason: String::new(), divergence, plan_mass }
+}
+
+fn finish_stop_selection(state: &mut ElicitationSessionState, reason: String, ranked: Vec<ProbeCard>, divergence: f64, plan_mass: BTreeMap<String, f64>) -> ProbeSelection {
+    state.pending_probe = None;
+    state.pending_probe_bundle = Vec::new();
+    state.stopped = true;
+    state.stop_reason = Some(reason.clone());
+    state.divergence = Some(divergence);
+    ProbeSelection { probe: None, probe_bundle: Vec::new(), ranked, stopped: true, stop_reason: reason, divergence, plan_mass }
 }
 
 /// Select the next probe (or STOP). Runs behavioral-divergence stopping
@@ -1225,69 +1468,62 @@ pub fn select_next_probe(state: &mut ElicitationSessionState) -> ProbeSelection 
                         diagnostic.push(cand);
                     }
                 }
-                let asked: BTreeSet<&str> = state.turn_history.iter().filter_map(|t| t.probe_id.as_deref()).collect();
-                diagnostic.retain(|p| !asked.contains(p.id.as_str()));
-                if let Some(chosen) = diagnostic.first().cloned() {
-                    merge_predicted(state, &chosen);
-                    state.pending_probe = Some(chosen.clone());
-                    state.stopped = false;
-                    state.stop_reason = None;
-                    return ProbeSelection { probe: Some(chosen), ranked: diagnostic, stopped: false, stop_reason: String::new(), divergence, plan_mass };
+                let asked = asked_probe_ids(state);
+                diagnostic.retain(|p| !asked.contains(&p.id));
+                // P1-4: STNU/WAIT probes only on graphs with temporal links.
+                if state.graph.temporal_links.is_empty() {
+                    diagnostic.retain(|p| !is_stnu_probe(p));
                 }
-                state.pending_probe = None;
-                state.stopped = true;
-                state.stop_reason = Some(stopping.reason.clone());
-                return ProbeSelection { probe: None, ranked: vec![], stopped: true, stop_reason: stopping.reason, divergence, plan_mass };
+                if !diagnostic.is_empty() {
+                    let scored = score_probes(state, diagnostic);
+                    let ordered = order_by_priority(state, &diag, &scored);
+                    let chosen = ordered[0].clone();
+                    return finish_probe_selection(state, chosen, ordered, divergence, plan_mass);
+                }
+                return finish_stop_selection(state, stopping.reason.clone(), vec![], divergence, plan_mass);
             }
         }
     } else if let Some(m) = &diag.morphology && !m.feasibility_count_capped && m.feasibility_surviving == 1 && !unprobed_cruxes {
             let reason = "Exactly one feasible morphological configuration survives: further probing cannot split the space.".to_string();
-            state.pending_probe = None; state.stopped = true; state.stop_reason = Some(reason.clone()); state.divergence = Some(0.0);
-            return ProbeSelection { probe: None, ranked: vec![], stopped: true, stop_reason: reason, divergence: 0.0, plan_mass };
+            state.divergence = Some(0.0);
+            return finish_stop_selection(state, reason, vec![], 0.0, plan_mass);
     }
     let mut candidates = synthesize_probes(state, &diag);
     candidates.extend(state.candidate_probes.iter().cloned());
+    // P1-4: LLM-proposed STNU/WAIT-gate probes are dropped entirely when
+    // the graph has no temporal links (e.g. a game design doc).
+    if state.graph.temporal_links.is_empty() {
+        candidates.retain(|p| !is_stnu_probe(p));
+    }
     let mut seen_ids = BTreeSet::new();
     candidates.retain(|c| seen_ids.insert(c.id.clone()));
-    // While STOP is suppressed for unprobed cruxes, ask an unprobed-dimension
-    // splitter next (synthesis order) rather than an arbitrary ranked card.
-    let priority_splitter_id = if unprobed_cruxes {
-        candidates.iter().find(|p| p.kind == ElicitationMoveKind::SpaceSplitter).map(|p| p.id.clone())
-    } else { None };
-    let crux_candidates: Vec<ProbeCard> = if unprobed_cruxes {
-        candidates.iter().filter(|p| is_crux_probe(state, p)).cloned().collect()
-    } else { Vec::new() };
+    // Phase 2.1b priority ordering: tier-0 cruxes (unasked veto scenarios,
+    // active QuickXplain conflicts, STNU squeezes) and provisional-border
+    // calibration are ordered AHEAD of secondary dimension re-splits
+    // (tier 4), preserving EIG ranking within each tier. The head probe is
+    // then bundled with up to `probe_bundle_size - 1` further orthogonal
+    // probes so a single turn can surface several cruxes at once.
+    let crux_candidates: Vec<ProbeCard> = candidates.iter().filter(|p| is_crux_probe(state, p)).cloned().collect();
     let ranked = score_probes(state, candidates);
     if ranked.is_empty() {
         // STOP gated behind unprobed cruxes: crux probes are synthesized
         // above, so if scoring/filtering emptied the ranked list while
         // cruxes remain, emit the first crux candidate directly.
-        if let Some(chosen) = crux_candidates.first().cloned() {
-            merge_predicted(state, &chosen);
-            state.pending_probe = Some(chosen.clone());
-            state.stopped = false;
-            state.stop_reason = None;
-            state.divergence = Some(divergence);
-            return ProbeSelection { probe: Some(chosen), ranked: crux_candidates, stopped: false, stop_reason: String::new(), divergence, plan_mass };
+        if !crux_candidates.is_empty() {
+            let ordered = order_by_priority(state, &diag, &crux_candidates);
+            let chosen = ordered[0].clone();
+            return finish_probe_selection(state, chosen, ordered, divergence, plan_mass);
         }
         let reason = "No remaining candidate probes: surviving space is fully probed or forced.".to_string();
-        state.pending_probe = None; state.stopped = true; state.stop_reason = Some(reason.clone()); state.divergence = Some(divergence);
-        return ProbeSelection { probe: None, ranked, stopped: true, stop_reason: reason, divergence, plan_mass };
+        return finish_stop_selection(state, reason, ranked, divergence, plan_mass);
     }
     if !unprobed_cruxes && !state.hypotheses.is_empty() && ranked[0].plan_eig_bits.is_some_and(|e| e < MIN_PLAN_EIG_BITS) {
         let reason = "No remaining probe discriminates between winning plans (Plan-Decision EIG below threshold): behavioral convergence — route open items to a scout or spike.".to_string();
-        state.pending_probe = None; state.stopped = true; state.stop_reason = Some(reason.clone()); state.divergence = Some(divergence);
-        return ProbeSelection { probe: None, ranked, stopped: true, stop_reason: reason, divergence, plan_mass };
+        return finish_stop_selection(state, reason, ranked, divergence, plan_mass);
     }
-    let chosen = priority_splitter_id.as_ref()
-        .and_then(|id| ranked.iter().find(|p| &p.id == id).cloned())
-        .unwrap_or_else(|| ranked[0].clone());
-    merge_predicted(state, &chosen);
-    state.pending_probe = Some(chosen.clone());
-    state.stopped = false;
-    state.stop_reason = None;
-    state.divergence = Some(divergence);
-    ProbeSelection { probe: Some(chosen), ranked, stopped: false, stop_reason: String::new(), divergence, plan_mass }
+    let ordered = order_by_priority(state, &diag, &ranked);
+    let chosen = ordered[0].clone();
+    finish_probe_selection(state, chosen, ordered, divergence, plan_mass)
 }
 
 /// Re-analyse with the unified solver, store diagnostics, and select the
@@ -1440,11 +1676,56 @@ fn apply_splitter_narrowing(state: &mut ElicitationSessionState, dim: &str, chos
     vec![]
 }
 
+/// Was a bundled (non-primary) probe actually addressed by this answer /
+/// diff? Bundled probes count as asked only when addressed, so a
+/// splitter bundled alongside a veto probe is not silently swallowed
+/// when the user only answered the veto.
+fn bundle_probe_addressed(probe: &ProbeCard, answer: &str, diff: &GraphDiff) -> bool {
+    let lower = answer.to_ascii_lowercase();
+    let mentions = |token: &str| -> bool {
+        let t = token.trim().to_ascii_lowercase();
+        t.len() >= 3 && lower.contains(&t)
+    };
+    match probe.kind {
+        ElicitationMoveKind::SpaceSplitter => {
+            if probe.target_dimension.as_ref().is_some_and(|d| diff.locked_add.contains_key(d)) { return true; }
+            if probe.target_dimension.as_ref().is_some_and(|d| diff.nogoods_add.iter().any(|n| n.options.iter().any(|o| &o.dimension == d))) { return true; }
+            if probe.target_dimension.as_ref().is_some_and(|d| mentions(d) || mentions(&format!("{d}={}", probe.option_a_label))) { return true; }
+            probe.option_a_label.split(" / ").chain(probe.option_b_label.split(" / ")).any(mentions)
+        }
+        ElicitationMoveKind::ExpandedTradeoff => {
+            diff.borders_add.iter().chain(diff.borders_update.iter()).any(|b| probe.target_ids.contains(&b.id))
+                || probe.target_ids.iter().any(|t| mentions(t))
+                || mentions(&probe.option_a_label) || mentions(&probe.option_b_label)
+        }
+        ElicitationMoveKind::BoundaryScenario => {
+            diff.scenarios_add.iter().any(|s| probe.target_ids.contains(&s.id))
+                || probe.target_ids.iter().any(|t| mentions(t))
+                || probe.solver_evidence.iter().any(|e| e.split_whitespace().filter(|w| w.len() >= 5).filter(|w| mentions(w)).count() >= 2)
+        }
+        ElicitationMoveKind::TensionCloud => lower.contains("relax") || probe.target_ids.iter().any(|t| mentions(t)),
+        ElicitationMoveKind::HiddenWarrant => lower.contains("warrant") || probe.target_ids.iter().any(|t| mentions(t)),
+    }
+}
+
 /// Apply one user answer + LLM diff, record the turn (including a
 /// `ProbeResponse` in the graph's probe history for the compilers), refresh
 /// solver diagnostics, and select the next probe.
 pub fn apply_turn(state: &mut ElicitationSessionState, answer: &str, mut diff: GraphDiff) -> ProbeSelection {
     let pending = state.pending_probe.clone();
+    // Bundled orthogonal probes shown this turn count as asked once the
+    // (bundle-aware) answer/diff actually addressed them, even though
+    // only the primary probe drives deterministic narrowing /
+    // probe_history. This lets a 5-turn budget surface splitter + veto +
+    // calibration cruxes in the first turn or two without swallowing a
+    // bundled probe the user never answered.
+    let bundle_probes = state.pending_probe_bundle.clone();
+    let mut bundle_ids: Vec<String> = Vec::new();
+    if let Some(p) = &pending { bundle_ids.push(p.id.clone()); }
+    for probe in &bundle_probes {
+        if pending.as_ref().is_some_and(|p| p.id == probe.id) { continue; }
+        if bundle_probe_addressed(probe, answer, &diff) { bundle_ids.push(probe.id.clone()); }
+    }
     let (choice, depends, spike) = derive_choice(answer);
     // Set-based narrowing (SBCE): a PreferA/PreferB answer to a splitter
     // with a multi-option side must not be collapsed to a premature single
@@ -1480,7 +1761,7 @@ pub fn apply_turn(state: &mut ElicitationSessionState, answer: &str, mut diff: G
     let turn_no = state.turn_history.len();
     state.turn_history.push(SessionTurn {
         turn: turn_no, user_answer: answer.to_string(),
-        probe_id: pending.as_ref().map(|p| p.id.clone()), probe_kind: pending.as_ref().map(|p| p.kind),
+        probe_id: pending.as_ref().map(|p| p.id.clone()), probe_ids: bundle_ids, probe_kind: pending.as_ref().map(|p| p.kind),
         observation_answer: observation, diff_summary: summary, diagnostics_summary: vec![], recommended_probe_id: None,
     });
     let selection = refresh_session(state);
@@ -1674,7 +1955,7 @@ mod tests {
         let det = |id: &str, plan: &str, ans: &str| EigHypothesis { id: id.to_string(), prior: 1.0, answer_model: BTreeMap::from([("q_split".to_string(), BTreeMap::from([(ans.to_string(), 1.0)]))]), winning_plan: plan.to_string() };
         let mut state2 = ElicitationSessionState::new(empty_graph(), "goal");
         state2.hypotheses = vec![det("h1", "plan_a", "yes"), det("h2", "plan_a", "yes"), det("h3", "plan_b", "no"), det("h4", "plan_b", "no")];
-        state2.turn_history.push(SessionTurn { turn: 1, user_answer: "yes".to_string(), probe_id: Some("q_split".to_string()), probe_kind: Some(ElicitationMoveKind::SpaceSplitter), observation_answer: Some("yes".to_string()), diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        state2.turn_history.push(SessionTurn { turn: 1, user_answer: "yes".to_string(), probe_id: Some("q_split".to_string()), probe_ids: vec![], probe_kind: Some(ElicitationMoveKind::SpaceSplitter), observation_answer: Some("yes".to_string()), diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
         let sel2 = select_next_probe(&mut state2);
         assert!(sel2.stopped && sel2.probe.is_none(), "{sel2:?}");
     }
@@ -1741,7 +2022,7 @@ mod tests {
         state.diagnostics = Some(diag.clone());
         let first = synthesize_probes(&state, &diag);
         let tension = first.iter().find(|p| p.kind == ElicitationMoveKind::TensionCloud).expect("tension synthesized");
-        state.turn_history.push(SessionTurn { turn: 1, user_answer: "relax the cap".to_string(), probe_id: Some(tension.id.clone()), probe_kind: Some(ElicitationMoveKind::TensionCloud), observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        state.turn_history.push(SessionTurn { turn: 1, user_answer: "relax the cap".to_string(), probe_id: Some(tension.id.clone()), probe_ids: vec![], probe_kind: Some(ElicitationMoveKind::TensionCloud), observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
         let second = synthesize_probes(&state, &diag);
         assert!(second.iter().all(|p| p.kind != ElicitationMoveKind::TensionCloud), "same conflict re-asked: {second:?}");
     }
@@ -1759,7 +2040,7 @@ mod tests {
         assert_eq!(selection.probe.as_ref().unwrap().kind, ElicitationMoveKind::BoundaryScenario);
         // Once that scenario has been asked, convergence really does stop.
         let asked_id = selection.probe.unwrap().id;
-        state.turn_history.push(SessionTurn { turn: 1, user_answer: "must hold".to_string(), probe_id: Some(asked_id), probe_kind: Some(ElicitationMoveKind::BoundaryScenario), observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        state.turn_history.push(SessionTurn { turn: 1, user_answer: "must hold".to_string(), probe_id: Some(asked_id), probe_ids: vec![], probe_kind: Some(ElicitationMoveKind::BoundaryScenario), observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
         let after = select_next_probe(&mut state);
         assert!(after.stopped && after.probe.is_none(), "{after:?}");
     }
@@ -1882,29 +2163,196 @@ mod tests {
         let mut state = ElicitationSessionState::new(graph, "sensor");
         state.hypotheses = vec![hyp_of("h1", "cell=li_socl2"), hyp_of("h2", "cell=lipo"), hyp_of("h3", "cell=coin")];
         let first = refresh_session(&mut state);
-        let first_probe = first.probe.clone().expect("first splitter");
-        assert_eq!(first_probe.kind, ElicitationMoveKind::SpaceSplitter);
-        assert_eq!(first_probe.target_dimension.as_deref(), Some("cell"));
+        // Phase 2.1b priority: the unasked veto scenario is tier-0 and
+        // leads the turn, ahead of the (first) dimension splitter, which
+        // rides along in the same bundle.
+        let first_probe = first.probe.clone().expect("first probe");
+        assert_eq!(first_probe.kind, ElicitationMoveKind::BoundaryScenario, "expected veto probe first, got {first_probe:?}");
+        assert!(first.probe_bundle.iter().any(|p| p.kind == ElicitationMoveKind::SpaceSplitter && p.target_dimension.as_deref() == Some("cell")), "bundle: {:?}", first.probe_bundle);
+        // Answer ONLY the veto probe: the bundled splitter was not
+        // addressed, so it is not swallowed — it leads the next turn.
+        let second = apply_turn(&mut state, "PreferA — must hold", GraphDiff::default());
+        let splitter_probe = second.probe.clone().expect("splitter probe");
+        assert_eq!(splitter_probe.kind, ElicitationMoveKind::SpaceSplitter, "got {splitter_probe:?}");
+        assert_eq!(splitter_probe.target_dimension.as_deref(), Some("cell"));
         // PreferA side = [li_socl2, lipo]; coin/wifi eliminated, none locked.
-        let second = apply_turn(&mut state, "PreferA", GraphDiff::default());
+        let third = apply_turn(&mut state, "PreferA", GraphDiff::default());
         assert!(!state.graph.morphology_commitments.locked.contains_key("cell"));
         let brave = &state.diagnostics.as_ref().unwrap().morphology.as_ref().unwrap().brave["cell"];
         assert_eq!(brave, &vec!["li_socl2".to_string(), "lipo".to_string()]);
         // Narrowed 2-option set gets RE-SPLIT (new asked-key), not skipped.
-        let second_probe = second.probe.clone().expect("re-split probe");
-        assert_eq!(second_probe.kind, ElicitationMoveKind::SpaceSplitter, "expected re-split, got {second_probe:?}");
-        assert_eq!(second_probe.target_dimension.as_deref(), Some("cell"));
-        assert_ne!(second_probe.id, first_probe.id);
-        assert!(second_probe.option_a_label.contains("li_socl2") && second_probe.option_b_label.contains("lipo"), "{second_probe:?}");
-        // Locking li_socl2 converges hypotheses, but the unasked veto scenario
-        // is a crux: boundary probe emitted instead of STOP.
-        let third = apply_turn(&mut state, "PreferA", GraphDiff::default());
+        let resplit_probe = third.probe.clone().expect("re-split probe");
+        assert_eq!(resplit_probe.kind, ElicitationMoveKind::SpaceSplitter, "expected re-split, got {resplit_probe:?}");
+        assert_eq!(resplit_probe.target_dimension.as_deref(), Some("cell"));
+        assert_ne!(resplit_probe.id, splitter_probe.id);
+        assert!(resplit_probe.option_a_label.contains("li_socl2") && resplit_probe.option_b_label.contains("lipo"), "{resplit_probe:?}");
+        // Locking li_socl2 converges hypotheses; the veto scenario was
+        // already probed first (tier-0), so STOP is now allowed.
+        let fourth = apply_turn(&mut state, "PreferA", GraphDiff::default());
         assert_eq!(state.graph.morphology_commitments.locked.get("cell").map(|s| s.as_str()), Some("li_socl2"));
-        assert!(!third.stopped, "STOP fired with veto scenario unasked: {third:?}");
-        assert_eq!(third.probe.as_ref().unwrap().kind, ElicitationMoveKind::BoundaryScenario);
-        // Answering it leaves no cruxes: STOP now allowed.
-        let fourth = apply_turn(&mut state, "PreferA — must hold", GraphDiff::default());
         assert!(fourth.stopped && fourth.probe.is_none(), "{fourth:?}");
+    }
+
+    #[test]
+    fn prompt_contracts_require_costs_temporal_links_and_graphdiff_constraints() {
+        let p = pack();
+        let t0 = build_turn0_prompt("Design a sensor with a 14-28 day fab lead", "hardware-design", Some(&p));
+        assert!(t0.contains("OPTION_COSTS ARE REQUIRED"), "{t0}");
+        assert!(t0.contains("TEMPORAL_LINKS ARE REQUIRED"), "{t0}");
+        assert!(t0.contains("CONSTRAINTS MUST BECOME GRAPHDIFF"), "{t0}");
+        assert!(t0.contains("temporal_links_add"), "{t0}");
+        assert!(t0.contains("option_costs_add"), "{t0}");
+        assert!(t0.contains("is_veto_invariant=true"), "{t0}");
+        let mut state = ElicitationSessionState::new(conflict_graph(), "sensor");
+        state.hypotheses = vec![hyp_of("h1", "radio=lora")];
+        let tp = build_turn_prompt(&state, "Guest Maya has a severe peanut allergy, budget is $60 max");
+        assert!(tp.contains("converting stated constraints DIRECTLY into structured GraphDiff"), "{tp}");
+        assert!(tp.contains("non_goals_add"), "{tp}");
+        assert!(tp.contains("temporal_links_add"), "{tp}");
+        assert!(tp.contains("option_costs_add"), "{tp}");
+        assert!(tp.contains("orthogonal candidate probes"), "{tp}");
+        assert!(tp.contains("AHEAD of secondary dimension re-splits"), "{tp}");
+        assert!(tp.contains("concrete contrasting archetypes"), "{tp}");
+    }
+
+    #[test]
+    fn bundle_surfaces_veto_splitter_and_calibration_together() {
+        // Veto scenario (tier 0) + provisional border calibration + a
+        // first splitter (tier 1) must bundle into ONE turn, orthogonal:
+        // distinct dimensions/targets, head is the veto probe.
+        let mut graph = empty_graph();
+        graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "cell".to_string(), label: "Cell".to_string(), options: vec!["a".to_string(), "b".to_string(), "c".to_string()] }], incompatibilities: vec![] });
+        graph.resource_borders.push(ResourceBorder { provisional: true, id: "bom_usd".to_string(), label: "Unit BOM".to_string(), ceiling: 45.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None });
+        graph.scenarios.push(ScenarioTest { id: "sc_cold".to_string(), module_id: None, stimulus: "TX burst at -20C".to_string(), context: "winter".to_string(), expected_outcome: "no brownout".to_string(), is_veto_invariant: true });
+        let mut state = ElicitationSessionState::new(graph, "sensor");
+        state.hypotheses = vec![hyp_of("h1", "cell=a"), hyp_of("h2", "cell=b"), hyp_of("h3", "cell=c")];
+        let selection = refresh_session(&mut state);
+        let bundle = &selection.probe_bundle;
+        assert_eq!(bundle.len(), 3, "bundle: {bundle:?}");
+        assert_eq!(selection.probe.as_ref().unwrap().id, bundle[0].id);
+        assert_eq!(bundle[0].kind, ElicitationMoveKind::BoundaryScenario);
+        assert!(bundle.iter().any(|p| p.kind == ElicitationMoveKind::SpaceSplitter), "{bundle:?}");
+        assert!(bundle.iter().any(|p| p.kind == ElicitationMoveKind::ExpandedTradeoff), "{bundle:?}");
+        // Orthogonal: no duplicate ids, no duplicate splitter dimensions.
+        let mut ids: Vec<&String> = bundle.iter().map(|p| &p.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), bundle.len());
+        assert_eq!(state.pending_probe_bundle.len(), 3);
+        // Answering the whole bundle (veto + splitter option + border id)
+        // marks the bundled probes asked via probe_ids.
+        let _next = apply_turn(&mut state, "must hold; PreferA a for cell; keep bom_usd ceiling", GraphDiff::default());
+        let asked = asked_probe_ids(&state);
+        for probe in bundle {
+            assert!(asked.contains(&probe.id), "bundled probe {} not marked asked: {asked:?}", probe.id);
+        }
+    }
+
+    #[test]
+    fn stretch_ceiling_none_says_raise_ceiling() {
+        let mut graph = empty_graph();
+        graph.resource_borders.push(ResourceBorder { provisional: true, id: "mass".to_string(), label: "Mass".to_string(), ceiling: 40.0, unit: "g".to_string(), hard_limit: false, stretch_ceiling: None });
+        let state = ElicitationSessionState::new(graph, "sensor");
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        let probes = synthesize_probes(&state, &diag);
+        let tradeoff = probes.iter().find(|p| p.kind == ElicitationMoveKind::ExpandedTradeoff).expect("tradeoff probe");
+        assert!(tradeoff.option_b_label.contains("Raise"), "{}", tradeoff.option_b_label);
+        assert!(!tradeoff.option_b_label.contains("Use stretch ceiling"), "{}", tradeoff.option_b_label);
+    }
+
+    #[test]
+    fn duplicate_veto_scenarios_are_deduplicated_and_user_stated_ones_confirmed() {
+        let sc = |id: &str, stim: &str, out: &str| ScenarioTest {
+            id: id.to_string(), module_id: None, stimulus: stim.to_string(), context: String::new(),
+            expected_outcome: out.to_string(), is_veto_invariant: true,
+        };
+        // Turn-0: same veto emitted twice under different ids (Jaccard and
+        // substring duplicates) collapses to ONE graph scenario.
+        let mut state = ElicitationSessionState::new(empty_graph(), "dinner");
+        let turn0 = GraphDiff {
+            scenarios_add: vec![
+                sc("veto_peanut_1", "Guest Maya has severe peanut allergy anaphylaxis", "no peanuts anywhere"),
+                sc("veto_peanut_2", "Guest Maya has severe peanut allergy (anaphylaxis)", "no peanuts anywhere"),
+                sc("veto_peanut_3", "peanut allergy", "must not serve dishes containing peanuts"),
+                sc("veto_gluten", "Dev is coeliac and cannot eat gluten", "no flour or breaded coatings"),
+            ],
+            ..GraphDiff::default()
+        };
+        let summary = apply_diff(&mut state, &turn0);
+        assert_eq!(state.graph.scenarios.len(), 2, "scenarios: {:?}", state.graph.scenarios.iter().map(|s| &s.id).collect::<Vec<_>>());
+        assert!(summary.iter().any(|s| s.contains("skip duplicate scenario veto_peanut_2")), "{summary:?}");
+        assert!(summary.iter().any(|s| s.contains("skip duplicate scenario veto_peanut_3")), "{summary:?}");
+        assert!(state.confirmed_scenario_ids.is_empty(), "Turn-0 scenarios start unconfirmed");
+        // Turn-t: user RESTATES the peanut veto under a fresh id. It must
+        // not create a new scenario, must mark the canonical one confirmed,
+        // and must never be re-queued as a Tier-0 probe.
+        // (Recorded turn history is what marks this as Turn-t in apply_diff,
+        // exactly as apply_turn would have left it.)
+        state.turn_history.push(SessionTurn {
+            turn: 0, user_answer: String::new(), probe_id: None, probe_ids: vec![], probe_kind: None,
+            observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None,
+        });
+        let turnt = GraphDiff {
+            scenarios_add: vec![sc("veto_peanut_again", "Guest Maya has severe peanut allergy anaphylaxis!", "no peanuts anywhere")],
+            ..GraphDiff::default()
+        };
+        let summary2 = apply_diff(&mut state, &turnt);
+        assert_eq!(state.graph.scenarios.len(), 2);
+        assert!(summary2.iter().any(|s| s.contains("skip duplicate scenario veto_peanut_again")), "{summary2:?}");
+        assert!(state.confirmed_scenario_ids.contains(&"veto_peanut_1".to_string()), "{:?}", state.confirmed_scenario_ids);
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        let probes = synthesize_probes(&state, &diag);
+        assert!(probes.iter().all(|p| !p.id.contains("veto_peanut")), "confirmed veto re-queued: {probes:?}");
+        assert!(probes.iter().any(|p| p.id.contains("veto_gluten")), "unconfirmed gluten veto should still probe: {probes:?}");
+    }
+
+    #[test]
+    fn confirmed_veto_does_not_suppress_stop_and_stnu_gated_without_temporal_links() {
+        // Converged + user-confirmed veto: STOP must fire (no re-ask loop).
+        let mut graph = empty_graph();
+        graph.scenarios.push(ScenarioTest { id: "sc_peanut".to_string(), module_id: None, stimulus: "Maya peanut allergy anaphylaxis veto".to_string(), context: String::new(), expected_outcome: "no peanuts".to_string(), is_veto_invariant: true });
+        let mut state = ElicitationSessionState::new(graph, "dinner");
+        state.hypotheses = vec![hyp_of("h1", "plan_a"), hyp_of("h2", "plan_a")];
+        state.confirmed_scenario_ids.push("sc_peanut".to_string());
+        let selection = select_next_probe(&mut state);
+        assert!(selection.stopped && selection.probe.is_none(), "confirmed veto suppressed STOP: {selection:?}");
+        // STNU gating: a diag claiming squeezed contingencies on a graph
+        // with ZERO temporal links (e.g. a game design doc) must never
+        // produce an STNU WAIT-gate probe.
+        let mut state2 = ElicitationSessionState::new(empty_graph(), "indie game");
+        state2.graph.scenarios.push(ScenarioTest { id: "sc_lead".to_string(), module_id: None, stimulus: "If the contingent lead time stretches to its upper bound the schedule slips".to_string(), context: String::new(), expected_outcome: "ship on time".to_string(), is_veto_invariant: false });
+        let mut diag = WorkspaceSolver::new().analyze(&state2.graph);
+        assert!(diag.temporal.is_none());
+        diag.temporal = Some(crate::solvers::stnu::StnuDcResult {
+            dynamically_controllable: false,
+            negative_cycle: None,
+            squeezed_contingencies: vec![crate::solvers::stnu::SqueezedContingency { link_id: "fab".to_string(), declared: (10.0, 24.0), allowed: (10.0, 17.0) }],
+            wait_rules: vec![],
+            tightened_bounds: vec![],
+            propagation_rounds: 0,
+            violation_reason: Some("squeezed".to_string()),
+        });
+        let probes = synthesize_probes(&state2, &diag);
+        assert!(probes.iter().all(|p| !p.id.contains("stnu") && !is_stnu_probe(p)), "STNU leaked without temporal links: {probes:?}");
+        // LLM-proposed STNU candidates are filtered at selection time too.
+        let mut stnu_candidate = base_probe(
+            "llm-stnu-wait".to_string(), ElicitationMoveKind::BoundaryScenario,
+            "STNU question: hold with a conditional WAIT gate if the contingent lead time stretches?".to_string(),
+            "STNU WAIT gate probe".to_string(), "WAIT gate", "Proceed", vec![], None, 1.0, vec![], BTreeMap::new(),
+        );
+        stnu_candidate.sanitize();
+        state2.candidate_probes.push(stnu_candidate);
+        let sel2 = refresh_session(&mut state2);
+        assert!(sel2.probe_bundle.iter().all(|p| !is_stnu_probe(p)), "bundle leaked STNU: {:?}", sel2.probe_bundle);
+        assert!(sel2.ranked.iter().all(|p| !is_stnu_probe(p)), "ranked leaked STNU: {:?}", sel2.ranked.iter().map(|p| &p.id).collect::<Vec<_>>());
+        // Legit case preserved: a graph WITH temporal links and a squeezed
+        // STNU still synthesizes the boundary_scenario-stnu-squeeze probe.
+        let mut state3 = ElicitationSessionState::new(conflict_graph(), "sensor");
+        state3.hypotheses = vec![hyp_of("h1", "cell=lisocl2|radio=lora")];
+        let diag3 = WorkspaceSolver::new().analyze(&state3.graph);
+        assert!(!state3.graph.temporal_links.is_empty());
+        let probes3 = synthesize_probes(&state3, &diag3);
+        assert!(probes3.iter().any(|p| p.id == "boundary_scenario-stnu-squeeze"), "legit STNU probe lost: {probes3:?}");
     }
 
     #[test]

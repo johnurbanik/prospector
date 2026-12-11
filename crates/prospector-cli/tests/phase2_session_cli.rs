@@ -216,3 +216,29 @@ fn help_lists_session_commands() {
     assert!(text.contains("session step"), "{text}");
     assert!(text.contains("session finalize"), "{text}");
 }
+
+#[test]
+fn finalize_format_auto_detects_and_empty_custom_rejected() {
+    let state_path = temp_state_path("fmtauto");
+    let state_str = state_path.to_string_lossy().into_owned();
+    let out = prospector(&[
+        "session", "init", "--domain", "hardware-design",
+        "--goal", "Design a cheap 2-year outdoor orchard sensor node",
+        "--provider", "mock", "--out", &state_str,
+    ]);
+    assert!(out.status.success(), "init stderr: {}", stderr(&out));
+    // --format auto wires to detect_output_format: hardware domain -> Spec.
+    let out = prospector(&["session", "finalize", "--state", &state_str, "--target", "human", "--format", "auto"]);
+    assert!(out.status.success(), "finalize stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("# System Specification"), "auto should detect spec format: {text}");
+    // Explicit recipe format renders the recipe card.
+    let out = prospector(&["session", "finalize", "--state", &state_str, "--target", "human", "--format", "recipe"]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("## Ingredients & Components"), "{}", stdout(&out));
+    // Empty custom name is a clean failure, not an empty-titled document.
+    let out = prospector(&["session", "finalize", "--state", &state_str, "--target", "human", "--format", "custom:"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("custom"), "{}", stderr(&out));
+    let _ = std::fs::remove_file(&state_path);
+}

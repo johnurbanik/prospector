@@ -87,7 +87,11 @@ fn node_shim_invocation(shim: &std::path::Path) -> Option<(std::path::PathBuf, s
         let t = t.trim_matches('"');
         t.to_ascii_lowercase().ends_with(".js").then(|| t.to_string())
     }))?;
-    let expanded = token.replace("%~dp0", &dir.display().to_string()).replace("%dp0%", &dir.display().to_string());
+    // cmd.exe expands %~dp0 with a trailing separator; some shims write
+    // %~dp0file.js without one, so ensure the replacement ends with one.
+    let mut dir_str = dir.display().to_string();
+    if !dir_str.ends_with(std::path::MAIN_SEPARATOR) { dir_str.push(std::path::MAIN_SEPARATOR); }
+    let expanded = token.replace("%~dp0", &dir_str).replace("%dp0%", &dir_str);
     let js_path = if std::path::Path::new(&expanded).is_absolute() { std::path::PathBuf::from(expanded) } else { dir.join(expanded) };
     if !js_path.is_file() { return None; }
     let node = resolve_binary("node");
@@ -97,13 +101,33 @@ fn node_shim_invocation(shim: &std::path::Path) -> Option<(std::path::PathBuf, s
 
 use serde::de::DeserializeOwned;
 
-/// Which local subscription CLI (or offline mock) backs the bridge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which local subscription CLI (or offline mock, or OpenAI-compatible
+/// HTTP endpoint) backs the bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmProviderKind {
     Pi,
     Claude,
     Codex,
     Mock,
+    /// OpenAI-compatible chat-completions endpoint (llama.app /
+    /// llama.cpp server, LM Studio, Ollama, or any remote
+    /// `/v1/chat/completions` API). HTTP transport is a tiny std-only
+    /// client in this CLI crate — never in `prospector-core`.
+    OpenAiCompat { base_url: String, api_key: Option<String> },
+}
+
+fn default_openai_base_url() -> String {
+    for var in ["PROSPECTOR_OPENAI_BASE_URL", "OPENAI_BASE_URL"] {
+        if let Ok(v) = std::env::var(var) && !v.trim().is_empty() { return v.trim().to_string(); }
+    }
+    "http://localhost:8080/v1".to_string()
+}
+
+fn default_openai_api_key() -> Option<String> {
+    for var in ["PROSPECTOR_OPENAI_API_KEY", "OPENAI_API_KEY"] {
+        if let Ok(v) = std::env::var(var) && !v.trim().is_empty() { return Some(v.trim().to_string()); }
+    }
+    None
 }
 
 impl LlmProviderKind {
@@ -113,11 +137,18 @@ impl LlmProviderKind {
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
             "mock" => Ok(Self::Mock),
-            other => Err(format!("unknown provider '{other}' (expected pi|claude|codex|mock)")),
+            "openai-compat" | "openai_compat" | "openai" => Ok(Self::OpenAiCompat {
+                base_url: default_openai_base_url(),
+                api_key: default_openai_api_key(),
+            }),
+            other => Err(format!("unknown provider '{other}' (expected pi|claude|codex|mock|openai-compat)")),
         }
     }
-    pub fn as_str(self) -> &'static str {
-        match self { Self::Pi => "pi", Self::Claude => "claude", Self::Codex => "codex", Self::Mock => "mock" }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pi => "pi", Self::Claude => "claude", Self::Codex => "codex", Self::Mock => "mock",
+            Self::OpenAiCompat { .. } => "openai-compat",
+        }
     }
 }
 
@@ -130,13 +161,37 @@ pub struct LlmProvider {
 
 impl LlmProvider {
     pub fn new(kind_raw: &str, model: Option<String>) -> Result<Self, String> {
-        Ok(Self { kind: LlmProviderKind::parse(kind_raw)?, model: model.filter(|m| !m.trim().is_empty()) })
+        Self::new_with(kind_raw, model, None, None)
     }
+
+    /// Full constructor: `--base-url` / `--api-key` only apply to the
+    /// `openai-compat` provider (defaults: `$PROSPECTOR_OPENAI_BASE_URL` /
+    /// `$OPENAI_BASE_URL` or `http://localhost:8080/v1`, api key from env).
+    pub fn new_with(kind_raw: &str, model: Option<String>, base_url: Option<String>, api_key: Option<String>) -> Result<Self, String> {
+        let kind = LlmProviderKind::parse(kind_raw)?;
+        let kind = match kind {
+            LlmProviderKind::OpenAiCompat { base_url: def_base, api_key: def_key } => LlmProviderKind::OpenAiCompat {
+                base_url: base_url.filter(|b| !b.trim().is_empty()).unwrap_or(def_base),
+                api_key: api_key.filter(|k| !k.trim().is_empty()).or(def_key),
+            },
+            other => other,
+        };
+        Ok(Self { kind, model: model.filter(|m| !m.trim().is_empty()) })
+    }
+
     pub fn kind_name(&self) -> &'static str { self.kind.as_str() }
 
+    /// Base URL for openai-compat providers (for persisting in session state).
+    pub fn base_url(&self) -> Option<String> {
+        match &self.kind {
+            LlmProviderKind::OpenAiCompat { base_url, .. } => Some(base_url.clone()),
+            _ => None,
+        }
+    }
+
     fn command_for(&self, prompt: &str) -> Option<(String, Vec<String>)> {
-        match self.kind {
-            LlmProviderKind::Mock => None,
+        match &self.kind {
+            LlmProviderKind::Mock | LlmProviderKind::OpenAiCompat { .. } => None,
             LlmProviderKind::Pi => {
                 // Prompt goes over stdin (see complete()): pi -p with no
                 // positional message reads the prompt from stdin, avoiding
@@ -164,6 +219,7 @@ impl LlmProvider {
     /// Run one completion and return raw stdout text.
     pub fn complete(&self, prompt: &str) -> Result<String, String> {
         if self.kind == LlmProviderKind::Mock { return Ok(mock_complete(prompt)); }
+        if matches!(self.kind, LlmProviderKind::OpenAiCompat { .. }) { return self.complete_openai_compat(prompt); }
         let (bin, args) = self.command_for(prompt).expect("non-mock command");
         let resolved = resolve_binary(&bin);
         let stdin_data = if self.kind == LlmProviderKind::Pi { Some(prompt) } else { None };
@@ -182,6 +238,59 @@ impl LlmProvider {
         Ok(text)
     }
 
+    /// One OpenAI-compatible chat completion over std-only HTTP/1.1:
+    /// `POST {base_url}/chat/completions` with a single user message,
+    /// response text from `choices[0].message.content`. When no `--model`
+    /// was given, the first model id from `GET {base_url}/models` is used
+    /// (cached per base_url). Lives ONLY in the CLI crate: core stays
+    /// zero-network pure Rust.
+    fn complete_openai_compat(&self, prompt: &str) -> Result<String, String> {
+        let (base_url, api_key) = match &self.kind {
+            LlmProviderKind::OpenAiCompat { base_url, api_key } => (base_url.clone(), api_key.clone()),
+            _ => unreachable!("complete_openai_compat on non-compat provider"),
+        };
+        let model = self.resolve_openai_model(&base_url, api_key.as_deref());
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.2,
+        }).to_string();
+        let display = display_base_url(&base_url);
+        let (_status, text) = http_request("POST", &base_url, "/chat/completions", api_key.as_deref(), Some(&body))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("openai-compat at {display} returned non-JSON response: {e}; body: {}", truncate(&text, 500)))?;
+        let content = value.pointer("/choices/0/message/content")
+            .and_then(|c| match c {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Array(parts) => Some(parts.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("")),
+                _ => None,
+            })
+            .or_else(|| value.pointer("/choices/0/text").and_then(|t| t.as_str()).map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("openai-compat at {display} returned no choices[0] content: {}", truncate(&text, 500)))?;
+        if std::env::var_os("PROSPECTOR_DEBUG_LLM").is_some() {
+            eprintln!("[llm:openai-compat base={display} model={model}] {}", truncate(content.trim(), 6000));
+        }
+        Ok(content.trim().to_string())
+    }
+
+    fn resolve_openai_model(&self, base_url: &str, api_key: Option<&str>) -> String {
+        if let Some(m) = &self.model { return m.clone(); }
+        // Small per-process cache so model discovery runs once, not per turn.
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = base_url.trim_end_matches('/').to_string();
+        if let Ok(guard) = cache.lock() && let Some(found) = guard.get(&key) { return found.clone(); }
+        let discovered = http_request("GET", base_url, "/models", api_key, None).ok()
+            .and_then(|(_, text)| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|v| v.pointer("/data/0/id").and_then(|id| id.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "default".to_string());
+        if let Ok(mut guard) = cache.lock() { guard.insert(key, discovered.clone()); }
+        discovered
+    }
+
     /// Completion parsed as JSON value `T`, with exactly one deterministic
     /// validate-and-repair round on extraction/schema failure.
     pub fn complete_json<T: DeserializeOwned>(&self, prompt: &str) -> Result<T, String> {
@@ -195,6 +304,232 @@ impl LlmProvider {
             }
         }
     }
+}
+
+/// Split `scheme://authority[/prefix]` base URLs for the std HTTP client.
+#[derive(Debug)]
+struct ParsedBaseUrl { authority: String, host: String, port: u16, prefix: String }
+
+/// Strip `user:pass@` userinfo from a URL for display in error messages
+/// (credentials must never be echoed back in errors/logs).
+fn strip_userinfo_display(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let (authority_raw, tail) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let authority = authority_raw.rsplit('@').next().unwrap_or(authority_raw);
+    format!("{scheme}://{authority}{tail}")
+}
+
+fn display_base_url(base_url: &str) -> String {
+    parse_base_url(base_url)
+        .map_or_else(|_| strip_userinfo_display(base_url.trim()), |p| format!("http://{}{}", p.authority, p.prefix))
+}
+
+/// Join a base-url prefix and an API path without duplicating a leading
+/// `/v1` segment (`/v1` + `/v1/chat/completions` -> `/v1/chat/completions`).
+fn join_url_path(prefix: &str, path: &str) -> String {
+    let mut p = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    if prefix.ends_with("/v1") && p.starts_with("/v1/") { p = p[3..].to_string(); }
+    format!("{prefix}{p}")
+}
+
+fn parse_base_url(base_url: &str) -> Result<ParsedBaseUrl, String> {
+    let scrubbed = strip_userinfo_display(base_url.trim().trim_end_matches('/'));
+    let trimmed = scrubbed.as_str();
+    let (scheme, rest) = trimmed.split_once("://")
+        .ok_or_else(|| format!("invalid openai-compat base_url '{trimmed}' (expected http://host:port/v1)"))?;
+    if scheme.eq_ignore_ascii_case("https") {
+        return Err(format!("openai-compat base_url '{trimmed}' uses https, which the std-only HTTP client cannot speak (no TLS in core invariants); use an http:// local endpoint (llama.app/llama.cpp, LM Studio, Ollama) or a CLI provider (pi/claude/codex) for remote https APIs"));
+    }
+    if !scheme.eq_ignore_ascii_case("http") {
+        return Err(format!("invalid openai-compat base_url scheme '{scheme}' (expected http)"));
+    }
+    let (authority_raw, raw_prefix) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
+        None => (rest, ""),
+    };
+    // Normalise prefix: full-endpoint pastes and duplicated /v1 segments.
+    let mut prefix = raw_prefix.to_string();
+    if prefix.len() > "/chat/completions".len()
+        && let Some(stripped) = prefix.strip_suffix("/chat/completions") { prefix = stripped.to_string(); }
+    while let Some(stripped) = prefix.strip_suffix("/v1/v1") { prefix = format!("{stripped}/v1"); }
+    let authority = authority_raw.rsplit('@').next().unwrap_or(authority_raw).to_string();
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        // IPv6 literal [::1]:8080
+        let close = stripped.find(']').ok_or_else(|| format!("invalid IPv6 authority in '{trimmed}'"))?;
+        let host = &stripped[..close];
+        let tail = &stripped[close + 1..];
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse().map_err(|_| format!("invalid port in '{trimmed}'"))?,
+            None => 80,
+        };
+        (host.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+        (h.to_string(), p.parse().map_err(|_| format!("invalid port in '{trimmed}'"))?)
+    } else {
+        (authority.clone(), 80)
+    };
+    if host.is_empty() { return Err(format!("invalid openai-compat base_url '{trimmed}' (empty host)")); }
+    Ok(ParsedBaseUrl { authority, host, port, prefix: prefix.to_string() })
+}
+
+/// Minimal HTTP/1.1 request over `std::net::TcpStream` (CLI crate only).
+/// Headers are parsed on raw bytes; `Content-Length` responses stop as
+/// soon as the exact body arrived (no keep-alive hang), chunked bodies
+/// are de-chunked on raw bytes, and UTF-8 decoding happens ONCE on the
+/// assembled body (chunk splits inside multi-byte characters are safe).
+/// All resolved addresses are tried in order, so `localhost` bound only
+/// to 127.0.0.1 still connects when ::1 is resolved first (Windows).
+fn http_request(method: &str, base_url: &str, path: &str, api_key: Option<&str>, body: Option<&str>) -> Result<(u16, String), String> {
+    use std::io::{Read as _, Write as _};
+    use std::net::ToSocketAddrs as _;
+    let parsed = parse_base_url(base_url)?;
+    if let Some(key) = api_key && (key.contains('\r') || key.contains('\n')) {
+        return Err("openai-compat: api_key contains CR/LF characters; refusing to build Authorization header".to_string());
+    }
+    let target = join_url_path(&parsed.prefix, path);
+    let display_url = format!("http://{}{}", parsed.authority, target);
+    let mut request = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n", parsed.authority);
+    if let Some(b) = body {
+        request.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
+    }
+    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+        request.push_str(&format!("Authorization: Bearer {key}\r\n"));
+    }
+    request.push_str("\r\n");
+    let addrs: Vec<std::net::SocketAddr> = (parsed.host.as_str(), parsed.port).to_socket_addrs()
+        .map_err(|e| format!("openai-compat: cannot resolve {}:{} ({e})", parsed.host, parsed.port))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("openai-compat: no address for {}:{}", parsed.host, parsed.port));
+    }
+    let mut stream_opt: Option<std::net::TcpStream> = None;
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in &addrs {
+        match std::net::TcpStream::connect_timeout(addr, std::time::Duration::from_secs(10)) {
+            Ok(s) => { stream_opt = Some(s); break; }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = match stream_opt {
+        Some(s) => s,
+        None => return Err(format!("openai-compat: cannot connect to {display_url} ({}); is the local model server running?", last_err.map_or_else(|| "no address succeeded".to_string(), |e| e.to_string()))),
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(300)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+    // Single write_all for headers+body: two writes race stub servers
+    // that reply after the first read and close with unread data (TCP RST
+    // on Windows) - one segment cannot be half-consumed.
+    let mut request_bytes = request.into_bytes();
+    if let Some(b) = body { request_bytes.extend_from_slice(b.as_bytes()); }
+    stream.write_all(&request_bytes).map_err(|e| format!("openai-compat: write failed ({e})"))?;
+    // Read until the framed body is complete: Content-Length bytes,
+    // terminating chunk, or EOF for close-delimited bodies.
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut head: Option<HeadInfo> = None;
+    loop {
+        if let Some(h) = &head {
+            if let Some(n) = h.content_length {
+                if raw.len() >= h.body_start + n { raw.truncate(h.body_start + n); break; }
+            } else if h.chunked && chunked_complete(&raw[h.body_start..]) {
+                break;
+            }
+        }
+        let n = stream.read(&mut buf).map_err(|e| format!("openai-compat: read failed ({e})"))?;
+        if n == 0 { break; }
+        raw.extend_from_slice(&buf[..n]);
+        if head.is_none() {
+            head = parse_head(&raw);
+        }
+    }
+    let Some(h) = head else {
+        return Err(format!("openai-compat: malformed HTTP response from {display_url} (no header terminator)"));
+    };
+    let body_bytes: Vec<u8> = if h.chunked {
+        decode_chunked_bytes(&raw[h.body_start..])
+    } else {
+        raw[h.body_start..].to_vec()
+    };
+    // Single lossy decode of the fully assembled body bytes.
+    let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
+    if !(200..300).contains(&h.status) {
+        return Err(format!("openai-compat HTTP {} from {display_url}: {}", h.status, truncate(body_text.trim(), 800)));
+    }
+    Ok((h.status, body_text))
+}
+
+struct HeadInfo {
+    body_start: usize,
+    content_length: Option<usize>,
+    chunked: bool,
+    status: u16,
+}
+
+fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
+    for (needle, _) in [(b"\r\n\r\n".as_slice(), 4usize), (b"\n\n".as_slice(), 2usize)] {
+        if raw.len() >= needle.len()
+            && let Some(pos) = raw.windows(needle.len()).position(|w| w == needle) {
+            return Some((pos, pos + needle.len()));
+        }
+    }
+    None
+}
+
+fn parse_head(raw: &[u8]) -> Option<HeadInfo> {
+    let (head_end, body_start) = find_header_end(raw)?;
+    let head_text = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+    let status: u16 = head_text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let lower = head_text.to_ascii_lowercase();
+    let content_length = lower.lines().find_map(|line| {
+        line.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
+    });
+    Some(HeadInfo {
+        body_start,
+        content_length,
+        chunked: lower.contains("transfer-encoding: chunked"),
+        status,
+    })
+}
+
+fn chunk_size_line(body: &[u8]) -> Option<(usize, usize)> {
+    // Returns (chunk_byte_size, bytes_consumed_by_line_including_crlf).
+    let nl = body.iter().position(|&b| b == b'\n')?;
+    let line = String::from_utf8_lossy(&body[..nl]).into_owned();
+    let size_str = line.trim().split(';').next().unwrap_or("");
+    let size = usize::from_str_radix(size_str, 16).ok()?;
+    Some((size, nl + 1))
+}
+
+fn chunked_complete(body: &[u8]) -> bool {
+    let mut rest = body;
+    loop {
+        let Some((size, consumed)) = chunk_size_line(rest) else { return false };
+        if size == 0 { return true; }
+        let after = &rest[consumed..];
+        if after.len() < size { return false; }
+        rest = &after[size..];
+        rest = rest.strip_prefix(b"\r\n").or_else(|| rest.strip_prefix(b"\n")).unwrap_or(rest);
+        if rest.is_empty() { return false; }
+    }
+}
+
+/// De-chunk on raw bytes (never on a lossy-decoded string: a chunk split
+/// inside a multi-byte UTF-8 sequence must survive intact).
+fn decode_chunked_bytes(body: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = body;
+    while let Some((size, consumed)) = chunk_size_line(rest) {
+        if size == 0 { break; }
+        let after = &rest[consumed..];
+        if after.len() < size { break; }
+        out.extend_from_slice(&after[..size]);
+        rest = &after[size..];
+        rest = rest.strip_prefix(b"\r\n").or_else(|| rest.strip_prefix(b"\n")).unwrap_or(rest);
+    }
+    if out.is_empty() { body.to_vec() } else { out }
 }
 
 fn parse_json<T: DeserializeOwned>(raw: &str) -> Result<T, String> {
@@ -212,6 +547,152 @@ fn parse_json<T: DeserializeOwned>(raw: &str) -> Result<T, String> {
             serde_json::from_value(value)
                 .map_err(|e2| format!("schema/parse error: {e}; tolerant retry: {e2}"))
         }
+    }
+}
+
+/// Enum synonym mapping for fields LLMs routinely name differently
+/// (`decided` -> `locked`, `1way` -> `one_way`, lead-time -> contingent).
+fn normalize_enum_synonyms(map: &mut serde_json::Map<String, serde_json::Value>) {
+    let map_str = |map: &mut serde_json::Map<String, serde_json::Value>, key: &str, f: &dyn Fn(&str) -> Option<String>| {
+        if let Some(serde_json::Value::String(s)) = map.get_mut(key) {
+            let lower = s.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+            if let Some(mapped) = f(&lower) { *s = mapped; }
+        }
+    };
+    map_str(map, "status", &|s| match s {
+        "decided" | "committed" | "final" | "locked_in" | "chosen" => Some("locked".to_string()),
+        "open" | "unresolved" | "pending" | "unknown" => Some("unprobed".to_string()),
+        "deferred" | "spike" | "defer" => Some("deferred_to_spike".to_string()),
+        "provisional" | "leaning" => Some("tentative".to_string()),
+        _ => None,
+    });
+    map_str(map, "phase", &|s| match s {
+        "possibility" | "exploration" => Some("possibility_space".to_string()),
+        "commitment" => Some("commitment_space".to_string()),
+        _ => None,
+    });
+    map_str(map, "door_kind", &|s| match s {
+        "1way" | "oneway" | "irreversible" => Some("one_way".to_string()),
+        "2way" | "twoway" | "reversible" => Some("two_way".to_string()),
+        _ => None,
+    });
+    // TemporalLink kind only when this object looks like a temporal link.
+    if map.contains_key("source_event") && map.contains_key("target_event") {
+        map_str(map, "kind", &|s| {
+            if s.contains("contingent") || s.contains("lead") || s.contains("external") { Some("contingent".to_string()) }
+            else if s.contains("require") || s.contains("prep") || s.contains("hard") || s.contains("deadline") { Some("requirement".to_string()) }
+            else { None }
+        });
+    }
+}
+
+fn node_stub(kind: &str, id: &str, title: &str) -> serde_json::Value {
+    match kind {
+        "decisions" => serde_json::json!({"id": id, "title": title}),
+        _ => serde_json::json!({"id": id, "claim": title}),
+    }
+}
+
+/// Container drift: LLMs (especially small/free models) emit node lists as
+/// bare strings or id->node maps, `locked_add` as a list, single targets
+/// as scalars, and list-shaped fields as objects. Normalise those shapes
+/// onto the canonical schema before typed parsing.
+fn normalize_container_drift(map: &mut serde_json::Map<String, serde_json::Value>) {
+    for key in ["decisions", "arguments"] { if let Some(v) = map.get_mut(key) { normalize_node_list(v, key); } }
+    if let Some(serde_json::Value::String(s)) = map.get("argument").cloned() {
+        let stub = node_stub("arguments", &s, &s);
+        map.insert("argument".to_string(), stub);
+    }
+    if let Some(v) = map.get_mut("supports") {
+        match v {
+            serde_json::Value::Array(items) => {
+                for item in items.iter_mut() {
+                    if let serde_json::Value::String(s) = item.clone() {
+                        *item = match s.split_once('=') {
+                            Some((d, o)) => serde_json::json!({"dimension": d.trim(), "option": o.trim()}),
+                            None => serde_json::json!({"dimension": "", "option": s.trim()}),
+                        };
+                    }
+                }
+            }
+            serde_json::Value::String(s) => {
+                let s = s.clone();
+                *v = serde_json::Value::Array(vec![match s.split_once('=') {
+                    Some((d, o)) => serde_json::json!({"dimension": d.trim(), "option": o.trim()}),
+                    None => serde_json::json!({"dimension": "", "option": s.trim()}),
+                }]);
+            }
+            _ => {}
+        }
+    }
+    if let Some(serde_json::Value::Array(items)) = map.get("locked_add").cloned() {
+        let mut locked = serde_json::Map::new();
+        for item in &items {
+            match item {
+                serde_json::Value::String(s) => if let Some((d, o)) = s.split_once('=') { locked.insert(d.trim().to_string(), serde_json::Value::String(o.trim().to_string())); },
+                serde_json::Value::Object(o) => {
+                    if let (Some(d), Some(opt)) = (o.get("dimension").and_then(|x| x.as_str()), o.get("option").and_then(|x| x.as_str())) {
+                        locked.insert(d.to_string(), serde_json::Value::String(opt.to_string()));
+                    } else {
+                        for (k2, v2) in o { locked.entry(k2.clone()).or_insert_with(|| v2.clone()); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        map.insert("locked_add".to_string(), serde_json::Value::Object(locked));
+    }
+    for key in ["dimensions_add", "borders_add", "borders_update", "option_costs_add", "incompatibilities_add", "nogoods_add", "modules_add", "arguments_add", "seams_add", "scenarios_add", "temporal_links_add", "hypotheses_add", "hypotheses_replace", "probes"] {
+        if let Some(serde_json::Value::Object(obj)) = map.get(key).cloned() {
+            map.insert(key.to_string(), serde_json::Value::Array(obj.into_values().collect()));
+        }
+    }
+    for key in ["target_ids", "target_node_ids", "grounds", "rebutters", "undercutters", "candidates"] {
+        if let Some(serde_json::Value::String(_)) = map.get(key) {
+            let v = map.get(key).cloned().unwrap_or(serde_json::Value::Null);
+            map.insert(key.to_string(), serde_json::Value::Array(vec![v]));
+        }
+    }
+    if let Some(serde_json::Value::Array(items)) = map.get("resource_draws").cloned() {
+        let mut draws = serde_json::Map::new();
+        for item in &items {
+            if let serde_json::Value::Object(o) = item {
+                let id = o.get("border_id").or_else(|| o.get("id")).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                if !id.is_empty() { draws.insert(id, item.clone()); }
+            }
+        }
+        map.insert("resource_draws".to_string(), serde_json::Value::Object(draws));
+    }
+}
+
+fn normalize_node_list(v: &mut serde_json::Value, kind: &str) {
+    match v {
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                if let serde_json::Value::String(s) = item.clone() {
+                    *item = node_stub(kind, &s, &s);
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let entries: Vec<serde_json::Value> = map.iter().map(|(k, val)| match val {
+                serde_json::Value::String(s) => node_stub(kind, k, s),
+                serde_json::Value::Object(o) => {
+                    let mut o = o.clone();
+                    o.entry("id".to_string()).or_insert_with(|| serde_json::Value::String(k.clone()));
+                    if kind == "decisions" { o.entry("title".to_string()).or_insert_with(|| serde_json::Value::String(k.clone())); }
+                    if kind == "arguments" { o.entry("claim".to_string()).or_insert_with(|| serde_json::Value::String(k.clone())); }
+                    serde_json::Value::Object(o)
+                }
+                _ => node_stub(kind, k, k),
+            }).collect();
+            *v = serde_json::Value::Array(entries);
+        }
+        serde_json::Value::String(s) => {
+            let s = s.clone();
+            *v = serde_json::Value::Array(vec![node_stub(kind, &s, &s)]);
+        }
+        _ => {}
     }
 }
 
@@ -262,6 +743,8 @@ fn normalize_value(v: &mut serde_json::Value) {
             if !map.contains_key("winning_plan") && map.contains_key("plan") && map.contains_key("prior") && let Some(plan) = map.remove("plan") {
                 map.insert("winning_plan".to_string(), plan);
             }
+            normalize_enum_synonyms(map);
+            normalize_container_drift(map);
             for child in map.values_mut() { normalize_value(child); }
         }
         serde_json::Value::Array(items) => { for item in items { normalize_value(item); } }
@@ -486,6 +969,29 @@ mod tests {
     use super::*;
     use prospector_core::elicitation::GraphDiff;
 
+    /// Read a full HTTP request from a stub connection: loop until the
+    /// header terminator AND the Content-Length body have arrived.
+    /// Replying after a single short read leaves unread body bytes in
+    /// the socket buffer, and closing then sends TCP RST (Windows
+    /// flake) that can destroy the response in flight.
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut req: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            if let Some(h) = parse_head(&req)
+                && req.len() >= h.body_start + h.content_length.unwrap_or(0)
+            {
+                break;
+            }
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+        req
+    }
+
     #[test]
     fn extract_json_handles_fences_prose_and_arrays() {
         assert_eq!(extract_json_block("pre ```json\n{\"a\":1}\n``` post").unwrap(), "{\"a\":1}");
@@ -526,6 +1032,25 @@ mod tests {
     }
 
     #[test]
+    fn tolerant_parse_handles_container_drift() {
+        // Decisions/arguments as bare strings, status "decided",
+        // locked_add as a list, supports as "dim=opt" strings.
+        let raw = r#"{"locked_add":["cell=lipo"],"modules_add":[{"id":"m1","name":"M1","purpose":"p","decisions":["drop_beef"],"arguments":["arg_away_veto"],"resource_draws":{}}],"arguments_add":[{"module_id":"m1","argument":"arg_new"}],"temporal_links_add":[{"id":"cook","source_event":"prep","target_event":"serve","lower":1,"upper":2,"kind":"lead_time"}]} }"#;
+        let diff: GraphDiff = parse_json(raw).expect("container drift parse");
+        assert_eq!(diff.locked_add.get("cell").map(|s| s.as_str()), Some("lipo"));
+        assert_eq!(diff.modules_add[0].decisions[0].id, "drop_beef");
+        assert_eq!(diff.modules_add[0].arguments[0].id, "arg_away_veto");
+        assert_eq!(diff.arguments_add[0].argument.id, "arg_new");
+        assert_eq!(format!("{:?}", diff.temporal_links_add[0].kind), "Contingent");
+        let raw2 = r#"{"modules_add":[{"id":"m1","name":"M","purpose":"p","decisions":[{"id":"d1","title":"D","status":"decided","selected":"x"}],"arguments":[{"id":"a1","claim":"c","supports":["cell=lipo","radio"]}]}]}"#;
+        let diff2: GraphDiff = parse_json(raw2).expect("status synonym parse");
+        assert_eq!(format!("{:?}", diff2.modules_add[0].decisions[0].status), "Locked");
+        assert_eq!(diff2.modules_add[0].arguments[0].supports[0].dimension, "cell");
+        assert_eq!(diff2.modules_add[0].arguments[0].supports[0].option, "lipo");
+        assert_eq!(diff2.modules_add[0].arguments[0].supports[1].option, "radio");
+    }
+
+    #[test]
     fn batch_shim_without_node_entry_is_refused_not_routed_through_shell() {
         // SECURITY regression: a .cmd shim with no parseable node/.js entry
         // must be refused outright — never invoked via a shell, where &
@@ -536,6 +1061,20 @@ mod tests {
         std::fs::write(&shim, "@echo off\r\n\"%~dp0tool.exe\" %*\r\n").unwrap();
         let err = run_resolved(&shim, &["a & del /q x".to_string()], Some("prompt & evil")).unwrap_err();
         assert!(err.contains("refusing to invoke batch shim"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_shim_dp0_without_separator_resolves_js_entry() {
+        // Regression: `%~dp0pi-launcher.js` (no separator after %~dp0)
+        // must resolve to <shimdir>/pi-launcher.js, not <shimdir>pi-...
+        let dir = std::env::temp_dir().join(format!("prospector_shim_dp0_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("launcher.js"), "// stub\n").unwrap();
+        let shim = dir.join("tool.cmd");
+        std::fs::write(&shim, "@echo off\r\n\"%node%\" \"%~dp0launcher.js\" %*\r\n").unwrap();
+        let found = node_shim_invocation(&shim).expect("shim with %~dp0file.js must resolve");
+        assert_eq!(found.1, dir.join("launcher.js"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -552,5 +1091,157 @@ mod tests {
         assert_eq!(claude.command_for("hi").unwrap().1[0], "-p");
         let codex = LlmProvider::new("codex", None).unwrap();
         assert_eq!(codex.command_for("hi").unwrap().1[0], "exec");
+    }
+
+    #[test]
+    fn openai_compat_provider_parse_and_base_url() {
+        let kind = LlmProviderKind::parse("openai-compat").unwrap();
+        assert_eq!(kind.as_str(), "openai-compat");
+        match &kind {
+            LlmProviderKind::OpenAiCompat { base_url, .. } => assert!(base_url.contains("://"), "{base_url}"),
+            other => panic!("expected OpenAiCompat, got {other:?}"),
+        }
+        let provider = LlmProvider::new_with(
+            "openai-compat",
+            Some("LFM3-1.7B".to_string()),
+            Some("http://localhost:8080/v1".to_string()),
+            Some("local-key".to_string()),
+        ).unwrap();
+        assert_eq!(provider.kind_name(), "openai-compat");
+        assert_eq!(provider.model.as_deref(), Some("LFM3-1.7B"));
+        match &provider.kind {
+            LlmProviderKind::OpenAiCompat { base_url, api_key } => {
+                assert_eq!(base_url, "http://localhost:8080/v1");
+                assert_eq!(api_key.as_deref(), Some("local-key"));
+            }
+            other => panic!("expected OpenAiCompat, got {other:?}"),
+        }
+        assert!(provider.command_for("hi").is_none(), "compat provider has no subprocess command");
+        let parsed = parse_base_url("http://localhost:8080/v1").unwrap();
+        assert_eq!((parsed.host.as_str(), parsed.port, parsed.prefix.as_str()), ("localhost", 8080, "/v1"));
+        let parsed2 = parse_base_url("http://127.0.0.1:11434").unwrap();
+        assert_eq!((parsed2.host.as_str(), parsed2.port, parsed2.prefix.as_str()), ("127.0.0.1", 11434, ""));
+        assert!(parse_base_url("https://api.example.com/v1").unwrap_err().contains("https"));
+        assert_eq!(decode_chunked_bytes(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"), b"hello world".to_vec());
+        // P0 regression: 7-byte chunks splitting multi-byte UTF-8 (em-dash
+        // is 3 bytes, é/ö are 2 bytes) must de-chunk on raw bytes and
+        // decode ONCE - no panic, no replacement characters.
+        let original = "héllo — wörld, café — naïve résumé";
+        let bytes = original.as_bytes();
+        let mut chunked: Vec<u8> = Vec::new();
+        for chunk in bytes.chunks(7) {
+            chunked.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            chunked.extend_from_slice(chunk);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        assert!(chunked_complete(&chunked));
+        assert!(!chunked_complete(&chunked[..chunked.len() - 5]));
+        let decoded = String::from_utf8_lossy(&decode_chunked_bytes(&chunked)).into_owned();
+        assert_eq!(decoded, original);
+        assert!(!decoded.contains('\u{fffd}'), "replacement char leaked: {decoded}");
+        // Double-prefix / full-endpoint normalisation + userinfo scrub.
+        assert_eq!(parse_base_url("http://localhost:8080/v1/v1").unwrap().prefix, "/v1");
+        assert_eq!(parse_base_url("http://localhost:8080/v1/chat/completions").unwrap().prefix, "/v1");
+        assert_eq!(join_url_path("/v1", "/v1/chat/completions"), "/v1/chat/completions");
+        assert_eq!(join_url_path("/v1", "/chat/completions"), "/v1/chat/completions");
+        assert_eq!(display_base_url("http://user:secret@127.0.0.1:8080/v1"), "http://127.0.0.1:8080/v1");
+        // CR/LF in api_key must be rejected before any header is built.
+        let bad = http_request("GET", "http://127.0.0.1:9/v1", "/models", Some("bad\r\nInjected: 1"), None).unwrap_err();
+        assert!(bad.contains("CR/LF"), "{bad}");
+    }
+
+    #[test]
+    fn openai_compat_http_round_trip_against_local_stub() {
+        // Spin a one-shot std TcpListener stub serving a chat-completions
+        // JSON reply, verify the std HTTP client + JSON extraction +
+        // /models discovery end to end (no external network/deps).
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen_paths: Vec<String> = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                // Read headers + full Content-Length body before replying:
+                // replying/closing with unread bytes sends TCP RST.
+                let req_bytes = read_http_request(&mut stream);
+                let req = String::from_utf8_lossy(&req_bytes).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                seen_paths.push(path.clone());
+                let body = if path.ends_with("/models") {
+                    r#"{"data":[{"id":"stub-model-1"}]}"#.to_string()
+                } else {
+                    "{\"choices\":[{\"message\":{\"content\":\"{\\\"ok\\\":true}\"}}]}".to_string()
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            seen_paths
+        });
+        let provider = LlmProvider::new_with("openai-compat", None, Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap();
+        let out = provider.complete("hello stub").unwrap();
+        assert_eq!(out, "{\"ok\":true}");
+        let seen = handle.join().unwrap();
+        assert!(seen[0].ends_with("/v1/models"), "model discovery first: {seen:?}");
+        assert!(seen[1].ends_with("/v1/chat/completions"), "completion second: {seen:?}");
+    }
+
+    #[test]
+    fn openai_compat_chunked_utf8_and_localhost_fallback_stub() {
+        // P0 regression over real sockets: chunked body in 7-byte chunks
+        // splitting em-dash/accented chars, served on 127.0.0.1 only but
+        // addressed via `localhost` (P1-1: try every resolved address).
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let inner = "héllo — wörld";
+            let body = format!("{{\"choices\":[{{\"message\":{{\"content\":\"{inner}\"}}}}]}}");
+            let mut resp: Vec<u8> = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+            for chunk in body.as_bytes().chunks(7) {
+                resp.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                resp.extend_from_slice(chunk);
+                resp.extend_from_slice(b"\r\n");
+            }
+            resp.extend_from_slice(b"0\r\n\r\n");
+            let _ = stream.write_all(&resp);
+        });
+        let provider = LlmProvider::new_with(
+            "openai-compat",
+            Some("stub-model".to_string()),
+            Some(format!("http://localhost:{port}/v1")),
+            None,
+        ).unwrap();
+        let out = provider.complete("chunked utf8 stub").unwrap();
+        assert_eq!(out, "héllo — wörld");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn content_length_response_does_not_wait_for_close() {
+        // Regression: a keep-alive server that holds the socket open after
+        // a Content-Length body must not hang the client until timeout.
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let body = r#"{"data":[{"id":"m1"}]}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+            let _ = stream.write_all(resp.as_bytes());
+            // Hold the connection open (keep-alive) well past the body.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        });
+        let started = std::time::Instant::now();
+        let (status, text) = http_request("GET", &format!("http://127.0.0.1:{port}/v1"), "/models", None, None).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(status, 200);
+        assert!(text.contains("m1"), "{text}");
+        assert!(elapsed < std::time::Duration::from_millis(2500), "waited for close: {elapsed:?}");
+        handle.join().unwrap();
     }
 }
