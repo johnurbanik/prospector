@@ -10,6 +10,7 @@ use crate::solvers::stnu::TemporalLink;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspacePhase {
+    #[serde(alias = "envelope")]
     #[default]
     PossibilitySpace,
     CommitmentSpace,
@@ -122,6 +123,10 @@ pub struct ResourceBorder {
     #[serde(default = "default_true")]
     pub hard_limit: bool,
     pub stretch_ceiling: Option<f64>,
+    /// True while this ceiling is an unconfirmed seed/LLM guess (Turn-0);
+    /// cleared once a user turn confirms/updates the border.
+    #[serde(default)]
+    pub provisional: bool,
 }
 
 fn default_true() -> bool {
@@ -133,6 +138,7 @@ fn default_true() -> bool {
 pub struct ScenarioTest {
     pub id: String,
     pub module_id: Option<String>,
+    #[serde(alias = "description")]
     pub stimulus: String,
     #[serde(default)]
     pub context: String,

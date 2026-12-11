@@ -3,6 +3,7 @@
 
 pub mod compilers;
 pub mod domains;
+pub mod elicitation;
 pub mod epistemic;
 pub mod models;
 pub mod morphology;

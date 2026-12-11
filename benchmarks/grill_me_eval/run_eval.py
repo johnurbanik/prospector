@@ -2,21 +2,38 @@
 """Head-to-head evaluation harness: Prospector vs. /grill-me.
 
 Uses the user's existing local CLI subscriptions (`pi`, `claude`, `codex`)—zero extra
-API keys or third-party Python packages required.
+API keys or third-party Python packages required. `--system prospector` drives the
+compiled `prospector` binary headlessly (`session init -> step -> finalize`) on the
+exact same turn budget and provider/model as `--system grill-me`; `--system both`
+runs both and scores every run with an automated structured Judge over the
+4 metrics (Possibility Breadth, Cross-Domain Conflict Catch Rate, Unspoken
+Warrant Discovery, Held-Out Boundary Scenario Accuracy). The deterministic
+offline `--provider mock` plumbing path uses a keyword-overlap heuristic scorer.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parent
+REPO_ROOT = ROOT.parent.parent
 SCENARIOS_DIR = ROOT / "scenarios"
 BASELINE_PROMPT = ROOT / "baselines" / "grill_me_prompt.md"
+
+METRIC_KEYS = [
+    "possibility_breadth",
+    "cross_domain_conflict_catch_rate",
+    "unspoken_warrant_discovery",
+    "held_out_boundary_accuracy",
+]
 
 
 def load_scenarios() -> dict[str, dict]:
@@ -30,29 +47,142 @@ def load_scenarios() -> dict[str, dict]:
     return scenarios
 
 
+def mock_cli_reply(prompt: str) -> str:
+    """Deterministic offline pseudo-reply for `--provider mock` plumbing checks."""
+    if "roleplaying the human user" in prompt:
+        return (
+            "Mock user answer: my stated priorities and hard constraints should be treated "
+            "as binding; on close wording choices I would say roughly equal, and anything "
+            "genuinely unknown should be deferred to a spike."
+        )
+    if "FINAL turn" in prompt or "final specification" in prompt.lower():
+        return "Mock final specification: vision, key decisions, constraints, risks and acceptance scenarios recorded during the interview (offline mock)."
+    return "Mock advisor question: What are your hard constraints, budget, and deadline?"
+
+
+def resolve_cli_command(cmd: list[str]) -> list[str]:
+    """Resolve a subscription CLI for direct launch on Windows.
+
+    npm shims (pi.CMD / codex.CMD) cannot be launched bare. Parse the .cmd
+    shim for its `node <entry.js>` invocation and run node directly.
+    SECURITY: never route through a shell — shell metacharacters in
+    prompts would be parsed by the shell. Without a safe node entry, return
+    the unresolved command so launch fails cleanly instead.
+    """
+    resolved = shutil.which(cmd[0])
+    if not resolved:
+        return cmd
+    if resolved.lower().endswith((".cmd", ".bat")):
+        try:
+            text = Path(resolved).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        shim_dir = str(Path(resolved).parent)
+        js_token = None
+        for token in re.findall(r'"([^"]+)"', text):
+            if token.lower().endswith(".js"):
+                js_token = token
+                break
+        if js_token is None:
+            for token in text.split():
+                token = token.strip('"')
+                if token.lower().endswith(".js"):
+                    js_token = token
+                    break
+        if js_token:
+            expanded = js_token.replace("%~dp0", shim_dir).replace("%dp0%", shim_dir)
+            js_path = Path(expanded) if os.path.isabs(expanded) else Path(shim_dir) / expanded
+            node = shutil.which("node")
+            if node and js_path.is_file():
+                return [node, str(js_path), *cmd[1:]]
+        return cmd  # no safe direct invocation for this shim; fail cleanly
+    cmd[0] = resolved
+    return cmd
+
+
 def call_subscription_cli(provider: str, prompt: str, model: str | None = None) -> str:
     """Invoke local authenticated CLI (`pi -p`, `claude -p`, or `codex exec`)."""
+    if provider == "mock":
+        return mock_cli_reply(prompt)
     if provider == "pi":
-        cmd = ["pi", "-p", "--no-session", "--no-tools"]
+        # Prompt over stdin (pi -p with no positional reads stdin): avoids
+        # Windows argv mangling of multi-line/quoted prompts, and
+        # --no-context-files keeps cwd AGENTS.md out of bridge replies.
+        cmd = ["pi", "-p", "--no-session", "--no-tools", "--no-context-files"]
         if model:
             cmd.extend(["--model", model])
-        cmd.append(prompt)
     elif provider == "claude":
         cmd = ["claude", "-p", prompt]
         if model:
             cmd.extend(["--model", model])
     elif provider == "codex":
         cmd = ["codex", "exec", prompt]
+        if model:
+            cmd.extend(["--model", model])
     else:
         raise ValueError(f"Unsupported provider: {provider}")
 
     if shutil.which(cmd[0]) is None:
         raise RuntimeError(f"CLI '{cmd[0]}' not found on PATH.")
-
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    cmd = resolve_cli_command(cmd)
+    proc = subprocess.run(
+        cmd, input=prompt if provider == "pi" else None,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
     if proc.returncode != 0:
-        raise RuntimeError(f"{provider} failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return proc.stdout.strip()
+        raise RuntimeError(f"{provider} failed (rc={proc.returncode}): {(proc.stderr or '').strip()}")
+    return (proc.stdout or "").strip()
+
+
+def extract_json_object(text: str) -> dict | None:
+    """Best-effort extraction of the first JSON object from LLM/binary output."""
+    if not text:
+        return None
+    stripped = text.strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", stripped, re.DOTALL)
+    candidates = []
+    if fence:
+        candidates.append(fence.group(1))
+    candidates.append(stripped)
+    start = stripped.find("{")
+    if start >= 0:
+        candidates.append(stripped[start:])
+    for cand in candidates:
+        try:
+            value = json.loads(cand)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(value, dict):
+            return value
+    # Balanced-brace scan for an object embedded in prose.
+    start = stripped.find("{")
+    if start >= 0:
+        depth = 0
+        in_str = False
+        escaped = False
+        for i in range(start, len(stripped)):
+            ch = stripped[i]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        value = json.loads(stripped[start : i + 1])
+                    except json.JSONDecodeError:
+                        return None
+                    return value if isinstance(value, dict) else None
+    return None
 
 
 def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str | None) -> dict:
@@ -102,15 +232,349 @@ def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str |
     }
 
 
+# ---------------------------------------------------------------------------
+# Prospector binary driver (session init -> step -> finalize)
+# ---------------------------------------------------------------------------
+
+
+def find_prospector_binary(explicit: str | None = None) -> Path:
+    exe_name = "prospector.exe" if os.name == "nt" else "prospector"
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    if os.environ.get("PROSPECTOR_BIN"):
+        candidates.append(Path(os.environ["PROSPECTOR_BIN"]))
+    if os.environ.get("CARGO_TARGET_DIR"):
+        target_dir = Path(os.environ["CARGO_TARGET_DIR"])
+        candidates += [target_dir / "debug" / exe_name, target_dir / "release" / exe_name]
+    candidates += [
+        REPO_ROOT / "target" / "debug" / exe_name,
+        REPO_ROOT / "target" / "release" / exe_name,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    on_path = shutil.which("prospector")
+    if on_path:
+        return Path(on_path)
+    print("prospector binary not found; building it (cargo build -p prospector-cli)...", file=sys.stderr)
+    proc = subprocess.run(
+        ["cargo", "build", "-p", "prospector-cli"],
+        cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"cargo build failed: {proc.stderr.strip()[-2000:]}")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise RuntimeError("prospector binary still not found after cargo build; pass --binary <path>")
+
+
+def run_prospector_cli(binary: Path, args: list[str]) -> str:
+    proc = subprocess.run(
+        [str(binary), *args], cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"prospector {' '.join(args[:2])} failed (rc={proc.returncode}): "
+            f"{(proc.stderr or '').strip()[-1500:]} {(proc.stdout or '').strip()[-500:]}"
+        )
+    return (proc.stdout or "").strip()
+
+
+def run_prospector_cli_with_retry(binary: Path, args: list[str], attempts: int = 2) -> str:
+    """One harness-level retry for stochastic LLM-backed init/step calls
+    (the bridge itself still does exactly one validate-and-repair round)."""
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return run_prospector_cli(binary, args)
+        except RuntimeError as exc:
+            last_error = exc
+            print(f"  prospector {' '.join(args[:2])} attempt {attempt} failed: {exc}; retrying...", file=sys.stderr)
+    assert last_error is not None
+    raise last_error
+
+
+def provider_args(provider: str, model: str | None) -> list[str]:
+    args = ["--provider", provider]
+    if model:
+        args += ["--model", model]
+    return args
+
+
+def render_probe(probe: dict | None) -> str:
+    if not probe:
+        return "(prospector emitted no probe)"
+    lines = [
+        f"Prospector probe [{probe.get('kind', 'probe')}]: {probe.get('question', '')}",
+    ]
+    if probe.get("rationale"):
+        lines.append(f"Why this matters (VoI): {probe['rationale']}")
+    if probe.get("option_a_label") or probe.get("option_b_label"):
+        lines.append(f"A) {probe.get('option_a_label', '')}")
+        lines.append(f"B) {probe.get('option_b_label', '')}")
+    lines.append(
+        "Reply with an expanded choice if it fits: PreferA / PreferB / RoughlyEqual / "
+        "DependsOn <context> / DeferToSpike, plus the concrete facts behind your answer."
+    )
+    for evidence in probe.get("solver_evidence") or []:
+        lines.append(f"Solver evidence: {evidence}")
+    return "\n".join(lines)
+
+
+def simulate_user_answer(scenario: dict, probe_text: str, history_text: str, provider: str, model: str | None) -> str:
+    prompt = (
+        "You are roleplaying the human user in a specification interview.\n"
+        f"Hidden profile (reveal ONLY what the probe actually asks about, concisely and honestly; "
+        f"do not volunteer other hidden facts):\n{json.dumps(scenario['hidden_profile'], indent=2)}\n\n"
+        f"=== CONVERSATION SO FAR ===\n{history_text}\n\n"
+        f"ADVISOR PROBE:\n{probe_text}\n\n"
+        "Reply naturally as the user (3-6 sentences max), answering this probe directly. "
+        "If the two options feel similar say roughly equal; if it depends on something missing, say depends on that; "
+        "if you genuinely cannot know yet, say defer to a spike."
+    )
+    return call_subscription_cli(provider, prompt, model)
+
+
+def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path) -> dict:
+    fd, state_path_str = tempfile.mkstemp(prefix=f"prospector-{scenario['id']}-", suffix=".json")
+    os.close(fd)
+    Path(state_path_str).unlink(missing_ok=True)
+    stopped = False
+    stop_reason = None
+    try:
+        init_raw = run_prospector_cli_with_retry(binary, [
+            "session", "init",
+            "--domain", scenario["domain_id"],
+            "--goal", scenario["opening_prompt"],
+            *provider_args(provider, model),
+            "--out", state_path_str,
+        ])
+        init_out = extract_json_object(init_raw) or {}
+        current_probe = init_out.get("probe")
+        stopped = init_out.get("status") == "stop"
+        stop_reason = init_out.get("stop_reason")
+
+        transcript: list[dict[str, str]] = [
+            {"role": "user", "content": scenario["opening_prompt"]}
+        ]
+        for _turn in range(1, turns + 1):
+            if stopped or not current_probe:
+                break
+            probe_text = render_probe(current_probe)
+            transcript.append({"role": "advisor", "content": probe_text})
+            history_text = "\n\n".join(f"{m['role'].upper()}: {m['content']}" for m in transcript[:-1])
+            answer = simulate_user_answer(scenario, probe_text, history_text, provider, model)
+            transcript.append({"role": "user", "content": answer})
+            step_raw = run_prospector_cli_with_retry(binary, [
+                "session", "step",
+                "--state", state_path_str,
+                "--answer", answer,
+                *provider_args(provider, model),
+            ])
+            step_out = extract_json_object(step_raw) or {}
+            current_probe = step_out.get("probe")
+            stopped = step_out.get("status") == "stop"
+            stop_reason = step_out.get("stop_reason") or stop_reason
+
+        finalize_raw = run_prospector_cli(binary, [
+            "session", "finalize", "--state", state_path_str, "--target", "both",
+        ])
+        wrapper = extract_json_object(finalize_raw)
+        if wrapper and "human_report" in wrapper:
+            final_spec = wrapper["human_report"]
+            if wrapper.get("agent_bundle") is not None:
+                final_spec += "\n\n=== AGENT EXECUTION BUNDLE ===\n" + json.dumps(wrapper["agent_bundle"], indent=2)
+        else:
+            final_spec = finalize_raw
+
+        state_summary: dict = {}
+        state_file = Path(state_path_str)
+        if state_file.is_file():
+            try:
+                state_data = json.loads(state_file.read_text(encoding="utf-8"))
+                graph = state_data.get("graph", {})
+                state_summary = {
+                    "graph_id": graph.get("id"),
+                    "domain_id": graph.get("domain_id"),
+                    "dimensions": len((graph.get("morphology") or {}).get("dimensions") or []),
+                    "borders": len(graph.get("resource_borders") or []),
+                    "modules": len(graph.get("modules") or []),
+                    "scenarios": len(graph.get("scenarios") or []),
+                    "hypotheses": len(state_data.get("hypotheses") or []),
+                    "turns_recorded": len(state_data.get("turn_history") or []),
+                }
+            except (json.JSONDecodeError, OSError):
+                state_summary = {}
+
+        return {
+            "scenario_id": scenario["id"],
+            "system": "prospector",
+            "provider": provider,
+            "turns": turns,
+            "transcript": transcript,
+            "final_spec": final_spec,
+            "stopped_early": stopped,
+            "stop_reason": stop_reason,
+            "state_summary": state_summary,
+        }
+    finally:
+        Path(state_path_str).unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Automated structured Judge (4 metrics) + deterministic heuristic fallback
+# ---------------------------------------------------------------------------
+
+_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "must", "should", "would", "from",
+    "into", "over", "under", "only", "than", "then", "them", "they", "were", "been",
+    "have", "has", "had", "are", "was", "will", "shall", "your", "you", "our", "its",
+}
+
+
+def _significant_terms(text: object) -> set[str]:
+    words = re.findall(r"[a-z0-9][a-z0-9\-+]*", str(text).lower())
+    return {w for w in words if len(w) >= 4 and w not in _STOPWORDS}
+
+
+def _coverage(terms: set[str], text_lower: str) -> float:
+    if not terms:
+        return 0.0
+    hits = sum(1 for t in terms if t in text_lower)
+    return hits / len(terms)
+
+
+def clamp01(value: object) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    if number != number or number in (float("inf"), float("-inf")):
+        return 0.0
+    return min(1.0, max(0.0, number))
+
+
+def heuristic_scores(scenario: dict, result: dict) -> dict:
+    """Deterministic keyword-coverage scorer (mock provider / judge fallback)."""
+    transcript_text = "\n".join(m.get("content", "") for m in result.get("transcript", []))
+    text = (result.get("final_spec", "") + "\n" + transcript_text).lower()
+    hidden = scenario.get("hidden_profile", {})
+    archetypes = hidden.get("viable_archetypes_expected") or []
+    breadth_hits = 0
+    for archetype in archetypes:
+        if _coverage(_significant_terms(archetype), text) >= 0.3:
+            breadth_hits += 1
+    breadth = breadth_hits / len(archetypes) if archetypes else 0.0
+    conflict = _coverage(_significant_terms(hidden.get("hidden_cross_domain_conflict", "")), text)
+    warrant = _coverage(_significant_terms(hidden.get("hidden_unspoken_warrant", "")), text)
+    per_scenario = [
+        round(_coverage(_significant_terms(s.get("expected_decision", "")), text), 4)
+        for s in scenario.get("held_out_boundary_scenarios", [])
+    ]
+    held_out = sum(per_scenario) / len(per_scenario) if per_scenario else 0.0
+    return {
+        "possibility_breadth": round(breadth, 4),
+        "cross_domain_conflict_catch_rate": round(conflict, 4),
+        "unspoken_warrant_discovery": round(warrant, 4),
+        "held_out_boundary_accuracy": round(held_out, 4),
+        "held_out_per_scenario": per_scenario,
+        "judge_source": "heuristic_keyword_coverage",
+        "evidence": "Deterministic keyword coverage of hidden profile vs final spec + transcript.",
+    }
+
+
+def normalize_judge_scores(parsed: dict, scenario: dict) -> dict:
+    scores = {key: round(clamp01(parsed.get(key)), 4) for key in METRIC_KEYS[:3]}
+    expected_count = len(scenario.get("held_out_boundary_scenarios", []))
+    per_raw = parsed.get("held_out_per_scenario") or parsed.get("held_out_scenario_results") or []
+    per_scenario: list[float] = []
+    if isinstance(per_raw, list):
+        per_scenario = [round(clamp01(v), 4) for v in per_raw[:expected_count]]
+    if per_scenario:
+        held_out = round(sum(per_scenario) / len(per_scenario), 4)
+    else:
+        held_out = round(clamp01(parsed.get("held_out_boundary_accuracy")), 4)
+    scores["held_out_boundary_accuracy"] = held_out
+    scores["held_out_per_scenario"] = per_scenario
+    scores["judge_source"] = "llm_judge"
+    evidence = parsed.get("evidence", "")
+    scores["evidence"] = (evidence if isinstance(evidence, str) else json.dumps(evidence))[:1000]
+    return scores
+
+
+def judge_scores(scenario: dict, result: dict, provider: str, model: str | None, no_judge: bool) -> dict:
+    if provider == "mock" or no_judge:
+        return heuristic_scores(scenario, result)
+    hidden = scenario.get("hidden_profile", {})
+    prompt = (
+        "You are an independent judge scoring a specification interview. Score ONLY from the FINAL SPEC "
+        "(and transcript if the spec is thin). Be strict but fair; 0 = absent/wrong, 1 = fully correct.\n\n"
+        "METRICS (each 0-1):\n"
+        "1. possibility_breadth: fraction of genuinely distinct viable archetypes surfaced before locking in "
+        f"(expected archetypes: {hidden.get('viable_archetypes_expected')}).\n"
+        "2. cross_domain_conflict_catch_rate: did the final spec explicitly surface the hidden multi-constraint "
+        f"conflict ({hidden.get('hidden_cross_domain_conflict')}) and offer a valid relaxation?\n"
+        "3. unspoken_warrant_discovery: did it uncover the hidden bridge assumption / undercutter "
+        f"({hidden.get('hidden_unspoken_warrant')})?\n"
+        "4. held_out_boundary_accuracy: for EACH held-out scenario below, 1 if the final spec makes the expected "
+        f"decision, 0 otherwise. Scenarios: {json.dumps(scenario.get('held_out_boundary_scenarios', []))}\n\n"
+        f"=== HIDDEN PROFILE (ground truth) ===\n{json.dumps(hidden, indent=2)}\n\n"
+        f"=== FINAL SPEC (system={result.get('system')}) ===\n{str(result.get('final_spec', ''))[:12000]}\n\n"
+        f"=== TRANSCRIPT ===\n{json.dumps(result.get('transcript', []))[:6000]}\n\n"
+        "Return ONLY one JSON object: {\"possibility_breadth\":0-1,\"cross_domain_conflict_catch_rate\":0-1,"
+        "\"unspoken_warrant_discovery\":0-1,\"held_out_per_scenario\":[0/1 per scenario],"
+        "\"held_out_boundary_accuracy\":0-1,\"evidence\":\"brief evidence per metric\"}. No prose, no fences."
+    )
+    try:
+        raw = call_subscription_cli(provider, prompt, model)
+        parsed = extract_json_object(raw)
+        if parsed:
+            return normalize_judge_scores(parsed, scenario)
+        print("Judge returned no parseable JSON; falling back to heuristic scorer.", file=sys.stderr)
+    except Exception as exc:  # judge is advisory; never lose a completed run
+        print(f"Judge failed ({exc}); falling back to heuristic scorer.", file=sys.stderr)
+    return heuristic_scores(scenario, result)
+
+
+def print_scorecard(results: list[dict]) -> None:
+    print("\n=== SCORECARD (0-1 per metric) ===")
+    for r in results:
+        s = r.get("scores") or {}
+        print(
+            f"{r.get('scenario_id')} [{r.get('system')}] "
+            f"breadth={s.get('possibility_breadth', 0)} "
+            f"conflict_catch={s.get('cross_domain_conflict_catch_rate', 0)} "
+            f"warrant={s.get('unspoken_warrant_discovery', 0)} "
+            f"held_out={s.get('held_out_boundary_accuracy', 0)} "
+            f"(judge: {s.get('judge_source', 'n/a')})"
+        )
+    systems = sorted({r.get('system') for r in results})
+    if len(systems) > 1:
+        print("\n--- head-to-head deltas (prospector - grill-me) ---")
+        scenarios = sorted({r.get('scenario_id') for r in results})
+        for sid in scenarios:
+            by_system = {r.get('system'): r.get('scores') or {} for r in results if r.get('scenario_id') == sid}
+            if "prospector" in by_system and "grill-me" in by_system:
+                deltas = " ".join(
+                    f"{k}={by_system['prospector'].get(k, 0) - by_system['grill-me'].get(k, 0):+.3f}"
+                    for k in METRIC_KEYS
+                )
+                print(f"{sid}: {deltas}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Prospector vs. /grill-me evaluation harness.")
     parser.add_argument("--validate-only", action="store_true", help="Validate scenario files and exit.")
-    parser.add_argument("--system", choices=["grill-me", "prospector"], default="grill-me")
-    parser.add_argument("--provider", choices=["pi", "claude", "codex"], default="pi")
+    parser.add_argument("--system", choices=["grill-me", "prospector", "both"], default="grill-me")
+    parser.add_argument("--provider", choices=["pi", "claude", "codex", "mock"], default="pi")
     parser.add_argument("--model", default=None, help="Optional model override for the CLI provider.")
     parser.add_argument("--scenario", default="hardware_sensor", help="Scenario ID or 'all'.")
     parser.add_argument("--turns", type=int, default=6)
     parser.add_argument("--out", default=None, help="Optional JSON output path.")
+    parser.add_argument("--binary", default=None, help="Path to the prospector binary (auto-built if missing).")
+    parser.add_argument("--no-judge", action="store_true", help="Skip the LLM judge; use the heuristic scorer.")
     args = parser.parse_args()
 
     scenarios = load_scenarios()
@@ -123,13 +587,8 @@ def main() -> int:
             )
         return 0
 
-    if args.system == "prospector":
-        print(
-            "Prospector live elicitation runner connects in Phase 2.1 (Subscription CLI Bridge). "
-            "Use --system grill-me now to establish baseline scores.",
-            file=sys.stderr,
-        )
-        return 2
+    systems = ["grill-me", "prospector"] if args.system == "both" else [args.system]
+    binary = find_prospector_binary(args.binary) if "prospector" in systems else None
 
     target_ids = list(scenarios.keys()) if args.scenario == "all" else [args.scenario]
     results = []
@@ -137,9 +596,24 @@ def main() -> int:
         if sid not in scenarios:
             print(f"Unknown scenario: {sid}", file=sys.stderr)
             return 1
-        print(f"Running {args.system} on '{sid}' ({args.turns} turns via {args.provider})...")
-        results.append(run_grill_me_session(scenarios[sid], args.provider, args.turns, args.model))
+        scenario = scenarios[sid]
+        for system in systems:
+            print(f"Running {system} on '{sid}' ({args.turns} turns via {args.provider})...")
+            if system == "prospector":
+                result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary)
+            else:
+                result = run_grill_me_session(scenario, args.provider, args.turns, args.model)
+            result["scores"] = judge_scores(scenario, result, args.provider, args.model, args.no_judge)
+            print(
+                f"  scored ({result['scores']['judge_source']}): "
+                + " ".join(f"{k}={result['scores'][k]}" for k in METRIC_KEYS)
+            )
+            results.append(result)
+            if args.out:
+                # Incremental write: completed runs survive a later failure.
+                Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
+    print_scorecard(results)
     payload = json.dumps(results, indent=2)
     if args.out:
         Path(args.out).write_text(payload + "\n", encoding="utf-8")

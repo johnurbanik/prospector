@@ -45,6 +45,10 @@ pub struct DomainPack {
     pub compilers: BTreeMap<String, String>,
 }
 
+pub fn parse_domain_pack(content: &str) -> Result<DomainPack, String> {
+    toml::from_str(content).map_err(|e| format!("Failed parsing domain pack: {e}"))
+}
+
 pub fn load_domain_packs(domains_dir: &Path) -> Result<BTreeMap<String, DomainPack>, String> {
     let mut packs = BTreeMap::new();
     if !domains_dir.exists() {

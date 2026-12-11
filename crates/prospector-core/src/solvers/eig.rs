@@ -22,6 +22,7 @@ pub struct Hypothesis {
     #[serde(default)]
     pub answer_model: BTreeMap<String, BTreeMap<String, f64>>,
     /// Signature of the plan this hypothesis would compile to (behavioral equivalence class).
+    #[serde(alias = "plan")]
     pub winning_plan: String,
 }
 

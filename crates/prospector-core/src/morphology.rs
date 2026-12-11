@@ -110,7 +110,9 @@ pub struct NaryIncompatibility {
 /// Additive draw an option places on a global resource border (credal `[lower, upper]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OptionCost {
+    #[serde(alias = "dimension_id")]
     pub dimension: String,
+    #[serde(alias = "option_id")]
     pub option: String,
     pub border_id: String,
     pub lower: f64,
