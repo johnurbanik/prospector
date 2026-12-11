@@ -1,43 +1,58 @@
-# ADR-0002: Neuro-Symbolic Backend Ecosystem & Solver Architecture
+# ADR-0002: Unified Self-Contained Rust Solver Core & Subscription-First LLM Layer
 
-- **Status:** Accepted for v0.1 Engine Skeleton
-- **Date:** 2026-12-10
-- **Context:** In September 2020, Prospector v0 (`legacy/2020-streamlit/`) attempted to combine `ProbLog` + `PySDD` + `Mystic` + `SciPy SLSQP` and hit severe expressiveness and solver-convergence walls. In 2026, our literature review (`research/LITERATURE_SYNTHESIS.md`) requires a backend that seamlessly bridges **LLM semantic compilation & active experimental design (`BED-LLM`, `OPEN`, `ClarifyGPT`)** with **deterministic formal solvers** across logic/morphology, mixed arithmetic budgets, credal/ordinal decision theory, argumentation, and temporal uncertainty.
-
----
-
-## 1. Core Insight: Python Orchestrating Native C++/Rust Solver Kernels
-
-Writing custom solvers from scratch in pure Rust or TypeScript would either re-implement decades of industrial solver engineering poorly or cut us off from half of the neuro-symbolic ecosystem. Conversely, **modern Python (3.12+, managed via `uv`) sits directly on top of the world's fastest C++ and Rust formal verification, optimization, probabilistic, and LLM libraries**:
-
-- Nearly every heavy numerical/logical call crosses zero-copy or thin C/Rust FFI boundaries into compiled C++ or Rust kernels (`Clingo`, `Z3`, `cvc5`, `OR-Tools`, `Clarabel.rs`, `HiGHS`, `aGrUM`, `rustworkx`, `Loro`/`yrs`, `LanceDB`, `pydantic-core`), completing interactive turns in **`<2ms–15ms`**.
-- Simultaneously, Python is the native home of **`DSPy`**, **`Outlines` / `Instructor` / `BAML`**, **`LiteLLM`**, and **`FastMCP`**—essential for our 140-paper dogfooding and self-improvement loops.
+- **Status:** Accepted
+- **Date:** 2026-04-12
+- **Context:** Prospector must be a **very small, fast, portable open-source local install** (`~10–15 MB` single binary, zero Python/C++ environment setup) that works directly with **users' existing LLM subscriptions** (Claude, ChatGPT/Codex, Gemini, Pi) rather than requiring local open-weights models or extra API billing.
 
 ---
 
-## 2. The Neuro-Symbolic Solver Routing Matrix
+## Decision
 
-Rather than forcing one hammer (like 2020 `ProbLog`) onto every problem, Prospector routes each aspect of the **Simonian Bordered Block-Diagonal Spec Graph** to its exact mathematical solver:
-
-| Reasoning Layer | Primary Library (Kernel) | Exact Mathematical Role in Prospector | Literature Grounding |
-| :--- | :--- | :--- | :--- |
-| **1. Morphological Box, SBCE Set Intersection, & Defeasible Argumentation** | **`clingo` (Potassco ASP, C++)** *(+ `clingo-wasm`)* | • **Brave (`--enum-mode=brave`) & Cautious (`--enum-mode=cautious`) consequences** compute all surviving viable options & forced choices across $10^5+$ Zwicky configurations in `<3ms`.<br>• **`ASPARTIX` ASP encodings** compute Dung Grounded/Preferred/Ideal extensions under Pollock **rebutting & undercutting defeaters** (`ASPIC+`). | Ritchey (2006) GMA;<br>Raudberget (2012) SBCE;<br>Pollock (1987); Dung (1995) |
-| **2. Mixed Logical + Resource Borders, Preferred Conflicts, & Warrant Abduction** | **`z3-solver` (C++)**<br>**`cvc5` (C++)**<br>**`python-sat` (`PySAT`, C++)**<br>**`ortools` (`CP-SAT`, C++)** | • **`Z3` assumption-tracked assertions + Junker's `QuickXplain` wrapper** find preference-ordered Minimal Conflict Sets across mixed boolean choices and real/integer global budgets ($, mW, mass, minutes, days).<br>• **`PySAT` (`RC2` / `MARCO`)** enumerates Minimal Correction Subsets (relaxations).<br>• **`cvc5.getAbduct()`** performs formal **logical abduction** to surface unspoken **Toulmin Warrants** ($W$ s.t. $\Gamma \land W \models \psi$).<br>• **`CP-SAT`** solves discrete BOM/resource-constrained scheduling optimization in Commitment Phase. | Simon (1962) Bordered Block-Diagonal;<br>Junker (2004) `QuickXplain`;<br>Toulmin (1958) |
-| **3. Credal Envelopes, Min-KL Updates, & Ordinal Outranking** | **`cvxpy` + `clarabel` (Rust) + `highs` (C++)** | • **`Clarabel` (Rust interior-point exponential-cone solver)** solves **Min-KL Relative Entropy** $D_{\text{KL}}(p \| q_{\text{outside}}) + \lambda \|D^2 \log p\|_2^2 + \sum w_k \xi_k$ globally in `<3ms`, returning **exact dual shadow prices** to pinpoint conflicting beliefs.<br>• **`HiGHS` LPs** compute lower/upper credal bounds $[P_{\min}, P_{\max}]$ and **Boutilier Minimax Regret**.<br>• **Bisdorff Ordinal Concordant Outranking** evaluates multi-criteria dominance with indifference/preference/veto thresholds ($q_j < p_j < v_j$) using *zero* cardinal weights. | 2020 Prospector redeemed;<br>Campbell & Moore (2026);<br>Bisdorff (2004);<br>Boutilier et al. (2006) |
-| **4. Influence Diagrams, Causal Confounders, & Value of Information** | **`pyagrum` (`aGrUM`, C++)**<br>**`dowhy`** *(+ optional `numpyro`/`pyro-ppl`)* | • **`pyAgrum`** solves Multi-Utility **Influence Diagrams (LIMID)**, **Expected Value of Sample Information (EVSI)**, and **Credal Networks (`CredalNet`)**.<br>• **`DoWhy`** checks causal identifiability and flags unmeasured confounders (undercutting defeaters in Research mode). | Howard & Matheson;<br>Ganusov (2016) / Platt (1964) Strong Inference |
-| **5. Simonian Decomposition (DSM) & Temporal Uncertainty (STNU / HTN)** | **`rustworkx` (Rust)**<br>**`unified-planning`** | • **`rustworkx`** runs Tarjan SCC (cyclic DSM design clusters), min-cut seam partitioning (Parnas volatility isolation), and **Morris/Cairo-Posenato STNU Dynamic Controllability** triangular reductions (flagging "squeezed" contingent vendor/fab lead times & deriving conditional `wait` rules).<br>• **`unified-planning`** verifies backward HTN goal-regression and `IPOCL`-style causal narrative links. | Simon (1962); Parnas (1972);<br>Morris, Muscettola & Vidal (2001);<br>Riedl & Young (2010) |
-| **6. Active Elicitation (`BED-LLM`), Schema Compilation, Scouts, & Self-Improvement** | **`pydantic` v2 (Rust)**<br>**`instructor` / `outlines`**<br>**`litellm`**<br>**`dspy`**<br>**`lancedb` (Rust) + `duckdb`** | • **Schema-constrained NL $\to$ Graph/ASP/SMT compiler** removes Shipman & Marshall's manual formalization tax.<br>• **`BED-LLM` Particle Filter** maintains consistency-filtered hypotheses $\Theta^{\text{cand}}$ and scores candidate probes by **Answer-Space EIG** + **`ClarifyGPT` Behavioral Divergence**.<br>• **`LanceDB` + `DuckDB`** provide local hybrid BM25 + vector search across `research/texts/` and user vaults.<br>• **`DSPy`** optimizes translation/elicitation signatures in automated dogfooding loops. | Choudhury et al. (ICLR 2026) `BED-LLM`;<br>Handa et al. (2024) `OPEN`;<br>Mu et al. (FSE 2024) `ClarifyGPT`;<br>Mahajan et al. (2026) `Mind the Gap` |
-| **7. Local-First + Hosted CRDT Sync & Multi-Transport API** | **`loro` / `pycrdt` (Rust)**<br>**`fastapi` + `fastmcp` + `typer`** | • Binary-compatible Rust CRDTs sync `.prospect` workspaces across local disk, Python solver engine, and browser/desktop UIs.<br>• Exposes WebSocket/REST for Studio UI, `typer`/`rich` for secondary CLI, and `FastMCP` for coding/research agents. | Local-first + Hosted Multiplayer |
+1. **Unified Self-Contained Rust Solver Core (`crates/prospector-core`):** Instead of bundling a 1.5–2.5 GB Python/C++ zoo of 10 disconnected solvers (`clingo`, `z3`, `cvc5`, `ortools`, `cvxpy`, `pyagrum`, `dowhy`, `lancedb`, `dspy`), we implement **one unified, cleanly layered neuro-symbolic engine directly in Rust** tailored to human-scale specification and decision problems.
+2. **Subscription-First LLM Bridge (Zero Local-Model Requirement):** Prospector connects to LLMs via:
+   - **Subscription CLI Bridge:** Pipe compact JSON-Schema prompts directly to the user's authenticated local CLI (`claude -p`, `codex exec`, `pi`, `gemini`).
+   - **Native MCP Server (`prospector mcp`):** Let Claude Desktop, Claude Code, Pi, Codex, or Cursor drive scouts and elicitation while Prospector provides the live visual studio and deterministic solver.
+   - **Optional Direct HTTP APIs:** Lightweight built-in HTTP client for users who prefer Anthropic, OpenAI, Gemini, OpenRouter, or Ollama keys.
+3. **Standard JSON Schema + Validate-and-Repair:** Replace local-only logit masking (`outlines`) and Python wrappers (`instructor`) with standard JSON Schema structured outputs + a compact built-in validate-and-repair loop against Prospector's canonical schemas.
 
 ---
 
-## 3. Modular Dependency Isolation
+## Why One Unified Rust Core Beats a 10-Solver Zoo
 
-To keep installation fast, lightweight, and portable across local dev and CI:
-- **Core Kernel (`prospector` base):** `pydantic>=2.7`, `typer`, `rich`, `rustworkx`, `tomli`/`tomli-w` — installs in `<2 seconds`, includes pure-Python/Rust-graph implementations of the Spec Graph, 4-Tier Epistemic Algebra, Ritchey 2-Stage Cross-Consistency pruning, Junker `QuickXplain` generic divide-and-conquer driver, Bisdorff Ordinal Concordant Outranking with Vetoes, STNU triangular controllability checks, and Dual Compilers.
-- **Layered Solver Extras in `pyproject.toml`:**
-  - `prospector[logic]` $\to$ `clingo`, `z3-solver`, `python-sat`, `ortools` (`cvc5` optional)
-  - `prospector[probabilistic]` $\to$ `numpy`, `scipy`, `cvxpy`, `clarabel`, `highs`, `pyagrum`
-  - `prospector[planning]` $\to$ `unified-planning`
-  - `prospector[ai]` $\to$ `litellm`, `instructor`, `dspy`, `lancedb`, `duckdb`
-  - `prospector[server]` $\to$ `fastapi`, `uvicorn`, `websockets`, `fastmcp`, `pycrdt`
+| Dimension | 10-Solver Python/C++ Zoo | Unified Self-Contained Rust Core (Chosen) |
+| :--- | :--- | :--- |
+| **Install Footprint** | ~1.5–2.5 GB wheels + Python runtime + OS-specific C++ builds | **~10–15 MB single portable binary** (Windows/macOS/Linux, zero runtime deps) |
+| **Cross-Domain Conflicts (`QuickXplain`)** | Fractured across `clingo`, `z3`, and `rustworkx`—cannot explain a conflict spanning Morphology + BOM Budget + Schedule in one pass | **One unified `check_sat(assumptions)` constraint store**—`QuickXplain` natively explains conflicts crossing Morphology, Arguments, Resource Borders, and STNU deadlines |
+| **Human-Scale Latency** | Translation overhead across 5 ASTs + Python startup (~1–2s) | **`<1–5 ms` per turn**; binary boots in `<20 ms` |
+| **WASM / Browser Portability** | Impossible for `z3`/`ortools`/`pyagrum` | `prospector-core` compiles cleanly to both native and WASM |
+
+---
+
+## The Three Unified Algebraic Kernels (Implemented in Rust)
+
+Human-scale sensemaking graphs (3–15 Simonian modules, 5–25 decision dimensions, 2–8 resource borders, 10–80 arguments, 5–40 STNU milestones, 50–1,000 belief particles) collapse cleanly into **three self-contained Rust kernels**:
+
+### Kernel 1: Unified Constraint & Feasibility Core (`CDCL + Linear Bounds + Difference Constraints`)
+* **Unifies:**
+  * Zwicky Morphological Box & Toyota SBCE feasibility-first (`brave` / `cautious`) pruning (*Ritchey 2006*; *Raudberget 2012*).
+  * Dung / Pollock defeasible argumentation (`IN` / `OUT` / `UNDEC` clauses for claims, warrants, rebutters, and undercutters).
+  * Global additive Resource Borders ($\sum c_i x_i \le B$ for BOM `$`, power `mW`, mass `g`, slide time `min`, budget).
+  * **Unified `QuickXplain`** (*Junker 2004*) & Minimal Correction Subsets (MCS) over assumption-tracked constraints.
+  * **Toulmin Warrant Abduction:** LLM proposes candidate missing warrants; Kernel 1 verifies entailment and minimizes them deterministically.
+
+### Kernel 2: Epistemic & Preference Core
+* **Dual-Newton Min-KL / MaxEnt Updating (~80 lines):** Solves discrete Min-KL $D_{\text{KL}}(p \| q_{\text{outside}})$ subject to user quantile/moment constraints via unconstrained Fenchel dual damped Newton in `<0.2 ms`—returning **exact dual shadow prices** that pinpoint conflicting beliefs.
+* **Small Revised Simplex LP (~250 lines):** Computes Tier-3 **Credal `[P_min, P_max]` envelopes** and **Boutilier Minimax Regret** without external C++ LP libraries.
+* **Bisdorff (2004) Ordinal Concordant Outranking (~60 lines):** Exact polyhedral extreme-point check over ordinal priority ranks with indifference ($q$), preference ($p$), and hard veto ($v$) thresholds—zero fake numerical weights.
+* **`BED-LLM` Answer-Space EIG & Behavioral Stopping (~60 lines):** Computes $H(A) - \mathbb{E}[H(A|H)]$ over the consistency-filtered hypothesis set and halts probing when candidate plans stop diverging behaviorally.
+
+### Kernel 3: Graph & Temporal Core
+* **Simonian DSM Partitioner:** Tarjan Strongly Connected Components (detecting hidden cyclic coupling) and min-cut seam extraction (*Simon 1962*; *Parnas 1972*).
+* **STNU Dynamic Controllability:** Morris (2001) / RUL2018 edge-relaxation rules distinguishing controllable `Requirement` links from Nature-controlled `Contingent` links, catching squeezed schedules and deriving conditional `WAIT` execution rules.
+* **Small Influence Diagram / Value of Information (VoI):** Exact variable elimination over compact chance/decision/utility DAGs ($N \le 30$) to tell users which spike experiment has the highest VoI.
+
+---
+
+## Optional Escape Hatch (Zero Penalty to Default Install)
+
+All kernels sit behind a clean internal `FeasibilityOracle` trait. If a power user ever loads an industrial 10,000-variable hardware BOM, an **optional external solver plugin** (invoking `z3`/`clingo`/`ortools` over subprocess JSON/MCP) can attach without ever bloating the default open-source install. Likewise, offline prompt optimization harnesses live strictly in dev tooling, never inside the shipped binary.

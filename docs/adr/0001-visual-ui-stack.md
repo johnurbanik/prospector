@@ -1,53 +1,35 @@
-# ADR-0001: Visual Workspace UI Stack Selection
+# ADR-0001: Visual UI Stack & Local-First Ephemeral Tunnel Delivery
 
-- **Status:** Proposed (Open for sign-off before scaffolding `apps/studio`)
-- **Date:** 2026-12-10
-- **Context:** Prospector is a **visual-first** specification, decision, and sensemaking workbench (with a secondary CLI and dual compilation into Human Reports and Agent Execution Bundles). It supports **both local-first private vaults and hosted multiplayer team sessions** as a semantic alternative to Miro/Lucid and stateless `/grill-me` interviews.
-
----
-
-## 1. Hard Architectural Drivers (ATAM Quality Attributes)
-
-1. **Dual Local-First Desktop + Zero-Install Hosted URLs:**
-   - Personal introspection vaults and repo-coupled specs must run 100% locally on disk with fast startup and offline privacy.
-   - Multiplayer `"Grill Us"` links, Miro-replacement team boards, and Vazire SOKA "close-other mirror" probes (4-minute async links sent to a co-founder, research collaborator, hardware vendor, or close friend) **must open instantly in a browser URL with zero binary install**, including on mobile/tablets.
-2. **60–120fps Multilevel Spatial Canvas:**
-   - Must support semantic zoom, Simonian module containers, sparse off-diagonal seam connectors, clickable Zwicky morphological matrices, and visual bucket allocation (`Sensecape`, `Graphologue`, `Luminate`) at 500–5,000 elements without frame drops.
-3. **Rich Typography, Math, Charts, & Slide Storyboards:**
-   - Crisp selectable text, KaTeX/Markdown for research protocols, interactive credal distribution charts, and live **Assertion–Evidence** slide storyboard previews (`Garner & Alley 2013`).
-4. **High-Velocity Agentic Dogfooding & Self-Improvement Loops:**
-   - Coding agents (Pi, Claude Code, Codex, Herdr Deck) must be able to run, inspect accessibility trees, click, screenshot (via `herdr-webview` / Playwright), and iterate on UI features autonomously with fast hot-reload feedback.
-5. **Clean Decoupling from the Neuro-Symbolic Backend (ADR-0002):**
-   - Communicates with `prospector-engine` via typed JSON-RPC / WebSockets and binary CRDT sync (`Loro` / `Yjs`), keeping all solver logic out of the UI layer.
+- **Status:** Accepted
+- **Date:** 2026-04-12
+- **Context:** Prospector is a **visual-first, open-source, small and portable local tool** (not a hosted multi-tenant SaaS platform). Users run it locally on private `.prospect` files (often inside git repos), and occasionally share a live multiplayer session (**"Grill Us"**, Miro-style team whiteboard, or **SOKA** close-other blind-spot mirror) via an **ephemeral tunnel** (`cloudflared`, `ngrok`, `zrok`, or Tailscale Funnel) with zero-install browser links.
 
 ---
 
-## 2. Comparison of Candidate Visual UI Stacks
+## Decision
 
-| Dimension | **Option A (Recommended): Hybrid Web Canvas (Canvas2D/WebGL + TypeScript/React HUD) + Tauri v2 Desktop** | **Option B: GPUI (Rust — Zed UI)** | **Option C: Flutter (Dart — Impeller / Skia)** | **Option D: Avalonia (.NET / C# / Skia)** |
+1. **Primary UI Rendering Stack:** **Hardware-Accelerated Canvas2D/WebGL Spatial Surface + Lightweight TypeScript/React (or Preact/Solid) HUD**, compiled to static assets and **embedded directly inside the single portable Rust binary**.
+2. **Local Delivery:** Running `prospector` starts the local Rust server in `<20ms` and opens the Studio in the user's browser (with an optional thin OS-native WebView wrapper via `wry`/Tauri later for users who want a standalone desktop window—never Electron).
+3. **Multiplayer Delivery (No Hosted SaaS Required):** `prospector share` spawns an ephemeral tunnel (`cloudflared tunnel --url`, `ngrok`, `zrok`, or Tailscale Funnel) and mints a short-lived **scoped capability URL** (`https://<ephemeral>/s/<token>`). Collaborators join in any desktop or mobile browser with zero install; when the host closes the session, the tunnel evaporates and all state remains strictly on local disk.
+
+---
+
+## Why This Beats Native-Only Toolkits (GPUI, Avalonia, Flutter)
+
+| Stack | Local Feel | Zero-Install Tunnel Guests | Binary Size & Portability | Verdict |
 | :--- | :--- | :--- | :--- | :--- |
-| **Zero-Install Hosted URLs (`"Grill Us"` / SOKA / Team Canvas)** | **Excellent** (`<300ms` native browser load, deep links, mobile-ready) | **Blocker** (No browser target; requires building and maintaining a second web app) | **Fair** (`skwasm`/CanvasKit ~8–15MB payload; non-native browser text/copy/accessibility) | **Weak** (`Avalonia.Browser` WASM loads ~20–35MB .NET+Skia runtime; sluggish cold link click) |
-| **Infinite Spatial Canvas Performance** | **Excellent *with* Canvas2D/WebGL viewport** (PixiJS / custom 2D canvas + R-tree culling; *do not* use pure DOM nodes) | **Exceptional** (120fps native `wgpu` shaders, lowest input latency) | **Very Good** (`CustomPainter` on Impeller/Skia handles custom 2D canvases smoothly) | **Moderate** (Great enterprise docking/grids; custom infinite canvas requires raw Skia work) |
-| **Local-First Desktop Footprint** | **Very Good** (Tauri v2 ~8–12MB binary using OS WebView2/WebKit + local engine sidecar) | **Exceptional** (Single native GPU binary, Zed-class feel) | **Good** (~25MB native desktop bundle, custom scroll/text physics) | **Very Good** (Mature Windows/macOS/Linux native desktop shell) |
-| **Slide Previews, Rich Docs, Math & Charts** | **Exceptional** (Native CSS/SVG/HTML, Typst-WASM/Marp slide decks, KaTeX, D3/Visx) | **Hard** (Rich text editing, charts, math, and slide layout must be built from low-level primitives) | **Moderate** (Good custom charts, weaker document/slide publishing ecosystem) | **Moderate** (Strong data grids, weaker publishing/slide ecosystem) |
-| **CRDT & Schema Parity with Python Engine** | **Seamless** (`Pydantic v2 -> OpenAPI/TS` codegen + native `loro-crdt` / `yjs` parity with Python `loro` / `pycrdt`) | **Good** (JSON-RPC + `yrs`/`loro` Rust crates over local IPC/WS) | **Moderate** (JSON/OpenAPI codegen + FFI bridge for `loro`/`yrs`) | **Moderate** (OpenAPI codegen; weaker native CRDT parity) |
-| **Agentic UI Dogfooding & Automation** | **Exceptional** (`herdr-webview` / `deck-browser` / Playwright DOM + AX inspection, instant HMR) | **Hard** (Fast-churning Zed crate APIs, slower Rust UI recompile loop, smaller LLM training prior) | **Moderate** (Semantics tree works, extra SDK toolchain overhead) | **Moderate** (Windows UIA works well; weaker web parity) |
+| **Embedded Canvas2D/WebGL + Lightweight TS HUD (Chosen)** | 60–120fps spatial canvas (Figma/tldraw split; zero DOM thrash on graph nodes) | **100% shared UI**—local user and tunneled collaborators run the exact same embedded web bundle | **~10–15 MB single Rust binary** (static assets compiled in) | **Winner** |
+| **GPUI (Rust / Zed)** | Best-in-class 120fps native `wgpu` | **Blocked:** No browser target—would force building and maintaining a *second* web UI for tunnel guests | Small native binary, but unstable internal Zed APIs | Rejected as primary |
+| **Avalonia (.NET / Skia)** | Solid desktop controls | Heavy (~25–35 MB `.NET+Skia` WASM cold load over tunnels); poor native text/a11y in browser | Requires .NET runtime or large self-contained bundle | Rejected |
+| **Flutter (Dart / Impeller)** | Great 2D canvas + mobile | ~10–15 MB `skwasm` web payload; weak HTML/CSS/KaTeX slide & report rendering; adds Dart toolchain | Larger bundle + third language | Rejected |
 
 ---
 
-## 3. Addressing the Legitimate Critique of "TypeScript/React"
+## Key Architectural Rules
 
-Skepticism toward TypeScript/React for a visual Miro-class tool is completely justified **when apps render thousands of canvas cards and connectors as React DOM elements inside Electron**:
-- Naive React DOM spatial canvases stutter past ~300 nodes due to browser layout/paint thrashing.
-- Electron bundles ship 150MB+ binaries and idle at 500MB–1GB RAM.
-
-Option A avoids both failure modes explicitly:
-1. **Canvas/WebGL Spatial Scene, Reactive HUD Overlay (The Figma / Excalidraw / tldraw Pattern):**
-   - The 2D spatial workspace (Simonian module boundaries, off-diagonal tension arcs, semantic zoom LODs) renders on a hardware-accelerated Canvas2D/WebGL viewport backed by an R-tree spatial index—keeping pan/zoom locked at 60–120fps even with thousands of items.
-   - React (or lightweight signals) renders *only* the active focused card overlays and surrounding HUD panels (the **Active Probe & Tension Dock**, the **Clickable Zwicky Box**, and the **Live Blueprint/Slide Preview**).
-2. **Tauri v2 / `herdr-webview` Instead of Electron:**
-   - Uses the OS-native webview (`WebView2` on Windows, `WebKit` on macOS) for a ~10MB desktop app while running the exact same frontend bundle on hosted multiplayer URLs.
-
-### When to Pick GPUI or Flutter Instead
-- **Pick GPUI (Option B)** *only if* we decide Prospector Studio is strictly a desktop power-tool and restrict hosted web URLs to a minimal form-only responder (sacrificing browser-based multiplayer canvas collaboration).
-- **Pick Flutter (Option C)** *only if* native iPad/tablet freehand pencil sketching becomes more central than keyboard/card/diagram interaction, rich document/slide rendering, and instant web link cold-loads.
+1. **No DOM Graph Thrash:** Simonian modules, seam arcs, and semantic-zoom levels render on a **Canvas2D/WebGL viewport with R-tree culling**. The TS/React layer renders *only* overlay HUD chrome (the Active Probe Dock, Clickable Zwicky Matrix, and Assertion–Evidence / Spec Preview).
+2. **Scoped Capability Links Over Tunnels:**
+   - `--mode grill-us`: Guests see only the async elicitation probe queue + live convergence summary.
+   - `--mode soka`: Close-other sees only the blinded personality/priority mirror prompts (never the host's private journal).
+   - `--mode canvas`: Full collaborative spatial canvas synced over WebSockets + CRDT (`loro`).
+3. **Strict Decoupling:** All solver math, graph validation, and compilation live in `crates/prospector-core`. The UI communicates solely via typed JSON-RPC / WebSocket events and binary CRDT deltas.

@@ -64,27 +64,30 @@ Every comparative probe permits five first-class responses—never forcing binar
 
 ---
 
-## 3. Neuro-Symbolic Turn Loop (`<20ms` Deterministic Spine + Async Scouts)
+## 3. Neuro-Symbolic Turn Loop (`<5ms` Unified Rust Spine + Subscription-First LLM Bridge)
 
 ```text
 User Input (Canvas manipulation, Sticky dump, or Probe Card click)
    │
    ▼
-[1. Schema-Constrained Semantic Compiler (Pydantic / Outlines / BAML)]
-   │  Translates informal text/edits into typed Graph + Clingo/Z3 facts
-   │  (Solves Shipman & Marshall's "Formality Considered Harmful")
+[1. Schema-Constrained Semantic Bridge (Subscription CLI / MCP / Optional HTTP API)]
+   │  Translates informal text/edits into typed ProspectGraph diffs via JSON Schema
+   │  + 1-step deterministic validate-and-repair (no local models required!)
    ▼
-[2. Parallel Deterministic Solver Pass (<5–15ms via C++/Rust kernels)]
-   ├─ Clingo (ASP): Brave/Cautious surviving morphological sets + ASPARTIX argument extensions
-   ├─ Z3 + QuickXplain: Mixed logical/budget consistency + preference-ordered Minimal Conflict Sets
-   ├─ Clarabel + HiGHS: Min-KL belief density + Credal [P_min, P_max] bounds + Bisdorff Outranking
-   └─ rustworkx: DSM Tarjan SCCs, Parnas seam cuts, & STNU Dynamic Controllability wait-rules
+[2. Unified Self-Contained Rust Solver Core (<1–5ms, Zero External Solver Deps)]
+   ├─ Kernel 1 (CDCL + Linear Bounds): Brave/Cautious morphology, Dung/Pollock arguments,
+   │            Global Resource Borders, & unified cross-domain QuickXplain conflicts
+   ├─ Kernel 2 (Epistemic & Preference): Dual-Newton Min-KL (exact conflict shadow prices),
+   │            Revised Simplex Credal [P_min, P_max] bounds, Bisdorff Ordinal Outranking,
+   │            & BED-LLM Answer-Space EIG
+   └─ Kernel 3 (Graph & Temporal): Simonian DSM Tarjan SCCs, Parnas seam cuts,
+                STNU Dynamic Controllability wait-rules, & compact Influence Diagram VoI
    │
    ▼
 [3. Active Elicitation & Scout Router (BED-LLM + ClarifyGPT + MINT)]
    ├─ Filter hypothesis particle set Θ_cand against full interaction history h_t
    ├─ Check Behavioral Divergence across candidate compiled plans (Stop if unitary!)
-   ├─ Route look-up-able unknowns to Async Background Scouts (LanceDB corpus, web, repo, paperclip)
+   ├─ Route look-up-able unknowns to Async Background Scouts (local corpus, web, repo, paperclip)
    └─ Score human-only cruxes by Answer-Space EIG / CognitiveCost -> stage next Visual Probe Card
 ```
 
@@ -101,10 +104,10 @@ Mahajan et al. (May 2026) demonstrated that stuffing 16+ elicited preferences/ru
 
 ---
 
-## 5. Local-First + Hosted Multiplayer Sync
+## 5. Local-First Open-Source Storage & Ephemeral Tunnel Multiplayer
 
-- **Local Vault (`.prospect/`):** Human-readable TOML/JSON + Markdown projections paired with a binary CRDT log (`Loro` / `yrs` via `pycrdt`) and an embedded `LanceDB`/`DuckDB` index. Personal introspection vaults remain 100% local and private by default.
-- **Hosted Sync & `"Grill Us"` / SOKA Links:** Sharing a workspace syncs only that workspace's CRDT document to a hosted relay, enabling:
-  1. **Async Nominal-Group Divergence** (teammates prospect independently for 4 minutes before seeing each other's stickies—eliminating Diehl & Stroebe production blocking and Homma's *illusion of group productivity*),
-  2. **Graph Diffing & Crux Extraction** (separating shared bedrock from value clashes and empirical belief cruxes), and
-  3. **SOKA Close-Other Mirror Links** (lightweight 4-question browser cards for trusted peers on observable/evaluative personal blind spots).
+- **Local Vault (`.prospect/`):** Plain git-friendly JSON/TOML + Markdown projections paired with a local binary CRDT log (`Loro`) and a lightweight local full-text/BM25 index over `research/texts/` and user documents. Personal introspection vaults remain 100% local and private by default—no cloud database ever stores your data.
+- **Ephemeral Tunnel Multiplayer (`prospector share`):** Instead of a hosted SaaS platform, sharing spawns an ephemeral tunnel (`cloudflared`, `ngrok`, `zrok`, or Tailscale Funnel) with a short-lived **scoped capability URL** served directly from the local Rust binary. Guests open the exact same embedded Visual Studio in any browser (zero install) for:
+  1. **Async Nominal-Group Divergence (`--mode grill-us`)** (teammates prospect independently for 4 minutes before seeing each other's stickies—eliminating Diehl & Stroebe production blocking and Homma's *illusion of group productivity*),
+  2. **Collaborative Spatial Canvas & Graph Diffing (`--mode canvas`)** (separating shared bedrock from value clashes and empirical belief cruxes), and
+  3. **SOKA Close-Other Mirror Links (`--mode soka`)** (blinded 4-question browser cards for trusted peers on observable/evaluative personal blind spots).
