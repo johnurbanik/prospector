@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 use prospector_core::brain::{BrainStore, validate_scope};
 use prospector_core::compilers::{OutputFormat, compile_agent_bundle, compile_human_report, render_output_format};
 use prospector_core::elicitation::{
-    ElicitationSessionState, GraphDiff, apply_turn, build_turn0_prompt_with_priors,
-    build_turn_prompt, init_session,
+    ElicitationSessionState, apply_turn, build_turn0_prompt_with_priors,
+    build_turn_prompt, init_session, seed_session_graph,
 };
 use prospector_core::models::ProspectGraph;
 use prospector_core::workspace_solver::WorkspaceSolver;
@@ -266,8 +266,9 @@ impl McpServer {
         let provider = make_mcp_provider(args, None).map_err(|e| (-32602, e))?;
         let model = provider.model.clone();
         let prompt = build_turn0_prompt_with_priors(&goal, &canonical, pack.as_ref(), &brain_entries);
-        let diff: GraphDiff = provider
-            .complete_json(&prompt)
+        let seed_graph = seed_session_graph(pack.as_ref(), &canonical, &goal);
+        let diff = provider
+            .complete_atomic_or_diff(&prompt, &seed_graph)
             .map_err(|e| (-32603, format!("LLM bridge failed: {e}")))?;
         let mut state = init_session(goal, pack, diff).map_err(|e| (-32603, e))?;
         if brain_requested {
@@ -327,7 +328,7 @@ impl McpServer {
             state.probe_bundle_size = n;
         }
         let prompt = build_turn_prompt(&state, &answer);
-        let diff: GraphDiff = match provider.complete_json(&prompt) {
+        let diff = match provider.complete_atomic_or_diff(&prompt, &state.graph) {
             Ok(d) => d,
             Err(e) => {
                 self.sessions.insert(session_id, state);

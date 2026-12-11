@@ -3,11 +3,19 @@
 //! Deterministic (zero-network) spine between the subscription LLM bridge and
 //! the unified Rust solver core:
 //!
+//! - [`AtomicFacts`] — the lightweight flat bridge schema (six string-list
+//!   fields) the LLM emits instead of a nested GraphDiff; [`facts_to_diff`]
+//!   deterministically translates it into ProspectGraph updates
+//!   (dimensions, incompatibilities, option costs, borders, temporal
+//!   links, arguments, scenarios, hypotheses, probes).
 //! - [`build_turn0_prompt`] — compact Turn-0 *possibility enumeration* prompt
-//!   grounded in a domain pack (seed dimensions, default borders).
+//!   grounded in a domain pack (seed dimensions, default borders): concrete
+//!   archetypes upfront plus sharp natural opening questions.
 //! - [`build_turn_prompt`] — Turn-t *solver-grounded probe synthesis* prompt
-//!   injecting QuickXplain conflicts, border tail risks, STNU wait/squeeze
-//!   alerts, open argument challenges and surviving morphological sets.
+//!   feeding the full conversation transcript and a crisp five-line
+//!   [`build_solver_brief`] (QuickXplain conflicts, border tail risks, STNU
+//!   wait/squeeze alerts, defeated arguments, unprobed provisional caps)
+//!   into the AtomicFacts probe generator.
 //! - [`apply_diff`] / [`apply_graph_diff`] — clean, deduplicating application
 //!   of structured LLM graph-diff updates to a [`ProspectGraph`].
 //! - [`synthesize_probes`] + [`score_probes`] + [`select_next_probe`] —
@@ -39,7 +47,7 @@ use crate::solvers::eig::{
     behavioral_divergence, plan_next_probe, posterior_weights,
 };
 use crate::solvers::quickxplain::ConflictMember;
-use crate::solvers::stnu::TemporalLink;
+use crate::solvers::stnu::{LinkKind, TemporalLink};
 use crate::workspace_solver::{BorderState, BorderStatus, WorkspaceDiagnostics, WorkspaceSolver};
 
 /// Minimum Plan-Decision EIG (bits) for a probe to be worth asking.
@@ -241,6 +249,62 @@ pub struct GraphDiff {
     #[serde(default)] pub notes: Vec<String>,
 }
 
+/// Lightweight flat facts an LLM returns per turn (Elicitation v2).
+///
+/// This replaces the nested GraphDiff as the *bridge* schema: frontier and
+/// especially 0.9B-1.7B models reliably emit six flat lists of short
+/// strings, whereas a giant nested GraphDiff JSON on every turn starved
+/// their reasoning and warrant discovery (see
+/// `benchmarks/grill_me_eval/RESULTS.md`). Every field defaults, so `{}`,
+/// a single string (normalised to a one-element list by the CLI bridge),
+/// or a partial object are all valid. Deterministic translation into a
+/// [`GraphDiff`] lives in [`facts_to_diff`]; the GraphDiff itself remains
+/// the internal application format (`apply_diff`) and a legacy fallback
+/// when a provider ignores the AtomicFacts prompt.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AtomicFacts {
+    /// 3-4 concrete contrasting end-to-end archetypes, each
+    /// `"<short name> :: <how it works> :: <main tradeoff>"`.
+    #[serde(default, alias = "archetype")]
+    pub archetypes: Vec<String>,
+    /// Hard limits / vetoes / non-negotiables, one plain sentence each.
+    #[serde(default, alias = "constraints")]
+    pub constraints_or_vetoes: Vec<String>,
+    /// Numeric caps with units, e.g. `"$60 USD HARD max"`, `"42 days HARD"`.
+    #[serde(default, alias = "caps")]
+    pub caps_or_borders: Vec<String>,
+    /// Candidates ruled out, `"<candidate> :: <reason it fails>"`.
+    #[serde(default, alias = "rejected")]
+    pub rejected_with_reason: Vec<String>,
+    /// Hidden bridge assumptions, `"<assumption> ; spike: <verification>"`.
+    #[serde(default, alias = "warrants")]
+    pub unspoken_warrants: Vec<String>,
+    /// Razor-sharp natural questions for the user (2-3 per turn).
+    #[serde(default, alias = "next_question")]
+    pub next_questions: Vec<String>,
+}
+
+impl AtomicFacts {
+    /// True when every field is empty (a no-op reply).
+    pub fn is_empty(&self) -> bool {
+        self.archetypes.is_empty()
+            && self.constraints_or_vetoes.is_empty()
+            && self.caps_or_borders.is_empty()
+            && self.rejected_with_reason.is_empty()
+            && self.unspoken_warrants.is_empty()
+            && self.next_questions.is_empty()
+    }
+    /// Total number of fact strings across all six fields.
+    pub fn fact_count(&self) -> usize {
+        self.archetypes.len()
+            + self.constraints_or_vetoes.len()
+            + self.caps_or_borders.len()
+            + self.rejected_with_reason.len()
+            + self.unspoken_warrants.len()
+            + self.next_questions.len()
+    }
+}
+
 /// Deterministic cleanup of a raw LLM diff before application: trim/dedupe
 /// options, swap reversed cost bounds, drop non-finite costs, fill probe
 /// expanded-choice options, and give unnamed probes stable ids.
@@ -268,6 +332,855 @@ pub fn sanitize_diff(diff: &mut GraphDiff) {
     for h in &mut diff.hypotheses_add { fix_hyp(h); }
     if let Some(list) = &mut diff.hypotheses_replace { for h in list { fix_hyp(h); } }
 }
+
+// ---------------------------------------------------------------------------
+// AtomicFacts -> GraphDiff deterministic translation (Elicitation v2)
+// ---------------------------------------------------------------------------
+
+fn clean_fact(s: &str) -> String { s.split_whitespace().collect::<Vec<_>>().join(" ").trim().trim_matches(['.', ' ']).to_string() }
+
+fn clean_fact_list(items: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let c = clean_fact(item);
+        if !c.is_empty() && seen.insert(c.to_ascii_lowercase()) { out.push(c); }
+    }
+    out
+}
+
+/// Split `"<name> :: <rest>"` (or em-dash / first short colon) into name/rest.
+fn split_name_desc(s: &str) -> (String, String) {
+    let text = clean_fact(s);
+    if let Some((a, b)) = text.split_once("::") { return (a.trim().to_string(), b.trim().to_string()); }
+    for sep in [" \u{2014} ", " \u{2013} "] {
+        if let Some((a, b)) = text.split_once(sep) && a.chars().count() <= 80 { return (a.trim().to_string(), b.trim().to_string()); }
+    }
+    if let Some((a, b)) = text.split_once(": ")
+        && a.chars().count() <= 70
+        && a.split_whitespace().count() <= 8
+    {
+        return (a.trim().to_string(), b.trim().to_string());
+    }
+    (text.clone(), String::new())
+}
+
+/// Archetype name as a morphology option label: human-readable (judge-
+/// visible keywords survive) but free of signature separators.
+fn archetype_option_label(name: &str) -> String {
+    let cleaned: String = name.chars().map(|c| if matches!(c, '|' | '=' | ',' | ';') { ' ' } else { c }).collect();
+    let flat = clean_fact(&cleaned);
+    if flat.is_empty() { "unnamed_archetype".to_string() } else { truncate(&flat, 90) }
+}
+
+const FACT_STOPWORDS: &[&str] = &["the", "and", "for", "with", "that", "this", "must", "should", "would", "from", "into", "over", "under", "only", "than", "then", "them", "they", "were", "been", "have", "has", "are", "was", "will", "your", "you", "our", "its", "it", "is", "a", "an", "per", "all"];
+
+fn significant_fact_tokens(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 3 && !FACT_STOPWORDS.contains(t))
+        .map(str::to_string)
+        .collect()
+}
+
+fn fact_token_set(text: &str) -> BTreeSet<String> { significant_fact_tokens(text).into_iter().collect() }
+
+fn slug_truncate(s: &str, max: usize) -> String {
+    let slug = slugify(s);
+    let out: String = slug.chars().take(max).collect();
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() { "item".to_string() } else { trimmed }
+}
+
+fn option_mentioned_in(text: &str, option: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let opt_lower = option.to_ascii_lowercase();
+    if !opt_lower.is_empty() && lower.contains(&opt_lower) { return true; }
+    let text_slug = slugify(&lower);
+    let opt_slug = slugify(option);
+    if opt_slug.len() >= 3 && text_slug.contains(&opt_slug) { return true; }
+    let text_tokens = fact_token_set(text);
+    let opt_tokens: Vec<String> = significant_fact_tokens(option);
+    if opt_tokens.is_empty() { return false; }
+    let covered = opt_tokens.iter().filter(|t| {
+        text_tokens.contains(*t)
+            || (t.len() >= 4 && text_tokens.iter().any(|tt| tt.len() >= 4 && (tt.contains(t.as_str()) || t.contains(tt.as_str()))))
+    }).count();
+    if covered == 0 { return false; }
+    let total = opt_tokens.len();
+    covered as f64 / total as f64 >= 0.6 && (total < 2 || covered >= 2 || covered == total)
+}
+
+fn mentioned_options(text: &str, candidates: &[(String, String)]) -> Vec<(String, String)> {
+    candidates.iter().filter(|(_, opt)| option_mentioned_in(text, opt)).cloned().collect()
+}
+
+/// Parse `dim=opt` literals a model may embed in an archetype string.
+fn parse_dim_literals(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for raw in text.split_whitespace() {
+        let token = raw.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"'));
+        let Some((left, right)) = token.split_once('=') else { continue };
+        let left_clean = left.trim();
+        let right_clean = right.trim();
+        if left_clean.len() < 2
+            || !left_clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || right_clean.is_empty()
+            || !right_clean.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            || ["cost", "price", "budget", "time", "total", "under", "below", "above"]
+                .iter()
+                .any(|w| left_clean.eq_ignore_ascii_case(w))
+        {
+            continue;
+        }
+        let pair = (slug_truncate(left_clean, 40), right_clean.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_').to_string());
+        if !pair.1.is_empty() && !out.contains(&pair) { out.push(pair); }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct ParsedNumber { value: f64, unit: String }
+
+fn normalize_unit_token(token: &str, suffix: &str, following: &[String], whole_lower: &str, had_dollar: bool) -> Option<String> {
+    let tok = token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '.')).to_ascii_lowercase();
+    let cand = if !suffix.is_empty() { suffix.to_ascii_lowercase() } else { tok };
+    let unit = match cand.as_str() {
+        "usd" | "dollars" | "dollar" | "eur" | "euros" | "$" => "USD",
+        "days" | "day" => "days",
+        "weeks" | "week" | "wks" | "wk" => "weeks",
+        "months" | "month" | "mo" => "months",
+        "hours/week" | "hours-per-week" | "hrs/week" => "hours/week",
+        "hours" | "hour" | "hrs" | "hr" => {
+            let week_nearby = following.iter().take(2).any(|t| t.contains("week"));
+            if week_nearby || whole_lower.contains("hours/week") || whole_lower.contains("per week") { "hours/week" } else { "hours" }
+        }
+        "minutes" | "minute" | "mins" | "min" => "minutes",
+        "%" | "percent" => "%",
+        "grams" | "gram" => "g",
+        "kg" => "kg",
+        "mw" => "mW",
+        "acres" | "acre" => "acres",
+        other => {
+            let plural = format!("{other}s");
+            return match plural.as_str() {
+                "dayss" => Some("days".to_string()),
+                "weekss" => Some("weeks".to_string()),
+                "monthss" => Some("months".to_string()),
+                "hourss" => Some("hours".to_string()),
+                "minutes" => Some("minutes".to_string()),
+                "acress" => Some("acres".to_string()),
+                _ if had_dollar => Some("USD".to_string()),
+                _ => None,
+            };
+        }
+    };
+    Some(unit.to_string())
+}
+
+/// True for ISO date-shaped tokens (`YYYY-MM-DD`, optional trailing
+/// punctuation/suffix): these must never parse as numeric cap ranges
+/// (`2027-03-01` -> schedule_days=2027 was a PR #9 red-team repro).
+fn is_iso_date_token(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | ',' | ';' | '.'));
+    let parts: Vec<&str> = t.split('-').collect();
+    if parts.len() != 3 { return false; }
+    let digits = |s: &str, n: usize| s.len() == n && s.chars().all(|c| c.is_ascii_digit());
+    digits(parts[0], 4)
+        && digits(parts[1], 2)
+        && parts[2].len() >= 2
+        && parts[2].chars().take(2).all(|c| c.is_ascii_digit())
+}
+
+fn parse_leading_number(token: &str) -> Option<(f64, String, Option<f64>)> {
+    let t = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"'));
+    if t.starts_with('-') || is_iso_date_token(t) { return None; }
+    let had_range_dash = t.contains('-') && t.chars().next().is_some_and(|c| c.is_ascii_digit());
+    if had_range_dash {
+        let mut parts = t.splitn(2, '-');
+        let a: f64 = parts.next()?.trim().trim_end_matches(',').parse().ok()?;
+        let rest = parts.next()?;
+        let (b_str, suffix) = split_leading_numeric(rest);
+        let b: f64 = b_str.replace(',', "").parse().ok()?;
+        return Some((a, suffix.to_string(), Some(b)));
+    }
+    let (num_str, suffix) = split_leading_numeric(t.trim_start_matches('$'));
+    if num_str.is_empty() { return None; }
+    let value: f64 = num_str.replace(',', "").parse().ok()?;
+    if !value.is_finite() { return None; }
+    Some((value, suffix.to_string(), None))
+}
+
+fn split_leading_numeric(token: &str) -> (&str, &str) {
+    let mut end = 0usize;
+    for (i, c) in token.char_indices() {
+        if c.is_ascii_digit() || c == '.' || c == ',' { end = i + c.len_utf8(); } else { break; }
+    }
+    (&token[..end], &token[end..])
+}
+
+/// First number in a cap string with its unit (scanning past counts like
+/// "for 8 people" until a recognised unit or a `$` amount appears).
+fn parse_number_unit(text: &str) -> Option<ParsedNumber> {
+    let normalized = text.replace(['\u{2013}', '\u{2014}'], "-");
+    let lower = normalized.to_ascii_lowercase();
+    let tokens: Vec<String> = normalized.split_whitespace().map(str::to_string).collect();
+    let mut fallback: Option<ParsedNumber> = None;
+    for (i, token) in tokens.iter().enumerate() {
+        let had_dollar = token.contains('$');
+        let Some((value, suffix, _range_upper)) = parse_leading_number(token) else { continue };
+        let following: Vec<String> = tokens.iter().skip(i + 1).take(3).cloned().collect();
+        let next_token = tokens.get(i + 1).cloned().unwrap_or_default();
+        let unit = normalize_unit_token(&next_token, &suffix, &following, &lower, had_dollar)
+            .or_else(|| if suffix.is_empty() { None } else { normalize_unit_token(&suffix, "", &following, &lower, had_dollar) });
+        let inferred = if lower.contains('$') || ["budget", "cost", "bom", "price", "usd", "dollar"].iter().any(|w| lower.contains(w)) {
+            "USD"
+        } else if lower.contains("per week") || lower.contains("weekly") {
+            "hours/week"
+        } else if ["deadline", "schedule", "pilot"].iter().any(|w| lower.contains(w)) {
+            "days"
+        } else {
+            "units"
+        };
+        let parsed = ParsedNumber { value, unit: unit.unwrap_or_else(|| inferred.to_string()) };
+        if parsed.unit != "units" { return Some(parsed); }
+        if fallback.is_none() { fallback = Some(parsed); }
+    }
+    fallback
+}
+
+fn parse_dollar_amount(text: &str) -> Option<f64> {
+    text.split_whitespace()
+        .filter(|t| t.contains('$'))
+        .find_map(|t| parse_leading_number(t.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '$')).map(|(v, _, _)| v))
+}
+
+fn has_temporal_keyword(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["lead time", "lead-time", "prep", "cook", "bake", "simmer", "fab", "fabrication", "pcba", "delivery", "deliver", "wait", "bring-up", "bringup", "turnaround", "takes ", "window", "reheat", "ship in", "finish in", "complete in", "deadline in"]
+        .iter()
+        .any(|k| lower.contains(k))
+}
+
+/// Deterministic `(lower, upper, unit)` time window from a constraint
+/// string (hyphen ranges, "between A and B days", or a single duration).
+fn parse_temporal_window(text: &str) -> Option<(f64, f64, String)> {
+    let normalized = text.replace('\u{2013}', "-");
+    let tokens: Vec<String> = normalized.split_whitespace().map(str::to_string).collect();
+    if !has_temporal_keyword(text) { return None; }
+    for (i, token) in tokens.iter().enumerate() {
+        let clean_tok = token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']'));
+        let time_unit = |t: &str| -> Option<String> {
+            let owned = t.to_ascii_lowercase();
+            match owned.trim_end_matches(|c: char| !c.is_ascii_alphabetic() && c != '/') {
+                "days" | "day" => Some("days".to_string()),
+                "weeks" | "week" => Some("weeks".to_string()),
+                "months" | "month" => Some("months".to_string()),
+                "hours" | "hour" | "hrs" => Some("hours".to_string()),
+                "minutes" | "minute" | "mins" | "min" => Some("minutes".to_string()),
+                _ => None,
+            }
+        };
+        if let Some(unit) = time_unit(clean_tok) {
+            if i == 0 { continue; }
+            let prev = tokens[i - 1].trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']'));
+            if let Some((a, _suffix, Some(b))) = parse_leading_number(prev) {
+                if a >= 0.0 && b >= 0.0 { return Some((a.min(b), a.max(b), unit)); }
+                continue;
+            }
+            if i >= 3 {
+                let sep = tokens[i - 2].trim_matches(|c: char| matches!(c, ',' | ';'));
+                let earlier = tokens[i - 3].trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']'));
+                if ["and", "to", "-", "or"].contains(&sep.to_ascii_lowercase().as_str())
+                    && let (Some((a, _, None)), Some((b, _, None))) = (parse_leading_number(earlier), parse_leading_number(prev))
+                    && a >= 0.0 && b >= 0.0
+                {
+                    return Some((a.min(b), a.max(b), unit));
+                }
+            }
+            if let Some((v, _, None)) = parse_leading_number(prev)
+                && v > 0.0
+            {
+                // Round the halved lower bound to 1 decimal place
+                // (v=3 -> 1.5, not the old (1.5).round()*10/10 = 2.0).
+                return Some((((v * 0.5) * 10.0).round() / 10.0, v, unit));
+            }
+        }
+        // "14-28-day" style single token.
+        if let Some((a, suffix, Some(b))) = parse_leading_number(clean_tok)
+            && let Some(unit) = time_unit(&suffix)
+            && a >= 0.0 && b >= 0.0
+        {
+            return Some((a.min(b), a.max(b), unit));
+        }
+    }
+    None
+}
+
+fn border_unit_keywords(unit: &str) -> &'static [&'static str] {
+    match unit.to_ascii_lowercase().as_str() {
+        "usd" => &["budget", "cost", "bom", "price", "spend", "total"],
+        "days" | "weeks" => &["schedule", "deadline", "pilot", "ship", "bring", "timeline", "days", "weeks"],
+        "hours/week" => &["weekly", "hours", "week"],
+        "minutes" => &["minute", "minutes", "time", "cook", "prep"],
+        "months" => &["month", "months", "timeline", "horizon"],
+        "hours" => &["hour", "hours", "time"],
+        _ => &[],
+    }
+}
+
+fn deterministic_border_id(unit: &str, text_lower: &str) -> String {
+    match unit.to_ascii_lowercase().as_str() {
+        "usd" => if text_lower.contains("bom") || text_lower.contains("unit") { "unit_bom_usd".to_string() } else { "budget_usd".to_string() },
+        "days" => if text_lower.contains("schedule") || text_lower.contains("pilot") || text_lower.contains("ship") { "schedule_days".to_string() } else { "deadline_days".to_string() },
+        "weeks" => "schedule_weeks".to_string(),
+        "hours/week" => "weekly_hours".to_string(),
+        "minutes" => "time_minutes".to_string(),
+        "months" => "time_months".to_string(),
+        "hours" => "time_hours".to_string(),
+        other => format!("{}_cap", slug_truncate(other, 24)),
+    }
+}
+
+/// Semantic scope qualifiers that distinguish two caps sharing a unit:
+/// a per-unit BOM cap and a total project budget are different borders
+/// even though both are USD (PR #9 red-team: merging them silently
+/// overwrote one ceiling with the other).
+const CAP_UNIT_SCOPE: &[&str] = &["unit", "unit_bom", "bom", "per_unit"];
+const CAP_TOTAL_SCOPE: &[&str] = &["total", "project", "overall", "aggregate"];
+
+fn cap_qualifier_tokens(text_lower: &str) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = text_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    if text_lower.contains("per unit") || text_lower.contains("per_unit") { out.insert("per_unit".to_string()); out.insert("unit".to_string()); }
+    if text_lower.contains("unit_bom") { out.insert("unit".to_string()); out.insert("bom".to_string()); }
+    out
+}
+
+/// True when both texts carry scope qualifiers from opposite scopes
+/// (unit-scope vs total-scope) \u{2014} such caps must never share a border.
+fn cap_qualifiers_conflict(a_text: &str, b_text: &str) -> bool {
+    let a = cap_qualifier_tokens(&a_text.to_ascii_lowercase());
+    let b = cap_qualifier_tokens(&b_text.to_ascii_lowercase());
+    let has = |set: &BTreeSet<String>, group: &[&str]| group.iter().any(|g| set.contains(*g));
+    (has(&a, CAP_UNIT_SCOPE) && has(&b, CAP_TOTAL_SCOPE)) || (has(&a, CAP_TOTAL_SCOPE) && has(&b, CAP_UNIT_SCOPE))
+}
+
+fn choose_border_id(graph: &ProspectGraph, new_borders: &[ResourceBorder], unit: &str, text: &str) -> String {
+    let text_lower = text.to_ascii_lowercase();
+    let existing: Vec<&ResourceBorder> = graph.resource_borders.iter().chain(new_borders.iter()).filter(|b| b.unit.eq_ignore_ascii_case(unit)).collect();
+    // Never merge into a border whose semantic qualifiers conflict with
+    // this cap (e.g. a total-project cap must not reuse the unit-BOM
+    // border, even when it is the only same-unit border).
+    let compatible: Vec<&&ResourceBorder> = existing.iter()
+        .filter(|b| !cap_qualifiers_conflict(text, &format!("{} {}", b.id, b.label)))
+        .collect();
+    if compatible.len() == 1 { return compatible[0].id.clone(); }
+    if !compatible.is_empty() {
+        let det = deterministic_border_id(unit, &text_lower);
+        if compatible.iter().any(|b| b.id == det) { return det; }
+        let group = border_unit_keywords(unit);
+        let mut best: Option<(&ResourceBorder, usize)> = None;
+        for b in &compatible {
+            let hay = format!("{} {}", b.id, b.label).to_ascii_lowercase();
+            let score = group.iter().filter(|k| text_lower.contains(**k) && hay.contains(**k)).count();
+            if score > 0 && best.as_ref().is_none_or(|(_, s)| score > *s) { best = Some((b, score)); }
+        }
+        if let Some((b, _)) = best { return b.id.clone(); }
+        return compatible[0].id.clone();
+    }
+    // No compatible border: mint a distinct deterministic id, disambiguated
+    // by scope if the base id is already taken by a conflicting border.
+    let det = deterministic_border_id(unit, &text_lower);
+    if !existing.iter().any(|b| b.id == det) { return det; }
+    let tokens = cap_qualifier_tokens(&text_lower);
+    let suffix = if CAP_TOTAL_SCOPE.iter().any(|g| tokens.contains(*g)) { "total" } else { "unit" };
+    let mut candidate = format!("{det}_{suffix}");
+    let mut n = 2usize;
+    while existing.iter().any(|b| b.id == candidate) {
+        candidate = format!("{det}_{suffix}-{n}");
+        n += 1;
+    }
+    candidate
+}
+
+fn is_hard_cap_text(text_lower: &str) -> bool {
+    !(["roughly", "about", "around", "target", "prefer", "stretch", "flexible", "approximately", "~"].iter().any(|w| text_lower.contains(w))
+        && !text_lower.contains("hard"))
+}
+
+fn veto_like_text(text_lower: &str) -> bool {
+    let tokens = fact_token_set(text_lower);
+    let raw_words: Vec<&str> = text_lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    raw_words.iter().any(|t| ["must", "never", "veto", "forbidden", "prohibited", "banned", "allergy", "allergic", "anaphylaxis"].contains(t))
+        || tokens.iter().any(|t| ["never", "veto", "forbidden", "prohibited", "banned", "allergy", "allergic", "anaphylaxis"].contains(&t.as_str()))
+        || ["must not", "cannot", "can not", "non-negotiable", "non negotiable", "hard cap", "hard veto", "not allowed", "must hold"].iter().any(|p| text_lower.contains(p))
+        || text_lower.starts_with("no ")
+}
+
+fn stub_module(id: &str, name: &str, purpose: &str) -> Module {
+    Module { id: id.to_string(), name: name.to_string(), purpose: purpose.to_string(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new() }
+}
+
+fn unique_fact_id(base: &str, used: &mut BTreeSet<String>) -> String {
+    let mut candidate = base.to_string();
+    let mut n = 2usize;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{base}-{n}");
+        n += 1;
+    }
+    candidate
+}
+
+struct ParsedArchetype { name: String, option_label: String, full: String, desc: String, literals: Vec<(String, String)> }
+
+/// A usable archetype name carries at least one alphanumeric character
+/// and is not a bare literal placeholder (`null`/`true`/`false`/`none`/`{}`).
+fn is_valid_archetype_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) { return false; }
+    !matches!(trimmed.to_ascii_lowercase().as_str(), "null" | "true" | "false" | "none" | "{}" | "[]" | "n/a" | "na")
+}
+
+/// Deterministically translate flat [`AtomicFacts`] into a [`GraphDiff`]
+/// against `graph` (the seeded graph at Turn 0, the live graph at Turn t):
+///
+/// - `archetypes` -> an `archetype` dimension (option = short archetype
+///   name), one Simonian module per archetype carrying the verbatim
+///   string, `dim=opt` litterals found inside archetypes become extra
+///   dimensions, one hypothesis per archetype, and a `$`-cost becomes an
+///   option cost on the USD border when one is known.
+/// - `constraints_or_vetoes` -> veto scenarios (reusing a duplicate
+///   existing scenario's id so Turn-t confirmations mark it confirmed),
+///   non-goals for exclusion phrasing, temporal links for lead/prep
+///   windows, pairwise incompatibilities between mentioned options, and
+///   argument claims in a `design_constraints` module.
+/// - `caps_or_borders` -> hard/soft resource borders (reusing an existing
+///   same-unit border where one exists so confirmations clear
+///   provisional ceilings).
+/// - `rejected_with_reason` -> `Rejected: <candidate> \u{2014} <reason>`
+///   argument claims, rejection scenarios, and single/pair option
+///   eliminations when the candidate names known options.
+/// - `unspoken_warrants` -> Toulmin arguments (warrant = assumption,
+///   undercutter = spike/verification) in `warrants_and_spikes`.
+/// - `next_questions` -> candidate [`ProbeCard`]s (`llm_atomic-*` ids),
+///   classified by keyword into the five typed moves.
+///
+/// A clear archetype choice (chosen archetype restated in `archetypes`
+/// plus a different archetype in `rejected_with_reason`, against a
+/// pre-existing archetype dimension) also yields a lock.
+pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
+    let mut diff = GraphDiff::default();
+    let archetype_strs = clean_fact_list(&facts.archetypes);
+    let constraints = clean_fact_list(&facts.constraints_or_vetoes);
+    let caps = clean_fact_list(&facts.caps_or_borders);
+    let rejected = clean_fact_list(&facts.rejected_with_reason);
+    let warrants = clean_fact_list(&facts.unspoken_warrants);
+    let questions = clean_fact_list(&facts.next_questions);
+
+    // Caps first: archetype option costs need to know the USD border.
+    let mut new_borders: Vec<ResourceBorder> = Vec::new();
+    for cap in &caps {
+        let Some(parsed) = parse_number_unit(cap) else {
+            diff.notes.push(format!("cap without a numeric value (recorded for prose only): {}", truncate(cap, 160)));
+            continue;
+        };
+        let id = choose_border_id(graph, &new_borders, &parsed.unit, cap);
+        let border = ResourceBorder {
+            provisional: true, id: id.clone(), label: truncate(cap, 80), ceiling: parsed.value,
+            unit: parsed.unit.clone(), hard_limit: is_hard_cap_text(&cap.to_ascii_lowercase()), stretch_ceiling: None,
+        };
+        if let Some(existing) = new_borders.iter_mut().find(|b| b.id == id) { *existing = border; } else { new_borders.push(border); }
+    }
+    diff.borders_add.clone_from(&new_borders);
+
+    // Archetypes. Empty / non-alphanumeric / literal-placeholder names
+    // (`::`, `null`, `true`, `{}` from small-model drift) are rejected
+    // outright \u{2014} they would otherwise become junk dimension options.
+    let mut parsed_arch: Vec<ParsedArchetype> = Vec::new();
+    for raw in &archetype_strs {
+        let (name, desc) = split_name_desc(raw);
+        let name = if name.is_empty() { raw.clone() } else { name };
+        if !is_valid_archetype_name(&name) { continue; }
+        let option_label = archetype_option_label(&name);
+        if parsed_arch.iter().any(|p| p.option_label.eq_ignore_ascii_case(&option_label)) { continue; }
+        parsed_arch.push(ParsedArchetype { name: truncate(&name, 90), option_label, full: truncate(raw, 400), desc: truncate(&desc, 300), literals: parse_dim_literals(raw) });
+    }
+    if !parsed_arch.is_empty() {
+        diff.dimensions_add.push(MorphologicalDimension {
+            id: "archetype".to_string(), label: "Archetype".to_string(),
+            options: parsed_arch.iter().map(|p| p.option_label.clone()).collect(),
+        });
+        let mut literal_dims: Vec<(String, Vec<String>)> = Vec::new();
+        for p in &parsed_arch {
+            for (dim, opt) in &p.literals {
+                if let Some((_, opts)) = literal_dims.iter_mut().find(|(d, _)| d == dim) {
+                    if !opts.contains(opt) { opts.push(opt.clone()); }
+                } else {
+                    literal_dims.push((dim.clone(), vec![opt.clone()]));
+                }
+            }
+        }
+        for (dim, opts) in literal_dims {
+            diff.dimensions_add.push(MorphologicalDimension { id: dim.clone(), label: dim.replace('_', " "), options: opts });
+        }
+        let usd_border = graph.resource_borders.iter().chain(new_borders.iter())
+            .find(|b| b.unit.eq_ignore_ascii_case("USD"))
+            .map(|b| b.id.clone());
+        for p in &parsed_arch {
+            diff.modules_add.push(Module {
+                id: format!("arch-{}", slug_truncate(&p.name, 44)), name: p.name.clone(), purpose: p.full.clone(),
+                aggregate_summary: if p.desc.is_empty() || p.desc == p.name { String::new() } else { p.desc.clone() },
+                phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(),
+            });
+            let mut plan_parts = vec![format!("archetype={}", p.option_label)];
+            for (dim, opt) in &p.literals { plan_parts.push(format!("{dim}={opt}")); }
+            diff.hypotheses_add.push(Hypothesis { id: format!("hyp-{}", slug_truncate(&p.name, 44)), prior: 1.0, answer_model: BTreeMap::new(), winning_plan: plan_parts.join("|") });
+            if let (Some(border_id), Some(amount)) = (&usd_border, parse_dollar_amount(&p.full))
+                && amount > 0.0
+            {
+                diff.option_costs_add.push(OptionCost {
+                    dimension: "archetype".to_string(), option: p.option_label.clone(), border_id: border_id.clone(),
+                    lower: ((amount * 0.7) * 10.0).round() / 10.0, upper: amount,
+                });
+            }
+        }
+    }
+
+    // Candidate options for mention-matching: live graph + new archetypes.
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(field) = &graph.morphology {
+        for d in &field.dimensions {
+            for o in &d.options {
+                let pair = (d.id.clone(), o.clone());
+                if !candidates.contains(&pair) { candidates.push(pair); }
+            }
+        }
+    }
+    for p in &parsed_arch {
+        let pair = ("archetype".to_string(), p.option_label.clone());
+        if !candidates.contains(&pair) { candidates.push(pair); }
+        for lit in &p.literals {
+            if !candidates.contains(lit) { candidates.push(lit.clone()); }
+        }
+    }
+
+    let mut arg_ids: BTreeSet<String> = graph.modules.iter().flat_map(|m| &m.arguments).map(|a| a.id.clone()).collect();
+    let mut scenario_ids: BTreeSet<String> = graph.scenarios.iter().map(|s| s.id.clone()).collect();
+    let mut stub_ids: BTreeSet<String> = BTreeSet::new();
+    let push_stub = |diff: &mut GraphDiff, stub_ids: &mut BTreeSet<String>, id: &str, name: &str, purpose: &str| {
+        if stub_ids.insert(id.to_string()) && !graph.modules.iter().any(|m| m.id == id) {
+            diff.modules_add.push(stub_module(id, name, purpose));
+        }
+    };
+
+    // Constraints / vetoes.
+    for c in &constraints {
+        let lower = c.to_ascii_lowercase();
+        let veto = veto_like_text(&lower);
+        let template = ScenarioTest {
+            id: slug_truncate(c, 48), module_id: None, stimulus: truncate(c, 280), context: "AtomicFacts constraint/veto".to_string(),
+            expected_outcome: truncate(c, 280), is_veto_invariant: veto,
+        };
+        if let Some(existing) = find_duplicate_scenario(&graph.scenarios, &template).or_else(|| diff.scenarios_add.iter().find(|s| scenarios_duplicate(s, &template))) {
+            let mut sc = existing.clone();
+            sc.is_veto_invariant = sc.is_veto_invariant || veto;
+            if !diff.scenarios_add.iter().any(|s| s.id == sc.id) { diff.scenarios_add.push(sc); }
+        } else {
+            let id = unique_fact_id(&slug_truncate(c, 48), &mut scenario_ids);
+            diff.scenarios_add.push(ScenarioTest {
+                id, module_id: None, stimulus: truncate(c, 280), context: "AtomicFacts constraint/veto".to_string(),
+                expected_outcome: if veto { format!("Veto \u{2014} must hold: {}", truncate(c, 220)) } else { truncate(c, 280) },
+                is_veto_invariant: veto,
+            });
+        }
+        let first_word = lower.split_whitespace().next().unwrap_or_default().to_string();
+        if first_word == "no" || first_word == "not" || lower.contains("non-goal") || lower.contains("out of scope") {
+            diff.non_goals_add.push(truncate(c, 200));
+        }
+        if let Some((lo, hi, unit)) = parse_temporal_window(c) {
+            let kind = if ["lead", "vendor", "supplier", "external", "deliver", "fab", "wait"].iter().any(|k| lower.contains(k)) { LinkKind::Contingent } else { LinkKind::Requirement };
+            diff.temporal_links_add.push(TemporalLink {
+                id: slug_truncate(c, 44), source_event: "start".to_string(),
+                target_event: compact_event_name(c), lower: lo, upper: hi, kind,
+            });
+            let _ = unit;
+        }
+        push_stub(&mut diff, &mut stub_ids, "design_constraints", "Design Constraints", "Constraints and vetoes stated during elicitation.");
+        let arg_id = unique_fact_id(&slug_truncate(c, 48), &mut arg_ids);
+        diff.arguments_add.push(ArgumentAddition {
+            module_id: "design_constraints".to_string(),
+            argument: ArgumentNode {
+                id: arg_id, claim: truncate(c, 260), grounds: vec![],
+                warrant: extract_after_keyword(c).unwrap_or_default(), rebutters: vec![], undercutters: vec![], supports: vec![],
+            },
+        });
+        let mentioned = mentioned_options(c, &candidates);
+        if mentioned.len() >= 2 {
+            let second = mentioned.iter().skip(1).find(|(d, _)| *d != mentioned[0].0);
+            if let Some((dim_b, opt_b)) = second {
+                diff.incompatibilities_add.push(CrossConsistencyRule {
+                    dim_a: mentioned[0].0.clone(), opt_a: mentioned[0].1.clone(), dim_b: dim_b.clone(), opt_b: opt_b.clone(),
+                    layer: if ["budget", "cost", "time", "squeeze", "environment", "allergy"].iter().any(|k| lower.contains(k)) { ConsistencyLayer::Empirical } else { ConsistencyLayer::Logical },
+                    reason: truncate(c, 150),
+                });
+            } else if veto && ["cannot both", "incompatible", "either"].iter().any(|k| lower.contains(k)) {
+                diff.nogoods_add.push(NaryIncompatibility {
+                    options: vec![ChoiceRef { dimension: mentioned[0].0.clone(), option: mentioned[0].1.clone() }, ChoiceRef { dimension: mentioned[1].0.clone(), option: mentioned[1].1.clone() }],
+                    layer: ConsistencyLayer::Empirical, reason: truncate(c, 150),
+                });
+            }
+        }
+    }
+
+    // Rejected candidates with reasons.
+    for r in &rejected {
+        let (name, reason) = split_name_desc(r);
+        let name = if name.is_empty() { r.clone() } else { name };
+        let reason_full = if reason.is_empty() { r.clone() } else { reason };
+        push_stub(&mut diff, &mut stub_ids, "rejected_options", "Rejected Options", "Candidates explicitly ruled out during elicitation, with reasons.");
+        let arg_id = unique_fact_id(&format!("rej-{}", slug_truncate(&name, 42)), &mut arg_ids);
+        diff.arguments_add.push(ArgumentAddition {
+            module_id: "rejected_options".to_string(),
+            argument: ArgumentNode {
+                id: arg_id, claim: truncate(&format!("Rejected: {name} \u{2014} {reason_full}"), 280),
+                grounds: vec![truncate(&reason_full, 220)], warrant: String::new(), rebutters: vec![], undercutters: vec![], supports: vec![],
+            },
+        });
+        let scen_id = unique_fact_id(&format!("rejected-{}", slug_truncate(&name, 40)), &mut scenario_ids);
+        diff.scenarios_add.push(ScenarioTest {
+            id: scen_id, module_id: Some("rejected_options".to_string()), stimulus: truncate(&name, 200),
+            context: "Explicitly rejected candidate".to_string(), expected_outcome: truncate(&format!("Do not use: {reason_full}"), 280),
+            // A rejection is already decided \u{2014} never a Tier-0 veto probe.
+            is_veto_invariant: false,
+        });
+        // P0 (PR #9 red-team): match ONLY the rejected-option side before
+        // '::', never the reason text \u{2014} reasons routinely name the CHOSEN
+        // option (\u201cuser chose Alpha LoRa instead\u201d), and matching the full
+        // string emitted a singleton nogood eliminating the chosen option.
+        let mentioned = mentioned_options(&name, &candidates);
+        if mentioned.len() == 1 {
+            diff.nogoods_add.push(NaryIncompatibility {
+                options: vec![ChoiceRef { dimension: mentioned[0].0.clone(), option: mentioned[0].1.clone() }],
+                layer: ConsistencyLayer::Empirical, reason: truncate(r, 170),
+            });
+        } else if mentioned.len() >= 2 {
+            match mentioned.iter().skip(1).find(|(d, _)| *d != mentioned[0].0) {
+                Some((dim_b, opt_b)) => diff.incompatibilities_add.push(CrossConsistencyRule {
+                    dim_a: mentioned[0].0.clone(), opt_a: mentioned[0].1.clone(), dim_b: dim_b.clone(), opt_b: opt_b.clone(),
+                    layer: ConsistencyLayer::Empirical, reason: truncate(r, 150),
+                }),
+                None => diff.nogoods_add.push(NaryIncompatibility {
+                    options: vec![ChoiceRef { dimension: mentioned[0].0.clone(), option: mentioned[0].1.clone() }, ChoiceRef { dimension: mentioned[1].0.clone(), option: mentioned[1].1.clone() }],
+                    layer: ConsistencyLayer::Empirical, reason: truncate(r, 150),
+                }),
+            }
+        }
+    }
+
+    // Unspoken warrants + spikes.
+    for w in &warrants {
+        push_stub(&mut diff, &mut stub_ids, "warrants_and_spikes", "Warrants & Spikes", "Unspoken bridge assumptions and the spikes that verify them.");
+        let mut spike: Option<String> = None;
+        let mut claim_part = w.clone();
+        for part in w.split(';') {
+            let p = part.trim();
+            let pl = p.to_ascii_lowercase();
+            if let Some(rest) = pl.strip_prefix("spike:").or_else(|| pl.strip_prefix("verify:")).or_else(|| pl.strip_prefix("mitigation:")) {
+                let _ = rest;
+                spike = Some(p.to_string());
+                claim_part = w.split(';').next().unwrap_or(w).trim().to_string();
+                break;
+            }
+        }
+        let arg_id = unique_fact_id(&slug_truncate(&claim_part, 48), &mut arg_ids);
+        let undercutter = spike.unwrap_or_else(|| format!("Empirical spike: verify this warrant before locking \u{2014} {}", truncate(w, 180)));
+        diff.arguments_add.push(ArgumentAddition {
+            module_id: "warrants_and_spikes".to_string(),
+            argument: ArgumentNode {
+                id: arg_id, claim: truncate(&claim_part, 220), grounds: vec![], warrant: truncate(w, 340),
+                rebutters: vec![], undercutters: vec![undercutter], supports: vec![],
+            },
+        });
+    }
+
+    // Archetype lock inference (pre-existing archetype dimension only).
+    if let Some(field) = &graph.morphology
+        && let Some(arch_dim) = field.dimensions.iter().find(|d| d.id == "archetype")
+    {
+        let chosen: Vec<String> = arch_dim.options.iter()
+            .filter(|o| parsed_arch.iter().any(|p| p.option_label == **o) || archetype_strs.iter().any(|s| option_mentioned_in(s, o)))
+            .cloned().collect();
+        // Match only the rejected candidate NAME (before "::"), never the
+        // reason \u{2014} reasons routinely name the chosen archetype
+        // (\u201cuser chose X instead\u201d), which would self-veto the lock.
+        let rejected_opts: Vec<String> = arch_dim.options.iter()
+            .filter(|o| rejected.iter().any(|r| option_mentioned_in(&split_name_desc(r).0, o)))
+            .cloned().collect();
+        if chosen.len() == 1 && !rejected_opts.is_empty() && !rejected_opts.contains(&chosen[0]) {
+            diff.locked_add.insert("archetype".to_string(), chosen[0].clone());
+        }
+    }
+
+    // Next questions -> candidate probes.
+    let arch_labels: Vec<String> = parsed_arch.iter().map(|p| p.option_label.clone()).collect();
+    for (idx, q) in questions.iter().enumerate() {
+        diff.probes.push(atomic_question_probe(q, idx, graph, &new_borders, &arch_labels, &candidates));
+    }
+    diff
+}
+
+fn compact_event_name(text: &str) -> String {
+    let words: Vec<String> = significant_fact_tokens(text).into_iter().take(3).collect();
+    if words.is_empty() { "finish".to_string() } else { words.join("_") }
+}
+
+fn extract_after_keyword(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    for kw in [" because ", " since ", " reason: ", " \u{2014} "] {
+        if let Some(pos) = lower.find(kw) {
+            let rest = text[pos + kw.len()..].trim();
+            if !rest.is_empty() && rest.chars().count() <= 220 { return Some(truncate(rest, 220)); }
+        }
+    }
+    None
+}
+
+fn atomic_question_probe(question: &str, idx: usize, graph: &ProspectGraph, new_borders: &[ResourceBorder], arch_labels: &[String], candidates: &[(String, String)]) -> ProbeCard {
+    let lower = question.to_ascii_lowercase();
+    let kind = if ["assum", "warrant", "must be true", "unspoken", "believe", "hidden"].iter().any(|k| lower.contains(k)) {
+        ElicitationMoveKind::HiddenWarrant
+    } else if ["conflict", "bend", "relax"].iter().any(|k| lower.contains(k)) {
+        ElicitationMoveKind::TensionCloud
+    } else if ["budget", "cost", "ceiling", "deadline", "timeline", "schedule", "$", "cap"].iter().any(|k| lower.contains(k)) && ["keep", "raise", "which", "move", "confirm"].iter().any(|k| lower.contains(k)) {
+        ElicitationMoveKind::ExpandedTradeoff
+    } else if ["what if", "boundary", "worst", "happens", "expires", "times out", "breaks"].iter().any(|k| lower.contains(k)) || lower.starts_with("if ") || lower.contains(" when ") {
+        ElicitationMoveKind::BoundaryScenario
+    } else if ["which", "choose", "prefer", "pick", "between"].iter().any(|k| lower.contains(k)) {
+        ElicitationMoveKind::SpaceSplitter
+    } else if ["versus", " vs", "tradeoff", "trade-off", "either or"].iter().any(|k| lower.contains(k)) {
+        ElicitationMoveKind::ExpandedTradeoff
+    } else {
+        ElicitationMoveKind::HiddenWarrant
+    };
+    let mut target_ids: Vec<String> = Vec::new();
+    for b in graph.resource_borders.iter().chain(new_borders.iter()) {
+        if (lower.contains(&b.id.to_ascii_lowercase()) || b.label.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 4).filter(|w| lower.contains(w)).count() >= 2)
+            && !target_ids.contains(&b.id)
+        {
+            target_ids.push(b.id.clone());
+        }
+    }
+    for sc in &graph.scenarios {
+        if lower.contains(&sc.id.to_ascii_lowercase()) && !target_ids.contains(&sc.id) { target_ids.push(sc.id.clone()); }
+    }
+    let mentioned_labels = mentioned_options(question, candidates);
+    let (a_label, b_label): (String, String) = match kind {
+        ElicitationMoveKind::SpaceSplitter => {
+            let mentioned_opts: Vec<String> = mentioned_labels.iter().map(|(_, o)| o.clone()).collect();
+            let a = mentioned_opts.first().cloned().or_else(|| arch_labels.first().cloned()).unwrap_or_else(|| "Option described first in the question".to_string());
+            let b = mentioned_opts.get(1).cloned().or_else(|| arch_labels.get(1).cloned()).unwrap_or_else(|| "Option described second in the question".to_string());
+            (a, b)
+        }
+        ElicitationMoveKind::HiddenWarrant => ("Warrant holds; proceed on this claim".to_string(), "Warrant fails; add a spike or fallback".to_string()),
+        ElicitationMoveKind::TensionCloud => ("Relax the first-named assumption in the question".to_string(), "Relax the alternative (budget, schedule, or scope)".to_string()),
+        ElicitationMoveKind::ExpandedTradeoff => ("Keep the current cap / first option".to_string(), "Move the cap / pick the alternative".to_string()),
+        ElicitationMoveKind::BoundaryScenario => ("Must hold (veto invariant); redesign around it".to_string(), "Depends on context (name the context)".to_string()),
+    };
+    let target_dimension = if kind == ElicitationMoveKind::SpaceSplitter
+        && (graph.morphology.as_ref().is_some_and(|f| f.dimensions.iter().any(|d| d.id == "archetype")) || !arch_labels.is_empty())
+    {
+        Some("archetype".to_string())
+    } else { None };
+    let mut probe = base_probe(
+        format!("llm_atomic-{}-{}", idx + 1, slug_truncate(question, 52)), kind,
+        truncate(question, 340), "LLM-proposed next question from AtomicFacts (scored against solver diagnostics at selection time).".to_string(),
+        &a_label, &b_label, target_ids, target_dimension, 1.0, vec![], BTreeMap::new(),
+    );
+    probe.sanitize();
+    probe
+}
+
+/// Crisp five-line solver diagnostic brief for prompts and finalize
+/// synthesis: line 1 conflicts, line 2 borders, line 3 STNU, line 4
+/// warrants/arguments, line 5 unprobed cruxes. Exactly five lines.
+pub fn build_solver_brief(state: &ElicitationSessionState, diag: &WorkspaceDiagnostics) -> String {
+    let graph = &state.graph;
+    let line1 = if diag.conflicts.is_empty() {
+        format!("Conflicts: none (feasible={})", diag.feasible)
+    } else {
+        let members: Vec<String> = diag.conflicts[0].members.iter().map(|m| m.label.clone()).collect();
+        let drop: Vec<String> = diag.preferred_relaxation.iter().map(|m| m.label.clone()).collect();
+        format!("Conflicts: QuickXplain [{}] cross_domain={} \u{2014} preferred relaxation drops [{}]", members.join(" + "), diag.conflicts[0].cross_domain, drop.join(", "))
+    };
+    let line2 = {
+        let at_risk: Vec<&BorderStatus> = diag.resource_borders.iter().filter(|b| b.state != BorderState::Within).collect();
+        let provisional: Vec<String> = graph.resource_borders.iter().filter(|b| b.provisional).map(|b| b.id.clone()).collect();
+        let mut s = if at_risk.is_empty() {
+            "Borders: all within ceilings".to_string()
+        } else {
+            format!("Borders: {}", at_risk.iter().map(|b| format!("{} {:?}: min_upper={} vs ceiling {:.2} {}", b.label, b.state, fmt_opt_f64_ctx(b.min_feasible_upper.or(b.upper_at_min)), b.ceiling, b.unit)).collect::<Vec<_>>().join("; "))
+        };
+        if !provisional.is_empty() { s.push_str(&format!("; provisional unconfirmed: [{}]", provisional.join(", "))); }
+        s
+    };
+    let line3 = match &diag.temporal {
+        None => "STNU: no temporal network".to_string(),
+        Some(t) => {
+            let mut parts = vec![format!("dynamically_controllable={}", t.dynamically_controllable)];
+            if !t.squeezed_contingencies.is_empty() {
+                parts.push(format!("squeezed [{}]", t.squeezed_contingencies.iter().map(|s| format!("{} declared [{:.1},{:.1}] allowed [{:.1},{:.1}]", s.link_id, s.declared.0, s.declared.1, s.allowed.0, s.allowed.1)).collect::<Vec<_>>().join(", ")));
+            }
+            if !t.wait_rules.is_empty() {
+                parts.push(format!("WAIT gates at [{}]", t.wait_rules.iter().map(|w| w.event.clone()).collect::<Vec<_>>().join(", ")));
+            }
+            if let Some(r) = &t.violation_reason { parts.push(truncate(r, 160)); }
+            format!("STNU: {}", parts.join("; "))
+        }
+    };
+    let line4 = {
+        let challenged = diag.arguments.iter().find(|a| !a.open_challenges.is_empty() || !a.defeaters.is_empty() || a.label != crate::solvers::constraint_store::ArgumentLabel::In);
+        match challenged {
+            Some(a) => {
+                let challenge = if !a.open_challenges.is_empty() { a.open_challenges[0].clone() } else if !a.defeaters.is_empty() { format!("defeated by {}", a.defeaters.join(", ")) } else { format!("label {:?}", a.label) };
+                format!("Warrants/arguments: '{}' \u{2014} {}: {}", truncate(&a.claim, 120), a.id, truncate(&challenge, 180))
+            }
+            None => {
+                match graph.modules.iter().flat_map(|m| &m.arguments).find(|a| !a.warrant.trim().is_empty()) {
+                    Some(a) => format!("Warrants/arguments: warrant for '{}': {}", truncate(&a.claim, 120), truncate(&a.warrant, 180)),
+                    None => "Warrants/arguments: no open challenges".to_string(),
+                }
+            }
+        }
+    };
+    let line5 = {
+        let mut unprobed: Vec<String> = Vec::new();
+        if let Some(m) = &diag.morphology {
+            for (dim, brave) in &m.brave {
+                if brave.len() > 1 && !graph.morphology_commitments.locked.contains_key(dim) && !splitter_asked(state, dim, brave) {
+                    unprobed.push(format!("dim {dim} [{}]", brave.join(", ")));
+                }
+            }
+        }
+        for b in &graph.resource_borders {
+            if b.provisional && !already_asked(state, &format!("expanded_tradeoff-{}", slugify(&b.id))) {
+                unprobed.push(format!("cap {} unconfirmed", b.id));
+            }
+        }
+        for sc in &graph.scenarios {
+            if sc.is_veto_invariant && !scenario_confirmed(state, &sc.id) && !already_asked(state, &format!("boundary_scenario-{}", slugify(&sc.id))) {
+                unprobed.push(format!("veto scenario {}", sc.id));
+            }
+        }
+        if unprobed.is_empty() { "Unprobed: no known cruxes remain".to_string() } else { format!("Unprobed: {}", truncate(&unprobed.join("; "), 300)) }
+    };
+    [line1, line2, line3, line4, line5].join("\n")
+}
+
+fn fmt_opt_f64_ctx(v: Option<f64>) -> String { v.map_or_else(|| "n/a".to_string(), |x| format!("{x:.2}")) }
 
 // ---------------------------------------------------------------------------
 // Session state
@@ -562,7 +1475,9 @@ fn apply_graph_diff_inner(graph: &mut ProspectGraph, raw: &GraphDiff, turn0: boo
         if let Some(existing) = graph.scenarios.iter_mut().find(|x| x.id == sc.id) {
             *existing = sc.clone();
             summary.push(format!("scenario~ {}", sc.id));
-        } else if let Some(dup) = find_duplicate_scenario(&graph.scenarios, sc) {
+        } else if sc.context != "Explicitly rejected candidate"
+            && let Some(dup) = find_duplicate_scenario(&graph.scenarios, sc)
+        {
             let dup_id = dup.id.clone();
             summary.push(format!("skip duplicate scenario {} (same stimulus/outcome as {dup_id})", sc.id));
         } else {
@@ -772,17 +1687,23 @@ pub fn init_session_with_memory_chips(goal: impl Into<String>, pack: Option<Doma
 // Prompt builders (deterministic, zero-network)
 // ---------------------------------------------------------------------------
 
-fn diff_schema_hint() -> &'static str {
-    "GraphDiff JSON keys: title, vision_statement, non_goals_add[str], dimensions_add[{id,label,options[str]}], incompatibilities_add[{dim_a,opt_a,dim_b,opt_b,layer:\"logical|empirical|normative\",reason}], nogoods_add[{options:[{dimension,option}],layer,reason}], option_costs_add[{dimension,option,border_id,lower,upper}], locked_add{dim:option}, borders_add/borders_update[{id,label,ceiling,unit,hard_limit,stretch_ceiling|null}], modules_add[{id,name,purpose,aggregate_summary,phase:\"possibility_space|commitment_space\",decisions[],arguments[],resource_draws{}}], arguments_add[{module_id,argument{id,claim,grounds[],warrant,rebutters[],undercutters[],supports[]}}], seams_add[{id,source_module_id,target_module_id,interface_contract,coupling_strength,unresolved_tension}], scenarios_add[{id,module_id|null,stimulus,context,expected_outcome,is_veto_invariant}], temporal_links_add[{id,source_event,target_event,lower,upper,kind:\"requirement|contingent\"}], hypotheses_add/hypotheses_replace[{id,prior,winning_plan,answer_model{}}], probes[{id,kind:\"space_splitter|hidden_warrant|expanded_tradeoff|tension_cloud|boundary_scenario\",question,rationale,option_a_label,option_b_label,target_ids[],cognitive_cost}], notes[str]}. Omit unused keys. Use EXACTLY these key spellings (no dimension_id/option_id/amount/description variants). EXAMPLE fragment: {\"dimensions_add\":[{\"id\":\"power\",\"label\":\"Power\",\"options\":[\"aa_cell\",\"solar\"]}],\"option_costs_add\":[{\"dimension\":\"power\",\"option\":\"aa_cell\",\"border_id\":\"unit_bom_usd\",\"lower\":2,\"upper\":3}],\"borders_add\":[{\"id\":\"unit_bom_usd\",\"label\":\"Unit BOM\",\"ceiling\":30,\"unit\":\"USD\",\"hard_limit\":true,\"stretch_ceiling\":null}],\"modules_add\":[{\"id\":\"power_mod\",\"name\":\"Power\",\"purpose\":\"Energy\",\"aggregate_summary\":\"rail\",\"phase\":\"possibility_space\",\"decisions\":[],\"arguments\":[],\"resource_draws\":{}}],\"scenarios_add\":[{\"id\":\"sc1\",\"module_id\":null,\"stimulus\":\"cold start\",\"context\":\"winter\",\"expected_outcome\":\"no brownout\",\"is_veto_invariant\":false}],\"hypotheses_replace\":[{\"id\":\"h1\",\"prior\":1,\"winning_plan\":\"power=aa_cell\",\"answer_model\":{}},{\"id\":\"h2\",\"prior\":1,\"winning_plan\":\"power=solar\",\"answer_model\":{}}],\"temporal_links_add\":[{\"id\":\"fab_lead\",\"source_event\":\"order\",\"target_event\":\"arrive\",\"lower\":14,\"upper\":28,\"kind\":\"contingent\"}]}"
+fn atomic_schema_hint() -> &'static str {
+    // Domain-neutral placeholders ONLY: a hardcoded worked example from any
+    // one domain leaks its vocabulary (parts, numbers, failure modes) into
+    // unrelated runs \u{2014} observed directly when a hardware few-shot example
+    // surfaced in an unrelated game-design interview (PR #9 red-team).
+    "AtomicFacts JSON keys (EXACTLY these 6, each an array of short strings, NO nested objects): archetypes[str], constraints_or_vetoes[str], caps_or_borders[str], rejected_with_reason[str], unspoken_warrants[str], next_questions[str]. Use [] for a field with nothing new. Numbers appear ONLY inside cap strings. EXAMPLE: {\"archetypes\":[\"<concrete option A> :: <how it works> :: <main tradeoff>\",\"<concrete option B> :: <how it works> :: <main tradeoff>\"],\"constraints_or_vetoes\":[\"<hard limit or veto, one sentence>\"],\"caps_or_borders\":[\"<metric> <= <num> <unit> HARD\"],\"rejected_with_reason\":[\"<candidate> :: <reason it fails>\"],\"unspoken_warrants\":[\"<assumption> ; spike: <verification>\"],\"next_questions\":[\"<sharp opening question?>\"]}"
 }
 
 /// Compact Turn-0 Possibility Enumeration prompt, grounded in a domain pack:
-/// 4-6 orthogonal dimensions (seeded from the pack), contrarian wildcards,
-/// default borders with provisional ceilings, and initial archetype hypotheses.
+/// 3-4 concrete contrasting end-to-end archetypes upfront, key unspoken
+/// warrants and provisional caps, plus 2-3 sharp natural opening questions
+/// (hidden vetoes, budget/timeline, unspoken assumptions). Output is the
+/// flat AtomicFacts schema, not a nested GraphDiff.
 pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "TURN_0_POSSIBILITY_ENUMERATION");
-    let _ = writeln!(out, "You are the Prospector possibility-enumeration engine. Enumerate a possibility space BEFORE converging: surface genuinely distinct viable archetypes, orthogonal dimensions, and contrarian wildcards that break fixation. Do not lock decisions yet.");
+    let _ = writeln!(out, "You are the Prospector possibility-enumeration engine. Enumerate a possibility space BEFORE converging: propose concrete end-to-end archetypes upfront, surface unspoken warrants, and ask the sharp opening questions that reveal hidden vetoes. Do not lock decisions yet. Answer with plain short strings only \u{2014} a deterministic translator turns your facts into the solver graph.");
     let _ = writeln!(out, "DOMAIN_ID: {}", domain_id);
     if let Some(p) = pack {
         let _ = writeln!(out, "DOMAIN: {} — {}", p.name, one_line(&p.summary));
@@ -796,7 +1717,7 @@ pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>
                 let _ = writeln!(out, "- id={} label={} description={}", s.id, one_line(&s.label), one_line(&s.description));
             }
         }
-        _ => { let _ = writeln!(out, "- id=general label=General dimensions (invent 4-6 orthogonal dimensions for this goal)"); }
+        _ => { let _ = writeln!(out, "- id=general label=General dimensions (use the seed ids below only as hints for what concrete archetypes must differ on)"); }
     }
     let _ = writeln!(out, "\nDEFAULT_BORDERS:");
     match pack {
@@ -808,18 +1729,14 @@ pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>
         _ => { let _ = writeln!(out, "- id=budget_usd label=Budget unit=USD hard_limit=true"); }
     }
     let _ = writeln!(out, "\nREQUIREMENTS:");
-    let _ = writeln!(out, "- Propose 4-6 orthogonal dimensions total: use EVERY seed dimension above, plus invented orthogonal dimensions (schedule/logistics/fabrication path, operating context/environment extremes, failure modes, reversibility) until you reach at least 4. At least one dimension must cover schedule/logistics and at least one must cover the operating environment (adapt both to this domain).");
-    let _ = writeln!(out, "- Each dimension: 2-4 concrete options (short snake_case ids). Include at least 2 contrarian wildcards overall: non-obvious options that break the obvious framing (e.g. a hybrid, a deferred/parallel path, or a deliberately opposite archetype).");
-    let _ = writeln!(out, "- Add cross-consistency incompatibilities wherever options genuinely clash: layer=\"logical\" for impossible combinations, layer=\"empirical\" for physically/economically/schedule-implausible combinations (e.g. an option whose draw busts a border, that cannot operate in the environment, or whose lead time squeezes the deadline), layer=\"normative\" only for merely disliked combinations. Aim for at least 2-3 incompatibilities across dimensions where such clashes exist, plus a nogoods_add entry for any genuine 3-way clash (three options that are pairwise fine but impossible together). Reasons under 12 words.");
-    let _ = writeln!(out, "- OPTION_COSTS ARE REQUIRED (not optional): for EVERY dimension option that draws on an active/default border, emit option_costs_add entries {{dimension,option,border_id,lower,upper}} against that border — cover at least one costed option per dimension and every option you expect to be a serious contender, using plausible numeric ranges inferred from the goal. The solver can only catch budget/schedule/environment clashes on options that carry costs, so an option with no cost entry is invisible to border checking. Omit a cost entry only for options that genuinely draw nothing on any border.");
-    let _ = writeln!(out, "- TEMPORAL_LINKS ARE REQUIRED whenever the goal implies any lead time, prep time, build/fabrication window, cooking/resting time, waiting period or deadline: emit temporal_links_add {{id,source_event,target_event,lower,upper,kind}} for each such window (kind=\"contingent\" for nature/vendor-controlled lead times, kind=\"requirement\" for prep/hold/deadline windows you control). Link prep steps to the events they must precede so squeezed schedules surface as solver conflicts, not surprises.");
-    let _ = writeln!(out, "- CONSTRAINTS MUST BECOME GRAPHDIFF, never prose-only: transcribe every constraint stated in or clearly implied by the goal directly into structured diff fields — hard numeric limits to borders_add with hard_limit=true; vetoes/non-negotiables to scenarios_add with is_veto_invariant=true AND (where they forbid specific option combinations) incompatibilities_add/nogoods_add eliminating those combinations; explicit exclusions to non_goals_add; timing windows to temporal_links_add; resource draws to option_costs_add. Do NOT leave a stated constraint or veto only inside vision_statement prose: if it is not in a structured field, the solver cannot enforce it.");
-    let _ = writeln!(out, "- Include EVERY default border above in borders_add with a provisional numeric ceiling inferred from the goal (hard_limit as given; elastic borders may set stretch_ceiling above ceiling).");
-    let _ = writeln!(out, "- Optionally add at most 2 Simonian modules (sub-assemblies with purposes) and at most 2 boundary scenarios (concrete edge cases with expected outcomes). Omit either rather than inventing malformed entries.");
-    let _ = writeln!(out, "- Be concise: short snake_case option ids, brief strings everywhere, compact JSON. Quality of dimensions/borders/hypotheses matters more than volume.");
-    let _ = writeln!(out, "- Provide hypotheses_replace with 3-6 archetype hypotheses: {{id, prior>0, winning_plan}} where winning_plan is the archetype signature \"dim=opt|dim=opt|...\" over your dimensions (answer_model may be {{}}).");
-    let _ = writeln!(out, "- Set vision_statement to a one-sentence restatement of the goal; non_goals_add for explicit exclusions you can infer.");
-    let _ = writeln!(out, "\nOUTPUT FORMAT:\n{}\nReturn ONLY a single JSON object (a GraphDiff). No prose, no markdown fences.", diff_schema_hint());
+    let _ = writeln!(out, "- archetypes (REQUIRED, 3-4 entries): each entry is ONE concrete end-to-end archetype in the form \"<short concrete name> :: <how it works, key components> :: <main tradeoff: cost/time/risk>\". The name must be a real choice a person could pick (a named dish+method, a named game loop+failure rule, a named power+radio+build path, a named study design) \u{2014} never an abstract label, a dimension name, or \"approach A\". Make the archetypes genuinely contrast on cost, timeline, environment, and failure behaviour; include at least one contrarian wildcard that breaks the obvious framing. Each archetype must also describe a concrete moment of use \u{2014} what the person actually does in the first session, job, serving or field day, what can go wrong at the worst realistic moment, and what persists afterwards; if a genre, style or category label would fit the name/description just as well, it is too abstract \u{2014} rewrite it as a concrete situation. Use the SEED_DIMENSIONS and DEFAULT_BORDERS above only as hints for what the archetypes must differ on.");
+    let _ = writeln!(out, "- constraints_or_vetoes: every hard limit, veto, non-negotiable and explicit exclusion stated in or clearly implied by the goal, one plain sentence per entry (e.g. \"No X because Y\", \"Must survive Z\"). Include operating-environment extremes and schedule/equipment limits when the goal implies them. Numbers belong here only as part of a sentence; pure numeric caps go in caps_or_borders.");
+    let _ = writeln!(out, "- caps_or_borders: numeric caps only, one per entry, ALWAYS with a number and a unit and HARD or soft, e.g. \"$60 USD HARD max total\", \"42 days HARD\", \"4 hours/week\", \"6 months\". Add a provisional cap for every DEFAULT_BORDER above when the goal lets you infer a plausible number; lead/prep/fabrication windows belong in constraints_or_vetoes as one sentence with both numbers (e.g. \"<window> is <a>-<b> <unit>\") so the solver can build the schedule.");
+    let _ = writeln!(out, "- rejected_with_reason: obvious tempting candidates that already fail a stated constraint, \"<candidate> :: <reason it fails>\" (e.g. budget bust, environment impossibility, schedule squeeze). Use [] if none is clear yet \u{2014} do not invent rejections.");
+    let _ = writeln!(out, "- unspoken_warrants (2-4 entries): hidden bridge assumptions that must hold for the archetypes to actually work, \"<assumption> ; spike: <how to verify or mitigate it>\". Name the assumption underneath values, physics, food safety, scope, or other people \u{2014} not generic risks.");
+    let _ = writeln!(out, "- next_questions (2-3 entries): sharp, natural opening questions for the human targeting (a) hidden vetoes / non-negotiables / environment extremes, (b) hard budget, timeline or equipment caps, and (c) the #1 unspoken warrant. Ask about concrete things (\u{201c}does anyone have allergies or dietary restrictions?\u{201d}, \u{201c}what temperature range must this survive?\u{201d}), never abstract labels (genre, style, \u{201c}what do you prefer?\u{201d}).");
+    let _ = writeln!(out, "- Be concise: short plain strings, no nested objects inside strings, compact JSON. Quality of archetypes/questions/warrants matters more than volume.");
+    let _ = writeln!(out, "\nOUTPUT FORMAT:\n{}\nReturn ONLY a single JSON object (AtomicFacts with exactly the 6 keys shown). No prose, no markdown fences.", atomic_schema_hint());
     out
 }
 
@@ -840,10 +1757,12 @@ pub fn build_turn0_prompt_with_chips(goal: &str, domain_id: &str, pack: Option<&
     base.replacen("\nSEED_DIMENSIONS:", &format!("\n{block}\nSEED_DIMENSIONS:"), 1)
 }
 
-/// Turn-t solver-grounded probe-synthesis prompt. Injects the latest
-/// [`WorkspaceDiagnostics`]: QuickXplain conflicts, border tail risks,
-/// STNU wait/squeeze alerts, open argument challenges, and surviving
-/// morphological sets — plus the graph summary and full turn history.
+/// Turn-t solver-grounded probe-synthesis prompt. Feeds the full
+/// conversation transcript (goal, asked probe bundle, every user answer)
+/// and the five-line [`build_solver_brief`] into the AtomicFacts probe
+/// generator, with the detailed [`WorkspaceDiagnostics`] (QuickXplain
+/// conflicts, border tail risks, STNU wait/squeeze alerts, open argument
+/// challenges, surviving morphological sets) and graph summary below.
 /// Uses `state.diagnostics` when present, otherwise analyses on the spot.
 pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> String {
     let computed;
@@ -854,7 +1773,7 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
     let graph = &state.graph;
     let mut out = String::new();
     let _ = writeln!(out, "TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS");
-    let _ = writeln!(out, "You are the Prospector semantic bridge. Convert the user's latest answer into a minimal structured GraphDiff, then propose candidate probes grounded in the solver evidence below. Never invent constraints the user did not state; record deferrals as spikes (scenarios/arguments), not locks.");
+    let _ = writeln!(out, "You are the Prospector semantic bridge. Convert the user's latest answer into flat AtomicFacts (6 string lists), grounded in the FULL conversation transcript and the 5-line Solver Diagnostic Brief below. Never invent constraints the user did not state; record deferrals as unspoken_warrants with spikes, not locks.");
     let _ = writeln!(out, "DOMAIN_ID: {}", graph.domain_id);
     let _ = writeln!(out, "GOAL: {}", one_line(&state.goal));
     let _ = writeln!(out, "WORKSPACE: {} — {}", graph.id, one_line(&graph.title));
@@ -873,11 +1792,19 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
         None => { let _ = writeln!(out, "PENDING_PROBE: none"); }
     }
     let _ = writeln!(out, "USER_ANSWER: {}", one_line(last_answer));
-    let _ = writeln!(out, "\nHISTORY:");
-    if state.turn_history.is_empty() { let _ = writeln!(out, "- (none)"); }
-    for t in &state.turn_history {
-        let _ = writeln!(out, "- turn {} probe={} answer={}", t.turn, t.probe_id.as_deref().unwrap_or("(turn0)"), truncate(&t.user_answer, 240));
+    let _ = writeln!(out, "\n## ASKED_THIS_TURN (probe bundle just answered)");
+    if state.pending_probe_bundle.is_empty() { let _ = writeln!(out, "- (no bundle recorded)"); }
+    for probe in &state.pending_probe_bundle {
+        let _ = writeln!(out, "- [{}] {} A={} B={}", probe.kind.slug(), one_line(&probe.question), one_line(&probe.option_a_label), one_line(&probe.option_b_label));
     }
+    let _ = writeln!(out, "\n## CONVERSATION TRANSCRIPT (full)");
+    let _ = writeln!(out, "- turn 0 USER (goal): {}", one_line(&state.goal));
+    if state.turn_history.is_empty() { let _ = writeln!(out, "- (no prior turns)"); }
+    for t in &state.turn_history {
+        let _ = writeln!(out, "- turn {} probe_ids=[{}] USER: {}", t.turn, t.probe_ids.join(","), one_line(&t.user_answer));
+    }
+    let _ = writeln!(out, "\n## SOLVER DIAGNOSTIC BRIEF (exactly 5 lines, verified Rust solver output on the graph BEFORE this answer)");
+    let _ = writeln!(out, "{}", build_solver_brief(state, diag));
     let _ = writeln!(out, "\nGRAPH_DIMENSIONS:");
     match &graph.morphology {
         Some(field) => {
@@ -942,9 +1869,11 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
     if diag.issues.is_empty() { let _ = writeln!(out, "- none"); }
     for issue in &diag.issues { let _ = writeln!(out, "- {}", truncate(issue, 300)); }
     let _ = writeln!(out, "\nINSTRUCTIONS:");
-    let _ = writeln!(out, "- Incorporate USER_ANSWER by converting stated constraints DIRECTLY into structured GraphDiff constraints — never leave them as prose scenarios alone: (a) a stated veto / non-negotiable / allergy-style prohibition => scenarios_add with is_veto_invariant=true AND incompatibilities_add (layer logical/empirical) or nogoods_add eliminating every option combination that would violate it; (b) a stated non-goal/exclusion => non_goals_add; (c) a stated budget/schedule/environment/time cap or ceiling => borders_add/borders_update upsert by id with hard_limit=true for hard caps; (d) a stated lead time, prep time, bake/build window, hold or wait => temporal_links_add (kind contingent for externally-controlled lead times, requirement for controlled prep/deadline windows); (e) a stated or clearly-implied resource draw of a named option => option_costs_add for that option against the active border it draws on; (f) a clear selection => locked_add. If the answer names option ids from GRAPH_DIMENSIONS (e.g. 'PreferA — integrated_single_point'), locked_add MUST map the probed dimension to the first option id named for that dimension. If the answer reveals two named options cannot co-occur (resource, environment, schedule or method clash), emit incompatibilities_add for that pair. If answer says roughly-equal/depends/defer, do NOT force a lock; record a scenario or spike question instead. Also: if the user says they are 'not sure' / 'roughly equal' about an abstract label (genre, style, category), do NOT re-ask the abstract label — propose concrete contrasting archetypes or boundary scenarios (expanded_tradeoff / boundary_scenario probes with vivid, specific options) so latent preferences can surface through concrete choices.");
-    let _ = writeln!(out, "- Propose up to 3 orthogonal candidate probes in `probes` (they may be bundled into one turn): PRIORITISE unasked veto scenarios (boundary_scenario with is_veto_invariant targets), active QuickXplain conflicts (tension_cloud) and provisional-border calibration (expanded_tradeoff on a provisional/unconfirmed border) AHEAD of secondary dimension re-splits (space_splitter on an already-probed dimension), so budget/schedule/environment/veto cruxes always surface within a 5-turn budget. Within that priority, prefer tension_cloud for QuickXplain conflicts, boundary_scenario for STNU squeezes and veto invariants, hidden_warrant for open challenges, expanded_tradeoff for border tail risks, space_splitter for wide-open dimensions. The Rust solver re-scores, re-prioritises and may replace them.");
-    let _ = writeln!(out, "OUTPUT FORMAT:\n{}\nReturn ONLY a single JSON object (a GraphDiff). No prose, no markdown fences.", diff_schema_hint());
+    let _ = writeln!(out, "- Convert ONLY what the user just stated (USER_ANSWER, in light of ASKED_THIS_TURN and the transcript) into AtomicFacts \u{2014} never leave a stated fact as prose only: vetoes/non-negotiables/allergy-style prohibitions and environment extremes => constraints_or_vetoes (one sentence each, \"No X because Y\"); numeric budget/schedule/time caps the user states or confirms => caps_or_borders (number + unit + HARD, e.g. \"$60 USD HARD max\"); lead/prep/bake/build windows => constraints_or_vetoes as one sentence with both numbers (\"<window> is <a>-<b> <unit>\"); candidates the user rules out or that fail a stated constraint => rejected_with_reason (\"<candidate> :: <reason>\"); hidden assumptions the answer reveals => unspoken_warrants (\"<assumption> ; spike: <verification>\"). If the user clearly CHOSE one named archetype over another, put ONLY the chosen archetype (exact earlier name) in archetypes and each beaten alternative in rejected_with_reason as \"<alternative> :: user chose <chosen> instead\". If the answer says roughly-equal/depends/defer/not sure, do NOT force a choice and do NOT re-ask the abstract label \u{2014} instead surface concrete contrasting archetypes or boundary scenarios in next_questions (and in archetypes when a genuinely new concrete option emerges) so latent preferences surface through concrete choices.");
+    let _ = writeln!(out, "- NEVER ask the user to confirm a budget, time, scope or equipment limit that the opening goal or transcript already states \u{2014} those are settled facts, not probes. Spend questions on hidden vetoes, solver conflicts (brief lines 1-3), warrants (line 4) and unprobed cruxes (line 5) instead.");
+    let _ = writeln!(out, "- next_questions (2-3 entries): razor-sharp natural questions grounded in BOTH the transcript and the Solver Diagnostic Brief: (a) resolve any conflict / border tail-risk / STNU squeeze from brief lines 1-3 (name the exact members, ceilings or squeezed link from the brief); (b) explicitly challenge the #1 unspoken warrant or blind spot from brief line 4 (\u{201c}what if <assumption> is false \u{2014} would you still pick X?\u{201d}); (c) confirm or probe the unprobed cruxes from brief line 5 (provisional caps, unasked veto scenarios, wide-open dimensions) with concrete contrasting archetypes or boundary cases (\u{201c}what happens if \u{2026}?\u{201d}). Reference concrete names, numbers and ceilings from the brief/transcript; never ask abstract genre/style/category labels.");
+    let _ = writeln!(out, "- Do not repeat facts already recorded in earlier turns unless the user restated or corrected them; empty lists are correct when nothing new was stated. Be concise: short plain strings, no nested objects, no numbers except inside cap/window strings.");
+    let _ = writeln!(out, "OUTPUT FORMAT:\n{}\nReturn ONLY a single JSON object (AtomicFacts with exactly the 6 keys shown). No prose, no markdown fences.", atomic_schema_hint());
     out
 }
 
@@ -1131,14 +2060,23 @@ fn is_resplit(state: &ElicitationSessionState, probe: &ProbeCard) -> bool {
 /// last (tier 4). Cruxes therefore always surface within a 5-turn budget
 /// (and, bundled, usually within the first turn or two).
 fn probe_priority_tier(state: &ElicitationSessionState, diag: &WorkspaceDiagnostics, probe: &ProbeCard) -> u8 {
-    match probe.kind {
+    let tier = match probe.kind {
         ElicitationMoveKind::TensionCloud => 0,
         ElicitationMoveKind::BoundaryScenario => {
             // Confirmed (user-stated) vetoes are never Tier-0 again, and
             // STNU probes only rank as cruxes on graphs with temporal links.
-            let is_veto = probe.target_ids.iter().any(|t| state.graph.scenarios.iter().any(|s| &s.id == t && s.is_veto_invariant && !scenario_confirmed(state, &s.id)));
+            // Elicitation v2 refinement: veto scenarios translated from
+            // Turn-0 AtomicFacts constraints are LLM-inferred, not
+            // user-stated \u{2014} confirming each invented \u201cmust\u201d burns
+            // turns (observed: LFM game run spent 4 turns confirming the
+            // opening budget/hours). They ride at tier 1 behind nothing
+            // but alongside the archetype splitter and atomic questions;
+            // legacy/user-graph veto scenarios keep tier 0.
+            let is_user_veto = probe.target_ids.iter().any(|t| state.graph.scenarios.iter().any(|s| &s.id == t && s.is_veto_invariant && !scenario_confirmed(state, &s.id) && s.context != "AtomicFacts constraint/veto"));
+            let is_atomic_veto = probe.target_ids.iter().any(|t| state.graph.scenarios.iter().any(|s| &s.id == t && s.is_veto_invariant && !scenario_confirmed(state, &s.id) && s.context == "AtomicFacts constraint/veto"));
             let is_stnu = is_stnu_probe(probe) && !state.graph.temporal_links.is_empty();
-            if is_veto || is_stnu { 0 } else { 3 }
+            let is_concrete_clash = probe.id == "boundary_scenario-concrete-archetype-clash";
+            if is_user_veto || is_stnu { 0 } else if is_atomic_veto || is_concrete_clash { 1 } else { 3 }
         }
         ElicitationMoveKind::SpaceSplitter => if is_resplit(state, probe) { 4 } else { 1 },
         ElicitationMoveKind::ExpandedTradeoff => {
@@ -1150,7 +2088,14 @@ fn probe_priority_tier(state: &ElicitationSessionState, diag: &WorkspaceDiagnost
             let has_open = probe.target_ids.iter().any(|t| diag.arguments.iter().any(|a| &a.id == t && !a.open_challenges.is_empty()));
             if has_open { 2 } else { 3 }
         }
-    }
+    };
+    // Elicitation v2: LLM-proposed AtomicFacts questions (Turn-0 opening
+    // questions targeting hidden vetoes/budgets/warrants, Turn-t brief-
+    // grounded probes) are never buried below tier 1, so at least one
+    // natural-language question rides in every early bundle alongside the
+    // deterministic solver probes instead of being scored to death by
+    // its (honestly empty) EIG answer model.
+    if probe.id.starts_with("llm_atomic-") { tier.min(1) } else { tier }
 }
 
 /// Order probes by priority tier (stable within a tier, preserving the
@@ -1305,15 +2250,21 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
     }
     // 5. BoundaryScenarios from unprobed graph scenarios: veto-invariant
     // scenarios first (they are tier-0 cruxes), then the first ordinary
-    // scenario — up to two, so a veto and a second boundary case can bundle.
-    // Confirmed (user-stated) scenarios and near-duplicates of an already
-    // emitted scenario are never re-queued (P1-4 duplicate veto spam).
+    // scenario \u{2014} at most ONE veto probe plus one ordinary case, so a
+    // second veto cannot crowd the archetype splitter and the LLM's
+    // natural opening question out of the turn bundle.
+    // Confirmed (user-stated) scenarios, already-decided rejected-candidate
+    // records, and near-duplicates of an already emitted scenario are never
+    // re-queued (P1-4 duplicate veto spam).
     let mut scenario_order: Vec<&ScenarioTest> = graph.scenarios.iter().filter(|s| s.is_veto_invariant).collect();
     scenario_order.extend(graph.scenarios.iter().filter(|s| !s.is_veto_invariant));
     let mut scenarios_emitted = 0usize;
+    let mut veto_emitted = 0usize;
     let mut emitted_scenarios: Vec<&ScenarioTest> = Vec::new();
     for sc in scenario_order {
         if scenarios_emitted >= 2 { break; }
+        if sc.context == "Explicitly rejected candidate" { continue; }
+        if sc.is_veto_invariant && veto_emitted >= 1 { continue; }
         if scenario_confirmed(state, &sc.id) { continue; }
         if emitted_scenarios.iter().any(|e| scenarios_duplicate(e, sc)) { continue; }
         let base = format!("boundary_scenario-{}", slugify(&sc.id));
@@ -1329,6 +2280,7 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
         ));
         emitted_scenarios.push(sc);
         scenarios_emitted += 1;
+        if sc.is_veto_invariant { veto_emitted += 1; }
     }
     // 6. SpaceSplitters over wide-open morphological dimensions.
     if let Some(field) = &graph.morphology {
@@ -1342,10 +2294,26 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
             let surviving = diag.morphology.as_ref().map(|m| m.feasibility_surviving).unwrap_or(0);
             let base = splitter_probe_id(&d.id, &brave);
             if splitter_asked(state, &d.id, &brave) { continue; }
+            // Archetype splitters quote the FULL archetype strings in the
+            // question (labels stay option names for SBCE narrowing):
+            // abstract short labels alone invite \u201croughly equal \u{2014} can't
+            // tell\u201d from users with unformed preferences (observed on
+            // LFM3 game runs), concrete descriptions surface latent taste.
+            let question = if d.id == "archetype" {
+                let detail = |opt: &str| graph.modules.iter()
+                    .find(|m| m.id.starts_with("arch-") && (m.name == opt || m.purpose.starts_with(opt)))
+                    .map(|m| truncate(&m.purpose, 180));
+                match (side_a.first().and_then(|o| detail(o)), side_b.first().and_then(|o| detail(o))) {
+                    (Some(a_text), Some(b_text)) => format!("Which side of 'Archetype' (archetype) should we explore: A = {} \u{2014} or B = {}? (A side also includes: {}; B side also includes: {})", a_text, b_text, side_a.join(" / "), side_b.join(" / ")),
+                    _ => format!("Which side of '{}' ({}) should we explore: {} \u{2014} or {}?", d.label, d.id, side_a.join(" / "), side_b.join(" / ")),
+                }
+            } else {
+                format!("Which side of '{}' ({}) should we explore: {} \u{2014} or {}?", d.label, d.id, side_a.join(" / "), side_b.join(" / "))
+            };
             probes.push(base_probe(
                 base,
                 ElicitationMoveKind::SpaceSplitter,
-                format!("Which side of '{}' ({}) should we explore: {} — or {}?", d.label, d.id, side_a.join(" / "), side_b.join(" / ")),
+                question,
                 format!("Splits {} surviving morphological configurations; '{}' still has {} viable options.", surviving, d.id, brave.len()),
                 &side_a.join(" / "), &side_b.join(" / "),
                 vec![d.id.clone()], Some(d.id.clone()), 1.0,
@@ -1373,6 +2341,38 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
                 vec![format!("decision {} candidates=[{}]", dec.id, dec.candidates.join(", "))],
                 assign_splitter_answers(hyps, &dec.id, &side_a),
             ));
+        }
+    }
+    // 8. Concrete archetype clash after an unsure/roughly-equal answer:
+    // users with unformed constructive preferences cannot answer abstract
+    // labels, but DO answer concrete contrasting situations firmly. Confront
+    // the two leading archetypes at their worst realistic moment.
+    {
+        let last_answer = state.turn_history.last().map(|t| t.user_answer.as_str()).unwrap_or_default();
+        let lower = last_answer.to_ascii_lowercase();
+        let unsure = ["not sure", "roughly equal", "roughlyequal", "can't tell", "cannot tell", "can't decide", "don't know", "do not know", "no preference", "either way", "genuinely can't"].iter().any(|k| lower.contains(k));
+        if unsure && !already_asked(state, "boundary_scenario-concrete-archetype-clash") {
+            let arch_opts: Vec<String> = graph.morphology.as_ref()
+                .and_then(|f| f.dimensions.iter().find(|d| d.id == "archetype"))
+                .map(|d| {
+                    let brave: Vec<String> = diag.morphology.as_ref().and_then(|m| m.brave.get("archetype")).cloned().unwrap_or_else(|| d.options.clone());
+                    brave.into_iter().filter(|o| d.options.contains(o)).collect()
+                })
+                .unwrap_or_default();
+            if arch_opts.len() >= 2 {
+                let full = |opt: &str| graph.modules.iter()
+                    .find(|m| m.id.starts_with("arch-") && (m.name == opt || m.purpose.starts_with(opt)))
+                    .map_or_else(|| opt.to_string(), |m| truncate(&m.purpose, 240));
+                probes.push(base_probe(
+                    "boundary_scenario-concrete-archetype-clash".to_string(),
+                    ElicitationMoveKind::BoundaryScenario,
+                    format!("Concrete situation (you were unsure about the abstract labels): imagine the worst realistic moment with A \u{2014} {} \u{2014} versus the same moment with B \u{2014} {}. Which would you rather live with, what would make you quit or switch, and what must never happen in either?", full(&arch_opts[0]), full(&arch_opts[1])),
+                    "Unsure/roughly-equal answer: latent preferences surface through concrete contrasting archetypes, not abstract labels.".to_string(),
+                    &arch_opts[0], &arch_opts[1], vec!["archetype".to_string()], None, 1.0,
+                    vec![format!("last user answer: {}", truncate(last_answer, 200))],
+                    BTreeMap::new(),
+                ));
+            }
         }
     }
     // Dedup by id, first (most urgent) wins.
@@ -1769,6 +2769,33 @@ fn apply_splitter_narrowing(state: &mut ElicitationSessionState, dim: &str, chos
 /// splitter bundled alongside a veto probe is not silently swallowed
 /// when the user only answered the veto.
 fn bundle_probe_addressed(probe: &ProbeCard, answer: &str, diff: &GraphDiff) -> bool {
+    // Elicitation v2: an AtomicFacts natural-language question counts as
+    // addressed when the answer or the translated facts engage at least
+    // two of its significant tokens (e.g. the dietary question answered
+    // by a list of vetoes recorded as constraints/rejections). Without
+    // this, a bundled atomic question the user plainly answered would be
+    // re-asked next turn and burn the budget.
+    if probe.id.starts_with("llm_atomic-") {
+        let mut hay = answer.to_ascii_lowercase();
+        for s in diff.scenarios_add.iter().flat_map(|s| [s.stimulus.clone(), s.expected_outcome.clone()])
+            .chain(diff.arguments_add.iter().flat_map(|a| {
+                let mut parts = vec![a.argument.claim.clone(), a.argument.warrant.clone()];
+                parts.extend(a.argument.undercutters.iter().cloned());
+                parts.extend(a.argument.grounds.iter().cloned());
+                parts
+            }))
+            .chain(diff.non_goals_add.iter().cloned())
+            .chain(diff.notes.iter().cloned())
+            .chain(diff.incompatibilities_add.iter().map(|r| r.reason.clone()))
+            .chain(diff.nogoods_add.iter().map(|n| n.reason.clone()))
+            .chain(diff.borders_add.iter().chain(diff.borders_update.iter()).flat_map(|b| [b.id.clone(), b.label.clone()]))
+        {
+            hay.push(' ');
+            hay.push_str(&s.to_ascii_lowercase());
+        }
+        let hits = significant_fact_tokens(&probe.question).iter().filter(|t| hay.contains(t.as_str())).count();
+        if hits >= 2 { return true; }
+    }
     let lower = answer.to_ascii_lowercase();
     let mentions = |token: &str| -> bool {
         let t = token.trim().to_ascii_lowercase();
@@ -1941,9 +2968,13 @@ mod tests {
         assert!(prompt.contains("GOAL: Design a 2-year outdoor sensor node"));
         assert!(prompt.contains("id=power_architecture") && prompt.contains("id=compute_and_rf"), "seed dims: {prompt}");
         assert!(prompt.contains("id=unit_bom_usd") && prompt.contains("id=schedule_days"), "default borders: {prompt}");
-        assert!(prompt.contains("4-6 orthogonal"), "{prompt}");
+        assert!(prompt.contains("3-4 entries"), "{prompt}");
+        assert!(prompt.contains("concrete end-to-end archetype"), "{prompt}");
         assert!(prompt.contains("contrarian wildcard"), "{prompt}");
-        assert!(prompt.contains("hypotheses_replace"), "{prompt}");
+        assert!(prompt.contains("next_questions (2-3 entries)"), "{prompt}");
+        assert!(prompt.contains("hidden vetoes"), "{prompt}");
+        assert!(prompt.contains("AtomicFacts JSON keys (EXACTLY these 6"), "{prompt}");
+        assert!(!prompt.contains("dimensions_add"), "Turn-0 prompt must not ask for nested GraphDiff: {prompt}");
         assert!(prompt.contains("Return ONLY a single JSON object"));
         // Deterministic: same inputs, same prompt.
         assert_eq!(prompt, build_turn0_prompt("Design a 2-year outdoor sensor node", "hardware-design", Some(&p)));
@@ -2323,25 +3354,31 @@ mod tests {
     }
 
     #[test]
-    fn prompt_contracts_require_costs_temporal_links_and_graphdiff_constraints() {
+    fn prompt_contracts_require_caps_temporal_windows_and_atomicfacts_constraints() {
         let p = pack();
-        let t0 = build_turn0_prompt("Design a sensor with a 14-28 day fab lead", "hardware-design", Some(&p));
-        assert!(t0.contains("OPTION_COSTS ARE REQUIRED"), "{t0}");
-        assert!(t0.contains("TEMPORAL_LINKS ARE REQUIRED"), "{t0}");
-        assert!(t0.contains("CONSTRAINTS MUST BECOME GRAPHDIFF"), "{t0}");
-        assert!(t0.contains("temporal_links_add"), "{t0}");
-        assert!(t0.contains("option_costs_add"), "{t0}");
-        assert!(t0.contains("is_veto_invariant=true"), "{t0}");
+        let t0 = build_turn0_prompt("Design a sensor with a fabrication lead window", "hardware-design", Some(&p));
+        assert!(t0.contains("caps_or_borders"), "{t0}");
+        assert!(t0.contains("<a>-<b> <unit>"), "window placeholder: {t0}");
+        assert!(!t0.contains("14-28"), "hardware few-shot numbers must not leak into prompts: {t0}");
+        assert!(t0.contains("rejected_with_reason"), "{t0}");
+        assert!(t0.contains("unspoken_warrants"), "{t0}");
+        assert!(t0.contains("spike:"), "{t0}");
+        assert!(t0.contains("constraints_or_vetoes"), "{t0}");
+        assert!(!t0.contains("dimensions_add"), "{t0}");
         let mut state = ElicitationSessionState::new(conflict_graph(), "sensor");
         state.hypotheses = vec![hyp_of("h1", "radio=lora")];
         let tp = build_turn_prompt(&state, "Guest Maya has a severe peanut allergy, budget is $60 max");
-        assert!(tp.contains("converting stated constraints DIRECTLY into structured GraphDiff"), "{tp}");
-        assert!(tp.contains("non_goals_add"), "{tp}");
-        assert!(tp.contains("temporal_links_add"), "{tp}");
-        assert!(tp.contains("option_costs_add"), "{tp}");
-        assert!(tp.contains("orthogonal candidate probes"), "{tp}");
-        assert!(tp.contains("AHEAD of secondary dimension re-splits"), "{tp}");
+        assert!(tp.contains("CONVERSATION TRANSCRIPT (full)"), "{tp}");
+        assert!(tp.contains("SOLVER DIAGNOSTIC BRIEF (exactly 5 lines"), "{tp}");
+        assert!(tp.contains("Conflicts:"), "brief line 1 in: {tp}");
+        assert!(tp.contains("never leave a stated fact as prose only"), "{tp}");
+        assert!(tp.contains("caps_or_borders"), "{tp}");
+        assert!(tp.contains("rejected_with_reason"), "{tp}");
+        assert!(tp.contains("brief lines 1-3"), "{tp}");
+        assert!(tp.contains("brief line 4"), "{tp}");
+        assert!(tp.contains("brief line 5"), "{tp}");
         assert!(tp.contains("concrete contrasting archetypes"), "{tp}");
+        assert!(!tp.contains("dimensions_add"), "{tp}");
     }
 
     #[test]
@@ -2498,5 +3535,288 @@ mod tests {
         assert!(report.contains("cell"), "{report}");
         let bundle = crate::compilers::compile_agent_bundle(&graph);
         assert_eq!(bundle.morphology_commitments.get("radio").map(|s| s.as_str()), Some("lora"));
+    }
+
+    fn hardware_facts() -> AtomicFacts {
+        AtomicFacts {
+            archetypes: vec![
+                "Li-SOCl2 + hybrid cap + off-shelf carrier :: primary cell buffers LoRa bursts on a dev carrier :: $18 USD".to_string(),
+                "LiFePO4 solar + custom 2-layer board :: rechargeable with solar trickle :: board lead time risk".to_string(),
+                "BLE mesh + solar gateway :: cheap nodes relay via a gateway :: spacing risk".to_string(),
+            ],
+            constraints_or_vetoes: vec![
+                "Must survive -20C winter nights without brownout".to_string(),
+                "Custom PCBA fabrication lead time is 14-28 days".to_string(),
+                "No cellular modem in Rev 1".to_string(),
+            ],
+            caps_or_borders: vec!["$30 USD HARD max unit BOM".to_string(), "42 days HARD pilot deadline".to_string()],
+            rejected_with_reason: vec![
+                "Wi-Fi radio :: cannot cover 20 acres on battery".to_string(),
+                "BLE mesh + solar gateway :: spacing over 80m eliminates this archetype".to_string(),
+            ],
+            unspoken_warrants: vec!["Li-SOCl2 life holds ONLY IF hybrid cap buffers passivation dip ; spike: measure dip at -20C after 90 days".to_string()],
+            next_questions: vec![
+                "What temperature extremes must the node survive?".to_string(),
+                "Which matters more, keeping the $30 budget or hitting the deadline?".to_string(),
+            ],
+        }
+    }
+
+    #[test]
+    fn atomic_facts_translate_to_dimensions_borders_temporal_warrants_and_rejections() {
+        let p = pack();
+        let seed = seed_session_graph(Some(&p), "hardware-design", "outdoor sensor");
+        let diff = facts_to_diff(&hardware_facts(), &seed);
+        // Archetypes -> dimension + modules + hypotheses + $-derived cost.
+        let arch = diff.dimensions_add.iter().find(|d| d.id == "archetype").expect("archetype dimension");
+        assert_eq!(arch.options.len(), 3, "{arch:?}");
+        assert!(arch.options[0].contains("Li-SOCl2"), "{arch:?}");
+        assert!(diff.modules_add.iter().any(|m| m.id.starts_with("arch-") && m.purpose.contains("Li-SOCl2")), "{:?}", diff.modules_add);
+        assert_eq!(diff.hypotheses_add.len(), 3);
+        assert!(diff.hypotheses_add[0].winning_plan.contains("archetype="));
+        let cost = diff.option_costs_add.iter().find(|c| c.option.contains("Li-SOCl2")).expect("archetype option cost");
+        assert_eq!(cost.border_id, "unit_bom_usd");
+        assert!((cost.lower - 12.6).abs() < 1e-9 && (cost.upper - 18.0).abs() < 1e-9, "{cost:?}");
+        // Caps -> borders reusing the seeded pack borders by unit.
+        let bom = diff.borders_add.iter().find(|b| b.id == "unit_bom_usd").expect("bom border");
+        assert_eq!(bom.ceiling, 30.0);
+        assert!(bom.hard_limit && bom.unit == "USD");
+        let sched = diff.borders_add.iter().find(|b| b.id == "schedule_days").expect("schedule border");
+        assert_eq!(sched.ceiling, 42.0);
+        assert!(sched.unit == "days");
+        // Lead-time constraint -> STNU temporal link with the parsed range.
+        let link = diff.temporal_links_add.iter().find(|l| l.lower == 14.0 && l.upper == 28.0).expect("fab temporal link");
+        assert_eq!(link.kind, LinkKind::Contingent, "{link:?}");
+        // Veto constraint -> veto scenario; exclusion -> non-goal.
+        assert!(diff.scenarios_add.iter().any(|s| s.is_veto_invariant && s.stimulus.contains("-20C")), "{:?}", diff.scenarios_add);
+        assert!(diff.non_goals_add.iter().any(|n| n.contains("cellular")), "{:?}", diff.non_goals_add);
+        // Warrant -> Toulmin argument with spike undercutter.
+        let warg = diff.arguments_add.iter().find(|a| a.module_id == "warrants_and_spikes").expect("warrant argument");
+        assert!(warg.argument.warrant.contains("passivation"), "{:?}", warg.argument);
+        assert!(warg.argument.undercutters.iter().any(|u| u.contains("measure dip")), "{:?}", warg.argument);
+        // Rejected -> explicit argument + single-option elimination for the
+        // archetype named verbatim.
+        assert!(diff.arguments_add.iter().any(|a| a.module_id == "rejected_options" && a.argument.claim.starts_with("Rejected: Wi-Fi")), "{:?}", diff.arguments_add);
+        assert!(diff.nogoods_add.iter().any(|n| n.options.len() == 1 && n.options[0].option.contains("BLE mesh")), "{:?}", diff.nogoods_add);
+        // Next questions -> classified llm_atomic probes.
+        assert!(diff.probes.iter().any(|pr| pr.id.starts_with("llm_atomic-") && pr.kind == ElicitationMoveKind::HiddenWarrant), "{:?}", diff.probes);
+        assert!(diff.probes.iter().any(|pr| pr.kind == ElicitationMoveKind::ExpandedTradeoff), "{:?}", diff.probes);
+        // Turn-0 facts must never lock an archetype before the user speaks.
+        assert!(diff.locked_add.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn atomic_turn0_session_bundles_archetype_splitter_and_atomic_question() {
+        let p = pack();
+        let seed = seed_session_graph(Some(&p), "hardware-design", "outdoor sensor");
+        let diff = facts_to_diff(&hardware_facts(), &seed);
+        let state = init_session("outdoor sensor", Some(p.clone()), diff).unwrap();
+        assert_eq!(state.hypotheses.len(), 3, "archetype hypotheses");
+        let bundle = &state.pending_probe_bundle;
+        assert!(bundle.iter().any(|pr| pr.kind == ElicitationMoveKind::SpaceSplitter && pr.target_dimension.as_deref() == Some("archetype")), "bundle: {bundle:?}");
+        assert!(bundle.iter().any(|pr| pr.id.starts_with("llm_atomic-")), "atomic question not in first bundle: {bundle:?}");
+        assert!(state.graph.scenarios.iter().any(|s| s.stimulus.contains("-20C")));
+        assert!(state.graph.resource_borders.iter().any(|b| b.id == "unit_bom_usd" && b.ceiling == 30.0));
+        assert!(state.graph.temporal_links.iter().any(|l| l.lower == 14.0 && l.upper == 28.0));
+    }
+
+    #[test]
+    fn atomic_turn_records_user_vetoes_rejections_and_confirms_scenario() {
+        let p = pack();
+        let seed = seed_session_graph(Some(&p), "hardware-design", "outdoor sensor");
+        let mut state = init_session("outdoor sensor", Some(p), facts_to_diff(&hardware_facts(), &seed)).unwrap();
+        let answer = "Maya has a severe peanut allergy \u{2014} no peanuts anywhere, and Thai peanut curry is out";
+        let facts2 = AtomicFacts {
+            archetypes: vec![],
+            constraints_or_vetoes: vec!["Guest Maya has a severe peanut allergy \u{2014} no peanuts anywhere".to_string()],
+            caps_or_borders: vec![],
+            rejected_with_reason: vec!["Thai peanut curry :: peanut allergy veto".to_string()],
+            unspoken_warrants: vec![],
+            next_questions: vec!["Does anyone else have a hard dietary veto?".to_string()],
+        };
+        let diff2 = facts_to_diff(&facts2, &state.graph);
+        let _ = apply_turn(&mut state, answer, diff2);
+        assert!(state.graph.scenarios.iter().any(|s| s.stimulus.contains("peanut allergy")), "{:?}", state.graph.scenarios);
+        assert!(state.graph.modules.iter().flat_map(|m| &m.arguments).any(|a| a.claim.contains("Thai peanut curry")), "rejected argument missing");
+        let peanut_ids: Vec<&str> = state.graph.scenarios.iter().filter(|s| s.stimulus.contains("peanut allergy")).map(|s| s.id.as_str()).collect();
+        assert!(peanut_ids.iter().any(|id| state.confirmed_scenario_ids.iter().any(|c| c == id)), "user-stated veto not confirmed: {:?} vs {:?}", peanut_ids, state.confirmed_scenario_ids);
+    }
+
+    #[test]
+    fn solver_brief_is_exactly_five_lines_and_grounded_in_diagnostics() {
+        let mut state = ElicitationSessionState::new(conflict_graph(), "sensor");
+        state.hypotheses = vec![hyp_of("h1", "radio=lora")];
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        let brief = build_solver_brief(&state, &diag);
+        let lines: Vec<&str> = brief.lines().collect();
+        assert_eq!(lines.len(), 5, "{brief}");
+        assert!(lines[0].starts_with("Conflicts:"), "{brief}");
+        assert!(lines[1].starts_with("Borders:"), "{brief}");
+        assert!(lines[2].starts_with("STNU:"), "{brief}");
+        assert!(lines[3].starts_with("Warrants/arguments:"), "{brief}");
+        assert!(lines[4].starts_with("Unprobed:"), "{brief}");
+        // The Turn-t prompt embeds the brief verbatim plus the transcript.
+        state.diagnostics = Some(diag);
+        let prompt = build_turn_prompt(&state, "answer");
+        assert!(prompt.contains(&brief), "brief not embedded verbatim:\n{prompt}");
+        assert!(prompt.contains("CONVERSATION TRANSCRIPT (full)"), "{prompt}");
+    }
+
+    #[test]
+    fn unsure_answer_triggers_concrete_archetype_clash_and_splitter_quotes_full_archetypes() {
+        let mut graph = empty_graph();
+        graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Robot repair workshop".to_string(), "Memory garden restoration".to_string(), "Postcard delivery".to_string()] }], incompatibilities: vec![] });
+        graph.modules = vec![
+            stub_module("arch-robot_repair_workshop", "Robot repair workshop", "Robot repair workshop :: mend a tiny robot from salvaged parts in 15 minutes, repaired robots persist between sessions"),
+            stub_module("arch-memory_garden_restoration", "Memory garden restoration", "Memory garden restoration :: replant a neighbour's garden scene with no timer and no permadeath"),
+            stub_module("arch-postcard_delivery", "Postcard delivery", "Postcard delivery :: walk letters to people who moved away, taking 15 quiet minutes"),
+        ];
+        let mut state = ElicitationSessionState::new(graph, "indie game");
+        state.hypotheses = vec![hyp_of("h1", "archetype=Robot repair workshop"), hyp_of("h2", "archetype=Memory garden restoration")];
+        state.turn_history.push(SessionTurn { turn: 1, user_answer: "RoughlyEqual \u{2014} I genuinely can't tell from those abstract labels".to_string(), probe_id: Some("space_splitter-archetype-x".to_string()), probe_ids: vec![], probe_kind: Some(ElicitationMoveKind::SpaceSplitter), observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        let probes = synthesize_probes(&state, &diag);
+        let clash = probes.iter().find(|p| p.id == "boundary_scenario-concrete-archetype-clash").expect("concrete clash probe");
+        assert!(clash.question.contains("mend a tiny robot"), "{}", clash.question);
+        assert_eq!(probe_priority_tier(&state, &diag, clash), 1);
+        let splitter = probes.iter().find(|p| p.kind == ElicitationMoveKind::SpaceSplitter && p.target_dimension.as_deref() == Some("archetype")).expect("archetype splitter");
+        assert!(splitter.question.contains("mend a tiny robot"), "splitter must quote full archetype: {}", splitter.question);
+        // Labels stay option names so SBCE narrowing still parses sides.
+        assert!(splitter.option_a_label.contains("Robot repair workshop"), "{}", splitter.option_a_label);
+    }
+
+    #[test]
+    fn atomic_context_veto_is_tier1_behind_archetype_splitter() {
+        // Turn-0 LLM-inferred \u201cmust\u201d scenarios (AtomicFacts context) must not
+        // head the bundle ahead of the concrete archetype splitter, while
+        // legacy user-graph veto scenarios keep tier 0 (covered by the
+        // repro_b bundle test).
+        let mut graph = empty_graph();
+        graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Alpha dish".to_string(), "Beta dish".to_string()] }], incompatibilities: vec![] });
+        graph.scenarios.push(ScenarioTest { id: "must_stay_under_budget".to_string(), module_id: None, stimulus: "Meal must stay under $60".to_string(), context: "AtomicFacts constraint/veto".to_string(), expected_outcome: "Veto \u{2014} must hold".to_string(), is_veto_invariant: true });
+        let mut state = ElicitationSessionState::new(graph, "dinner");
+        state.hypotheses = vec![hyp_of("h1", "archetype=Alpha dish"), hyp_of("h2", "archetype=Beta dish")];
+        let selection = refresh_session(&mut state);
+        let head = selection.probe.expect("head probe");
+        assert_eq!(head.kind, ElicitationMoveKind::SpaceSplitter, "head: {head:?} bundle: {:?}", selection.probe_bundle);
+        assert!(selection.probe_bundle.iter().any(|p| p.kind == ElicitationMoveKind::BoundaryScenario), "veto still rides in bundle: {:?}", selection.probe_bundle);
+    }
+
+    #[test]
+    fn rejected_reason_text_never_eliminates_the_chosen_option_p0() {
+        // PR #9 red-team P0 repro: the reason half names the CHOSEN option
+        // (\"user chose Alpha LoRa instead\"); matching the full string emitted
+        // a singleton nogood eliminating Alpha LoRa \u{2014} the very option the
+        // user just picked. Matching must use only the name side before '::'.
+        let mut graph = empty_graph();
+        graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Wi-Fi mesh".to_string(), "Alpha LoRa".to_string()] }], incompatibilities: vec![] });
+        let facts = AtomicFacts {
+            rejected_with_reason: vec!["Wi-Fi mesh :: user chose Alpha LoRa instead".to_string()],
+            ..AtomicFacts::default()
+        };
+        let diff = facts_to_diff(&facts, &graph);
+        // Positive control: the rejected candidate itself IS eliminated.
+        assert!(diff.nogoods_add.iter().any(|n| n.options.len() == 1 && n.options[0].option == "Wi-Fi mesh"), "{:?}", diff.nogoods_add);
+        // The chosen option named only in the reason must survive.
+        assert!(!diff.nogoods_add.iter().flat_map(|n| &n.options).any(|o| o.option == "Alpha LoRa"), "chosen option eliminated by reason text: {:?}", diff.nogoods_add);
+        assert!(diff.incompatibilities_add.is_empty(), "{:?}", diff.incompatibilities_add);
+        // The rejected argument still preserves the full reason prose.
+        assert!(diff.arguments_add.iter().any(|a| a.argument.claim.contains("Alpha LoRa")), "{:?}", diff.arguments_add);
+        // Multi-option NAMES still eliminate as a pair (name-side matching).
+        let facts2 = AtomicFacts {
+            rejected_with_reason: vec!["Wi-Fi mesh + Alpha LoRa :: both bust the power budget together".to_string()],
+            ..AtomicFacts::default()
+        };
+        let diff2 = facts_to_diff(&facts2, &graph);
+        assert!(diff2.nogoods_add.iter().any(|n| n.options.len() == 2 && n.options.iter().any(|o| o.option == "Alpha LoRa")), "pair nogood from name side: {:?}", diff2.nogoods_add);
+    }
+
+    #[test]
+    fn caps_with_conflicting_qualifiers_stay_separate_borders_p1() {
+        // PR #9 P1: a per-unit BOM cap and a total-project cap share the USD
+        // unit but are semantically different borders \u{2014} merging them silently
+        // overwrote one ceiling with the other.
+        let p = pack();
+        let seed = seed_session_graph(Some(&p), "hardware-design", "sensor");
+        for caps in [
+            vec!["$30 USD HARD unit BOM".to_string(), "$500 USD HARD total project budget".to_string()],
+            vec!["$500 USD HARD total project budget".to_string(), "$30 USD HARD unit BOM".to_string()],
+        ] {
+            let facts = AtomicFacts { caps_or_borders: caps, ..AtomicFacts::default() };
+            let diff = facts_to_diff(&facts, &seed);
+            assert_eq!(diff.borders_add.len(), 2, "both caps kept: {:?}", diff.borders_add);
+            let bom = diff.borders_add.iter().find(|b| b.ceiling == 30.0).expect("unit BOM border");
+            let total = diff.borders_add.iter().find(|b| b.ceiling == 500.0).expect("total project border");
+            assert_ne!(bom.id, total.id);
+            assert!(bom.id.contains("bom") || bom.id.contains("unit"), "bom id: {}", bom.id);
+        }
+        // Control: an unqualified restatement still merges into the seeded
+        // same-unit border (no spurious split).
+        let facts = AtomicFacts { caps_or_borders: vec!["$25 USD HARD max".to_string()], ..AtomicFacts::default() };
+        let diff = facts_to_diff(&facts, &seed);
+        assert_eq!(diff.borders_add.len(), 1);
+        assert_eq!(diff.borders_add[0].id, "unit_bom_usd");
+        assert_eq!(diff.borders_add[0].ceiling, 25.0);
+    }
+
+    #[test]
+    fn iso_date_tokens_are_never_numeric_cap_ranges_p1() {
+        // PR #9 P1: YYYY-MM-DD must not parse as a hyphen range (2027-03-01
+        // formerly became schedule_days=2027 via the range-dash path).
+        assert!(parse_number_unit("2027-03-01 days HARD").is_none());
+        let parsed = parse_number_unit("deadline 2027-03-01, 42 days HARD").expect("skips date, finds real cap");
+        assert_eq!(parsed.value, 42.0);
+        assert_eq!(parsed.unit, "days");
+        assert!(parse_temporal_window("fab lead time ends 2027-03-01").is_none());
+        let p = pack();
+        let seed = seed_session_graph(Some(&p), "hardware-design", "sensor");
+        let facts = AtomicFacts {
+            caps_or_borders: vec!["Ship by 2027-03-01 deadline".to_string(), "42 days HARD pilot".to_string()],
+            ..AtomicFacts::default()
+        };
+        let diff = facts_to_diff(&facts, &seed);
+        assert!(!diff.borders_add.iter().any(|b| b.ceiling == 2027.0), "{:?}", diff.borders_add);
+        assert!(diff.borders_add.iter().any(|b| b.ceiling == 42.0 && b.unit == "days"), "{:?}", diff.borders_add);
+    }
+
+    #[test]
+    fn temporal_window_swaps_reversed_bounds_and_rounds_halved_lower() {
+        // PR #9 P2: reversed ranges normalize to [min, max]; a single
+        // duration's halved lower bound rounds to 1 decimal (3 -> 1.5,
+        // not the old (1.5).round()*10/10 = 2.0).
+        assert_eq!(parse_temporal_window("prep takes between 9 and 3 hours"), Some((3.0, 9.0, "hours".to_string())));
+        assert_eq!(parse_temporal_window("cook window 9-3 hours"), Some((3.0, 9.0, "hours".to_string())));
+        assert_eq!(parse_temporal_window("prep takes 3 days"), Some((1.5, 3.0, "days".to_string())));
+    }
+
+    #[test]
+    fn empty_and_literal_archetype_names_are_rejected() {
+        let facts = AtomicFacts {
+            archetypes: vec!["::".to_string(), "null".to_string(), "{}".to_string(), "true".to_string(), "Real Option :: concrete description".to_string()],
+            ..AtomicFacts::default()
+        };
+        let diff = facts_to_diff(&facts, &empty_graph());
+        let arch = diff.dimensions_add.iter().find(|d| d.id == "archetype").expect("archetype dimension");
+        assert_eq!(arch.options, vec!["Real Option".to_string()], "{arch:?}");
+        assert_eq!(diff.hypotheses_add.len(), 1);
+        assert!(is_valid_archetype_name("None of the above"));
+        assert!(!is_valid_archetype_name("::"));
+        assert!(!is_valid_archetype_name("{} "));
+    }
+
+    #[test]
+    fn prompts_carry_no_domain_fewshot_leak() {
+        // PR #9 high-impact: the hardcoded hardware worked example in the
+        // schema hint leaked parts/numbers into unrelated domains. Prompts
+        // must use domain-neutral placeholders only.
+        let t0 = build_turn0_prompt("make a small indie game", "general", None);
+        let state = ElicitationSessionState::new(empty_graph(), "make a small indie game");
+        let tp = build_turn_prompt(&state, "answer");
+        for leak in ["Arduino", "14-28", "fab lead", "custom board", "off-the-shelf", "distributor stock", "-10C", "40C"] {
+            assert!(!t0.contains(leak), "Turn-0 prompt leaks {leak:?}:\n{t0}");
+            assert!(!tp.contains(leak), "Turn-t prompt leaks {leak:?}:\n{tp}");
+        }
+        assert!(t0.contains("<concrete option A>"), "{t0}");
+        assert!(t0.contains("<metric> <= <num> <unit>"), "{t0}");
     }
 }

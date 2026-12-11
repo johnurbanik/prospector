@@ -71,8 +71,9 @@ fn mock_session_init_step_finalize_both_flow() {
     let state_text = std::fs::read_to_string(&state_path).expect("state file written");
     let state: serde_json::Value = serde_json::from_str(&state_text).expect("state is JSON");
     let dims = state["graph"]["morphology"]["dimensions"].as_array().unwrap();
-    assert!(dims.len() >= 4, "expected >=4 dimensions, got {dims:?}");
-    assert!(state["graph"]["resource_borders"].as_array().unwrap().len() >= 3);
+    let arch = dims.iter().find(|d| d["id"] == "archetype").expect("archetype dimension");
+    assert_eq!(arch["options"].as_array().unwrap().len(), 3, "mock AtomicFacts archetypes: {arch}");
+    assert!(state["graph"]["resource_borders"].as_array().unwrap().len() >= 2);
     assert!(state["hypotheses"].as_array().unwrap().len() >= 3);
     assert_eq!(state["pending_probe"]["id"], init_json["probe"]["id"]);
 
@@ -80,7 +81,7 @@ fn mock_session_init_step_finalize_both_flow() {
     let out = prospector(&[
         "session", "step",
         "--state", &state_str,
-        "--answer", "I prefer lora_sub_ghz_module with li_socl2_hybrid_cap please",
+        "--answer", "PreferA \u{2014} Li-SOCl2 primary cell + hybrid pulse cap + off-the-shelf LoRa carrier please",
         "--provider", "mock",
     ]);
     assert!(out.status.success(), "step stderr: {}", stderr(&out));
@@ -89,14 +90,17 @@ fn mock_session_init_step_finalize_both_flow() {
     let state2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
     assert_eq!(state2["turn_history"].as_array().unwrap().len(), 2, "turn0 + one step: {state2}");
     let locked = &state2["graph"]["morphology_commitments"]["locked"];
-    assert_eq!(locked["compute_and_rf"], "lora_sub_ghz_module", "locked: {locked}");
-    assert_eq!(locked["power_architecture"], "li_socl2_hybrid_cap", "locked: {locked}");
+    // The head probe is now the archetype splitter: PreferA narrows to its
+    // side (SBCE) instead of prematurely locking one option, and the mock
+    // step's rejected siblings are eliminated via nogoods.
+    let nogoods = &state2["graph"]["morphology_commitments"]["nogoods"].to_string();
+    assert!(nogoods.contains("BLE mesh") || locked["archetype"].as_str().is_some_and(|v| v.contains("Li-SOCl2")), "locked: {locked}, nogoods: {nogoods}");
 
     // finalize --target both: human report + agent bundle wrapper.
     let out = prospector(&["session", "finalize", "--state", &state_str, "--target", "both"]);
     assert!(out.status.success(), "finalize stderr: {}", stderr(&out));
     let fin: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("finalize both is JSON");
-    assert!(fin["human_report"].as_str().unwrap().contains("Outdoor"), "{fin}");
+    assert!(fin["human_report"].as_str().unwrap().contains("Li-SOCl2"), "{fin}");
     assert_eq!(fin["agent_bundle"]["workspace_id"], "session-hardware_design");
     assert!(!fin["agent_bundle"]["module_tasks"].as_array().unwrap().is_empty());
 
@@ -128,7 +132,8 @@ fn mock_session_other_domain_and_scenario_alias() {
     assert_eq!(init_json["status"], "probe", "{init_json}");
     let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
     assert_eq!(state["graph"]["domain_id"], "research");
-    assert!(state["graph"]["morphology"]["dimensions"].as_array().unwrap().len() >= 3);
+    let dims = state["graph"]["morphology"]["dimensions"].as_array().unwrap();
+    assert!(dims.iter().any(|d| d["id"] == "archetype" && d["options"].as_array().is_some_and(|o| o.len() == 3)), "expected archetype dimension, got {dims:?}");
     let _ = std::fs::remove_file(&state_path);
 }
 

@@ -442,10 +442,13 @@ fn none_or(lines: Vec<String>) -> Vec<String> {
 }
 
 /// Grounded synthesis block shared by every human-facing format:
-/// Locked Decisions & Rationale, Ruled-Out Options & Why, Active Gates /
-/// Wait Rules, Open Challenges, and Research Spikes — all derived from the
-/// graph (locks, eliminations, incompatibilities, temporal links, seams,
-/// arguments, deferred probes), never invented prose.
+/// Locked Decisions & Rationale, Archetypes Considered, Ruled-Out Options
+/// & Why (including every explicitly rejected candidate with its reason),
+/// Unspoken Warrants & Spikes (every surfaced Toulmin warrant with its
+/// verification spike), Active Gates / Wait Rules, Open Challenges, and
+/// Research Spikes — all derived from the graph (locks, eliminations,
+/// incompatibilities, temporal links, seams, arguments, deferred probes),
+/// never invented prose.
 pub fn synthesis_lines(graph: &ProspectGraph) -> Vec<String> {
     let survival = morph_survival(graph);
     synthesis_lines_with_survival(graph, survival.as_ref())
@@ -482,6 +485,24 @@ pub fn synthesis_lines_with_survival(
     }
     out.extend(none_or(locked_lines));
     out.push(String::new());
+    // Elicitation v2: concrete archetype breadth must be visible in EVERY
+    // format (dimension options and/or per-archetype modules), not only
+    // where a renderer happens to list modules.
+    let mut archetype_lines: Vec<String> = Vec::new();
+    if let Some(morph) = &graph.morphology
+        && let Some(dim) = morph.dimensions.iter().find(|d| d.id == "archetype")
+    {
+        archetype_lines.push(format!("- Archetype dimension options considered: [{}]", dim.options.join("; ")));
+    }
+    for module in graph.modules.iter().filter(|m| m.id.starts_with("arch-")) {
+        archetype_lines.push(format!("- **{}**: {}", module.name, truncate_words(&module.purpose, 300)));
+    }
+    if !archetype_lines.is_empty() {
+        out.push("### Archetypes Considered".to_string());
+        out.push(String::new());
+        out.extend(archetype_lines);
+        out.push(String::new());
+    }
     out.push("### Ruled-Out Options & Why".to_string());
     out.push(String::new());
     let mut ruled: Vec<String> = Vec::new();
@@ -510,8 +531,41 @@ pub fn synthesis_lines_with_survival(
         let opts: Vec<String> = ng.options.iter().map(|o| format!("{}={}", o.dimension, o.option)).collect();
         ruled.push(format!("- Nogood ({:?}): [{}] may not co-occur — {}", ng.layer, opts.join(", "), ng.reason));
     }
+    // Elicitation v2: every explicitly rejected candidate + reason, verbatim.
+    for module in &graph.modules {
+        for arg in &module.arguments {
+            if arg.claim.starts_with("Rejected:") {
+                let text = arg.claim.trim_start_matches("Rejected:").trim();
+                let grounds = arg.grounds.join("; ");
+                if grounds.is_empty() || text.contains(&grounds) {
+                    ruled.push(format!("- Explicitly rejected: {text}"));
+                } else {
+                    ruled.push(format!("- Explicitly rejected: {text} (grounds: {grounds})"));
+                }
+            }
+        }
+    }
     out.extend(none_or(ruled));
     out.push(String::new());
+    // Elicitation v2: every surfaced unspoken warrant + its spike, prominent
+    // (previously warrants only surfaced if a renderer printed arguments).
+    let mut warrant_lines: Vec<String> = Vec::new();
+    for module in &graph.modules {
+        for arg in &module.arguments {
+            if !arg.warrant.trim().is_empty() {
+                warrant_lines.push(format!("- Warrant for '{}': {}", truncate_words(&arg.claim, 140), arg.warrant.trim()));
+                for u in &arg.undercutters {
+                    warrant_lines.push(format!("  - Spike / verify: {u}"));
+                }
+            }
+        }
+    }
+    if !warrant_lines.is_empty() {
+        out.push("### Unspoken Warrants & Spikes".to_string());
+        out.push(String::new());
+        out.extend(warrant_lines);
+        out.push(String::new());
+    }
     out.push("### Active Gates / Wait Rules".to_string());
     out.push(String::new());
     let mut gates: Vec<String> = Vec::new();
@@ -559,7 +613,7 @@ pub fn synthesis_lines_with_survival(
             open.push(format!("- Seam tension {} ({} <-> {}): {}", seam.id, seam.source_module_id, seam.target_module_id, tension));
         }
     }
-    for sc in graph.scenarios.iter().filter(|s| !s.is_veto_invariant) {
+    for sc in graph.scenarios.iter().filter(|s| !s.is_veto_invariant && s.context != "Explicitly rejected candidate") {
         open.push(format!("- Open boundary scenario `{}`: when *{}* -> **{}**", sc.id, sc.stimulus, sc.expected_outcome));
     }
     out.extend(none_or(open));

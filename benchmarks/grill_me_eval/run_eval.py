@@ -175,6 +175,58 @@ def _display_base_url(base: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
+def _is_local_base_url(base: str | None) -> bool:
+    if not base:
+        return False
+    try:
+        host = (urllib.parse.urlsplit(base).hostname or "").lower()
+    except ValueError:  # malformed URL (e.g. bad IPv6 literal)
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"} or host.startswith("127.")
+
+
+def unload_local_model(base_url: str | None = None, api_key: str | None = None, model: str | None = None) -> None:
+    """Best-effort unload of a locally-served GGUF model after a run.
+
+    When `--provider openai-compat` points at a local router (e.g.
+    http://127.0.0.1:9931/v1), POSTs `<base>/../models/unload`
+    (llama.app/llama.cpp router convention: http://host:9931/models/unload)
+    so the model never sits idle in RAM after the benchmark finishes.
+    Called from a `finally:` block in main(); all errors are swallowed.
+    """
+    if base_url is None:
+        base_url = os.environ.get("PROSPECTOR_OPENAI_BASE_URL")
+    if not _is_local_base_url(base_url):
+        return
+    base = _normalize_base_url(str(base_url))
+    root = base[: -len("/v1")] if base.endswith("/v1") else base
+    unload_url = f"{root}/models/unload"
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    key = api_key or os.environ.get("PROSPECTOR_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    # The llama.app router wants {"model": <id>} ({} or an empty body is
+    # a 400); discover the loaded id from GET /models when not given.
+    model_id = model
+    if not model_id:
+        try:
+            req = urllib.request.Request(f"{base}/models", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                models = json.loads(resp.read().decode("utf-8", errors="replace")).get("data") or []
+            if models and isinstance(models[0], dict) and models[0].get("id"):
+                model_id = str(models[0]["id"])
+        except Exception:
+            model_id = None
+    payload = json.dumps({"model": model_id} if model_id else {}).encode("utf-8")
+    try:
+        req = urllib.request.Request(unload_url, data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+        print(f"Unloaded local model via POST {_display_base_url(unload_url)}", file=sys.stderr)
+    except Exception as exc:  # best-effort: never fail a completed benchmark
+        print(f"Local model unload skipped ({exc})", file=sys.stderr)
+
+
 def call_openai_compat(prompt: str, model: str | None = None, base_url: str | None = None, api_key: str | None = None) -> str:
     """OpenAI-compatible chat completion via stdlib urllib (zero pip deps).
 
@@ -210,9 +262,10 @@ def call_openai_compat(prompt: str, model: str | None = None, base_url: str | No
         "model": chosen,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.2,
-        # Bound runaway tiny-local generations (see llm_bridge.rs);
-        # structured specs/diffs never legitimately approach this cap.
-        "max_tokens": 8192,
+        # Bound runaway tiny-local generations (see llm_bridge.rs).
+        # Reasoning models like LFM3-1.7B burn ~8-25k reasoning tokens
+        # before emitting content; 8192 starved them to empty replies.
+        "max_tokens": 24576,
     }).encode("utf-8")
     req = urllib.request.Request(f"{base}/chat/completions", data=payload, headers=headers, method="POST")
     try:
@@ -549,12 +602,17 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
         if output_format:
             # Flexible format (recipe/gdd/...): tailored markdown only; the
             # AgentExecutionBundle is opt-in, never forced on non-agent tasks.
+            # Pass the live provider so finalize runs hybrid grounded
+            # synthesis (transcript + verified solver diagnostics); with
+            # --provider mock the binary keeps deterministic compilation.
             final_spec = run_prospector_cli(binary, [
                 "session", "finalize", "--state", state_path_str, "--target", "human", "--format", str(output_format),
+                *provider_args(provider, model, base_url, api_key),
             ])
         else:
             finalize_raw = run_prospector_cli(binary, [
                 "session", "finalize", "--state", state_path_str, "--target", "both",
+                *provider_args(provider, model, base_url, api_key),
             ])
             wrapper = extract_json_object(finalize_raw)
             if wrapper and "human_report" in wrapper:
@@ -787,62 +845,66 @@ def main() -> int:
     )
     print(f"Roles: system={args.provider}/{args.model} user={user_provider}/{user_model} judge={judge_provider}/{judge_model}")
 
-    target_ids = list(scenarios.keys()) if args.scenario == "all" else [args.scenario]
-    results = []
-    for sid in target_ids:
-        if sid not in scenarios:
-            print(f"Unknown scenario: {sid}", file=sys.stderr)
-            return 1
-        scenario = scenarios[sid]
-        for system in systems:
-            print(f"Running {system} on '{sid}' ({args.turns} turns via system={args.provider}/{args.model}, user={user_provider}/{user_model})...")
-            try:
-                if system == "prospector":
-                    result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
-                else:
-                    result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
-            except Exception as exc:
-                # One stochastic failure must not abort the whole matrix:
-                # record an explicit failed run (zero scores) and continue.
-                # For tiny local models, failure-to-produce-a-spec is itself
-                # a headline finding, not a harness bug to hide.
-                print(f"  RUN FAILED ({system} on '{sid}'): {exc}", file=sys.stderr)
-                result = {
-                    "scenario_id": sid,
-                    "system": system,
-                    "provider": args.provider,
-                    "model": args.model,
-                    "user_provider": user_provider,
-                    "user_model": user_model,
-                    "turns": args.turns,
-                    "transcript": [],
-                    "final_spec": "",
-                    "error": str(exc)[:2000],
-                }
+    try:
+        target_ids = list(scenarios.keys()) if args.scenario == "all" else [args.scenario]
+        results = []
+        for sid in target_ids:
+            if sid not in scenarios:
+                print(f"Unknown scenario: {sid}", file=sys.stderr)
+                return 1
+            scenario = scenarios[sid]
+            for system in systems:
+                print(f"Running {system} on '{sid}' ({args.turns} turns via system={args.provider}/{args.model}, user={user_provider}/{user_model})...")
+                try:
+                    if system == "prospector":
+                        result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
+                    else:
+                        result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
+                except Exception as exc:
+                    # One stochastic failure must not abort the whole matrix:
+                    # record an explicit failed run (zero scores) and continue.
+                    # For tiny local models, failure-to-produce-a-spec is itself
+                    # a headline finding, not a harness bug to hide.
+                    print(f"  RUN FAILED ({system} on '{sid}'): {exc}", file=sys.stderr)
+                    result = {
+                        "scenario_id": sid,
+                        "system": system,
+                        "provider": args.provider,
+                        "model": args.model,
+                        "user_provider": user_provider,
+                        "user_model": user_model,
+                        "turns": args.turns,
+                        "transcript": [],
+                        "final_spec": "",
+                        "error": str(exc)[:2000],
+                    }
+                    result["judge_provider"] = judge_provider
+                    result["judge_model"] = judge_model
+                    result["scores"] = {
+                        **{k: 0.0 for k in METRIC_KEYS},
+                        "held_out_per_scenario": [],
+                        "judge_source": "run_failed",
+                        "evidence": f"run failed before scoring: {str(exc)[:500]}",
+                    }
+                    results.append(result)
+                    if args.out:
+                        Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+                    continue
                 result["judge_provider"] = judge_provider
                 result["judge_model"] = judge_model
-                result["scores"] = {
-                    **{k: 0.0 for k in METRIC_KEYS},
-                    "held_out_per_scenario": [],
-                    "judge_source": "run_failed",
-                    "evidence": f"run failed before scoring: {str(exc)[:500]}",
-                }
+                result["scores"] = judge_scores(scenario, result, judge_provider, judge_model, args.no_judge, base_url=judge_base_url, api_key=judge_api_key)
+                print(
+                    f"  scored ({result['scores']['judge_source']}): "
+                    + " ".join(f"{k}={result['scores'][k]}" for k in METRIC_KEYS)
+                )
                 results.append(result)
                 if args.out:
+                    # Incremental write: completed runs survive a later failure.
                     Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-                continue
-            result["judge_provider"] = judge_provider
-            result["judge_model"] = judge_model
-            result["scores"] = judge_scores(scenario, result, judge_provider, judge_model, args.no_judge, base_url=judge_base_url, api_key=judge_api_key)
-            print(
-                f"  scored ({result['scores']['judge_source']}): "
-                + " ".join(f"{k}={result['scores'][k]}" for k in METRIC_KEYS)
-            )
-            results.append(result)
-            if args.out:
-                # Incremental write: completed runs survive a later failure.
-                Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
+    finally:
+        if args.provider == "openai-compat":
+            unload_local_model(args.base_url, args.api_key, args.model)
     print_scorecard(results)
     payload = json.dumps(results, indent=2)
     if args.out:
