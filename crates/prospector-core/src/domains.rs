@@ -39,10 +39,35 @@ pub struct DomainPack {
     pub default_borders: Vec<DomainBorderSeed>,
     #[serde(default)]
     pub morphological_seed_dimensions: Vec<DomainDimensionSeed>,
+    /// Optional short, neutral, solution-free domain topic prompts
+    /// (3-5 items naming topics to cover, never answers/solutions):
+    /// unaddressed items surface in the five-line Solver Brief so small
+    /// models only confirm/probe them.
+    #[serde(default)]
+    pub crux_checklist: Vec<String>,
     #[serde(default)]
     pub scouts: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub compilers: BTreeMap<String, String>,
+}
+
+/// General fallback crux checklist for domains without a pack-specific
+/// `crux_checklist` (or no pack at all). Short, neutral, solution-free
+/// topic prompts only — they name topics to cover, never answers.
+pub const GENERAL_CRUX_CHECKLIST: [&str; 4] = [
+    "Non-negotiable constraints & dealbreakers",
+    "Time, budget & equipment limits",
+    "Unspoken failure modes & assumptions",
+    "Distinct viable approaches",
+];
+
+/// Effective checklist for a pack: its own `crux_checklist` when non-empty,
+/// otherwise the general fallback. `None` pack also yields the fallback.
+pub fn effective_crux_checklist(pack: Option<&DomainPack>) -> Vec<String> {
+    match pack {
+        Some(p) if !p.crux_checklist.is_empty() => p.crux_checklist.clone(),
+        _ => GENERAL_CRUX_CHECKLIST.iter().map(|s| s.to_string()).collect(),
+    }
 }
 
 pub fn parse_domain_pack(content: &str) -> Result<DomainPack, String> {

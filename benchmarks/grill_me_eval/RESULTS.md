@@ -1,3 +1,168 @@
+# Iteration 4 Results — Elicitation v4 (Conflict Ledger + Coverage-Gated EIG + Domain Checklists) vs /grill-me
+
+**Run date:** 2026-12-11 · **Branch:** `elicitation-v4-conflict-ledger-beat-grillme` (off `origin/main`)
+**Harness:** `benchmarks/grill_me_eval/run_eval.py --system both --turns 5` (frontier/LFM `--seeds 2`, K2 `--seeds 1`)
+**Raw results:** `results/muse-ember_frontier_iter4_5turn.json` (12 runs), `results/lfm3-1.7b-q4km_iter4_5turn.json` (12 runs), `results/k2-horizon-0.9b-q4km_iter4_5turn.json` (6 runs); per-scenario `results-v4/*.json` plus `--seeds` sidecars `*.aggregated.json` (frontier/LFM). All `judge_source: llm_judge`, zero `run_failed`.
+
+## TL;DR (honest version)
+
+- **The north-star goal — beat `/grill-me` decisively across all 3 scenarios on all models — was again NOT achieved overall in Iteration 4.** Frontier (n=2 seeds): Prospector **0.667** vs grill-me **0.713** (gap -0.046). LFM3-1.7B (n=2): Prospector **0.237** vs grill-me **0.418** (gap -0.181). K2-Horizon-0.9B (n=1): Prospector **0.261** vs grill-me **0.058** (gap **+0.203** — the only overall-row win, widened from Iteration 3's +0.017).
+- **Prospector improved on every model row vs Iteration 3 — the first iteration where all three rise together:** frontier 0.592 -> 0.667 (best frontier Prospector mean yet), LFM3 0.132 -> 0.237 (best yet, just above Iteration 2's 0.228), K2 0.128 -> 0.261. Frontier held-out jumped 0.783 -> 0.892 and conflict 0.467 -> 0.570; LFM held-out recovered 0.067 -> 0.350.
+- **Cell outcomes (seed means):** Prospector wins K2 hardware + dinner outright, effectively ties frontier dinner (+0.005) and LFM hardware (-0.003), and still loses frontier hardware/game, LFM dinner/game, and K2 game (0.000 cell — early lock on a wrong archetype, unchanged failure mode).
+- **The ledger is provably in front of the judge:** all 15 Prospector specs contain `Conflict Ledger` within the judge's 12k-char window (programmatically verified; first occurrence at chars 798-5068). Live specs show locked archetypes with every ruled-out alternative still listed with its nogood/rejection reason after locking.
+
+## Post-red-team P1/P2 correction note (2026-12-11, after the Iteration-4 runs above)
+
+Opus's PR #11 red-team found 0 P0, 1 P1 (benchmark integrity), 2 P2s. The scorecard
+above is the as-run Iteration 4 record; this note records the fixes and the
+honest post-fix hardware rerun (`results-v4/postp1_*.json`).
+
+- **P1 — zero solution hints in checklists:** every `crux_checklist` entry in
+  `domains/*.toml` and `GENERAL_CRUX_CHECKLIST` in `domains.rs` was rewritten as
+  short, neutral, solution-free topic prompts (hardware: operating environment &
+  enclosure protection; energy source/duty cycle/lifetime; sourcing, lead times &
+  certification/EMC; all-in unit & NRE cost ceiling; field installation & maintenance
+  access — likewise neutral topic lists for research/decks/personal/general).
+  Solution-shaped phrases from the first version (e.g. specific transient/fallback
+  remedies) no longer appear in any checklist.
+- **P2-1 (liveness):** `archetype_coverage_block` now clears once
+  `space_splitter-coverage-archetypes` or an emergency `hidden_warrant-coverage-gate-*`
+  probe has been asked, so a legitimately 2-option problem can stop. Regression test added.
+- **P2-2 (default borders):** provisional pack-seeded borders no longer count toward
+  addressing a checklist item in `checklist_haystack_tokens`; only confirmed
+  (non-provisional) borders do. Regression test added. (`cargo test` now 213 passed.)
+
+**Hardware rerun post-P1 (5 turns, same controls):**
+
+| Row | Cell | Pre-P1 Iteration 4 | Post-P1 rerun |
+|---|---|---:|---:|
+| Frontier prospector (seeds=2) | mean [min, max] | 0.625 [0.520, 0.730] (B .500 C .500 W .625 H .875) | **0.741 [0.708, 0.775]** (B .415 C .550 W 1.000 H 1.000) |
+| Frontier grill-me (seeds=2) | mean [min, max] | 0.689 [0.570, 0.807] | 0.551 [0.520, 0.583] |
+| K2 prospector (seeds=1) | cell | 0.275 (B 0 C 0 W .600 H .500) | **0.063** (B 0 C 0 W .000 H .250) |
+| K2 grill-me (seeds=1) | cell | 0.043 (B .170 C 0 W 0 H 0) | 0.000 |
+
+Frontier hardware flips to a Prospector cell win post-fix (+0.190), but the seed
+ranges overlap the pre-fix range and untouched grill-me also moved -0.138, so this
+is variance-dominated, not evidence the fix itself raised frontier scores. The K2
+hardware warrant win from Iteration 4 (W .600 -> .000, cell .275 -> .063) does **not**
+survive the neutral checklist at n=1 — consistent with the original hinted wording
+having leaked solution shape that K2 parroted. Read Iteration 4's K2 overall gap
+(+0.203) with the hardware cell discounted accordingly; K2 dinner (the main driver)
+was not rerun post-P1 (tasking scope: hardware only) and used the old general-fallback
+wording. Both post-P1 Prospector hardware specs still carry the Conflict Ledger at
+full 6 recorded turns. Auto-unload verified again after the K2 rerun: both locals
+`unloaded` on `GET /v1/models`.
+
+## What changed in Iteration 4
+
+1. **Deterministic Conflict Ledger (`compilers.rs`, hybrid finalize appendix in `main.rs`).** `conflict_ledger_lines` is now the first Synthesis section in every human format: every active QuickXplain conflict (exact colliding labels + preferred minimal relaxation drop-set + alternatives), every STNU squeeze (declared contingent window vs allowed window) and conditional WAIT gate (with the fallback/parallelisation rule and deadline-side requirement windows it must fit), every explicitly rejected candidate paired with the exact killing rule (nogood / incompatible pair / veto scenario / border found deterministically, else the explicit rejection record), rule-eliminated options, and **all archetypes ever surfaced** (archetype-dimension options ∪ `arch-*` modules) marked LOCKED / still viable / ruled out with why (nogood, incompatibility, rejection, or lock-to-other). Oversized fields (>250k formal configurations) skip the full solver pass and fall back to graph-rule cores verbatim, preserving the P1-3 bounded-render invariant. The hybrid-finalize appendix now orders sections Ledger -> Warrants -> Archetypes -> Ruled-Out -> Locked -> Gates with a 6500-char cap (body capped at 5000) so the ledger cannot be truncated away.
+2. **Coverage-gated EIG stopping (`elicitation.rs :: coverage_block_reason`).** Every STOP path (behavioural divergence, single-surviving-configuration, empty-ranked, below-threshold Plan-EIG) is now gated: STOP requires (a) no Solver-Brief line-5 unprobed crux / provisional border outstanding, (b) at least 3 distinct archetypes explored — or an explicit archetype lock after >= 2 were on the table, (c) at least 3 user-answer turns completed unless every border/veto/crux (and gated checklist item) is already addressed, and (d) no gated domain-checklist item unaddressed. When the gate blocks but no candidate remains, an emergency coverage probe asks for the missing concrete fact instead of halting. Legacy pack-less fixtures without any archetype record stay exempt (converged empty-graph unit tests still stop).
+3. **General domain-packs checklist seeds (`domains/*.toml`, `domains.rs`, prompts/brief).** Optional `crux_checklist` (3-4 general domain-level items; never scenario answers): hardware (environmental/thermal extremes, power/peak-current transient, contingent vendor/fab lead time vs deadline, hard BOM ceiling at quantity incl. assembly/test), research (statistical power at achievable sample size, confounding/proxy validity, IRB/security review lead time with parallel fallback, recruitment/attrition ceiling), decks (hard time budget, primary skeptical decision-maker undercutter + backup evidence, backup evidence for the #1 claim), personal (reversible 2-way experiment vs irreversible 1-way door, financial/time veto floor, close-other blind spot), plus a general fallback in code (hard vetoes/allergies/dealbreakers; resource ceiling; hidden failure mode; concrete contrasting archetypes at their worst moment). Unaddressed items surface on Solver Brief line 5 (first item) and in Turn-0/Turn-t prompt checklist sections with `[addressed]`/`[unaddressed]` marks; a synthesized checklist probe asks the user to settle or spike the first gated item.
+4. **Canonical lowercase Micro-DSL tolerance + deeper Turn-t probing.** `parse_micro_dsl` accepts exact lowercase for the seven canonical tags only (`archetype: veto: cap: reject: warrant: lead: ask:`); aliases `CONSTRAINT:`/`QUESTION:` stay uppercase-only and title/mixed case is rejected, so prose still cannot inject facts. Turn-t `ASK` guidance is now 1-2 grill-style questions that must name the exact conflict/border/squeeze from brief lines 1-3, challenge the #1 unspoken assumption from line 4 ("what if this is false — would you still pick X?"), and otherwise probe the first unaddressed checklist/line-5 crux — offering concrete contrasting archetypes by full name at their worst realistic moment whenever the user is unsure.
+5. **Multi-seed benchmark (`run_eval.py --seeds N`, default 1).** Flat results carry `seed_index`/`seed`; scorecard prints per-run lines, per-cell mean [min, max] aggregates, and head-to-head deltas on cell means; `--out` also writes a `.aggregated.json` sidecar when N > 1. The auto-unload `finally:` is untouched and wraps the whole seed loop (model stays loaded between seeds of one invocation, unloaded in `finally:`).
+
+## Scorecard — Iteration 4 (0-1 per metric; B=breadth, C=conflict, W=warrant, H=held-out; cell = seed mean [min, max])
+
+### Frontier — muse-ember-1.1:free (system = user = judge, seeds = 2 per cell)
+
+| Scenario | System | B | C | W | H | Cell mean [min, max] |
+|---|---|---:|---:|---:|---:|---|
+| hardware_sensor | grill-me | 0.330 | 0.800 | 0.750 | 0.875 | 0.689 [0.570, 0.807] |
+| hardware_sensor | prospector | 0.500 | 0.500 | 0.625 | 0.875 | 0.625 [0.520, 0.730] |
+| dinner_party_maze | grill-me | 0.330 | 0.625 | 1.000 | 0.800 | 0.689 [0.657, 0.720] |
+| dinner_party_maze | prospector | 0.450 | 0.585 | 0.840 | 0.900 | 0.694 [0.637, 0.750] |
+| game_design_unformed | grill-me | 0.500 | 0.775 | 0.875 | 0.900 | 0.762 [0.670, 0.855] |
+| game_design_unformed | prospector | 0.500 | 0.625 | 0.700 | 0.900 | 0.681 [0.667, 0.695] |
+| **avg grill-me** | | **0.387** | **0.733** | **0.875** | **0.858** | **0.713** |
+| **avg prospector** | | **0.483** | **0.570** | **0.722** | **0.892** | **0.667** |
+
+### Small local #1 — LFM3-1.7B Q4_K_M (user/judge = muse-ember, seeds = 2 per cell)
+
+| Scenario | System | B | C | W | H | Cell mean [min, max] |
+|---|---|---:|---:|---:|---:|---|
+| hardware_sensor | grill-me | 0.165 | 0.150 | 0.000 | 0.375 | 0.172 [0.062, 0.282] |
+| hardware_sensor | prospector | 0.000 | 0.425 | 0.000 | 0.250 | 0.169 [0.150, 0.188] |
+| dinner_party_maze | grill-me | 0.500 | 0.625 | 0.775 | 0.900 | 0.700 [0.657, 0.743] |
+| dinner_party_maze | prospector | 0.500 | 0.150 | 0.250 | 0.300 | 0.300 [0.217, 0.383] |
+| game_design_unformed | grill-me | 0.330 | 0.200 | 0.300 | 0.700 | 0.383 [0.182, 0.583] |
+| game_design_unformed | prospector | 0.000 | 0.225 | 0.250 | 0.500 | 0.244 [0.150, 0.338] |
+| **avg grill-me** | | **0.332** | **0.325** | **0.358** | **0.658** | **0.418** |
+| **avg prospector** | | **0.167** | **0.267** | **0.167** | **0.350** | **0.237** |
+
+### Small local #2 — K2-Horizon-0.9B Q4_K_M (user/judge = muse-ember, seeds = 1 per cell)
+
+| Scenario | System | B | C | W | H | Cell mean |
+|---|---|---:|---:|---:|---:|---|
+| hardware_sensor | grill-me | 0.170 | 0.000 | 0.000 | 0.000 | 0.043 |
+| hardware_sensor | prospector | 0.000 | 0.000 | 0.600 | 0.500 | 0.275 |
+| dinner_party_maze | grill-me | 0.000 | 0.000 | 0.330 | 0.000 | 0.083 |
+| dinner_party_maze | prospector | 0.330 | 0.400 | 0.500 | 0.800 | 0.508 |
+| game_design_unformed | grill-me | 0.000 | 0.000 | 0.000 | 0.200 | 0.050 |
+| game_design_unformed | prospector | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+| **avg grill-me** | | **0.057** | **0.000** | **0.110** | **0.067** | **0.058** |
+| **avg prospector** | | **0.110** | **0.133** | **0.367** | **0.433** | **0.261** |
+
+## Iteration 4 vs Iteration 3 vs Iteration 2 vs Iteration 1
+
+| Model | System | Iter-1 mean | Iter-2 mean | Iter-3 mean | Iter-4 mean (seeds) | Gap vs grill-me (Iter1 -> Iter2 -> Iter3 -> Iter4) |
+|---|---|---:|---:|---:|---:|---|
+| Frontier | grill-me | 0.765 | 0.566 | 0.773 | 0.713 (n=2) | — |
+| Frontier | prospector | 0.481 | 0.547 | 0.592 | **0.667** (n=2) | -0.284 -> -0.019 -> -0.181 -> **-0.046** |
+| LFM3-1.7B | grill-me | 0.353 | 0.387 | 0.340 | 0.418 (n=2) | — |
+| LFM3-1.7B | prospector | 0.161 | 0.228 | 0.132 | **0.237** (n=2) | -0.192 -> -0.159 -> -0.208 -> **-0.181** |
+| K2-0.9B | grill-me | 0.194 | n/a | 0.111 | 0.058 (n=1) | — |
+| K2-0.9B | prospector | 0.042 | n/a | 0.128 | **0.261** (n=1) | -0.152 -> n/a -> **+0.017** -> **+0.203** |
+
+Per-metric Prospector (Iter3 -> Iter4): Frontier B 0.443->0.483, C 0.467->0.570, W 0.673->0.722, H 0.783->0.892. LFM3 B 0.193->0.167, C 0.200->0.267, W 0.067->0.167, H 0.067->0.350. K2 B 0.110->0.110, C 0.067->0.133, W 0.200->0.367, H 0.133->0.433. Iteration-4 frontier/LFM means average 2 seeds (Iterations 1-3 are n=1), so Iter-4 gaps are the first with any seed-averaging behind them; K2 remains n=1.
+
+## Key findings
+
+1. **The Conflict Ledger lands, preserves breadth, and measurably helps conflict — without closing it.** All 15 Prospector specs carry the ledger inside the judge window; live game/dinner specs show a LOCKED archetype with every alternative still listed as ruled-out with its nogood/rejection reason. Frontier conflict rose 0.467 -> 0.570 and dinner cell reached parity with grill-me (0.694 vs 0.689). Judge evidence still dings frontier conflict because finished graphs are usually *feasible* (relaxations already applied as locks/nogoods, so QuickXplain correctly reports no active core) and because the tempting infeasible candidates are only listed when the model recorded them as REJECT/nogood in the first place — the ledger enumerates the graph faithfully, it cannot cross-check candidates the interview never named.
+2. **Coverage gating eliminates sub-minimum stops, but the specified exceptions still permit short game sessions.** No Iteration-4 run stopped below the gate except via its explicit exceptions (lock-after-alternatives, or all borders/vetoes/cruxes addressed). LFM dinner now runs the full 6 recorded turns on both seeds (Iteration 3 stopped at 4), yet seed 2 still collapsed (cell range [0.217, 0.383]) — turns are necessary, not sufficient. LFM/K2 game still stop at 3-4 recorded turns through the lock exception, scoring breadth 0.000: the explored archetypes are real (ledger-listed with why) but lexically/mechanically disjoint from the expected viable set, so the failure is archetype *quality*, not premature EIG halting on an empty graph.
+3. **Checklists correlate with the clearest tiny-model warrant gain — on K2 hardware only.** K2 hardware went from a 0.000 cell (Iter3) to warrant 0.600 / held-out 0.500 / cell 0.275, the only hardware warrant win on any tiny row; K2 overall warrant 0.200 -> 0.367. LFM hardware warrant stayed 0.000 on both seeds despite the hardware checklist surfacing in brief line 5, so with n<=2 this is generation variance on top of a better-seeded prompt, not proof of checklist causation. The general fallback checklist (pack-less domains) is now surfaced in every brief/prompt regardless.
+4. **Seed variance is now quantified and it is large.** Per-cell ranges at n=2 span up to 0.40 (LFM grill-me game [0.182, 0.583]); frontier grill-me hardware ranges [0.570, 0.807]. Several Iteration-3 single-run conclusions (e.g. frontier gap -0.019 in Iter2, LFM dinner early-stop severity) sit inside these ranges. Treat Iter-4 frontier/LFM means as directional-with-ranges, K2 as still n=1.
+5. **No format-tax relapse and no salvage failures.** Zero `run_failed` across 30 runs; lowercase canonical tags parse silently (prompts still teach uppercase; lowercase emission was not instrumented, so no score delta is claimed for it specifically). Every Prospector run produced a spec with the ledger; K2 game still scores 0.000 by locking a wrong archetype early — the unchanged K2 ceiling is archetype choice, not format or stopping.
+
+## Methodology / disclosures (Iteration 4)
+
+- Same control as Iterations 1-3: tiny rows pin user+judge to frontier muse-ember; only the system varies. 5 turns, `--system both`, Micro-DSL content channel (no `--tool-calling`, as Iteration 3).
+- **Seeds:** frontier `--seeds 2`, LFM3 `--seeds 2`, K2 `--seeds 1`, per tasking. Aggregates are mean [min, max] across seeds per cell; overall means average the three scenario cell means (balanced design).
+- **Auto-unload verified:** `run_eval.py`'s `finally:` POSTs `{"model": ...}` to `/models/unload` after each openai-compat invocation (unchanged, now wrapping the whole seed loop). Verified per invocation in logs (`Unloaded local model via POST ...`) and by `GET http://127.0.0.1:9931/v1/models` after each run — both locals report `unloaded` (status lags the POST by a few seconds; an immediate read can still show `loaded`, settled reads show `unloaded`). No local model remains loaded at the end of this iteration.
+- Hybrid finalize specs for hardware append the harness agent-bundle JSON after the human report (56k-96k chars total); the judge truncates at 12k, and the human hybrid part (<= ~11.5k) places the ledger inside that window in every run (verified above).
+- Frontier row judge shares the system model family (self-preference caveat as in Iterations 1-3). **n=2 seeds frontier/LFM, n=1 K2.**
+
+## Reproduce (Iteration 4)
+
+```bash
+python3 benchmarks/grill_me_eval/run_eval.py --validate-only
+# Frontier (per scenario; --seeds 2)
+python3 benchmarks/grill_me_eval/run_eval.py --system both --provider pi \
+  --model openrouter/meta/muse-ember-1.1:free --turns 5 --seeds 2 --scenario hardware_sensor \
+  --out benchmarks/grill_me_eval/results-v4/frontier_hardware_sensor.json
+# Tiny local, controlled (auto-unloads afterwards in finally:)
+python3 benchmarks/grill_me_eval/run_eval.py --system both \
+  --provider openai-compat --base-url http://127.0.0.1:9931/v1 \
+  --model LiquidAI/LFM3-1.7B-GGUF:Q4_K_M \
+  --user-provider pi --user-model openrouter/meta/muse-ember-1.1:free \
+  --judge-provider pi --judge-model openrouter/meta/muse-ember-1.1:free \
+  --turns 5 --seeds 2 --scenario hardware_sensor \
+  --out benchmarks/grill_me_eval/results-v4/lfm_hardware_sensor.json
+# (repeat for dinner_party_maze, game_design_unformed; K2: swap model id, --seeds 1)
+```
+
+## Verification (Iteration 4)
+
+```bash
+cargo test                                    # 211 passed, 0 failed
+cargo clippy --all-targets -- -D warnings     # clean
+python3 benchmarks/grill_me_eval/run_eval.py --validate-only
+curl http://127.0.0.1:9931/v1/models   # both locals: status unloaded
+```
+
+Changed files: `crates/prospector-core/src/compilers.rs` (Conflict Ledger + synthesis prominence), `crates/prospector-core/src/elicitation.rs` (coverage-gated stopping, checklist surfacing/probes, lowercase canonical DSL, deeper Turn-t ASK), `crates/prospector-core/src/domains.rs` (`crux_checklist` + general fallback), `domains/*.toml` (general per-domain checklists), `crates/prospector-cli/src/main.rs` (ledger-first capped appendix, finalize prompt), `benchmarks/grill_me_eval/run_eval.py` (`--seeds` + aggregation; auto-unload `finally:` untouched), this file, and `results/*iter4*.json` + `results-v4/`. Core stays serde+toml only, zero new deps. No commit/push per instructions.
+
+---
+
 # Iteration 3 Results — Elicitation v3 (Micro-DSL + Native Tool Calling) vs /grill-me
 
 **Run date:** 2026-12-11 · **Branch:** `elicitation-v3-tools-line-dsl` (off `origin/main`)
