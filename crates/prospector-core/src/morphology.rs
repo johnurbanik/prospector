@@ -82,6 +82,12 @@ pub struct MorphologicalPropagationResult {
 /// hanging (the field sizes the ADR allows are far beyond naive enumeration).
 pub const EXACT_ENUMERATION_LIMIT: usize = 65_536;
 
+/// Node-visit budget for the per-option SAT searches in
+/// [`MorphologicalField::propagate_bounded_fast`] on oversized components:
+/// once exhausted, remaining options are reported as unknown-viable and
+/// the count is capped instead of searching without bound.
+pub const PROPAGATION_VISIT_BUDGET: usize = 10_000;
+
 /// Bounded configuration count for a morphological field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MorphologyCount {
@@ -139,6 +145,29 @@ pub struct MorphologyCommitments {
     /// Per-option resource-border draws (Simonian bordered block-diagonal coupling).
     #[serde(default)]
     pub option_costs: Vec<OptionCost>,
+}
+
+/// Pairwise conflict matrix + translated n-ary rules for one component,
+/// indexed by (local dimension, option index) with flat offsets.
+struct CompTable {
+    offsets: Vec<usize>,
+    total: usize,
+    blocked: Vec<bool>,
+    nary: Vec<Vec<(usize, usize)>>,
+}
+
+impl CompTable {
+    fn conflicts(&self, assignment: &[Option<usize>], dim: usize, opt: usize) -> bool {
+        let e = self.offsets[dim] + opt;
+        for (d2, chosen) in assignment.iter().enumerate() {
+            if let Some(o2) = chosen
+                && self.blocked[e * self.total + (self.offsets[d2] + o2)] { return true; }
+        }
+        self.nary.iter().any(|rule| {
+            rule.contains(&(dim, opt))
+                && rule.iter().all(|&(rd, ro)| (rd == dim && ro == opt) || assignment[rd] == Some(ro))
+        })
+    }
 }
 
 impl MorphologicalField {
@@ -431,6 +460,305 @@ impl MorphologicalField {
         }
     }
 
+    /// Connected components of the rule graph over dimension positions.
+    fn connected_components(dim_ids: &[&str], rules: &ActiveRules<'_>) -> Vec<Vec<usize>> {
+        let n = dim_ids.len();
+        let mut positions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, &id) in dim_ids.iter().enumerate() {
+            positions.entry(id).or_default().push(i);
+        }
+        let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        let link = |a: &str, b: &str, adj: &mut Vec<BTreeSet<usize>>| {
+            if let (Some(pa), Some(pb)) = (positions.get(a), positions.get(b)) {
+                for &i in pa {
+                    for &j in pb {
+                        if i != j {
+                            adj[i].insert(j);
+                            adj[j].insert(i);
+                        }
+                    }
+                }
+            }
+        };
+        for ((da, _), (db, _)) in &rules.pairs {
+            link(da, db, &mut adj);
+        }
+        for ng in &rules.nary {
+            let dims: Vec<&str> = ng.iter().map(|lit| lit.0).collect();
+            for i in 0..dims.len() {
+                for j in (i + 1)..dims.len() {
+                    link(dims[i], dims[j], &mut adj);
+                }
+            }
+        }
+        let mut seen = vec![false; n];
+        let mut components = Vec::new();
+        for start in 0..n {
+            if seen[start] { continue; }
+            let mut comp = Vec::new();
+            let mut stack = vec![start];
+            seen[start] = true;
+            while let Some(v) = stack.pop() {
+                comp.push(v);
+                for &w in &adj[v] {
+                    if !seen[w] {
+                        seen[w] = true;
+                        stack.push(w);
+                    }
+                }
+            }
+            components.push(comp);
+        }
+        components
+    }
+
+    /// Index-based conflict table for one component (pairwise blocked
+    /// matrix + translated n-ary rules), for O(1) candidate checks.
+    fn comp_table(
+        comp: &[usize],
+        dim_ids: &[&str],
+        domains: &[Vec<String>],
+        rules: &ActiveRules<'_>,
+    ) -> CompTable {
+        let local_of = |global_dim: usize| comp.iter().position(|&g| g == global_dim);
+        let find_lit = |dim_name: &str, opt_name: &str| -> Option<(usize, usize)> {
+            let global_dim = dim_ids.iter().position(|&d| d == dim_name)?;
+            let ld = local_of(global_dim)?;
+            let oi = domains[global_dim].iter().position(|o| o == opt_name)?;
+            Some((ld, oi))
+        };
+        let mut offsets: Vec<usize> = Vec::with_capacity(comp.len());
+        let mut total = 0usize;
+        for &gd in comp {
+            offsets.push(total);
+            total += domains[gd].len();
+        }
+        let mut blocked = vec![false; total * total];
+        let encode = |offsets: &[usize], ld: usize, oi: usize| offsets[ld] + oi;
+        for ((da, oa), (db, ob)) in &rules.pairs {
+            if let (Some((la, oi_a)), Some((lb, oi_b))) = (find_lit(da, oa), find_lit(db, ob)) {
+                let ea = encode(&offsets, la, oi_a);
+                let eb = encode(&offsets, lb, oi_b);
+                blocked[ea * total + eb] = true;
+                blocked[eb * total + ea] = true;
+            }
+        }
+        let mut nary_local: Vec<Vec<(usize, usize)>> = Vec::new();
+        for ng in &rules.nary {
+            let mut lits: Vec<(usize, usize)> = Vec::with_capacity(ng.len());
+            let mut ok = true;
+            for (d, o) in ng {
+                match find_lit(d, o) {
+                    Some(lit) => lits.push(lit),
+                    None => { ok = false; break; }
+                }
+            }
+            if ok && !lits.is_empty() { nary_local.push(lits); }
+        }
+        CompTable { offsets, total, blocked, nary: nary_local }
+    }
+
+    /// Bounded, component-factored propagation for rendering paths:
+    /// computes brave/cautious/surviving exactly per component when the
+    /// component fits [`EXACT_ENUMERATION_LIMIT`], and uses per-option
+    /// budgeted SAT searches (shared [`PROPAGATION_VISIT_BUDGET`]) on
+    /// oversized components - unknown options stay in the brave set and
+    /// the count is capped instead of enumerating k^n assignments.
+    /// Always terminates promptly; identical to `propagate_with` on
+    /// fields whose components all fit the enumeration limit.
+    pub fn propagate_bounded_fast(
+        &self,
+        locked_drivers: &BTreeMap<String, String>,
+        include_normative: bool,
+        nogoods: &[NaryIncompatibility],
+    ) -> MorphologicalPropagationResult {
+        #[derive(PartialEq)]
+        enum SatOutcome { Sat, Unsat, Unknown }
+
+        fn sat_rec(
+            table: &CompTable,
+            comp_lens: &[usize],
+            assignment: &mut [Option<usize>],
+            budget: &mut usize,
+        ) -> SatOutcome {
+            if *budget == 0 { return SatOutcome::Unknown; }
+            *budget -= 1;
+            let mut best: Option<(usize, Vec<usize>)> = None;
+            for d in 0..comp_lens.len() {
+                if assignment[d].is_some() { continue; }
+                let cands: Vec<usize> = (0..comp_lens[d]).filter(|&o| !table.conflicts(assignment, d, o)).collect();
+                if cands.is_empty() { return SatOutcome::Unsat; }
+                if best.as_ref().is_none_or(|(_, b)| cands.len() < b.len()) { best = Some((d, cands)); }
+            }
+            let Some((d, cands)) = best else { return SatOutcome::Sat };
+            let mut saw_unknown = false;
+            for o in cands {
+                assignment[d] = Some(o);
+                let r = sat_rec(table, comp_lens, assignment, budget);
+                assignment[d] = None;
+                match r {
+                    SatOutcome::Sat => return SatOutcome::Sat,
+                    SatOutcome::Unknown => saw_unknown = true,
+                    SatOutcome::Unsat => {}
+                }
+            }
+            if saw_unknown { SatOutcome::Unknown } else { SatOutcome::Unsat }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn enum_rec(
+            table: &CompTable,
+            comp: &[usize],
+            domains: &[Vec<String>],
+            assignment: &mut [Option<usize>],
+            idx: usize,
+            brave: &mut [BTreeSet<String>],
+            cautious: &mut Option<Vec<BTreeSet<usize>>>,
+            count: &mut usize,
+            visits: &mut usize,
+            aborted: &mut bool,
+        ) {
+            if *aborted { return; }
+            *visits += 1;
+            const ENUM_VISIT_CAP: usize = 250_000;
+            if *visits > ENUM_VISIT_CAP { *aborted = true; return; }
+            if idx == comp.len() {
+                *count += 1;
+                for (ld, &gd) in comp.iter().enumerate() {
+                    let oi = assignment[ld].unwrap_or_default();
+                    brave[ld].insert(domains[gd][oi].clone());
+                }
+                match cautious {
+                    None => {
+                        *cautious = Some(assignment.iter().map(|a| a.map_or_else(BTreeSet::new, |oi| BTreeSet::from([oi]))).collect());
+                    }
+                    Some(sets) => {
+                        for (ld, set) in sets.iter_mut().enumerate() {
+                            if let Some(oi) = assignment[ld] { set.retain(|&x| x == oi); }
+                        }
+                    }
+                }
+                return;
+            }
+            for o in 0..domains[comp[idx]].len() {
+                if !table.conflicts(assignment, idx, o) {
+                    assignment[idx] = Some(o);
+                    enum_rec(table, comp, domains, assignment, idx + 1, brave, cautious, count, visits, aborted);
+                    assignment[idx] = None;
+                    if *aborted { return; }
+                }
+            }
+        }
+
+        let rules = self.active_rules(include_normative, nogoods);
+        let total_formal = self.total_formal_configurations();
+        let domains = self.domains_for(locked_drivers);
+        let dim_ids: Vec<&str> = self.dimensions.iter().map(|d| d.id.as_str()).collect();
+        let components = Self::connected_components(&dim_ids, &rules);
+
+        let mut brave: BTreeMap<String, BTreeSet<String>> = self.dimensions.iter()
+            .map(|d| (d.id.clone(), BTreeSet::new())).collect();
+        let mut cautious: BTreeMap<String, Vec<String>> = self.dimensions.iter()
+            .map(|d| (d.id.clone(), Vec::<String>::new())).collect();
+        let mut surviving_total: usize = 1;
+        let mut zero = false;
+        let mut capped = false;
+        let mut sat_budget: usize = PROPAGATION_VISIT_BUDGET;
+
+        for comp in &components {
+            if comp.iter().any(|&d| domains[d].is_empty()) {
+                zero = true;
+                continue;
+            }
+            let table = Self::comp_table(comp, &dim_ids, &domains, &rules);
+            let product = comp.iter().fold(1usize, |acc, &d| acc.saturating_mul(domains[d].len()));
+            if product <= EXACT_ENUMERATION_LIMIT {
+                let mut comp_brave: Vec<BTreeSet<String>> = vec![BTreeSet::new(); comp.len()];
+                let mut comp_cautious: Option<Vec<BTreeSet<usize>>> = None;
+                let mut comp_count: usize = 0;
+                let mut visits: usize = 0;
+                let mut aborted = false;
+                let mut assignment: Vec<Option<usize>> = vec![None; comp.len()];
+                enum_rec(&table, comp, &domains, &mut assignment, 0, &mut comp_brave, &mut comp_cautious, &mut comp_count, &mut visits, &mut aborted);
+                if aborted {
+                    capped = true;
+                    for &gd in comp.iter() {
+                        if let Some(s) = brave.get_mut(&self.dimensions[gd].id) { s.extend(domains[gd].iter().cloned()); }
+                    }
+                } else if comp_count == 0 {
+                    zero = true;
+                } else {
+                    surviving_total = surviving_total.saturating_mul(comp_count);
+                    for (ld, &gd) in comp.iter().enumerate() {
+                        let id = &self.dimensions[gd].id;
+                        if let Some(s) = brave.get_mut(id) { *s = comp_brave.remove(0); }
+                        if let Some(sets) = &comp_cautious {
+                            let names: Vec<String> = sets[ld].iter().map(|&oi| domains[gd][oi].clone()).collect();
+                            cautious.insert(id.clone(), names);
+                        }
+                    }
+                }
+            } else {
+                capped = true;
+                let comp_lens: Vec<usize> = comp.iter().map(|&d| domains[d].len()).collect();
+                for (ld, &gd) in comp.iter().enumerate() {
+                    let dim_id = self.dimensions[gd].id.clone();
+                    let mut proven: BTreeSet<String> = BTreeSet::new();
+                    let mut dim_unknown = false;
+                    for (oi, opt_name) in domains[gd].iter().enumerate() {
+                        let mut assignment: Vec<Option<usize>> = vec![None; comp.len()];
+                        assignment[ld] = Some(oi);
+                        match sat_rec(&table, &comp_lens, &mut assignment, &mut sat_budget) {
+                            SatOutcome::Sat => {
+                                proven.insert(opt_name.clone());
+                                if let Some(s) = brave.get_mut(&dim_id) { s.insert(opt_name.clone()); }
+                            }
+                            SatOutcome::Unknown => {
+                                dim_unknown = true;
+                                if let Some(s) = brave.get_mut(&dim_id) { s.insert(opt_name.clone()); }
+                            }
+                            SatOutcome::Unsat => {}
+                        }
+                    }
+                    if proven.is_empty() && !dim_unknown {
+                        zero = true;
+                    }
+                    if proven.len() == 1 && !dim_unknown {
+                        cautious.insert(dim_id, proven.iter().cloned().collect());
+                    }
+                }
+            }
+        }
+
+        if zero {
+            return MorphologicalPropagationResult {
+                total_formal_configurations: total_formal,
+                surviving_count: 0,
+                count_capped: false,
+                brave_viable_options: self.dimensions.iter().map(|d| (d.id.clone(), Vec::new())).collect(),
+                cautious_forced_options: self.dimensions.iter().map(|d| (d.id.clone(), Vec::new())).collect(),
+            };
+        }
+        let brave_viable_options: BTreeMap<String, Vec<String>> = self.dimensions.iter()
+            .map(|d| {
+                let set = &brave[&d.id];
+                (d.id.clone(), d.options.iter().filter(|o| set.contains(*o)).cloned().collect())
+            })
+            .collect();
+        let (surviving_count, count_capped) = if capped {
+            (usize::MAX, true)
+        } else {
+            (surviving_total, false)
+        };
+        MorphologicalPropagationResult {
+            total_formal_configurations: total_formal,
+            surviving_count,
+            count_capped,
+            brave_viable_options,
+            cautious_forced_options: cautious,
+        }
+    }
+
     /// SAT check: can every dimension be assigned consistently with `rules`
     /// (and an optional preset option index)? Forward-checking backtracking
     /// search that stops at the first completion; never enumerates all of them.
@@ -518,59 +846,11 @@ impl MorphologicalField {
             total
         }
 
-        let n = domains.len();
-        if n == 0 {
-            return (1, false);
-        }
-        let mut positions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (i, &id) in dim_ids.iter().enumerate() {
-            positions.entry(id).or_default().push(i);
-        }
-        let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-        let link = |a: &str, b: &str, adj: &mut Vec<BTreeSet<usize>>| {
-            if let (Some(pa), Some(pb)) = (positions.get(a), positions.get(b)) {
-                for &i in pa {
-                    for &j in pb {
-                        if i != j {
-                            adj[i].insert(j);
-                            adj[j].insert(i);
-                        }
-                    }
-                }
-            }
-        };
-        for ((da, _), (db, _)) in &rules.pairs {
-            link(da, db, &mut adj);
-        }
-        for ng in &rules.nary {
-            let dims: Vec<&str> = ng.iter().map(|lit| lit.0).collect();
-            for i in 0..dims.len() {
-                for j in (i + 1)..dims.len() {
-                    link(dims[i], dims[j], &mut adj);
-                }
-            }
-        }
-
-        let mut seen = vec![false; n];
+        let components = Self::connected_components(dim_ids, rules);
         let mut total = 1usize;
         let mut capped = false;
         let mut zero = false;
-        for start in 0..n {
-            if seen[start] {
-                continue;
-            }
-            let mut comp = Vec::new();
-            let mut stack = vec![start];
-            seen[start] = true;
-            while let Some(v) = stack.pop() {
-                comp.push(v);
-                for &w in &adj[v] {
-                    if !seen[w] {
-                        seen[w] = true;
-                        stack.push(w);
-                    }
-                }
-            }
+        for comp in &components {
             if zero {
                 continue;
             }
@@ -586,7 +866,7 @@ impl MorphologicalField {
                 continue;
             }
             let mut current = Vec::with_capacity(comp.len());
-            let comp_count = count_rec(0, &comp, dim_ids, domains, rules, &mut current);
+            let comp_count = count_rec(0, comp, dim_ids, domains, rules, &mut current);
             if comp_count == 0 {
                 zero = true;
             } else {
@@ -689,5 +969,58 @@ mod tests {
         let with_norm = f.propagate(&BTreeMap::new(), true);
         assert_eq!(with_norm.surviving_count, 3);
         assert_eq!(f.count_configurations(true, &[]).surviving_count, 3);
+    }
+
+    #[test]
+    fn bounded_fast_matches_exact_on_small_fields() {
+        // Equivalence with propagate_with (counts, capped flag, brave,
+        // cautious) across locked / normative / nogood variants.
+        let mut f = field(3, &["a", "b", "c"]);
+        f.incompatibilities = vec![
+            CrossConsistencyRule { dim_a: "d0".into(), opt_a: "a".into(), dim_b: "d1".into(), opt_b: "b".into(), layer: ConsistencyLayer::Empirical, reason: String::new() },
+            CrossConsistencyRule { dim_a: "d1".into(), opt_a: "c".into(), dim_b: "d2".into(), opt_b: "c".into(), layer: ConsistencyLayer::Normative, reason: String::new() },
+        ];
+        let nogoods = vec![NaryIncompatibility {
+            options: vec![ChoiceRef { dimension: "d0".into(), option: "c".into() }, ChoiceRef { dimension: "d2".into(), option: "a".into() }],
+            layer: ConsistencyLayer::Logical, reason: String::new(),
+        }];
+        for locked in [BTreeMap::new(), BTreeMap::from([("d1".to_string(), "a".to_string())])] {
+            for include_normative in [false, true] {
+                let exact = f.propagate_with(&locked, include_normative, &nogoods);
+                let fast = f.propagate_bounded_fast(&locked, include_normative, &nogoods);
+                assert_eq!(fast.total_formal_configurations, exact.total_formal_configurations, "{locked:?} {include_normative}");
+                assert_eq!(fast.surviving_count, exact.surviving_count, "{locked:?} {include_normative}");
+                assert_eq!(fast.count_capped, exact.count_capped, "{locked:?} {include_normative}");
+                assert_eq!(fast.brave_viable_options, exact.brave_viable_options, "{locked:?} {include_normative}");
+                assert_eq!(fast.cautious_forced_options, exact.cautious_forced_options, "{locked:?} {include_normative}");
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_fast_infeasible_giant_component_terminates_quickly() {
+        // 12x4, one giant component (adjacent dims fully incompatible):
+        // unsatisfiable, formal product 4^12 - bounded-fast must prove
+        // or cap-and-return in milliseconds, never enumerate.
+        let mut f = field(12, &["o0", "o1", "o2", "o3"]);
+        let mut rules = Vec::new();
+        for i in 0..11 {
+            for a in ["o0", "o1", "o2", "o3"] {
+                for b in ["o0", "o1", "o2", "o3"] {
+                    rules.push(CrossConsistencyRule {
+                        dim_a: format!("d{i}"), opt_a: a.into(),
+                        dim_b: format!("d{}", i + 1), opt_b: b.into(),
+                        layer: ConsistencyLayer::Empirical, reason: String::new(),
+                    });
+                }
+            }
+        }
+        f.incompatibilities = rules;
+        let started = std::time::Instant::now();
+        let r = f.propagate_bounded_fast(&BTreeMap::new(), false, &[]);
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_millis(100), "took {elapsed:?}");
+        assert_eq!(r.surviving_count, 0);
+        assert!(r.brave_viable_options.values().all(|v| v.is_empty()), "{:?}", r.brave_viable_options);
     }
 }

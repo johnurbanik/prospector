@@ -22,6 +22,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parent.parent
@@ -90,8 +93,28 @@ def resolve_cli_command(cmd: list[str]) -> list[str]:
                     js_token = token
                     break
         if js_token:
-            expanded = js_token.replace("%~dp0", shim_dir).replace("%dp0%", shim_dir)
+            # %~dp0 expands including trailing separator in cmd.exe; some
+            # shims write %~dp0file.js with no separator - add one if the
+            # remainder does not already start with a path separator.
+            base = shim_dir if shim_dir.endswith((os.sep, "/")) else shim_dir + os.sep
+            expanded = js_token.replace("%~dp0", base).replace("%dp0%", base)
             js_path = Path(expanded) if os.path.isabs(expanded) else Path(shim_dir) / expanded
+            node = shutil.which("node")
+            if node and js_path.is_file():
+                return [node, str(js_path), *cmd[1:]]
+        return cmd  # no safe direct invocation for this shim; fail cleanly
+    if not resolved.lower().endswith((".exe", ".com")):
+        # Extensionless sh launcher script (e.g. ~/.pi/agent/bin/pi ->
+        # `exec "$node" "$basedir/pi-launcher.js" "$@"`): Windows
+        # CreateProcess cannot launch it bare, so unwrap its .js entry
+        # and run node directly, exactly like a .cmd shim.
+        try:
+            text = Path(resolved).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        match = re.search(r"([\w.\-]+\.js)", text)
+        if match:
+            js_path = Path(resolved).parent / match.group(1)
             node = shutil.which("node")
             if node and js_path.is_file():
                 return [node, str(js_path), *cmd[1:]]
@@ -100,10 +123,86 @@ def resolve_cli_command(cmd: list[str]) -> list[str]:
     return cmd
 
 
-def call_subscription_cli(provider: str, prompt: str, model: str | None = None) -> str:
-    """Invoke local authenticated CLI (`pi -p`, `claude -p`, or `codex exec`)."""
+def _normalize_base_url(base: str) -> str:
+    """Strip a pasted full endpoint and collapse duplicated /v1 segments."""
+    base = base.rstrip("/")
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+    while base.endswith("/v1/v1"):
+        base = base[: -len("/v1")]
+    return base.rstrip("/")
+
+
+def _display_base_url(base: str) -> str:
+    """Base URL with userinfo credentials stripped (safe for errors)."""
+    parts = urllib.parse.urlsplit(base)
+    host = parts.hostname or ""
+    netloc = host + (f":{parts.port}" if parts.port else "")
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def call_openai_compat(prompt: str, model: str | None = None, base_url: str | None = None, api_key: str | None = None) -> str:
+    """OpenAI-compatible chat completion via stdlib urllib (zero pip deps).
+
+    For local small-LLM servers (llama.app / llama.cpp, LM Studio, Ollama):
+    `POST {base}/chat/completions`; with no explicit model, discover the
+    first id from `GET {base}/models`.
+    """
+    base = (
+        base_url
+        or os.environ.get("PROSPECTOR_OPENAI_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+        or "http://localhost:8080/v1"
+    ).rstrip("/")
+    base = _normalize_base_url(base)
+    display_base = _display_base_url(base)
+    key = api_key or os.environ.get("PROSPECTOR_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    chosen = model
+    if not chosen:
+        try:
+            req = urllib.request.Request(f"{base}/models", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            models = data.get("data") or []
+            if models and isinstance(models[0], dict) and models[0].get("id"):
+                chosen = str(models[0]["id"])
+        except Exception:
+            chosen = None
+    chosen = chosen or "default"
+    payload = json.dumps({
+        "model": chosen,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+    }).encode("utf-8")
+    req = urllib.request.Request(f"{base}/chat/completions", data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:800] if exc.fp else ""
+        raise RuntimeError(f"openai-compat HTTP {exc.code} from {display_base}/chat/completions: {body}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"openai-compat: cannot reach {display_base} ({exc.reason}); is the local model server running?") from exc
+    try:
+        value = json.loads(text)
+        content = value["choices"][0]["message"]["content"]
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError(f"openai-compat: unexpected response shape from {display_base}: {str(exc)}; body: {text[:500]}") from exc
+    if isinstance(content, list):
+        content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    return str(content).strip()
+
+
+def call_subscription_cli(provider: str, prompt: str, model: str | None = None, base_url: str | None = None, api_key: str | None = None) -> str:
+    """Invoke local authenticated CLI (`pi -p`, `claude -p`, or `codex exec`),
+    or an OpenAI-compatible HTTP endpoint (`--provider openai-compat`)."""
     if provider == "mock":
         return mock_cli_reply(prompt)
+    if provider == "openai-compat":
+        return call_openai_compat(prompt, model, base_url, api_key)
     if provider == "pi":
         # Prompt over stdin (pi -p with no positional reads stdin): avoids
         # Windows argv mangling of multi-line/quoted prompts, and
@@ -120,7 +219,7 @@ def call_subscription_cli(provider: str, prompt: str, model: str | None = None) 
         if model:
             cmd.extend(["--model", model])
     else:
-        raise ValueError(f"Unsupported provider: {provider}")
+        raise ValueError(f"Unsupported provider: {provider} (expected pi|claude|codex|mock|openai-compat)")
 
     if shutil.which(cmd[0]) is None:
         raise RuntimeError(f"CLI '{cmd[0]}' not found on PATH.")
@@ -185,7 +284,7 @@ def extract_json_object(text: str) -> dict | None:
     return None
 
 
-def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str | None) -> dict:
+def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str | None, base_url: str | None = None, api_key: str | None = None) -> dict:
     advisor_sys = BASELINE_PROMPT.read_text(encoding="utf-8").strip()
     transcript: list[dict[str, str]] = [
         {"role": "user", "content": scenario["opening_prompt"]}
@@ -205,7 +304,7 @@ def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str |
                 else "Ask your next focused questions (1-3 max)."
             )
         )
-        advisor_reply = call_subscription_cli(provider, advisor_prompt, model)
+        advisor_reply = call_subscription_cli(provider, advisor_prompt, model, base_url, api_key)
         transcript.append({"role": "advisor", "content": advisor_reply})
         if is_final:
             break
@@ -218,7 +317,7 @@ def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str |
             f"ADVISOR: {advisor_reply}\n\n"
             "Reply naturally as the user (3-6 sentences max)."
         )
-        user_reply = call_subscription_cli(provider, user_prompt, model)
+        user_reply = call_subscription_cli(provider, user_prompt, model, base_url, api_key)
         transcript.append({"role": "user", "content": user_reply})
 
     final_spec = transcript[-1]["content"]
@@ -296,10 +395,14 @@ def run_prospector_cli_with_retry(binary: Path, args: list[str], attempts: int =
     raise last_error
 
 
-def provider_args(provider: str, model: str | None) -> list[str]:
+def provider_args(provider: str, model: str | None, base_url: str | None = None, api_key: str | None = None) -> list[str]:
     args = ["--provider", provider]
     if model:
         args += ["--model", model]
+    if base_url and provider == "openai-compat":
+        args += ["--base-url", base_url]
+    if api_key and provider == "openai-compat":
+        args += ["--api-key", api_key]
     return args
 
 
@@ -323,7 +426,12 @@ def render_probe(probe: dict | None) -> str:
     return "\n".join(lines)
 
 
-def simulate_user_answer(scenario: dict, probe_text: str, history_text: str, provider: str, model: str | None) -> str:
+def render_probe_bundle(probes: list[dict]) -> str:
+    """Render a bundled turn (up to 3 orthogonal probes) as one advisor message."""
+    return "\n\n".join(f"Question {i + 1}:\n{render_probe(p)}" for i, p in enumerate(probes))
+
+
+def simulate_user_answer(scenario: dict, probe_text: str, history_text: str, provider: str, model: str | None, base_url: str | None = None, api_key: str | None = None) -> str:
     prompt = (
         "You are roleplaying the human user in a specification interview.\n"
         f"Hidden profile (reveal ONLY what the probe actually asks about, concisely and honestly; "
@@ -334,10 +442,10 @@ def simulate_user_answer(scenario: dict, probe_text: str, history_text: str, pro
         "If the two options feel similar say roughly equal; if it depends on something missing, say depends on that; "
         "if you genuinely cannot know yet, say defer to a spike."
     )
-    return call_subscription_cli(provider, prompt, model)
+    return call_subscription_cli(provider, prompt, model, base_url, api_key)
 
 
-def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path) -> dict:
+def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path, base_url: str | None = None, api_key: str | None = None) -> dict:
     fd, state_path_str = tempfile.mkstemp(prefix=f"prospector-{scenario['id']}-", suffix=".json")
     os.close(fd)
     Path(state_path_str).unlink(missing_ok=True)
@@ -348,11 +456,12 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
             "session", "init",
             "--domain", scenario["domain_id"],
             "--goal", scenario["opening_prompt"],
-            *provider_args(provider, model),
+            *provider_args(provider, model, base_url, api_key),
             "--out", state_path_str,
         ])
         init_out = extract_json_object(init_raw) or {}
         current_probe = init_out.get("probe")
+        current_bundle = init_out.get("probe_bundle") or ([current_probe] if current_probe else [])
         stopped = init_out.get("status") == "stop"
         stop_reason = init_out.get("stop_reason")
 
@@ -360,34 +469,45 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
             {"role": "user", "content": scenario["opening_prompt"]}
         ]
         for _turn in range(1, turns + 1):
-            if stopped or not current_probe:
+            if stopped or not current_bundle:
                 break
-            probe_text = render_probe(current_probe)
+            # Bundled turn: up to 3 orthogonal probes in one advisor message
+            # (matches /grill-me per-turn bandwidth); user answers all of them.
+            probe_text = render_probe_bundle(current_bundle)
             transcript.append({"role": "advisor", "content": probe_text})
             history_text = "\n\n".join(f"{m['role'].upper()}: {m['content']}" for m in transcript[:-1])
-            answer = simulate_user_answer(scenario, probe_text, history_text, provider, model)
+            answer = simulate_user_answer(scenario, probe_text, history_text, provider, model, base_url, api_key)
             transcript.append({"role": "user", "content": answer})
             step_raw = run_prospector_cli_with_retry(binary, [
                 "session", "step",
                 "--state", state_path_str,
                 "--answer", answer,
-                *provider_args(provider, model),
+                *provider_args(provider, model, base_url, api_key),
             ])
             step_out = extract_json_object(step_raw) or {}
             current_probe = step_out.get("probe")
+            current_bundle = step_out.get("probe_bundle") or ([current_probe] if current_probe else [])
             stopped = step_out.get("status") == "stop"
             stop_reason = step_out.get("stop_reason") or stop_reason
 
-        finalize_raw = run_prospector_cli(binary, [
-            "session", "finalize", "--state", state_path_str, "--target", "both",
-        ])
-        wrapper = extract_json_object(finalize_raw)
-        if wrapper and "human_report" in wrapper:
-            final_spec = wrapper["human_report"]
-            if wrapper.get("agent_bundle") is not None:
-                final_spec += "\n\n=== AGENT EXECUTION BUNDLE ===\n" + json.dumps(wrapper["agent_bundle"], indent=2)
+        output_format = scenario.get("output_format")
+        if output_format:
+            # Flexible format (recipe/gdd/...): tailored markdown only; the
+            # AgentExecutionBundle is opt-in, never forced on non-agent tasks.
+            final_spec = run_prospector_cli(binary, [
+                "session", "finalize", "--state", state_path_str, "--target", "human", "--format", str(output_format),
+            ])
         else:
-            final_spec = finalize_raw
+            finalize_raw = run_prospector_cli(binary, [
+                "session", "finalize", "--state", state_path_str, "--target", "both",
+            ])
+            wrapper = extract_json_object(finalize_raw)
+            if wrapper and "human_report" in wrapper:
+                final_spec = wrapper["human_report"]
+                if wrapper.get("agent_bundle") is not None:
+                    final_spec += "\n\n=== AGENT EXECUTION BUNDLE ===\n" + json.dumps(wrapper["agent_bundle"], indent=2)
+            else:
+                final_spec = finalize_raw
 
         state_summary: dict = {}
         state_file = Path(state_path_str)
@@ -504,7 +624,7 @@ def normalize_judge_scores(parsed: dict, scenario: dict) -> dict:
     return scores
 
 
-def judge_scores(scenario: dict, result: dict, provider: str, model: str | None, no_judge: bool) -> dict:
+def judge_scores(scenario: dict, result: dict, provider: str, model: str | None, no_judge: bool, base_url: str | None = None, api_key: str | None = None) -> dict:
     if provider == "mock" or no_judge:
         return heuristic_scores(scenario, result)
     hidden = scenario.get("hidden_profile", {})
@@ -528,7 +648,7 @@ def judge_scores(scenario: dict, result: dict, provider: str, model: str | None,
         "\"held_out_boundary_accuracy\":0-1,\"evidence\":\"brief evidence per metric\"}. No prose, no fences."
     )
     try:
-        raw = call_subscription_cli(provider, prompt, model)
+        raw = call_subscription_cli(provider, prompt, model, base_url, api_key)
         parsed = extract_json_object(raw)
         if parsed:
             return normalize_judge_scores(parsed, scenario)
@@ -568,8 +688,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Prospector vs. /grill-me evaluation harness.")
     parser.add_argument("--validate-only", action="store_true", help="Validate scenario files and exit.")
     parser.add_argument("--system", choices=["grill-me", "prospector", "both"], default="grill-me")
-    parser.add_argument("--provider", choices=["pi", "claude", "codex", "mock"], default="pi")
+    parser.add_argument("--provider", choices=["pi", "claude", "codex", "mock", "openai-compat"], default="pi")
     parser.add_argument("--model", default=None, help="Optional model override for the CLI provider.")
+    parser.add_argument("--base-url", default=None, help="OpenAI-compatible base URL for --provider openai-compat (default http://localhost:8080/v1).")
+    parser.add_argument("--api-key", default=None, help="Optional API key for --provider openai-compat (or env OPENAI_API_KEY).")
     parser.add_argument("--scenario", default="hardware_sensor", help="Scenario ID or 'all'.")
     parser.add_argument("--turns", type=int, default=6)
     parser.add_argument("--out", default=None, help="Optional JSON output path.")
@@ -600,10 +722,10 @@ def main() -> int:
         for system in systems:
             print(f"Running {system} on '{sid}' ({args.turns} turns via {args.provider})...")
             if system == "prospector":
-                result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary)
+                result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key)
             else:
-                result = run_grill_me_session(scenario, args.provider, args.turns, args.model)
-            result["scores"] = judge_scores(scenario, result, args.provider, args.model, args.no_judge)
+                result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key)
+            result["scores"] = judge_scores(scenario, result, args.provider, args.model, args.no_judge, base_url=args.base_url, api_key=args.api_key)
             print(
                 f"  scored ({result['scores']['judge_source']}): "
                 + " ".join(f"{k}={result['scores'][k]}" for k in METRIC_KEYS)
