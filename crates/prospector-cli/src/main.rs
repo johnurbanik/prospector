@@ -28,6 +28,8 @@ use prospector_core::models::{
 
 mod brain_miner;
 mod llm_bridge;
+mod mcp;
+mod server;
 
 use llm_bridge::LlmProvider;
 
@@ -294,7 +296,10 @@ fn print_usage() {
            prospector brain mine --sources <claude,pi,codex> [--transcript-dir <dir>] [--provider <mock|pi|claude|codex|openai-compat>] [--dry-run] [--dir <path>]\n\
            prospector brain inbox [--dir <path>] [--json]\n\
            prospector brain approve --id <id> [--scope <override>] [--dir <path>]\n\
-           prospector brain reject --id <id> [--dir <path>]\n"
+           prospector brain reject --id <id> [--dir <path>]\n\
+           prospector mcp                             Native stdio MCP server (JSON-RPC 2.0 over stdin/stdout)\n\
+           prospector serve [file.json] [--port 7432] [--host 127.0.0.1]  Local Visual Studio HTTP server (port 0 = ephemeral)\n\
+           prospector share [file.json] --mode <canvas|grill-us|soka> [--tunnel <none|cloudflared|ngrok|zrok>] [--port 7432]  Scoped capability-token link via ephemeral tunnel\n"
     );
 }
 
@@ -382,6 +387,9 @@ fn main() -> ExitCode {
         }
         "session" => session_command(&args[1..]),
         "brain" => brain_command(&args[1..]),
+        "mcp" => mcp::run_mcp(),
+        "serve" => server::serve_command(&args[1..], false),
+        "share" => server::serve_command(&args[1..], true),
         other => {
             eprintln!("error: unknown command '{other}'");
             print_usage();
@@ -454,6 +462,22 @@ fn resolve_domain_pack(raw_id: &str, domains_dir_flag: Option<String>) -> Result
         return parse_domain_pack(&raw).map(Some);
     }
     Err(format!("unknown domain '{raw_id}' (known: hardware-design, research, presentation-decks, personal-introspection, general; or pass --domains-dir)"))
+}
+
+/// All starter domain packs for MCP `prospect_domains` / `GET /api/domains`:
+/// the on-disk `domains/` dir when discoverable from cwd, else the four
+/// packs embedded in the binary (so a copied binary works from any cwd).
+pub(crate) fn builtin_domain_packs() -> Vec<DomainPack> {
+    if let Some(dir) = find_domains_dir(None)
+        && let Ok(packs) = load_domain_packs(&dir)
+        && !packs.is_empty()
+    {
+        return packs.into_values().collect();
+    }
+    ["hardware-design", "research", "presentation-decks", "personal-introspection"]
+        .iter()
+        .filter_map(|id| embedded_domain_pack(id).and_then(|raw| parse_domain_pack(&raw).ok()))
+        .collect()
 }
 
 fn load_state(path: &str) -> Result<ElicitationSessionState, String> {

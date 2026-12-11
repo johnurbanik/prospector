@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prospector Studio</title>
+<style>
+  :root{
+    --bg:#0b1220; --panel:#111c2e; --panel2:#0e1728; --line:#24344d; --line2:#1b2942;
+    --ink:#e2e8f0; --muted:#94a3b8; --faint:#64748b;
+    --accent:#38bdf8; --accent2:#818cf8; --green:#34d399; --amber:#fbbf24; --red:#fb7185;
+    --radius:12px;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column;overflow:hidden}
+  button{font:inherit;color:inherit;background:#1e293b;border:1px solid var(--line);border-radius:8px;padding:5px 10px;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.active{background:#075985;border-color:var(--accent);color:#fff}
+  select{font:inherit;background:#1e293b;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:5px 8px}
+  /* ------- top bar ------- */
+  header.topbar{display:flex;align-items:center;gap:16px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:10px;min-width:0}
+  .brand .mark{width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#0ea5e9,#6366f1);display:grid;place-items:center;font-weight:800;color:#fff;flex:none}
+  .brand h1{font-size:15px;margin:0;letter-spacing:.02em;white-space:nowrap}
+  .brand .sub{color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .topbar .spacer{flex:1}
+  .phase-toggle{display:flex;gap:6px;align-items:center}
+  .phase-toggle .lbl{color:var(--faint);font-size:11px;text-transform:uppercase;letter-spacing:.08em;margin-right:2px}
+  .pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12px;color:var(--muted);white-space:nowrap}
+  .pill.ok{color:#6ee7b7;border-color:#065f46}
+  .pill.bad{color:#fda4af;border-color:#881337}
+  .pill.warn{color:#fcd34d;border-color:#92400e}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--green);flex:none}
+  .dot.bad{background:var(--red)}
+  /* ------- guest banner ------- */
+  #guestBanner{display:none;background:linear-gradient(90deg,#451a03,#713f12);border-bottom:1px solid #92400e;color:#fde68a;padding:8px 16px;font-size:13px}
+  #guestBanner.show{display:block}
+  #guestBanner b{color:#fff}
+  /* ------- layout ------- */
+  main{flex:1;display:grid;grid-template-columns:348px minmax(0,1fr) 392px;min-height:0}
+  aside{background:var(--panel2);overflow-y:auto;padding:12px;min-height:0}
+  aside.left{border-right:1px solid var(--line)}
+  aside.right{border-left:1px solid var(--line);display:flex;flex-direction:column}
+  section.center{display:flex;flex-direction:column;min-width:0;min-height:0;background:#0d1526}
+  .panel{background:var(--panel);border:1px solid var(--line2);border-radius:var(--radius);padding:10px 12px;margin-bottom:12px}
+  .panel h2{font-size:12px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted);margin:0 0 8px;display:flex;align-items:center;gap:8px}
+  .panel h2 .tag{margin-left:auto;font-size:10px;color:var(--faint);text-transform:none;letter-spacing:0}
+  .hint{color:var(--faint);font-size:11.5px;margin:6px 0 0}
+  .empty{color:var(--faint);font-size:12.5px;font-style:italic}
+  /* ------- borders (pinned) ------- */
+  #borderBar{border-bottom:1px solid var(--line);background:var(--panel);padding:8px 14px 10px}
+  #borderBar .bb-title{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px}
+  .border-row{display:grid;grid-template-columns:150px 1fr 150px;gap:10px;align-items:center;padding:3px 0}
+  .border-row .b-label{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .border-row .b-label small{display:block;color:var(--faint);font-size:10.5px}
+  .border-row input[type=range]{width:100%;accent-color:var(--accent)}
+  .border-row .b-val{font-size:12px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .b-state{font-size:10px;border-radius:999px;padding:1px 7px;border:1px solid var(--line);margin-left:6px}
+  .b-state.within{color:#6ee7b7;border-color:#065f46}
+  .b-state.tail_risk{color:#fcd34d;border-color:#92400e}
+  .b-state.overrun{color:#fda4af;border-color:#881337}
+  .b-state.stretch{color:#93c5fd;border-color:#1e40af}
+  .b-state.undetermined{color:var(--muted)}
+  /* ------- canvas ------- */
+  #canvasWrap{position:relative;flex:1;min-height:0}
+  #spatialCanvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+  #spatialCanvas:active{cursor:grabbing}
+  .canvas-hud{position:absolute;left:10px;bottom:10px;display:flex;gap:6px;align-items:center;background:rgba(15,23,42,.85);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:11.5px;color:var(--muted)}
+  .canvas-hud button{padding:2px 8px;font-size:13px;line-height:1.3}
+  #canvasStats{border-top:1px solid var(--line2);padding:7px 14px;font-size:12px;color:var(--muted);background:var(--panel2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #canvasStats b{color:var(--ink)}
+  /* ------- zwicky ------- */
+  .legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:var(--muted);margin-bottom:8px}
+  .legend .sw{display:inline-block;width:14px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px;border:1px solid var(--line);background:#1e293b}
+  .legend .sw.elim{background:repeating-linear-gradient(45deg,#334155 0 3px,#0f172a 3px 6px)}
+  .legend .sw.norm{background:#451a03}
+  .legend .sw.forced{border-color:var(--accent);background:#082f49}
+  .legend .sw.locked{background:var(--accent)}
+  .zw-dim{margin-bottom:12px}
+  .zw-dim .d-label{font-size:12px;font-weight:600;margin-bottom:4px}
+  .zw-dim .d-label small{color:var(--faint);font-weight:400}
+  .zw-grid{display:flex;flex-wrap:wrap;gap:5px}
+  .zw-cell{position:relative;border:1px solid var(--line);background:#1e293b;border-radius:8px;padding:4px 18px 4px 8px;font-size:12px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+  .zw-cell:hover{border-color:var(--accent)}
+  .zw-cell.viable{color:#dbeafe}
+  .zw-cell.forced{outline:2px solid var(--accent);outline-offset:-2px;color:#e0f2fe}
+  .zw-cell.locked{background:#075985;border-color:var(--accent);color:#fff;font-weight:600}
+  .zw-cell.eliminated{background:repeating-linear-gradient(45deg,#1e293b 0 4px,#0b1220 4px 8px);color:#7d8aa0;text-decoration:line-through}
+  .zw-cell.normative{background:#451a03;color:#fcd34d;border-style:dashed}
+  .zw-cell .x{position:absolute;top:1px;right:3px;color:#94a3b8;font-size:12px;padding:0 2px;border-radius:4px}
+  .zw-cell .x:hover{color:#fff;background:#881337}
+  /* ------- conflicts / stnu / issues ------- */
+  .conflict{border:1px solid #881337;background:#2a0f1c;border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:12px}
+  .conflict .c-head{font-weight:600;color:#fda4af;margin-bottom:4px}
+  .member{display:inline-block;background:#3b0764;border:1px solid #6d28d9;border-radius:999px;padding:1px 8px;margin:2px 3px 2px 0;font-size:11.5px}
+  .member small{color:#c4b5fd}
+  .relax{border:1px solid #065f46;background:#022c22;border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:12px}
+  .relax .c-head{font-weight:600;color:#6ee7b7;margin-bottom:4px}
+  .wait-rule{border-left:3px solid var(--amber);background:#1c1917;border-radius:0 8px 8px 0;padding:6px 9px;margin-bottom:7px;font-size:12px;color:#e7e5e4}
+  .wait-rule b{color:#fcd34d}
+  .issue{font-size:12px;color:#fda4af;padding:3px 0;border-bottom:1px dashed var(--line2)}
+  .issue:last-child{border-bottom:none}
+  .ok-note{color:#6ee7b7;font-size:12.5px}
+  /* ------- right blueprint ------- */
+  .bp-head{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+  .bp-head h2{margin:0}
+  .bp-head .spacer{flex:1}
+  #blueprint{flex:1;min-height:200px;overflow:auto;background:#0a0f1c;border:1px solid var(--line2);border-radius:10px;padding:12px;font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;word-break:break-word;margin:0}
+  #analysisMeta{font-size:11.5px;color:var(--faint);padding-top:8px}
+  /* ------- toast ------- */
+  #toast{position:fixed;right:16px;bottom:16px;max-width:420px;background:#1e293b;border:1px solid var(--accent);color:var(--ink);border-radius:10px;padding:10px 14px;font-size:12.5px;box-shadow:0 10px 30px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:opacity .25s;z-index:50}
+  #toast.show{opacity:1}
+  #toast.err{border-color:var(--red)}
+  @media (max-width:1100px){
+    main{grid-template-columns:1fr;grid-template-rows:auto 52vh auto;overflow-y:auto}
+    aside{overflow:visible}
+    aside.left{order:2;border-right:none;border-top:1px solid var(--line)}
+    section.center{order:1;min-height:52vh}
+    aside.right{order:3;border-left:none;border-top:1px solid var(--line)}
+    #blueprint{min-height:300px}
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="mark" aria-hidden="true">&#9672;</div>
+    <div>
+      <h1>Prospector Studio</h1>
+      <div class="sub" id="workspaceSub">loading workspace&hellip;</div>
+    </div>
+  </div>
+  <div class="spacer"></div>
+  <div class="phase-toggle" role="group" aria-label="Workspace phase">
+    <span class="lbl">Space</span>
+    <button id="phasePossibility" class="active" type="button">Possibility Space</button>
+    <button id="phaseCommitment" type="button">Commitment Space</button>
+  </div>
+  <span class="pill" id="feasPill"><span class="dot" id="feasDot"></span><span id="feasText">analyzing&hellip;</span></span>
+  <span class="pill" id="modePill">local</span>
+</header>
+
+<div id="guestBanner" role="note">
+  You joined a <b>scoped guest session</b> via an ephemeral tunnel link &mdash; mode:
+  <b id="guestMode">canvas</b>. You can explore this shared workspace and run
+  live analysis, but host files and personal Brain data are never exposed here.
+</div>
+
+<main>
+  <!-- LEFT DOCK -->
+  <aside class="left" aria-label="Morphology, conflicts and schedule dock">
+    <div class="panel" id="zwickyPanel">
+      <h2>&#8676; Morphological Lab <span class="tag">Zwicky matrix &middot; live ripple</span></h2>
+      <div class="legend">
+        <span><span class="sw elim"></span>logic / empirical eliminated</span>
+        <span><span class="sw norm"></span>normative disfavored</span>
+        <span><span class="sw forced"></span>cautiously forced</span>
+        <span><span class="sw locked"></span>locked</span>
+      </div>
+      <div id="zwicky"><p class="empty">No morphological field in this workspace.</p></div>
+      <p class="hint">Click an option to lock / unlock it. Click <b>&times;</b> to veto (eliminate) it. Every edit re-runs the unified solver (&lt;5ms).</p>
+    </div>
+
+    <div class="panel" id="conflictPanel">
+      <h2>&#9889; QuickXplain <span class="tag">minimal conflicts &amp; relaxations</span></h2>
+      <div id="conflicts"><p class="empty">No conflicts detected.</p></div>
+    </div>
+
+    <div class="panel" id="stnuPanel">
+      <h2>&#9201; Temporal Schedule <span class="tag">STNU wait rules</span></h2>
+      <div id="stnu"><p class="empty">No temporal links in this workspace.</p></div>
+    </div>
+
+    <div class="panel" id="issuePanel">
+      <h2>&#9888; Diagnostics</h2>
+      <div id="issues"><p class="empty">No issues.</p></div>
+    </div>
+  </aside>
+
+  <!-- CENTER CANVAS -->
+  <section class="center" aria-label="Spatial canvas">
+    <div id="borderBar">
+      <div class="bb-title">Global Resource Borders &mdash; drag a ceiling, watch tensions light up</div>
+      <div id="borderRows"><p class="empty">No resource borders.</p></div>
+    </div>
+    <div id="canvasWrap">
+      <canvas id="spatialCanvas" aria-label="Simonian spatial canvas: modules, seam arcs and resource borders"></canvas>
+      <div class="canvas-hud">
+        <button id="zoomOut" type="button" title="Zoom out">&minus;</button>
+        <button id="zoomIn" type="button" title="Zoom in">+</button>
+        <button id="zoomReset" type="button" title="Reset view">Reset</button>
+        <span>drag to pan &middot; scroll to zoom</span>
+      </div>
+    </div>
+    <div id="canvasStats">&mdash;</div>
+  </section>
+
+  <!-- RIGHT BLUEPRINT -->
+  <aside class="right" aria-label="Live blueprint preview">
+    <div class="panel" style="flex:1;display:flex;flex-direction:column;min-height:0;margin-bottom:0">
+      <div class="bp-head">
+        <h2>&#9998; Live Blueprint</h2>
+        <div class="spacer"></div>
+        <label class="sr" for="formatSelect" style="position:absolute;left:-9999px">Output format</label>
+        <select id="formatSelect">
+          <option value="spec">spec</option>
+          <option value="recipe">recipe</option>
+          <option value="shortlist">shortlist</option>
+          <option value="gdd">gdd</option>
+          <option value="slides">slides</option>
+          <option value="decision">decision</option>
+          <option value="agent-bundle">agent-bundle</option>
+        </select>
+      </div>
+      <pre id="blueprint">Compiling live preview&hellip;</pre>
+      <div class="bp-head" style="margin:10px 0 0">
+        <button id="copyBtn" type="button">Copy</button>
+        <button id="downloadBtn" type="button">Download</button>
+        <div class="spacer"></div>
+        <span id="analysisMeta"></span>
+      </div>
+    </div>
+  </aside>
+</main>
+<div id="toast" role="status"></div>
+
+<script>
+/*__PROSPECTOR_SHARE__*/
+(function(){
+"use strict";
+var $ = function(id){ return document.getElementById(id); };
+function deepClone(v){ return JSON.parse(JSON.stringify(v)); }
+function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];}); }
+function memberText(m){ if(m==null) return "?"; if(typeof m==="string") return m; return m.label || m.id || JSON.stringify(m); }
+function memberDomain(m){ return (m && typeof m==="object" && m.domain) ? String(m.domain) : ""; }
+
+/* ---------- share / guest context ---------- */
+function detectShare(){
+  var mode = (typeof window.PROSPECTOR_SHARE_MODE === "string" && window.PROSPECTOR_SHARE_MODE) ? window.PROSPECTOR_SHARE_MODE : "local";
+  var token = (typeof window.PROSPECTOR_SHARE_TOKEN === "string" && window.PROSPECTOR_SHARE_TOKEN) ? window.PROSPECTOR_SHARE_TOKEN : "";
+  var m = window.location.pathname.match(/^\/s\/([^\/]+)/);
+  if(m){ token = token || decodeURIComponent(m[1]); if(mode==="local") mode = "canvas"; }
+  var q = new URLSearchParams(window.location.search).get("token");
+  if(q){ token = token || q; if(mode==="local") mode = "canvas"; }
+  try{
+    if(token) sessionStorage.setItem("prospector-token", token);
+    var saved = sessionStorage.getItem("prospector-token");
+    if(saved && !token){ token = saved; if(mode==="local") mode = "canvas"; }
+  }catch(e){ /* storage unavailable: injected token above still applies */ }
+  return { mode: mode, token: token };
+}
+var share = detectShare();
+var state = {
+  graph: null, previewGraph: null, diagnostics: null, lastOutput: "",
+  viewPhase: "possibility_space", analyzing: false, borderTimer: null
+};
+function currentGraph(){ return state.previewGraph || state.graph; }
+function persistAllowed(){ return share.mode==="local" || share.mode==="canvas"; }
+
+if(share.mode!=="local" && share.mode!==""){
+  $("guestBanner").classList.add("show");
+  $("guestMode").textContent = share.mode;
+  $("modePill").textContent = "guest \u00b7 " + share.mode;
+} else {
+  $("modePill").textContent = "local";
+}
+
+var toastTimer = null;
+function toast(msg, isErr){
+  var t = $("toast"); t.textContent = msg; t.className = "show" + (isErr?" err":"");
+  clearTimeout(toastTimer); toastTimer = setTimeout(function(){ t.className=""; }, 3600);
+}
+
+function api(path, opts){
+  opts = opts || {};
+  var headers = {};
+  if(share.token) headers["X-Prospector-Token"] = share.token;
+  var init = { method: opts.method || "GET", headers: headers };
+  if(opts.body !== undefined){ headers["Content-Type"]="application/json"; init.body = JSON.stringify(opts.body); }
+  return fetch(path, init).then(function(res){
+    return res.text().then(function(txt){
+      var data = null; try{ data = JSON.parse(txt); }catch(e){ data = txt; }
+      if(!res.ok){ var msg = (data && data.error) ? data.error : ("request failed ("+res.status+")"); throw new Error(msg); }
+      return data;
+    });
+  });
+}
+
+/* ---------- canvas viewport ---------- */
+var view = { x: 24, y: 20, scale: 1 };
+var canvas = $("spatialCanvas"), ctx = canvas.getContext("2d");
+function fitCanvas(){
+  var wrap = $("canvasWrap").getBoundingClientRect();
+  var dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(50, Math.round(wrap.width*dpr));
+  canvas.height = Math.max(50, Math.round(wrap.height*dpr));
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  drawCanvas();
+}
+function modulePositions(g){
+  var pos = {}, mods = (g && g.modules) || [];
+  var cols = Math.max(1, Math.ceil(Math.sqrt(mods.length)||1));
+  mods.forEach(function(m,i){
+    var cx = (i%cols), cy = Math.floor(i/cols);
+    pos[m.id] = { x: 30 + cx*330, y: 30 + cy*215, w: 290, h: 185, module: m };
+  });
+  return pos;
+}
+function wrapText(text, maxChars){
+  var words = String(text||"").split(/\s+/).filter(Boolean), lines = [], cur = "";
+  words.forEach(function(w){
+    if((cur+" "+w).trim().length > maxChars && cur){ lines.push(cur); cur = w; } else { cur = (cur+" "+w).trim(); }
+  });
+  if(cur) lines.push(cur);
+  return lines;
+}
+function roundRect(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+}
+function memberIds(list){
+  var out = {};
+  (list||[]).forEach(function(m){ var t = memberText(m); out[t]=true; });
+  return out;
+}
+function drawCanvas(){
+  if(!ctx || !currentGraph()) return;
+  var g = currentGraph(), d = state.diagnostics || {};
+  var W = canvas.clientWidth, H = canvas.clientHeight;
+  ctx.save();
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle = "#0d1526"; ctx.fillRect(0,0,W,H);
+  ctx.translate(view.x, view.y); ctx.scale(view.scale, view.scale);
+  /* dot grid */
+  ctx.fillStyle = "rgba(56,189,248,0.13)";
+  var step = 34;
+  var x0 = Math.max(0,-view.x/view.scale), y0 = Math.max(0,-view.y/view.scale);
+  var x1 = x0 + W/view.scale, y1 = y0 + H/view.scale;
+  for(var gx=Math.floor(x0/step)*step; gx<x1; gx+=step)
+    for(var gy=Math.floor(y0/step)*step; gy<y1; gy+=step){ ctx.beginPath(); ctx.arc(gx,gy,1.4,0,6.29); ctx.fill(); }
+
+  var pos = modulePositions(g);
+  var cyclic = {};
+  ((d.dsm && d.dsm.clusters) || []).forEach(function(c){ if(c.cyclic) (c.members||[]).forEach(function(id){ cyclic[id]=true; }); });
+  var feedback = {};
+  (((d.dsm||{}).feedback_marks)||[]).forEach(function(e){ feedback[e.from+"->"+e.to]=true; });
+  var conflictIds = memberIds((d.conflicts&&d.conflicts[0]&&d.conflicts[0].members)||[]);
+  var conflictText = Object.keys(conflictIds).join(" \u00b7 ");
+
+  /* seam arcs */
+  (g.seams||[]).forEach(function(s){
+    var a = pos[s.source_module_id], b = pos[s.target_module_id];
+    if(!a || !b) return;
+    var ax=a.x+a.w/2, ay=a.y+a.h/2, bx=b.x+b.w/2, by=b.y+b.h/2;
+    var mx=(ax+bx)/2, my=(ay+by)/2 - 46;
+    var isCycle = feedback[s.source_module_id+"->"+s.target_module_id] || feedback[s.target_module_id+"->"+s.source_module_id] || (cyclic[s.source_module_id] && cyclic[s.target_module_id]);
+    var strong = /strong|critical|high|tight/i.test(s.coupling_strength||"");
+    ctx.beginPath(); ctx.moveTo(ax,ay); ctx.quadraticCurveTo(mx,my,bx,by);
+    ctx.strokeStyle = isCycle ? "#fb7185" : (strong ? "#818cf8" : "rgba(56,189,248,0.55)");
+    ctx.lineWidth = isCycle ? 3 : (strong ? 2.2 : 1.4);
+    ctx.setLineDash(isCycle ? [7,4] : []);
+    ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = isCycle ? "#fda4af" : "#7dd3fc";
+    ctx.font = "11px system-ui,sans-serif"; ctx.textAlign="center";
+    ctx.fillText(s.id + (isCycle ? "  \u21bb cycle" : ""), mx, my-6);
+    ctx.textAlign="left";
+  });
+
+  /* module cards */
+  Object.keys(pos).forEach(function(id){
+    var p = pos[id], m = p.module;
+    var inConflict = conflictText.indexOf(id)>=0 || conflictText.indexOf(m.name)>=0;
+    var phaseDim = (state.viewPhase==="commitment_space" && m.phase!=="commitment_space") ||
+                   (state.viewPhase==="possibility_space" && m.phase==="commitment_space");
+    ctx.save();
+    if(phaseDim) ctx.globalAlpha = 0.42;
+    roundRect(p.x,p.y,p.w,p.h,12);
+    ctx.fillStyle = "#111c2e"; ctx.fill();
+    ctx.strokeStyle = inConflict ? "#fb7185" : (m.phase==="commitment_space" ? "#38bdf8" : "#24344d");
+    ctx.lineWidth = inConflict ? 2.6 : 1.4; ctx.stroke();
+    if(cyclic[id]){ ctx.strokeStyle="rgba(251,113,133,.5)"; ctx.lineWidth=5; ctx.stroke(); }
+    var tx = p.x+14, ty = p.y+16;
+    ctx.fillStyle = "#e2e8f0"; ctx.font = "600 15px system-ui,sans-serif";
+    ctx.fillText(String(m.name||id).slice(0,34), tx, ty+6);
+    ctx.fillStyle = "#94a3b8"; ctx.font = "11px system-ui,sans-serif";
+    ctx.fillText((m.phase==="commitment_space"?"COMMITMENT":"POSSIBILITY")+" \u00b7 "+id+(cyclic[id]?" \u00b7 DSM cycle":""), tx, ty+24);
+    /* aggregate thermometer */
+    var locked = (m.decisions||[]).filter(function(x){return x.status==="locked";}).length;
+    var tot = Math.max(1,(m.decisions||[]).length);
+    var frac = m.phase==="commitment_space" ? Math.max(.45, locked/tot) : Math.min(.6, .25 + .35*(locked/tot));
+    ctx.fillStyle="#1e293b"; roundRect(tx, ty+32, p.w-28, 8, 4); ctx.fill();
+    ctx.fillStyle = inConflict ? "#fb7185" : "#34d399";
+    roundRect(tx, ty+32, Math.max(10,(p.w-28)*frac), 8, 4); ctx.fill();
+    ctx.fillStyle="#64748b"; ctx.font="10px system-ui,sans-serif";
+    ctx.fillText("thermometer \u00b7 "+(m.aggregate_summary||"no aggregate summary"), tx, ty+54);
+    ty += 68;
+    ctx.font = "12px system-ui,sans-serif";
+    (m.decisions||[]).slice(0,2).forEach(function(dec){
+      ctx.fillStyle = dec.status==="locked" ? "#7dd3fc" : "#cbd5e1";
+      var line = "\u25aa "+dec.title+(dec.selected?": "+dec.selected:"")+" ("+(dec.status||"")+")";
+      ctx.fillText(line.slice(0,44), tx, ty); ty += 15;
+    });
+    (m.arguments||[]).slice(0,1).forEach(function(a){
+      ctx.fillStyle="#a5b4fc";
+      ctx.fillText(("\u2696 " + (a.claim || "")).slice(0,46), tx, ty); ty += 15;
+    });
+    var draws = Object.keys(m.resource_draws||{});
+    ctx.fillStyle="#94a3b8"; ctx.font="11px system-ui,sans-serif";
+    draws.slice(0,2).forEach(function(k){
+      var dv = m.resource_draws[k];
+      ctx.fillText(k+": "+dv.lower+"\u2013"+dv.upper+" "+(dv.unit||""), tx, ty); ty += 14;
+    });
+    if(inConflict){ ctx.fillStyle="#fda4af"; ctx.font="600 11px system-ui,sans-serif"; ctx.fillText("\u26a0 in QuickXplain conflict", tx, ty+2); }
+    ctx.restore();
+  });
+
+  if(!(g.modules||[]).length){
+    ctx.fillStyle="#64748b"; ctx.font="15px system-ui,sans-serif";
+    ctx.fillText("No modules yet \u2014 this workspace is a blank spatial surface.", 40, 60);
+  }
+  ctx.restore();
+}
+var drag = null;
+canvas.addEventListener("pointerdown", function(e){ drag={x:e.clientX,y:e.clientY}; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener("pointermove", function(e){
+  if(!drag) return;
+  view.x += e.clientX-drag.x; view.y += e.clientY-drag.y; drag={x:e.clientX,y:e.clientY}; drawCanvas();
+});
+canvas.addEventListener("pointerup", function(){ drag=null; });
+canvas.addEventListener("wheel", function(e){
+  e.preventDefault();
+  var rect = canvas.getBoundingClientRect();
+  var cx = e.clientX-rect.left, cy = e.clientY-rect.top;
+  var f = Math.exp(-e.deltaY*0.0012);
+  var ns = Math.min(3, Math.max(.25, view.scale*f));
+  view.x = cx - (cx-view.x)*(ns/view.scale);
+  view.y = cy - (cy-view.y)*(ns/view.scale);
+  view.scale = ns; drawCanvas();
+}, { passive:false });
+$("zoomIn").addEventListener("click", function(){ view.scale=Math.min(3,view.scale*1.2); drawCanvas(); });
+$("zoomOut").addEventListener("click", function(){ view.scale=Math.max(.25,view.scale/1.2); drawCanvas(); });
+$("zoomReset").addEventListener("click", function(){ view={x:24,y:20,scale:1}; drawCanvas(); });
+window.addEventListener("resize", fitCanvas);
+
+/* ---------- phase toggle ---------- */
+function setPhase(p){
+  state.viewPhase = p;
+  $("phasePossibility").classList.toggle("active", p==="possibility_space");
+  $("phaseCommitment").classList.toggle("active", p==="commitment_space");
+  drawCanvas();
+}
+$("phasePossibility").addEventListener("click", function(){ setPhase("possibility_space"); });
+$("phaseCommitment").addEventListener("click", function(){ setPhase("commitment_space"); });
+
+/* ---------- mutation + analyze pipeline ---------- */
+function analyzeGraph(g){
+  return api("/api/analyze", { method:"POST", body:g }).then(function(d){
+    state.diagnostics = d; return d;
+  });
+}
+function refreshCompile(){
+  var fmt = $("formatSelect").value, g = currentGraph();
+  return api("/api/compile?format="+encodeURIComponent(fmt), { method:"POST", body:g })
+    .then(function(data){
+      var out = (data && typeof data==="object" && typeof data.output==="string") ? data.output
+              : (typeof data==="string" ? data : JSON.stringify(data,null,2));
+      state.lastOutput = out;
+      $("blueprint").textContent = out;
+    })
+    .catch(function(e){ $("blueprint").textContent = "Compile failed: "+e.message; });
+}
+function refreshAll(){
+  return analyzeGraph(currentGraph()).then(function(){
+    renderAll();
+    return refreshCompile();
+  }).catch(function(e){ toast("Analysis failed: "+e.message, true); });
+}
+function mutate(fn, persist){
+  var copy = deepClone(currentGraph());
+  fn(copy);
+  state.previewGraph = copy;
+  return analyzeGraph(copy).then(function(){
+    renderAll();
+    var chain = Promise.resolve();
+    if(persist && persistAllowed()){
+      chain = api("/api/graph", { method:"POST", body:copy }).then(function(){
+        state.graph = deepClone(copy); state.previewGraph = null;
+      }).catch(function(e){ toast("Preview only (not saved): "+e.message, true); });
+    } else if(persist){
+      toast("Guest preview \u2014 graph edits are not saved to the host (mode: "+share.mode+")");
+    }
+    return chain.then(function(){ renderAll(); return refreshCompile(); });
+  }).catch(function(e){ toast("Edit failed: "+e.message, true); });
+}
+
+/* ---------- borders ---------- */
+function borderStateFor(id){
+  var rows = (state.diagnostics && state.diagnostics.resource_borders) || [];
+  for(var i=0;i<rows.length;i++) if(rows[i].id===id) return rows[i];
+  return null;
+}
+function fixedDraw(g, borderId){
+  var lo=0, hi=0;
+  (g.modules||[]).forEach(function(m){ var dv=(m.resource_draws||{})[borderId]; if(dv){ lo+=dv.lower||0; hi+=dv.upper||0; } });
+  return { lo:lo, hi:hi };
+}
+function renderBorders(rebuild){
+  var g = currentGraph(); if(!g) return;
+  var host = $("borderRows");
+  var borders = g.resource_borders || [];
+  if(!borders.length){ host.innerHTML = '<p class="empty">No resource borders.</p>'; return; }
+  /* In-place refresh when the same borders are already on screen: rebuilding
+     the rows on every analyze would destroy the slider element mid-drag. */
+  var rows = host.querySelectorAll(".border-row");
+  if(rows.length === borders.length){
+    var matches = true;
+    for(var i=0;i<borders.length;i++){
+      if(rows[i].getAttribute("data-border-id") !== borders[i].id){ matches = false; break; }
+    }
+    if(matches){
+      borders.forEach(function(b, idx){
+        var row = rows[idx], st = borderStateFor(b.id), fd = fixedDraw(g, b.id);
+        var small = row.querySelector(".b-label small");
+        if(small) small.textContent = "draw " + fd.lo.toFixed(1) + "\u2013" + fd.hi.toFixed(1) + " " + (b.unit||"");
+        var input = row.querySelector("input");
+        var out = row.querySelector(".b-out");
+        if(input){
+          var max = Math.max(b.ceiling*2, b.ceiling+10, fd.hi*1.5, 1);
+          if(parseFloat(input.getAttribute("max")||"0") < max) input.setAttribute("max", String(max));
+          if(document.activeElement !== input){
+            input.value = b.ceiling;
+            if(out) out.textContent = "\u2264 " + b.ceiling + " " + (b.unit||"");
+          }
+        }
+        var val = row.querySelector(".b-val");
+        if(val){
+          var pill = val.querySelector(".b-state");
+          if(st){
+            if(!pill){ pill = document.createElement("span"); val.appendChild(pill); }
+            pill.className = "b-state " + st.state;
+            pill.textContent = st.state;
+          } else if(pill){ pill.remove(); }
+        }
+      });
+      return;
+    }
+  }
+  host.innerHTML = "";
+  borders.forEach(function(b){
+    var st = borderStateFor(b.id), fd = fixedDraw(g, b.id);
+    var row = document.createElement("div"); row.className = "border-row"; row.setAttribute("data-border-id", b.id);
+    var max = Math.max(b.ceiling*2, b.ceiling+10, fd.hi*1.5, 1);
+    row.innerHTML =
+      '<div class="b-label">'+esc(b.label||b.id)+'<small>draw '+fd.lo.toFixed(1)+"\u2013"+fd.hi.toFixed(1)+' '+(esc(b.unit||""))+'</small></div>'+
+      '<input type="range" min="0" max="'+max+'" step="0.5" value="'+b.ceiling+'" aria-label="Ceiling for '+esc(b.label||b.id)+'">'+
+      '<div class="b-val"><span class="b-out">\u2264 '+b.ceiling+' '+(esc(b.unit||""))+'</span>'+(st?'<span class="b-state '+esc(st.state)+'">'+esc(st.state)+"</span>":"")+"</div>";
+    var input = row.querySelector("input"), out = row.querySelector(".b-out");
+    input.addEventListener("input", function(){
+      var v = parseFloat(input.value);
+      out.textContent = "\u2264 "+v+" "+(b.unit||"");
+      clearTimeout(state.borderTimer);
+      state.borderTimer = setTimeout(function(){
+        mutate(function(copy){
+          copy.resource_borders.forEach(function(cb){ if(cb.id===b.id) cb.ceiling = v; });
+        }, false);
+      }, 140);
+    });
+    input.addEventListener("change", function(){
+      var v = parseFloat(input.value);
+      if(persistAllowed()){
+        api("/api/graph", { method:"POST", body: deepClone(currentGraph()) })
+          .then(function(){ state.graph = deepClone(currentGraph()); state.previewGraph = null; toast("Ceiling saved: "+(b.label||b.id)+" \u2264 "+v+" "+(b.unit||"")); })
+          .catch(function(e){ toast("Ceiling preview only: "+e.message, true); });
+      }
+    });
+    host.appendChild(row);
+  });
+}
+
+/* ---------- zwicky lab ---------- */
+function renderZwicky(){
+  var g = currentGraph(), host = $("zwicky"); host.innerHTML = "";
+  var field = g && g.morphology;
+  if(!field || !field.dimensions || !field.dimensions.length){
+    host.innerHTML = '<p class="empty">No morphological field in this workspace.</p>'; return;
+  }
+  var morph = (state.diagnostics && state.diagnostics.morphology) || {};
+  var brave = morph.brave || {}, cautious = morph.cautious || {}, eliminated = morph.eliminated || {};
+  var normative = {};
+  (field.incompatibilities||[]).forEach(function(r){
+    if(r.layer==="normative"){
+      (normative[r.dim_a] = normative[r.dim_a]||{})[r.opt_a] = true;
+      (normative[r.dim_b] = normative[r.dim_b]||{})[r.opt_b] = true;
+    }
+  });
+  var lockedMap = ((g.morphology_commitments||{}).locked) || {};
+  field.dimensions.forEach(function(dim){
+    var wrap = document.createElement("div"); wrap.className = "zw-dim";
+    var live = brave[dim.id] ? brave[dim.id].length : dim.options.length;
+    wrap.innerHTML = '<div class="d-label">'+esc(dim.label||dim.id)+' <small>'+esc(dim.id)+' \u00b7 '+live+' viable</small></div>';
+    var grid = document.createElement("div"); grid.className = "zw-grid";
+    dim.options.forEach(function(opt){
+      var cell = document.createElement("button");
+      cell.type = "button"; cell.className = "zw-cell";
+      var isLocked = lockedMap[dim.id]===opt;
+      var isElim = (eliminated[dim.id]||[]).indexOf(opt)>=0;
+      var isForced = (cautious[dim.id]||[]).indexOf(opt)>=0;
+      var isNorm = normative[dim.id] && normative[dim.id][opt];
+      if(isLocked) cell.classList.add("locked");
+      else if(isElim) cell.classList.add("eliminated");
+      else if(isForced) cell.classList.add("forced");
+      else if(isNorm) cell.classList.add("normative");
+      else cell.classList.add("viable");
+      cell.title = opt + (isLocked?" \u00b7 locked (click to unlock)":isElim?" \u00b7 eliminated by logic/empirics":isForced?" \u00b7 cautiously forced":" \u00b7 click to lock");
+      cell.innerHTML = "<span>"+esc(opt)+'</span><span class="x" title="Veto / eliminate this option">&times;</span>';
+      cell.addEventListener("click", function(){
+        mutate(function(copy){
+          copy.morphology_commitments = copy.morphology_commitments || { locked:{}, nogoods:[], option_costs:[] };
+          copy.morphology_commitments.locked = copy.morphology_commitments.locked || {};
+          if(copy.morphology_commitments.locked[dim.id]===opt) delete copy.morphology_commitments.locked[dim.id];
+          else copy.morphology_commitments.locked[dim.id] = opt;
+        }, true);
+      });
+      var x = cell.querySelector(".x");
+      x.addEventListener("click", function(ev){
+        ev.stopPropagation();
+        mutate(function(copy){
+          copy.morphology_commitments = copy.morphology_commitments || { locked:{}, nogoods:[], option_costs:[] };
+          copy.morphology_commitments.nogoods = copy.morphology_commitments.nogoods || [];
+          var ng = copy.morphology_commitments.nogoods;
+          var idx = -1;
+          for(var i=0;i<ng.length;i++){
+            var opts = ng[i].options||[];
+            if(opts.length===1 && opts[0].dimension===dim.id && opts[0].option===opt){ idx=i; break; }
+          }
+          if(idx>=0) ng.splice(idx,1);
+          else ng.push({ options:[{dimension:dim.id, option:opt}], layer:"logical", reason:"Vetoed in Studio Morphological Lab" });
+          if(copy.morphology_commitments.locked && copy.morphology_commitments.locked[dim.id]===opt)
+            delete copy.morphology_commitments.locked[dim.id];
+        }, true);
+      });
+      grid.appendChild(cell);
+    });
+    wrap.appendChild(grid);
+    host.appendChild(wrap);
+  });
+}
+
+/* ---------- conflicts ---------- */
+function memberListHtml(members){
+  return (members||[]).map(function(m){
+    var dom = memberDomain(m);
+    return '<span class="member">'+esc(memberText(m))+(dom?' <small>'+esc(dom)+"</small>":"")+"</span>";
+  }).join("");
+}
+function renderConflicts(){
+  var d = state.diagnostics || {}, host = $("conflicts");
+  var conflicts = d.conflicts || [];
+  if(!conflicts.length && !(d.preferred_relaxation||[]).length){
+    host.innerHTML = '<p class="ok-note">\u2713 No QuickXplain conflicts \u2014 constraints hold together.</p>'; return;
+  }
+  var html = "";
+  conflicts.forEach(function(c,i){
+    html += '<div class="conflict"><div class="c-head">Conflict '+(i+1)+(c.cross_domain?' \u00b7 CROSS-DOMAIN ('+esc((c.domains||[]).join(", "))+")":"")+"</div>"+memberListHtml(c.members)+"</div>";
+  });
+  if((d.preferred_relaxation||[]).length){
+    html += '<div class="relax"><div class="c-head">Preferred relaxation (MCS) \u2014 drop these to restore feasibility</div>'+memberListHtml(d.preferred_relaxation)+"</div>";
+  }
+  (d.alternative_relaxations||[]).forEach(function(alt,i){
+    html += '<div class="relax"><div class="c-head">Alternative relaxation '+(i+1)+"</div>"+memberListHtml(alt)+"</div>";
+  });
+  host.innerHTML = html;
+}
+
+/* ---------- stnu ---------- */
+function renderStnu(){
+  var d = state.diagnostics || {}, host = $("stnu");
+  var t = d.temporal;
+  if(!t){ host.innerHTML = '<p class="empty">No STNU schedule in this workspace.</p>'; return; }
+  var html = '<p style="margin:0 0 8px;font-size:12.5px">Dynamic controllability: '+
+    (t.dynamically_controllable?'<b style="color:#6ee7b7">yes</b>':'<b style="color:#fda4af">NO</b>')+"</p>";
+  (t.wait_rules||[]).forEach(function(w){
+    html += '<div class="wait-rule"><b>WAIT</b> \u2014 hold <b>'+esc(w.event)+"</b> until contingent <b>"+esc(w.contingent)+"</b> occurs or <b>"+esc(w.wait)+"</b> time units elapse after <b>"+esc(w.activation)+"</b>."+
+      (w.description?'<div style="color:#a8a29e;margin-top:2px">'+esc(w.description)+"</div>":"")+"</div>";
+  });
+  (t.squeezed_contingencies||[]).forEach(function(s){
+    html += '<div class="wait-rule" style="border-color:#fb7185">Squeezed contingency <b>'+esc(s.link_id)+"</b>: declared ["+esc((s.declared||[])[0])+", "+esc((s.declared||[])[1])+"], only ["+esc((s.allowed||[])[0])+", "+esc((s.allowed||[])[1])+"] is safe.</div>";
+  });
+  if(t.violation_reason) html += '<p class="issue">'+esc(t.violation_reason)+"</p>";
+  if(!(t.wait_rules||[]).length && !(t.squeezed_contingencies||[]).length && t.dynamically_controllable)
+    html += '<p class="ok-note">\u2713 Schedule is dynamically controllable with no wait gates.</p>';
+  host.innerHTML = html;
+}
+
+/* ---------- diagnostics / header / stats ---------- */
+function renderHeader(){
+  var g = currentGraph(), d = state.diagnostics;
+  if(g){
+    $("workspaceSub").textContent = (g.title||g.id||"")+" \u00b7 "+(g.domain_id||"general")+" \u00b7 "+(g.id||"");
+    document.title = "Prospector Studio \u2014 " + (g.title||g.id||"");
+  }
+  if(d){
+    var feas = !!d.feasible;
+    $("feasPill").className = "pill " + (feas?"ok":"bad");
+    $("feasDot").className = "dot" + (feas?"":" bad");
+    $("feasText").textContent = feas ? "feasible" : "infeasible \u2014 see conflicts";
+    var counts = d.counts || {};
+    $("analysisMeta").textContent = counts.variables!==undefined ?
+      (counts.variables+" vars \u00b7 "+counts.arguments+" args \u00b7 "+counts.hard+" hard / "+counts.relaxable+" relaxable") : "";
+  }
+}
+function renderIssues(){
+  var d = state.diagnostics || {}, host = $("issues");
+  var issues = d.issues || [];
+  if(!issues.length){ host.innerHTML = '<p class="ok-note">\u2713 No model or solver issues.</p>'; return; }
+  host.innerHTML = issues.map(function(i){ return '<div class="issue">'+esc(i)+"</div>"; }).join("");
+}
+function renderStats(){
+  var g = currentGraph(), d = state.diagnostics; if(!g) return;
+  var cyclic = (((d||{}).dsm||{}).clusters||[]).filter(function(c){return c.cyclic;});
+  var cycText = cyclic.length ? cyclic.map(function(c){return (c.members||[]).join(" \u2194 ");}).join("; ") : "none";
+  var morph = (d||{}).morphology;
+  var morphText = morph ? (" \u00b7 surviving designs: <b>"+morph.feasibility_surviving+"</b> / "+morph.total_formal_configurations) : "";
+  $("canvasStats").innerHTML =
+    "<b>"+((g.modules||[]).length)+"</b> modules \u00b7 <b>"+((g.seams||[]).length)+"</b> seams \u00b7 DSM cyclic clusters: <b>"+esc(cycText)+"</b>"+morphText+
+    " \u00b7 phase: <b>"+(g.phase==="commitment_space"?"Commitment Space":"Possibility Space")+"</b>";
+}
+function renderAll(){
+  renderHeader(); renderBorders(); renderZwicky(); renderConflicts(); renderStnu(); renderIssues(); renderStats(); drawCanvas();
+}
+
+/* ---------- blueprint actions ---------- */
+$("formatSelect").addEventListener("change", function(){ refreshCompile(); });
+$("copyBtn").addEventListener("click", function(){
+  var txt = state.lastOutput || $("blueprint").textContent;
+  function done(){ toast("Blueprint copied to clipboard"); }
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(txt).then(done, function(){ fallbackCopy(txt); done(); });
+  } else { fallbackCopy(txt); done(); }
+});
+function fallbackCopy(txt){
+  var ta = document.createElement("textarea"); ta.value = txt;
+  document.body.appendChild(ta); ta.select();
+  try{ document.execCommand("copy"); }catch(e){ /* ignore */ }
+  document.body.removeChild(ta);
+}
+$("downloadBtn").addEventListener("click", function(){
+  var fmt = $("formatSelect").value;
+  var ext = fmt==="agent-bundle" ? "json" : "md";
+  var g = currentGraph();
+  var name = "prospector-"+(fmt||"spec")+"-"+((g&&g.id)||"workspace")+"."+ext;
+  var blob = new Blob([state.lastOutput || $("blueprint").textContent], { type:"text/plain;charset=utf-8" });
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement("a"); a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(function(){ URL.revokeObjectURL(url); }, 500);
+  toast("Downloaded "+name);
+});
+
+/* ---------- boot ---------- */
+fitCanvas();
+api("/api/graph").then(function(g){
+  state.graph = g; state.previewGraph = null;
+  if(g && g.phase) setPhase(String(g.phase).indexOf("commitment")>=0 ? "commitment_space" : "possibility_space");
+  return refreshAll();
+}).catch(function(e){
+  $("workspaceSub").textContent = "failed to load workspace";
+  $("blueprint").textContent = "Failed to load workspace: "+e.message;
+  toast("Failed to load workspace: "+e.message, true);
+});
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,765 @@
+//! Phase 2.3: Native stdio MCP server (`prospector mcp`).
+//!
+//! Pure JSON-RPC 2.0 over stdin/stdout (newline-delimited), implementing the
+//! MCP lifecycle (`initialize`, `notifications/initialized`, `ping`,
+//! `tools/list`, `tools/call`) with no external crates beyond `serde_json`.
+//! All diagnostics/compilation go through `prospector-core` / the existing
+//! elicitation session machinery, so MCP, CLI, and Studio share one solver.
+//!
+//! Tools exposed:
+//! * `prospect_domains` — starter domain packs.
+//! * `prospect_check` — ProspectGraph JSON → WorkspaceDiagnostics JSON.
+//! * `prospect_compile` — ProspectGraph JSON (+ optional format/target) →
+//!   compiled report markdown or agent-bundle JSON.
+//! * `prospect_session_init` / `_step` / `_finalize` — headless elicitation
+//!   sessions (state kept in-process, keyed by `session_id`, and also
+//!   returned inline so stateless clients can round-trip `state`).
+//! * `prospect_brain_resolve` — ancestor-resolved Personal Brain entries for
+//!   an explicit local `brain_dir` + `scope` (never any default roaming).
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+
+use prospector_core::brain::{BrainStore, validate_scope};
+use prospector_core::compilers::{OutputFormat, compile_agent_bundle, compile_human_report, render_output_format};
+use prospector_core::elicitation::{
+    ElicitationSessionState, GraphDiff, apply_turn, build_turn0_prompt_with_priors,
+    build_turn_prompt, init_session,
+};
+use prospector_core::models::ProspectGraph;
+use prospector_core::workspace_solver::WorkspaceSolver;
+
+use crate::llm_bridge::LlmProvider;
+
+const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+/// MCP protocol versions this server actually implements. Negotiation
+/// must never echo an arbitrary/future client version back: unsupported
+/// requests fall back to `DEFAULT_PROTOCOL_VERSION`.
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+struct McpServer {
+    sessions: HashMap<String, ElicitationSessionState>,
+    next_session_id: u64,
+}
+
+pub(crate) fn run_mcp() -> std::process::ExitCode {
+    let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(stdin.lock());
+    let stdout = std::io::stdout();
+    let mut writer = std::io::BufWriter::new(stdout.lock());
+    let mut server = McpServer { sessions: HashMap::new(), next_session_id: 1 };
+
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break, // EOF: client closed the pipe
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            let resp = error_response(Value::Null, -32600, "message exceeds 4 MiB limit");
+            let _ = writeln!(writer, "{resp}");
+            let _ = writer.flush();
+            continue;
+        }
+        for response in server.handle_line(&line) {
+            let _ = writeln!(writer, "{response}");
+        }
+        let _ = writer.flush();
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+impl McpServer {
+    fn handle_line(&mut self, line: &str) -> Vec<String> {
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => return vec![error_response(Value::Null, -32700, "parse error")],
+        };
+        // Tolerate JSON-RPC batches even though MCP clients don't send them.
+        if let Value::Array(items) = value {
+            let mut out = Vec::new();
+            for item in items {
+                out.extend(self.handle_one(&item));
+            }
+            return out;
+        }
+        self.handle_one(&value)
+    }
+
+    fn handle_one(&mut self, req: &Value) -> Vec<String> {
+        let Some(obj) = req.as_object() else {
+            return vec![error_response(Value::Null, -32600, "invalid request: expected a JSON-RPC object")];
+        };
+        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        let is_notification = !obj.contains_key("id");
+        let Some(method) = obj.get("method").and_then(|m| m.as_str()) else {
+            if is_notification {
+                return Vec::new();
+            }
+            return vec![error_response(id, -32600, "invalid request: missing method")];
+        };
+        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+
+        match method {
+            "initialize" => vec![result_response(id, self.initialize_result(&params))],
+            "ping" => vec![result_response(id, json!({}))],
+            "notifications/initialized" | "notifications/cancelled" | "notifications/progress" => {
+                Vec::new() // notifications never get a response
+            }
+            "tools/list" => vec![result_response(id, json!({"tools": tool_definitions()}))],
+            "tools/call" => match self.call_tool(&params) {
+                Ok(result) => vec![result_response(id, result)],
+                Err((code, message)) => vec![error_response(id, code, &message)],
+            },
+            _ => {
+                if is_notification {
+                    Vec::new()
+                } else {
+                    vec![error_response(id, -32601, &format!("method not found: {method}"))]
+                }
+            }
+        }
+    }
+
+    fn initialize_result(&self, params: &Value) -> Value {
+        let requested = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(DEFAULT_PROTOCOL_VERSION);
+        let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+            requested
+        } else {
+            DEFAULT_PROTOCOL_VERSION
+        };
+        json!({
+            "protocolVersion": negotiated,
+            "capabilities": {
+                "tools": {"listChanged": false},
+            },
+            "serverInfo": {
+                "name": "prospector",
+                "title": "Prospector neuro-symbolic sensemaking workbench",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "instructions": "Drive the Prospector solver core: check ProspectGraph JSON for diagnostics, compile specs/bundles, run elicitation sessions, and resolve Personal Brain priors from an explicit local brain_dir.",
+        })
+    }
+
+    fn call_tool(&mut self, params: &Value) -> Result<Value, (i64, String)> {
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| (-32602, "missing tool name in tools/call params".to_string()))?;
+        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        if !args.is_object() && !args.is_null() {
+            return Err((-32602, "tools/call arguments must be a JSON object".to_string()));
+        }
+        let args = if args.is_null() { json!({}) } else { args };
+        match name {
+            "prospect_domains" => self.tool_domains(&args),
+            "prospect_check" => self.tool_check(&args),
+            "prospect_compile" => self.tool_compile(&args),
+            "prospect_session_init" => self.tool_session_init(&args),
+            "prospect_session_step" => self.tool_session_step(&args),
+            "prospect_session_finalize" => self.tool_session_finalize(&args),
+            "prospect_brain_resolve" => self.tool_brain_resolve(&args),
+            other => Err((-32602, format!("unknown tool '{other}'"))),
+        }
+    }
+
+    // -- tool result helpers -------------------------------------------------
+
+    /// MCP tool result carrying both text content (the pretty JSON / report)
+    /// and structured content for clients that negotiate it.
+    fn tool_ok(structured: Value) -> Result<Value, (i64, String)> {
+        Ok(tool_result(structured, false))
+    }
+
+    fn tool_ok_with_text(structured: Value, text: String) -> Result<Value, (i64, String)> {
+        Ok(json!({
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": structured,
+            "isError": false,
+        }))
+    }
+
+    fn tool_error(message: &str) -> Result<Value, (i64, String)> {
+        Ok(tool_result(json!({"error": message}), true))
+    }
+
+    // -- tools ---------------------------------------------------------------
+
+    fn tool_domains(&self, args: &Value) -> Result<Value, (i64, String)> {
+        let explicit_dir = str_arg(args, &["domains_dir", "dir", "domainsDir"]);
+        let packs = match explicit_dir {
+            Some(dir) => {
+                let loaded = prospector_core::domains::load_domain_packs(&PathBuf::from(&dir))
+                    .map_err(|e| (-32602, e))?;
+                if loaded.is_empty() {
+                    return Err((-32602, format!("no domain packs found in '{dir}'")));
+                }
+                loaded.into_values().collect::<Vec<_>>()
+            }
+            None => crate::builtin_domain_packs(),
+        };
+        Self::tool_ok(json!({
+            "domains": packs,
+            "count": packs.len(),
+        }))
+    }
+
+    fn tool_check(&self, args: &Value) -> Result<Value, (i64, String)> {
+        let graph = match graph_arg(args) {
+            Ok(g) => g,
+            Err(e) => return Err((-32602, e)),
+        };
+        let diagnostics = WorkspaceSolver::new().analyze(&graph);
+        let mut value = serde_json::to_value(&diagnostics).map_err(|e| (-32603, e.to_string()))?;
+        if let Value::Object(map) = &mut value {
+            map.insert("graph".to_string(), serde_json::to_value(&graph).unwrap_or(Value::Null));
+        }
+        Self::tool_ok(value)
+    }
+
+    fn tool_compile(&self, args: &Value) -> Result<Value, (i64, String)> {
+        let graph = match graph_arg(args) {
+            Ok(g) => g,
+            Err(e) => return Err((-32602, e)),
+        };
+        compile_graph_result(&graph, args)
+    }
+
+    fn tool_session_init(&mut self, args: &Value) -> Result<Value, (i64, String)> {
+        let goal = str_arg(args, &["goal"])
+            .ok_or_else(|| (-32602, "prospect_session_init requires 'goal'".to_string()))?;
+        let domain_raw = str_arg(args, &["domain_id", "domain", "domainId"])
+            .unwrap_or_else(|| "general".to_string());
+        let domains_dir = str_arg(args, &["domains_dir", "domainsDir"]);
+        let pack = crate::resolve_domain_pack(&domain_raw, domains_dir)
+            .map_err(|e| (-32602, e))?;
+        let canonical = pack
+            .as_ref()
+            .map_or_else(|| crate::canonical_domain(&domain_raw), |p| p.id.clone());
+
+        // Optional Personal Brain priors (explicit local dir + scope only).
+        let brain_dir_raw = str_arg(args, &["brain_dir", "brainDir", "dir"]);
+        let brain_scope_raw = str_arg(args, &["brain_scope", "scope"]);
+        let brain_requested = brain_dir_raw.is_some() || brain_scope_raw.is_some();
+        let mut brain_entries = Vec::new();
+        let mut brain_scope: Option<String> = None;
+        if brain_requested {
+            let dir = brain_dir_raw.clone().map(PathBuf::from).unwrap_or_else(|| crate::brain_dir(&[]));
+            let scope = brain_scope_raw.clone().unwrap_or_else(|| "root".to_string());
+            let normalized = validate_scope(&scope).map_err(|e| (-32602, e))?;
+            let entries = BrainStore::new(dir)
+                .resolve_ancestors(&normalized)
+                .map_err(|e| (-32602, e))?;
+            brain_scope = Some(normalized);
+            brain_entries = entries;
+        }
+
+        let provider = make_mcp_provider(args, None).map_err(|e| (-32602, e))?;
+        let model = provider.model.clone();
+        let prompt = build_turn0_prompt_with_priors(&goal, &canonical, pack.as_ref(), &brain_entries);
+        let diff: GraphDiff = provider
+            .complete_json(&prompt)
+            .map_err(|e| (-32603, format!("LLM bridge failed: {e}")))?;
+        let mut state = init_session(goal, pack, diff).map_err(|e| (-32603, e))?;
+        if brain_requested {
+            state.seed_memory_priors(&brain_entries);
+            state.brain_scope = brain_scope;
+        }
+        if let Some(n) = parse_bundle_size_arg(args)? {
+            state.probe_bundle_size = n;
+            let _ = crate::refresh_session(&mut state);
+        }
+        state.provider = provider.kind_name().to_string();
+        state.model = model;
+        state.base_url = provider.base_url();
+
+        let session_id = format!("sess-{}", self.next_session_id);
+        self.next_session_id += 1;
+        let payload = session_payload(session_id.clone(), &state);
+        self.sessions.insert(session_id, state);
+        Self::tool_ok(payload)
+    }
+
+    fn tool_session_step(&mut self, args: &Value) -> Result<Value, (i64, String)> {
+        let answer = str_arg(args, &["answer", "text"])
+            .ok_or_else(|| (-32602, "prospect_session_step requires 'answer'".to_string()))?;
+        let (mut state, session_id) = self.take_session(args)?;
+        // Already stopped: step is a no-op (mirrors the CLI) unless the
+        // caller insists on a fresh answer-less state round-trip.
+        if state.stopped {
+            let payload = session_payload(session_id.clone(), &state);
+            self.sessions.insert(session_id, state);
+            return Self::tool_ok(payload);
+        }
+        let fallback = if state.provider.is_empty() {
+            None
+        } else {
+            Some(state.provider.clone())
+        };
+        // The session was removed from the store by `take_session`; every
+        // fallible step below must put it back on error, or a single bad
+        // provider/bundle/LLM call would silently destroy the session.
+        let provider = match make_mcp_provider(args, fallback.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sessions.insert(session_id, state);
+                return Err((-32602, e));
+            }
+        };
+        let model = provider.model.clone();
+        let bundle_size = match parse_bundle_size_arg(args) {
+            Ok(n) => n,
+            Err(e) => {
+                self.sessions.insert(session_id, state);
+                return Err(e);
+            }
+        };
+        if let Some(n) = bundle_size {
+            state.probe_bundle_size = n;
+        }
+        let prompt = build_turn_prompt(&state, &answer);
+        let diff: GraphDiff = match provider.complete_json(&prompt) {
+            Ok(d) => d,
+            Err(e) => {
+                self.sessions.insert(session_id, state);
+                return Err((-32603, format!("LLM bridge failed: {e}")));
+            }
+        };
+        let _ = apply_turn(&mut state, &answer, diff);
+        state.provider = provider.kind_name().to_string();
+        state.model = model;
+        state.base_url = provider.base_url().or_else(|| state.base_url.clone());
+        let payload = session_payload(session_id.clone(), &state);
+        self.sessions.insert(session_id, state);
+        Self::tool_ok(payload)
+    }
+
+    fn tool_session_finalize(&mut self, args: &Value) -> Result<Value, (i64, String)> {
+        let (state, session_id) = match self.take_session(args) {
+            Ok((state, id)) => (state, Some(id)),
+            Err(e) => return Err(e),
+        };
+        let result = match compile_graph_result(&state.graph, args) {
+            Ok(r) => r,
+            Err(e) => {
+                // Keep the session alive across a bad format/target so the
+                // client can retry finalize instead of losing the session.
+                if let Some(id) = &session_id {
+                    self.sessions.insert(id.clone(), state);
+                }
+                return Err(e);
+            }
+        };
+        // Capture the compiled output before unwrapping the tool envelope
+        // below (after unwrapping, `structuredContent` no longer exists).
+        let output_text = result
+            .get("structuredContent")
+            .and_then(|sc| sc.get("output"))
+            .and_then(|o| o.as_str())
+            .map(ToString::to_string);
+        let mut result = match result {
+            Value::Object(mut map) => {
+                // Unwrap the standard tool envelope so finalize callers see
+                // format/output/bundle at the top level of structuredContent.
+                if let Some(sc) = map.get("structuredContent").cloned()
+                    && let Value::Object(sc_map) = sc
+                {
+                    map = sc_map;
+                }
+                Value::Object(map)
+            }
+            other => other,
+        };
+        if let Value::Object(map) = &mut result {
+            map.insert(
+                "session_id".to_string(),
+                session_id.clone().map_or(Value::Null, |id| json!(id)),
+            );
+            map.insert(
+                "state".to_string(),
+                serde_json::to_value(&state).map_err(|e| (-32603, e.to_string()))?,
+            );
+            map.insert(
+                "graph".to_string(),
+                serde_json::to_value(&state.graph).map_err(|e| (-32603, e.to_string()))?,
+            );
+        }
+        if let Some(id) = session_id {
+            self.sessions.insert(id, state);
+        }
+        match output_text {
+            Some(text) => Self::tool_ok_with_text(result, text),
+            None => Self::tool_ok(result),
+        }
+    }
+
+    fn tool_brain_resolve(&self, args: &Value) -> Result<Value, (i64, String)> {
+        let Some(scope_raw) = str_arg(args, &["scope", "brain_scope", "brainScope"]) else {
+            return Self::tool_error("prospect_brain_resolve requires an explicit 'scope'");
+        };
+        let scope = validate_scope(&scope_raw).map_err(|e| (-32602, e))?;
+        // Privacy invariant: never silently read the default brain
+        // directory over MCP — the caller must name the exact local
+        // brain_dir whose (personal) entries may be resolved.
+        let Some(dir_raw) = str_arg(args, &["brain_dir", "brainDir", "dir"]) else {
+            return Self::tool_error(
+                "prospect_brain_resolve requires an explicit 'brain_dir' (no default brain directory is ever read implicitly)",
+            );
+        };
+        let dir = PathBuf::from(dir_raw);
+        let entries = BrainStore::new(&dir)
+            .resolve_ancestors(&scope)
+            .map_err(|e| (-32602, e))?;
+        Self::tool_ok(json!({
+            "scope": scope,
+            "brain_dir": dir.display().to_string(),
+            "entries": entries,
+            "count": entries.len(),
+        }))
+    }
+
+    /// Resolve the target session for step/finalize: `session_id` (in-process
+    /// store) wins, then an inline `state` object round-tripped by the
+    /// client (possibly nested under `state` or as the whole arguments).
+    fn take_session(
+        &mut self,
+        args: &Value,
+    ) -> Result<(ElicitationSessionState, String), (i64, String)> {
+        if let Some(id) = str_arg(args, &["session_id", "sessionId"]) {
+            if let Some(state) = self.sessions.remove(&id) {
+                return Ok((state, id));
+            }
+            // Unknown id but an inline state was also provided: use the state
+            // under the caller-supplied id.
+            if let Ok(state) = state_arg(args) {
+                return Ok((state, id));
+            }
+            return Err((-32602, format!("unknown session_id '{id}' (session may have expired with the MCP process)")));
+        }
+        if let Ok(state) = state_arg(args) {
+            let id = format!("sess-{}", self.next_session_id);
+            self.next_session_id += 1;
+            return Ok((state, id));
+        }
+        Err((-32602, "requires 'session_id' from prospect_session_init or an inline 'state'".to_string()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument helpers
+// ---------------------------------------------------------------------------
+
+fn str_arg(args: &Value, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|n| {
+        args.get(*n)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+fn parse_bundle_size_arg(args: &Value) -> Result<Option<usize>, (i64, String)> {
+    match args.get("bundle").or_else(|| args.get("bundle_size")) {
+        None => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| (-32602, "invalid 'bundle' (expected integer 1-5)".to_string()))?;
+            if !(1..=5).contains(&n) {
+                return Err((-32602, format!("invalid bundle {n} (expected 1-5)")));
+            }
+            Ok(Some(n as usize))
+        }
+    }
+}
+
+/// Extract a ProspectGraph from arguments: `graph`/`workspace`/
+/// `prospect_graph`/`input` object, a `graph_json` string, or the arguments
+/// themselves when they look like a graph (have `modules`).
+fn graph_arg(args: &Value) -> Result<ProspectGraph, String> {
+    for key in ["graph", "workspace", "prospect_graph", "prospectGraph", "input"] {
+        if let Some(v) = args.get(key) {
+            return serde_json::from_value::<ProspectGraph>(v.clone())
+                .map_err(|e| format!("invalid '{key}': {e}"));
+        }
+    }
+    if let Some(raw) = str_arg(args, &["graph_json", "graphJson"]) {
+        return serde_json::from_str::<ProspectGraph>(&raw).map_err(|e| format!("invalid 'graph_json': {e}"));
+    }
+    if args.get("modules").is_some() || args.get("morphology").is_some() {
+        return serde_json::from_value::<ProspectGraph>(args.clone())
+            .map_err(|e| format!("invalid ProspectGraph arguments: {e}"));
+    }
+    Err("missing ProspectGraph: pass arguments.graph (a ProspectGraph JSON object)".to_string())
+}
+
+/// Extract an ElicitationSessionState from `state` (direct or nested).
+fn state_arg(args: &Value) -> Result<ElicitationSessionState, (i64, String)> {
+    for candidate in [args.get("state"), Some(args)] {
+        if let Some(v) = candidate
+            && let Ok(state) = serde_json::from_value::<ElicitationSessionState>(v.clone())
+        {
+            return Ok(state);
+        }
+    }
+    Err((-32602, "invalid or missing 'state' (expected ElicitationSessionState JSON)".to_string()))
+}
+
+fn make_mcp_provider(args: &Value, fallback_provider: Option<&str>) -> Result<LlmProvider, String> {
+    // MCP defaults to the offline `mock` provider so a bare tools/call never
+    // hangs waiting on an external subscription CLI; pass provider="pi" etc.
+    // to drive a real subscription, mirroring the session CLI flags.
+    let provider_raw = str_arg(args, &["provider", "llm_provider", "llmProvider"])
+        .or_else(|| fallback_provider.map(ToString::to_string))
+        .unwrap_or_else(|| "mock".to_string());
+    let model = str_arg(args, &["model"]);
+    let base_url = str_arg(args, &["base_url", "baseUrl"]);
+    let api_key = str_arg(args, &["api_key", "apiKey"]);
+    if base_url.is_none() && api_key.is_none() {
+        LlmProvider::new(&provider_raw, model)
+    } else {
+        LlmProvider::new_with(&provider_raw, model, base_url, api_key)
+    }
+}
+
+fn compile_graph_result(graph: &ProspectGraph, args: &Value) -> Result<Value, (i64, String)> {
+    let format_raw = str_arg(args, &["format"]);
+    let target_raw = str_arg(args, &["target"]).unwrap_or_else(|| "human".to_string());
+    let effective_raw = format_raw.unwrap_or_else(|| match target_raw.as_str() {
+        "agent" => "agent-bundle".to_string(),
+        other => other.to_string(),
+    });
+    let format = OutputFormat::parse(&effective_raw).map_err(|e| (-32602, e))?;
+    let (output, bundle_value): (String, Value) = if format == OutputFormat::AgentBundle {
+        let bundle = compile_agent_bundle(graph);
+        let pretty = serde_json::to_string_pretty(&bundle).map_err(|e| (-32603, e.to_string()))?;
+        let value = serde_json::to_value(&bundle).map_err(|e| (-32603, e.to_string()))?;
+        (pretty, value)
+    } else if effective_raw.eq_ignore_ascii_case("human") {
+        (compile_human_report(graph), Value::Null)
+    } else {
+        (render_output_format(graph, &format), Value::Null)
+    };
+    McpServer::tool_ok_with_text(
+        json!({
+            "format": format.slug(),
+            "target": target_raw,
+            "output": output,
+            "text": output,
+            "bundle": bundle_value,
+            "workspace_id": graph.id,
+        }),
+        output,
+    )
+}
+
+fn session_payload(session_id: String, state: &ElicitationSessionState) -> Value {
+    let issues: Vec<String> = state
+        .diagnostics
+        .as_ref()
+        .map(|d| d.issues.clone())
+        .unwrap_or_default();
+    json!({
+        "session_id": session_id,
+        "status": if state.stopped { "stop" } else { "probe" },
+        "turn": state.turn_history.last().map(|t| t.turn).unwrap_or(0),
+        "probe": state.pending_probe,
+        "probe_bundle": state.pending_probe_bundle,
+        "bundle_size": state.probe_bundle_size,
+        "stop_reason": state.stop_reason,
+        "divergence": state.divergence,
+        "diagnostics_issues": issues,
+        "feasible": state.diagnostics.as_ref().map(|d| d.feasible),
+        "diagnostics": state.diagnostics,
+        "memory_chips": state.active_memory_chips,
+        "ignored_memory_ids": state.ignored_memory_ids,
+        "brain_scope": state.brain_scope,
+        "graph": state.graph,
+        "state": state,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC / MCP envelopes
+// ---------------------------------------------------------------------------
+
+fn result_response(id: Value, result: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+}
+
+fn error_response(id: Value, code: i64, message: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code, "message": message},
+    })
+    .to_string()
+}
+
+fn tool_result(structured: Value, is_error: bool) -> Value {
+    let text = match &structured {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    };
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": structured,
+        "isError": is_error,
+    })
+}
+
+fn tool_definitions() -> Vec<Value> {
+    let graph_schema = json!({
+        "type": "object",
+        "description": "ProspectGraph JSON (id/title/modules/seams/resource_borders/morphology/...).",
+    });
+    vec![
+        json!({
+            "name": "prospect_domains",
+            "description": "List the starter Prospector domain packs (hardware-design, research, presentation-decks, personal-introspection).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "domains_dir": {"type": "string", "description": "Optional explicit domains directory; defaults to the packs embedded in the binary."},
+                },
+                "additionalProperties": true,
+            },
+        }),
+        json!({
+            "name": "prospect_check",
+            "description": "Run the unified solver core on a ProspectGraph and return WorkspaceDiagnostics (feasibility, QuickXplain conflicts/relaxations, resource borders, DSM cycles, STNU wait rules, morphology survival).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["graph"],
+                "properties": {
+                    "graph": graph_schema,
+                },
+                "additionalProperties": true,
+            },
+        }),
+        json!({
+            "name": "prospect_compile",
+            "description": "Compile a ProspectGraph into a human report (spec/recipe/shortlist/gdd/slides/decision/custom) or an agent-bundle JSON via format=agent-bundle or target=agent.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["graph"],
+                "properties": {
+                    "graph": graph_schema,
+                    "format": {"type": "string", "description": "auto|spec|recipe|shortlist|gdd|slides|decision|agent-bundle|custom:<label> (default: spec via target=human)"},
+                    "target": {"type": "string", "enum": ["human", "agent"], "description": "human (default) or agent for the modular execution bundle."},
+                },
+                "additionalProperties": true,
+            },
+        }),
+        json!({
+            "name": "prospect_session_init",
+            "description": "Start a headless elicitation session for a goal (Turn-0 possibility enumeration). Returns session_id plus the next probe bundle. Default provider is the offline mock; pass provider=pi|claude|codex|openai-compat (with optional model/base_url) for a live subscription. Optional brain_dir+brain_scope seed visible memory chips.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal"],
+                "properties": {
+                    "goal": {"type": "string"},
+                    "domain_id": {"type": "string", "description": "hardware-design|research|presentation-decks|personal-introspection|general (aliases accepted)."},
+                    "provider": {"type": "string", "description": "mock (default)|pi|claude|codex|openai-compat"},
+                    "model": {"type": "string"},
+                    "base_url": {"type": "string"},
+                    "api_key": {"type": "string"},
+                    "bundle": {"type": "integer", "minimum": 1, "maximum": 5},
+                    "brain_dir": {"type": "string", "description": "Explicit local Personal Brain directory."},
+                    "brain_scope": {"type": "string", "description": "Brain scope to ancestor-resolve (default root)."},
+                    "domains_dir": {"type": "string"},
+                },
+                "additionalProperties": true,
+            },
+        }),
+        json!({
+            "name": "prospect_session_step",
+            "description": "Answer the pending probe of an elicitation session (by session_id, or by round-tripping the returned state) and get the next probe bundle.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["answer"],
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "state": {"type": "object", "description": "ElicitationSessionState returned by init/step (for stateless clients)."},
+                    "answer": {"type": "string"},
+                    "provider": {"type": "string"},
+                    "model": {"type": "string"},
+                    "base_url": {"type": "string"},
+                    "api_key": {"type": "string"},
+                    "bundle": {"type": "integer", "minimum": 1, "maximum": 5},
+                },
+                "additionalProperties": true,
+            },
+        }),
+        json!({
+            "name": "prospect_session_finalize",
+            "description": "Finalize an elicitation session: compile its graph to a human report (optionally --format spec|recipe|shortlist|gdd|slides|decision|custom:...) or the agent-bundle JSON.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "state": {"type": "object"},
+                    "target": {"type": "string", "enum": ["human", "agent"]},
+                    "format": {"type": "string"},
+                },
+                "additionalProperties": true,
+            },
+        }),
+        json!({
+            "name": "prospect_brain_resolve",
+            "description": "Ancestor-resolve active Personal Brain entries for an explicit local brain_dir and scope (root -> ... -> scope; sibling branches never load).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["scope", "brain_dir"],
+                "properties": {
+                    "scope": {"type": "string", "description": "Brain scope, e.g. life/food-dinner."},
+                    "brain_dir": {"type": "string", "description": "Explicit local Personal Brain directory (required; no default is ever read implicitly)."},
+                },
+                "additionalProperties": true,
+            },
+        }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_list_covers_slice3_surface() {
+        let defs = tool_definitions();
+        let names: Vec<&str> = defs
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+            .collect();
+        for expected in [
+            "prospect_domains",
+            "prospect_check",
+            "prospect_compile",
+            "prospect_session_init",
+            "prospect_session_step",
+            "prospect_session_finalize",
+            "prospect_brain_resolve",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected} in {names:?}");
+        }
+    }
+
+    #[test]
+    fn graph_arg_accepts_nested_and_bare_shapes() {
+        let bare = json!({"id":"g1","title":"T","modules":[],"seams":[],"resource_borders":[],"morphology":null});
+        let wrapped = json!({"graph": bare.clone()});
+        assert_eq!(graph_arg(&bare).unwrap().id, "g1");
+        assert_eq!(graph_arg(&wrapped).unwrap().id, "g1");
+        assert!(graph_arg(&json!({"nope": 1})).is_err());
+    }
+}

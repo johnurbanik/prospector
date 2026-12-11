@@ -1,0 +1,1307 @@
+//! Phase 2.3/2.4: ultra-lean local HTTP server + ephemeral tunnel manager.
+//!
+//! Pure `std::net::TcpListener` HTTP/1.1 — no web framework, so the single
+//! portable binary stays tiny. The Visual Studio UI is embedded at compile
+//! time via `include_str!` and works 100% offline (zero CDN dependencies).
+//!
+//! Security posture:
+//! * binds `127.0.0.1` by default (override only via explicit `--host`);
+//! * `prospector share` mints a random 128-bit capability token and demands
+//!   it on `/s/<token>` and (as `X-Prospector-Token` or `?token=`) on every
+//!   `/api/*` call — constant-time comparison, 403 on missing/wrong token;
+//! * share modes are strictly scoped: `grill-us`/`soka` guests get a
+//!   read/analyze/compile preview but can never mutate the host workspace
+//!   (`POST /api/graph` → 403) and there is **no** Brain/filesystem endpoint
+//!   at all — tunnel guests can never read host paths or personal Brain data;
+//! * request bodies are capped at 2 MiB; malformed requests get a clean
+//!   400 and never panic the server loop;
+//! * `serve` never accepts `--tunnel` (tunneled servers must always be
+//!   `share` servers with a capability token — enforced both in argument
+//!   parsing and again as an invariant in `run_server`);
+//! * Local mode allowlists the `Host` header (DNS-rebinding guard) and
+//!   every POST requires `Content-Type: application/json` plus, when an
+//!   `Origin` header is present, a same-origin Origin (CSRF guard);
+//! * header reads are strictly bounded (no unbounded `read_line`
+//!   allocation), chunked decoding uses checked arithmetic, and at most
+//!   64 connections are handled concurrently (503 past that).
+
+use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitCode};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use prospector_core::compilers::{OutputFormat, compile_agent_bundle, render_output_format};
+use prospector_core::models::ProspectGraph;
+use prospector_core::workspace_solver::WorkspaceSolver;
+
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+const STUDIO_HTML: &str = include_str!("../../../apps/studio/index.html");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShareMode {
+    Local,
+    Canvas,
+    GrillUs,
+    Soka,
+}
+
+impl ShareMode {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "local" | "none" => Ok(Self::Local),
+            "canvas" => Ok(Self::Canvas),
+            "grill-us" | "grill_us" | "grill us" | "grillus" => Ok(Self::GrillUs),
+            "soka" => Ok(Self::Soka),
+            other => Err(format!(
+                "unknown share mode '{other}' (expected canvas|grill-us|soka)"
+            )),
+        }
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Canvas => "canvas",
+            Self::GrillUs => "grill-us",
+            Self::Soka => "soka",
+        }
+    }
+
+    /// Whether this mode may replace the in-memory workspace
+    /// (`POST /api/graph`). Only the local user and `canvas` guests may;
+    /// `grill-us`/`soka` guests are scoped to read/analyze/compile previews.
+    fn allows_graph_mutation(&self) -> bool {
+        matches!(self, Self::Local | Self::Canvas)
+    }
+
+    fn is_share(&self) -> bool {
+        !matches!(self, Self::Local)
+    }
+}
+
+struct Shared {
+    graph: Mutex<ProspectGraph>,
+    mode: ShareMode,
+    token: Option<String>,
+    /// Actual bound port (after ephemeral-port resolution), used to
+    /// validate `Host`/`Origin` headers in Local mode.
+    bound_port: u16,
+}
+
+struct ServerConfig {
+    host: String,
+    port: u16,
+    mode: ShareMode,
+    token: Option<String>,
+    graph: ProspectGraph,
+    tunnel: Option<String>,
+}
+
+/// Generate a random 128-bit capability token (32 hex chars) from OS
+/// entropy (`/dev/urandom` where available), falling back to mixing
+/// `RandomState` keys (seeded by the OS per process/thread) with
+/// `SystemTime` and the pid. Never hardcoded, never reused across calls.
+pub(crate) fn mint_capability_token() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut bytes).is_ok()
+    {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() ^ u64::from(d.subsec_nanos()) << 32) ^ d.as_secs() << 17)
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(nanos ^ pid.rotate_left(23) ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        hasher.write_usize(i);
+        hasher.write_u32(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0),
+        );
+        let h = hasher.finish();
+        *byte = ((h >> 32) ^ h ^ ((i as u64).wrapping_mul(0x2545_f491_4f6c_dd1d))) as u8;
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time token comparison (length difference folded into the
+/// accumulator so it never short-circuits on a matching prefix).
+fn ct_token_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff: usize = a.len() ^ b.len();
+    let max = a.len().max(b.len());
+    for i in 0..max {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+// ---------------------------------------------------------------------------
+// CLI entry: `prospector serve` / `prospector share`
+// ---------------------------------------------------------------------------
+
+fn parse_server_args(
+    args: &[String],
+    share: bool,
+) -> Result<(Option<PathBuf>, ServerConfig), String> {
+    let mut workspace: Option<PathBuf> = None;
+    let mut i = 0;
+    let mut port: u16 = 7432;
+    let mut host = "127.0.0.1".to_string();
+    let mut mode = if share { ShareMode::Canvas } else { ShareMode::Local };
+    let mut tunnel: Option<String> = None;
+
+    while i < args.len() {
+        let arg = &args[i];
+        let inline = |name: &str| arg.strip_prefix(&format!("{name}=")).map(str::to_string);
+        if let Some(v) = inline("--port").or_else(|| inline("--host")).or_else(|| inline("--mode")).or_else(|| inline("--tunnel")) {
+            let kind = if arg.starts_with("--port") { "port" } else if arg.starts_with("--host") { "host" } else if arg.starts_with("--mode") { "mode" } else { "tunnel" };
+            match kind {
+                "port" => port = v.trim().parse().map_err(|_| format!("invalid --port '{v}'"))?,
+                "host" => host = v,
+                "mode" => mode = ShareMode::parse(&v)?,
+                _ => tunnel = Some(v),
+            }
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--port" | "--host" | "--mode" | "--tunnel" => {
+                let Some(v) = args.get(i + 1).filter(|n| !n.starts_with("--")) else {
+                    return Err(format!("missing value for {arg}"));
+                };
+                match arg.as_str() {
+                    "--port" => port = v.trim().parse().map_err(|_| format!("invalid --port '{v}'"))?,
+                    "--host" => host = v.clone(),
+                    "--mode" => mode = ShareMode::parse(v)?,
+                    _ => tunnel = Some(v.clone()),
+                }
+                i += 2;
+            }
+            other if other.starts_with("--") => return Err(format!("unknown flag '{other}'")),
+            other => {
+                if workspace.is_none() {
+                    workspace = Some(PathBuf::from(other));
+                }
+                i += 1;
+            }
+        }
+    }
+
+    if !share && mode.is_share() {
+        return Err("serve mode takes no --mode; use 'prospector share --mode <canvas|grill-us|soka>'".to_string());
+    }
+
+    // P0: `serve` must never spawn a tunnel. A tunneled server is reachable
+    // from the public internet, so it must ALWAYS be a `share` server with
+    // a scoped capability token — never a token-less local server.
+    if !share
+        && let Some(raw) = tunnel.as_deref().map(str::trim)
+        && !raw.is_empty()
+        && !raw.eq_ignore_ascii_case("none")
+    {
+        return Err(format!(
+            "--tunnel '{raw}' is not allowed on 'serve': tunneled servers must always require a capability token; use 'prospector share --mode <canvas|grill-us|soka> --tunnel {raw}' instead"
+        ));
+    }
+
+    let graph = match &workspace {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("reading workspace '{}': {e}", path.display()))?;
+            serde_json::from_str::<ProspectGraph>(&text)
+                .map_err(|e| format!("parsing workspace '{}': {e}", path.display()))?
+        }
+        None => crate::sample_check_graph(),
+    };
+
+    let tunnel = match tunnel.as_deref().map(str::trim) {
+        None | Some("") | Some("none") => None,
+        Some(raw) => {
+            let normalized = raw.to_ascii_lowercase().replace('_', "-");
+            match normalized.as_str() {
+                "cloudflared" | "ngrok" | "zrok" | "tailscale" => Some(normalized),
+                other => {
+                    return Err(format!(
+                        "unknown tunnel '{other}' (expected none|cloudflared|ngrok|zrok|tailscale)"
+                    ));
+                }
+            }
+        }
+    };
+
+    let token = if share || mode.is_share() {
+        Some(mint_capability_token())
+    } else {
+        None
+    };
+    if share && !mode.is_share() {
+        mode = ShareMode::Canvas;
+    }
+
+    Ok((
+        workspace,
+        ServerConfig { host, port, mode, token, graph, tunnel },
+    ))
+}
+
+pub(crate) fn serve_command(args: &[String], share: bool) -> ExitCode {
+    match parse_server_args(args, share) {
+        Ok((_, config)) => match run_server(&config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tunnel management
+// ---------------------------------------------------------------------------
+
+fn resolve_binary(name: &str) -> Option<PathBuf> {
+    let mut exts: Vec<String> = Vec::new();
+    if cfg!(windows) {
+        if let Ok(pathext) = std::env::var("PATHEXT") {
+            exts = pathext
+                .split(';')
+                .filter(|e| !e.is_empty())
+                .map(|e| e.to_ascii_lowercase())
+                .collect();
+        }
+        if exts.is_empty() {
+            exts = vec![".exe".to_string(), ".cmd".to_string(), ".bat".to_string(), ".com".to_string()];
+        }
+    }
+    exts.push(String::new());
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for ext in &exts {
+                let cand = dir.join(format!("{name}{ext}"));
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn spawn_tunnel(tunnel: &str, port: u16) -> Result<Child, String> {
+    let bin_name = tunnel;
+    let resolved = resolve_binary(bin_name).ok_or_else(|| {
+        format!(
+            "tunnel binary '{bin_name}' not found on PATH; install it (e.g. \
+             https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) \
+             or re-run with --tunnel none and expose the local port yourself"
+        )
+    })?;
+    let local_url = format!("http://127.0.0.1:{port}");
+    let mut cmd: Command = match tunnel {
+        "cloudflared" => {
+            let mut c = Command::new(&resolved);
+            c.args(["tunnel", "--url"]).arg(&local_url);
+            c
+        }
+        "ngrok" => {
+            let mut c = Command::new(&resolved);
+            c.args(["http", &port.to_string()]);
+            c
+        }
+        "zrok" => {
+            let mut c = Command::new(&resolved);
+            c.args(["share", "public"]).arg(&local_url);
+            c
+        }
+        "tailscale" => {
+            let mut c = Command::new(&resolved);
+            c.args(["funnel", &port.to_string()]);
+            c
+        }
+        other => return Err(format!("unknown tunnel '{other}'")),
+    };
+    cmd.stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .stdin(std::process::Stdio::null());
+    cmd.spawn()
+        .map_err(|e| format!("failed to spawn tunnel '{bin_name}' ({}): {e}", resolved.display()))
+}
+
+/// Decrements the active-connection counter when a connection thread ends.
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct TunnelGuard(Option<Child>);
+
+impl Drop for TunnelGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server loop
+// ---------------------------------------------------------------------------
+
+fn run_server(config: &ServerConfig) -> Result<(), String> {
+    // Defense-in-depth invariant (see parse_server_args): a tunnel without
+    // a capability token would expose the token-less local server to the
+    // internet. Refuse to start no matter how the config was constructed.
+    if config.tunnel.is_some() && config.token.is_none() {
+        return Err(
+            "refusing to start: a tunnel requires a scoped capability token; use 'prospector share --mode <canvas|grill-us|soka> --tunnel ...'"
+                .to_string(),
+        );
+    }
+
+    // Fail fast (before minting any URLs) if a requested tunnel binary is
+    // missing, so `share --tunnel cloudflared` errors cleanly without
+    // leaving a half-started server behind.
+    if let Some(tunnel) = &config.tunnel
+        && resolve_binary(tunnel).is_none()
+    {
+        return Err(format!(
+            "tunnel binary '{tunnel}' not found on PATH; install it or re-run with --tunnel none"
+        ));
+    }
+
+    let listener = bind_listener(&config.host, config.port)?;
+    let bound = listener
+        .local_addr()
+        .map_err(|e| format!("reading bound address: {e}"))?;
+    let bound_host = display_host(&config.host, bound.ip().to_string());
+    let bound_port = bound.port();
+
+    println!("Prospector Studio listening on http://{bound_host}:{bound_port}/");
+    if config.mode.is_share() {
+        println!("Share mode: {}", config.mode.name());
+        if let Some(token) = &config.token {
+            println!("Capability URL: http://{bound_host}:{bound_port}/s/{token}");
+            println!("Token: {token}");
+        }
+    }
+    if config.host != "127.0.0.1" && config.host != "localhost" {
+        eprintln!(
+            "warning: binding non-loopback host '{}' — prefer the default 127.0.0.1 plus an ephemeral tunnel",
+            config.host
+        );
+    }
+    let _ = std::io::stdout().flush();
+
+    let _tunnel_guard = TunnelGuard(match &config.tunnel {
+        Some(tunnel) => Some(spawn_tunnel(tunnel, bound_port)?),
+        None => None,
+    });
+    if let Some(tunnel) = &config.tunnel {
+        println!("Tunnel '{tunnel}' starting for http://127.0.0.1:{bound_port} ...");
+        let _ = std::io::stdout().flush();
+    }
+
+    let shared = Arc::new(Shared {
+        graph: Mutex::new(config.graph.clone()),
+        mode: config.mode,
+        token: config.token.clone(),
+        bound_port,
+    });
+
+    // Cap concurrent connections so a flood of slow/stalled clients cannot
+    // exhaust threads (each connection runs on its own thread).
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                if active_connections.fetch_add(1, Ordering::SeqCst) + 1 > MAX_CONNECTIONS {
+                    active_connections.fetch_sub(1, Ordering::SeqCst);
+                    let mut stream = stream;
+                    let body = json_bytes(&serde_json::json!({"error": "too many concurrent connections"}));
+                    let _ = write_response(&mut stream, 503, "application/json", &body);
+                    continue;
+                }
+                let shared = Arc::clone(&shared);
+                let counter = Arc::clone(&active_connections);
+                std::thread::spawn(move || {
+                    let _guard = ConnectionGuard(counter);
+                    handle_connection(stream, shared);
+                });
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(())
+}
+
+fn bind_listener(host: &str, port: u16) -> Result<TcpListener, String> {
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map(|it| it.collect())
+        .map_err(|e| format!("resolving host '{host}': {e}"))?;
+    let addr = addrs
+        .first()
+        .copied()
+        .ok_or_else(|| format!("no address found for host '{host}'"))?;
+    TcpListener::bind(addr).map_err(|e| format!("binding {addr}: {e} (is the port already in use?)"))
+}
+
+fn display_host(requested: &str, bound_ip: String) -> String {
+    if requested.contains(':') || requested.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        bound_ip
+    } else {
+        requested.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 plumbing (std-only)
+// ---------------------------------------------------------------------------
+
+struct Request {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct HttpError {
+    status: u16,
+    message: String,
+}
+
+impl HttpError {
+    fn new(status: u16, message: impl Into<String>) -> Self {
+        Self { status, message: message.into() }
+    }
+}
+
+fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_nodelay(true);
+    let mut writer = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(stream);
+    match read_request(&mut reader, &mut writer) {
+        Ok(Some(req)) => {
+            let head_only = req.method.eq_ignore_ascii_case("HEAD");
+            let (status, content_type, body) = route(&req, &shared);
+            let body: &[u8] = if head_only { &[] } else { &body };
+            let _ = write_response(&mut writer, status, content_type, body);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let body = json_bytes(&serde_json::json!({"error": e.message}));
+            let _ = write_response(&mut writer, e.status, "application/json", &body);
+        }
+    }
+    let _ = writer.flush();
+}
+
+/// Discard bytes up to (and including) the next newline, at most 1 MiB,
+/// without allocating them. Used after a bounded-read overflow so the
+/// error response is not lost to a TCP RST from unread kernel data.
+fn discard_line_remainder(reader: &mut BufReader<TcpStream>) {
+    let mut discarded = 0usize;
+    loop {
+        let (consume_len, done) = {
+            let buf = match reader.fill_buf() {
+                Ok(b) => b,
+                Err(_) => return,
+            };
+            if buf.is_empty() {
+                return;
+            }
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(p) => (p + 1, true),
+                None => (buf.len(), false),
+            }
+        };
+        reader.consume(consume_len);
+        discarded += consume_len;
+        if done || discarded >= 1024 * 1024 {
+            return;
+        }
+    }
+}
+
+/// Read one line with a hard byte budget: `budget` is decremented by every
+/// byte consumed and the accumulated line can never exceed it, so a peer
+/// sending hundreds of MB without a newline gets a clean 431 instead of
+/// forcing an unbounded `read_line` allocation. Returns `Ok(None)` only
+/// on clean EOF before any byte of a new line.
+fn read_line_bounded(
+    reader: &mut BufReader<TcpStream>,
+    budget: &mut usize,
+) -> Result<Option<String>, HttpError> {
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let (take, at_newline, eof) = {
+            let buf = reader
+                .fill_buf()
+                .map_err(|e| HttpError::new(400, format!("reading line: {e}")))?;
+            if buf.is_empty() {
+                (0, false, true)
+            } else {
+                match buf.iter().position(|&b| b == b'\n') {
+                    Some(p) => (p + 1, true, false),
+                    None => (buf.len(), false, false),
+                }
+            }
+        };
+        if eof {
+            break;
+        }
+        if take > *budget {
+            discard_line_remainder(reader);
+            return Err(HttpError::new(431, "request line or header too large"));
+        }
+        *budget -= take;
+        {
+            let buf = reader
+                .fill_buf()
+                .map_err(|e| HttpError::new(400, format!("reading line: {e}")))?;
+            line.extend_from_slice(&buf[..take]);
+        }
+        reader.consume(take);
+        if at_newline {
+            break;
+        }
+    }
+    if line.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
+fn read_request(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut TcpStream,
+) -> Result<Option<Request>, HttpError> {
+    // Request line + headers share one byte budget (MAX_HEADER_BYTES),
+    // enforced incrementally by the bounded reader — never by measuring
+    // after an unbounded allocation has already happened.
+    let mut budget = MAX_HEADER_BYTES;
+    let mut request_line = String::new();
+    loop {
+        match read_line_bounded(reader, &mut budget)? {
+            None => return Ok(None),
+            Some(line) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() && request_line.is_empty() {
+                    continue;
+                }
+                request_line = trimmed.to_string();
+                break;
+            }
+        }
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 3 || !parts[2].starts_with("HTTP/") {
+        return Err(HttpError::new(400, format!("malformed request line: {request_line}")));
+    }
+    let method = parts[0].to_ascii_uppercase();
+    let raw_path = parts[1].to_string();
+
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    // `None` = peer closed mid-headers: proceed with what we have.
+    while let Some(line) = read_line_bounded(reader, &mut budget)? {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    let expects_continue = headers
+        .get("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+
+    let body: Vec<u8> = if headers.get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+        if expects_continue {
+            let _ = writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = writer.flush();
+        }
+        read_chunked_body(reader)?
+    } else if let Some(len_raw) = headers.get("content-length") {
+        let len: usize = len_raw
+            .trim()
+            .parse()
+            .map_err(|_| HttpError::new(400, format!("invalid Content-Length '{len_raw}'")))?;
+        if len > MAX_BODY_BYTES {
+            if expects_continue {
+                return Err(HttpError::new(413, format!("request body exceeds {MAX_BODY_BYTES} byte limit")));
+            }
+            // Drain a bounded oversized body so the 413 response is not
+            // destroyed by a TCP RST from closing with unread data.
+            drain_body(reader, len.min(MAX_BODY_BYTES * 8));
+            return Err(HttpError::new(413, format!("request body exceeds {MAX_BODY_BYTES} byte limit (Content-Length: {len})")));
+        }
+        if expects_continue {
+            let _ = writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = writer.flush();
+        }
+        read_exact_capped(reader, len)?
+    } else {
+        Vec::new()
+    };
+
+    let (path, query) = split_query(&raw_path);
+    Ok(Some(Request { method, path, query, headers, body }))
+}
+
+fn read_exact_capped(reader: &mut BufReader<TcpStream>, len: usize) -> Result<Vec<u8>, HttpError> {
+    let mut body = vec![0u8; len];
+    let mut offset = 0;
+    while offset < len {
+        match reader.read(&mut body[offset..]) {
+            Ok(0) => return Err(HttpError::new(400, "connection closed before body was fully received")),
+            Ok(n) => offset += n,
+            Err(e) => return Err(HttpError::new(400, format!("reading body: {e}"))),
+        }
+    }
+    Ok(body)
+}
+
+fn drain_body(reader: &mut BufReader<TcpStream>, len: usize) {
+    let mut remaining = len;
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let take = remaining.min(buf.len());
+        match reader.read(&mut buf[..take]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => remaining -= n,
+        }
+    }
+}
+
+fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, HttpError> {
+    let mut body: Vec<u8> = Vec::new();
+    // Chunk-size/trailer lines go through the same bounded reader (fresh
+    // budget for the framing lines) so they cannot allocate unboundedly.
+    let mut budget = MAX_HEADER_BYTES;
+    loop {
+        let Some(line) = read_line_bounded(reader, &mut budget)? else {
+            return Err(HttpError::new(400, "connection closed inside chunked body"));
+        };
+        let size_str = line.trim().split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| HttpError::new(400, format!("invalid chunk size '{size_str}'")))?;
+        if size == 0 {
+            // consume trailer lines up to the blank line
+            loop {
+                match read_line_bounded(reader, &mut budget)? {
+                    None => break,
+                    Some(trailer) => {
+                        if trailer.trim().is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        // Checked arithmetic: `body.len() + size` with a hostile size like
+        // 0xffff_ffff_ffff_ffff must fail cleanly (413), never overflow.
+        let Some(new_len) = body.len().checked_add(size) else {
+            return Err(HttpError::new(413, "chunk size overflow"));
+        };
+        if new_len > MAX_BODY_BYTES {
+            return Err(HttpError::new(413, format!("request body exceeds {MAX_BODY_BYTES} byte limit")));
+        }
+        let chunk = read_exact_capped(reader, size)?;
+        body.extend_from_slice(&chunk);
+        // trailing CRLF after each chunk
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(body)
+}
+
+fn write_response(writer: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        status_text(status),
+        body.len()
+    );
+    writer.write_all(head.as_bytes())?;
+    writer.write_all(body)?;
+    writer.flush()
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+fn json_bytes(value: &serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_else(|_| b"{\"error\":\"serialization failed\"}".to_vec())
+}
+
+fn error_json(status: u16, message: &str) -> (u16, &'static str, Vec<u8>) {
+    (status, "application/json", json_bytes(&serde_json::json!({"error": message})))
+}
+
+fn split_query(raw: &str) -> (String, BTreeMap<String, String>) {
+    let (path, query) = match raw.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw.to_string(), String::new()),
+    };
+    let mut map = BTreeMap::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(url_decode(k), url_decode(v));
+        } else {
+            map.insert(url_decode(pair), String::new());
+        }
+    }
+    (path, map)
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+fn presented_token(req: &Request) -> Option<String> {
+    req.headers
+        .get("x-prospector-token")
+        .cloned()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| req.query.get("token").cloned().filter(|v| !v.trim().is_empty()))
+}
+
+fn token_valid(req: &Request, shared: &Shared) -> bool {
+    match &shared.token {
+        None => true,
+        Some(expected) => presented_token(req).is_some_and(|t| ct_token_eq(t.trim(), expected)),
+    }
+}
+
+fn studio_html(mode: ShareMode, token: Option<&str>) -> Vec<u8> {
+    let mode_js = serde_json::to_string(mode.name()).unwrap_or_else(|_| "\"local\"".to_string());
+    let token_js = token.map_or_else(|| "\"\"".to_string(), |t| serde_json::to_string(t).unwrap_or_else(|_| "\"\"".to_string()));
+    let inject = format!("window.PROSPECTOR_SHARE_MODE = {mode_js}; window.PROSPECTOR_SHARE_TOKEN = {token_js};");
+    STUDIO_HTML.replace("/*__PROSPECTOR_SHARE__*/", &inject).into_bytes()
+}
+
+/// DNS-rebinding guard (Local mode only): the `Host` header must name
+/// this loopback server — `127.0.0.1`, `localhost`, or `[::1]`, each
+/// optionally with the actual bound port. Tunnel hosts are public
+/// hostnames by design, so share modes are exempt (token-gated instead).
+fn host_allowed(req: &Request, shared: &Shared) -> bool {
+    let Some(raw) = req.headers.get("host") else {
+        return false;
+    };
+    let v = raw.trim().to_ascii_lowercase();
+    let (host, port): (String, Option<u16>) = if let Some(rest) = v.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, "")) => (h.to_string(), None),
+            Some((h, tail)) => match tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()) {
+                Some(p) => (h.to_string(), Some(p)),
+                None => return false,
+            },
+            None => return false,
+        }
+    } else if let Some((h, p)) = v.rsplit_once(':') {
+        match p.parse::<u16>() {
+            Ok(p) => (h.to_string(), Some(p)),
+            Err(_) => return false,
+        }
+    } else {
+        (v.clone(), None)
+    };
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return false;
+    }
+    match port {
+        Some(p) => p == shared.bound_port,
+        None => true,
+    }
+}
+
+/// CSRF guard for Local-mode POSTs: when a browser sends an `Origin`, it
+/// must be exactly this server's own origin. Non-browser clients without
+/// an Origin cannot be driven cross-site, so they are unaffected.
+fn origin_allowed(req: &Request, shared: &Shared) -> bool {
+    let Some(origin) = req.headers.get("origin") else {
+        return true;
+    };
+    let origin = origin.trim();
+    origin == format!("http://127.0.0.1:{}", shared.bound_port)
+        || origin == format!("http://localhost:{}", shared.bound_port)
+}
+
+/// Every POST route consumes a JSON body; requiring an explicit JSON
+/// Content-Type blocks "simple request" cross-origin form posts (CSRF)
+/// that browsers would otherwise send without a preflight.
+fn has_json_content_type(req: &Request) -> bool {
+    req.headers
+        .get("content-type")
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("application/json"))
+}
+
+fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+    let is_get = matches!(method, "GET" | "HEAD");
+
+    // Brain / filesystem endpoints intentionally do not exist over HTTP.
+    // In share mode they are hard-scoped 403s even with a valid token:
+    // tunnel guests must never reach personal Brain data or host paths.
+    if path == "/api/brain" || path.starts_with("/api/brain/") {
+        if shared.mode.is_share() {
+            return error_json(403, "brain data is never exposed over share links (host-local only)");
+        }
+        return error_json(404, "no such endpoint");
+    }
+
+    // Local-mode DNS-rebinding guard: a malicious web page resolving to
+    // 127.0.0.1 must not be able to reach (or drive) this token-less
+    // server. Share modes are exempt: tunnel hostnames are public by
+    // design and access is gated by the capability token below.
+    if shared.mode == ShareMode::Local && !host_allowed(req, shared) {
+        return error_json(
+            403,
+            "Host header is not allowlisted for local mode (expected 127.0.0.1, localhost, or [::1])",
+        );
+    }
+
+    if let Some(expected) = &shared.token {
+        if let Some(rest) = path.strip_prefix("/s/") {
+            let token_part = rest.split('/').next().unwrap_or("");
+            if !is_get {
+                return error_json(405, "method not allowed");
+            }
+            if ct_token_eq(token_part, expected) {
+                return (200, "text/html; charset=utf-8", studio_html(shared.mode, shared.token.as_deref()));
+            }
+            return error_json(403, "invalid or missing capability token");
+        }
+        if path.starts_with("/api/") && !token_valid(req, shared) {
+            return error_json(403, "invalid or missing capability token (send X-Prospector-Token or ?token=)");
+        }
+        if path == "/" && !token_valid(req, shared) {
+            return error_json(403, "this share link requires a valid capability token (open /s/<token>)");
+        }
+    }
+
+    // CSRF / media-type guards on every POST route: JSON Content-Type is
+    // required in all modes; in Local mode a present Origin must also be
+    // this server's own origin (cross-origin browser POSTs get 403).
+    if method == "POST" && matches!(path, "/api/graph" | "/api/analyze" | "/api/compile") {
+        if shared.mode == ShareMode::Local && !origin_allowed(req, shared) {
+            return error_json(403, "cross-origin POST rejected in local mode");
+        }
+        if !has_json_content_type(req) {
+            return error_json(415, "POST routes require Content-Type: application/json");
+        }
+    }
+
+    match path {
+        "/" if is_get => (200, "text/html; charset=utf-8", studio_html(shared.mode, shared.token.as_deref())),
+        "/api/health" if is_get => {
+            let graph = shared.graph.lock().map(|g| g.id.clone()).unwrap_or_default();
+            (
+                200,
+                "application/json",
+                json_bytes(&serde_json::json!({
+                    "ok": true,
+                    "status": "ok",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "mode": shared.mode.name(),
+                    "sharing": shared.mode.is_share(),
+                    "workspace_id": graph,
+                    "token_required": shared.token.is_some(),
+                })),
+            )
+        }
+        "/api/domains" if is_get => (
+            200,
+            "application/json",
+            json_bytes(&serde_json::json!({"domains": crate::builtin_domain_packs()})),
+        ),
+        "/api/graph" if is_get => {
+            let graph = shared.graph.lock().map(|g| g.clone());
+            match graph {
+                Ok(g) => {
+                    // ADR-0001 strict scoping: scoped guests receive only
+                    // their projection, never the full host workspace.
+                    let v = match shared.mode {
+                        ShareMode::GrillUs => grill_us_projection(&g),
+                        ShareMode::Soka => soka_projection(&g),
+                        ShareMode::Local | ShareMode::Canvas => match serde_json::to_value(&g) {
+                            Ok(v) => v,
+                            Err(e) => return error_json(500, &format!("serializing graph: {e}")),
+                        },
+                    };
+                    (200, "application/json", json_bytes(&v))
+                }
+                Err(_) => error_json(500, "workspace lock poisoned"),
+            }
+        }
+        "/api/graph" if method == "POST" => post_graph(req, shared),
+        "/api/analyze" if method == "POST" => post_analyze(req, shared),
+        "/api/compile" if method == "POST" => post_compile(req, shared),
+        "/api/health" | "/api/domains" | "/api/graph" | "/api/analyze" | "/api/compile" => {
+            error_json(405, "method not allowed")
+        }
+        _ => error_json(404, "not found"),
+    }
+}
+
+/// Extract a ProspectGraph from a request body: either the bare graph, a
+/// `{"graph": {...}}` wrapper, or (empty body) the current workspace.
+fn graph_from_body(req: &Request, shared: &Shared) -> Result<ProspectGraph, (u16, &'static str, Vec<u8>)> {
+    if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return shared
+            .graph
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| error_json(500, "workspace lock poisoned"));
+    }
+    let text = std::str::from_utf8(&req.body)
+        .map_err(|_| error_json(400, "request body is not valid UTF-8"))?;
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| error_json(400, &format!("invalid JSON body: {e}")))?;
+    graph_from_value(&value)
+        .map_err(|e| error_json(400, &format!("invalid ProspectGraph: {e}")))
+}
+
+fn graph_from_value(value: &serde_json::Value) -> Result<ProspectGraph, String> {
+    let candidate = if value.get("graph").is_some() && value.get("modules").is_none() {
+        value.get("graph").cloned().unwrap_or(serde_json::Value::Null)
+    } else {
+        value.clone()
+    };
+    serde_json::from_value::<ProspectGraph>(candidate).map_err(|e| e.to_string())
+}
+
+fn diagnostics_with_graph(graph: &ProspectGraph) -> serde_json::Value {
+    let diagnostics = WorkspaceSolver::new().analyze(graph);
+    let mut value = serde_json::to_value(&diagnostics).unwrap_or(serde_json::Value::Null);
+    if let (serde_json::Value::Object(map), Ok(gv)) = (&mut value, serde_json::to_value(graph)) {
+        map.insert("graph".to_string(), gv);
+    }
+    value
+}
+
+/// ADR-0001 strict guest projection for `--mode grill-us`: teammates see
+/// the workspace frame, morphological dimensions, public decisions and
+/// probe *choices* — never private notes, argument grounds/warrants,
+/// decision rationales, scenarios, seams or journal text.
+fn grill_us_projection(g: &ProspectGraph) -> serde_json::Value {
+    let modules: Vec<serde_json::Value> = g
+        .modules
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "name": m.name,
+                // Empty purpose keeps the projection parseable as a
+                // ProspectGraph (for analyze/compile previews) without
+                // exposing the host module's private purpose text.
+                "purpose": "",
+                "phase": m.phase,
+                "decisions": m.decisions.iter().map(|d| serde_json::json!({
+                    "id": d.id,
+                    "title": d.title,
+                    "status": d.status,
+                    "door_kind": d.door_kind,
+                    "candidates": d.candidates,
+                    "selected": d.selected,
+                    "priority_rank": d.priority_rank,
+                    "volatility_rank": d.volatility_rank,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let morphology = match &g.morphology {
+        Some(field) => serde_json::json!({
+            "dimensions": field.dimensions.iter().map(|d| serde_json::json!({
+                "id": d.id, "label": d.label, "options": d.options,
+            })).collect::<Vec<_>>(),
+        }),
+        None => serde_json::Value::Null,
+    };
+    let probe_history: Vec<serde_json::Value> = g
+        .probe_history
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "probe_id": p.probe_id,
+                "target_node_ids": p.target_node_ids,
+                "choice": p.choice,
+                "strength": p.strength,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "id": g.id,
+        "title": g.title,
+        "domain_id": g.domain_id,
+        "vision_statement": g.vision_statement,
+        "phase": g.phase,
+        "mode": "grill-us",
+        "modules": modules,
+        "morphology": morphology,
+        "probe_history": probe_history,
+    })
+}
+
+/// ADR-0001 strict guest projection for `--mode soka`: a close-other sees
+/// ONLY blinded mirror prompts — decision/criteria titles and ordinal
+/// ranks. No selected answers, rationales, arguments, morphology,
+/// scenarios, seams or any other host text.
+fn soka_projection(g: &ProspectGraph) -> serde_json::Value {
+    let mirror_prompts: Vec<serde_json::Value> = g
+        .modules
+        .iter()
+        .flat_map(|m| {
+            m.decisions.iter().map(move |d| {
+                serde_json::json!({
+                    "decision_id": d.id,
+                    "title": d.title,
+                    "module_id": m.id,
+                    "module_name": m.name,
+                    "status": d.status,
+                    "priority_rank": d.priority_rank,
+                    "volatility_rank": d.volatility_rank,
+                    "candidates": d.candidates,
+                })
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "id": g.id,
+        "title": g.title,
+        "domain_id": g.domain_id,
+        "mode": "soka",
+        "mirror_prompts": mirror_prompts,
+    })
+}
+
+fn post_graph(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    if !shared.mode.allows_graph_mutation() {
+        return error_json(
+            403,
+            &format!(
+                "mode '{}' is read-only: guests may analyze/compile a preview but cannot mutate the host workspace",
+                shared.mode.name()
+            ),
+        );
+    }
+    let graph = match graph_from_body(req, shared) {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    {
+        let mut slot = match shared.graph.lock() {
+            Ok(g) => g,
+            Err(_) => return error_json(500, "workspace lock poisoned"),
+        };
+        *slot = graph.clone();
+    }
+    (200, "application/json", json_bytes(&diagnostics_with_graph(&graph)))
+}
+
+fn post_analyze(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    // Scoped guests analyze only a graph they submitted explicitly; an
+    // empty body would fall back to the HOST workspace, so refuse it in
+    // grill-us/soka modes (and never echo a graph back to them below).
+    if matches!(shared.mode, ShareMode::GrillUs | ShareMode::Soka)
+        && req.body.iter().all(|b| b.is_ascii_whitespace())
+    {
+        return error_json(
+            403,
+            "scoped guests must submit the graph to analyze explicitly; the host workspace is not exposed",
+        );
+    }
+    let graph = match graph_from_body(req, shared) {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    let mut value = diagnostics_with_graph(&graph);
+    if matches!(shared.mode, ShareMode::GrillUs | ShareMode::Soka)
+        && let serde_json::Value::Object(map) = &mut value
+    {
+        map.remove("graph");
+    }
+    (200, "application/json", json_bytes(&value))
+}
+
+fn post_compile(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    // ADR-0001 scoping: soka guests never compile; grill-us guests may
+    // preview human formats of a graph they submitted, but never export
+    // the agent bundle (checked after format resolution below) and never
+    // compile the host workspace via an empty-body fallback.
+    if shared.mode == ShareMode::Soka {
+        return error_json(403, "soka guests see blinded mirror prompts only: compiling is host-only");
+    }
+    if shared.mode == ShareMode::GrillUs && req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return error_json(
+            403,
+            "scoped guests must submit the graph to compile explicitly; the host workspace is not exposed",
+        );
+    }
+    // Format resolution FIRST (?format= wins, then JSON body {format|target})
+    // so scoped-mode blocks fire before graph parsing: a grill-us
+    // agent-bundle request is refused (403) even if its body is not a
+    // full ProspectGraph (e.g. it is the grill projection itself).
+    let mut format_raw: Option<String> = req.query.get("format").cloned();
+    if format_raw.is_none()
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&req.body)
+    {
+        if let Some(f) = value.get("format").and_then(|v| v.as_str()) {
+            format_raw = Some(f.to_string());
+        } else if let Some(t) = value.get("target").and_then(|v| v.as_str()) {
+            format_raw = Some(match t {
+                "agent" => "agent-bundle".to_string(),
+                other => other.to_string(),
+            });
+        }
+    }
+    let format = match OutputFormat::parse(format_raw.as_deref().unwrap_or("spec")) {
+        Ok(f) => f,
+        Err(e) => return error_json(400, &e),
+    };
+    if shared.mode == ShareMode::GrillUs && format == OutputFormat::AgentBundle {
+        return error_json(
+            403,
+            "grill-us guests may preview human formats but cannot export the agent bundle",
+        );
+    }
+    let graph = match graph_from_body(req, shared) {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    let (output, bundle) = if format == OutputFormat::AgentBundle {
+        let bundle = compile_agent_bundle(&graph);
+        let pretty = serde_json::to_string_pretty(&bundle).unwrap_or_default();
+        (pretty, Some(bundle))
+    } else {
+        (render_output_format(&graph, &format), None)
+    };
+    let bundle_value = bundle
+        .as_ref()
+        .and_then(|b| serde_json::to_value(b).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let payload = serde_json::json!({
+        "format": format.slug(),
+        "output": output,
+        "text": output,
+        "bundle": bundle_value,
+        "diagnostics": WorkspaceSolver::new().analyze(&graph),
+    });
+    (200, "application/json", json_bytes(&payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_128bit_hex_and_unique() {
+        let a = mint_capability_token();
+        let b = mint_capability_token();
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(a, b);
+        assert!(ct_token_eq(&a, &a));
+        assert!(!ct_token_eq(&a, &b));
+        assert!(!ct_token_eq(&a, &a[..31]));
+        assert!(!ct_token_eq("", &a));
+        assert!(ct_token_eq("", ""));
+    }
+
+    #[test]
+    fn share_mode_parsing_is_tolerant() {
+        assert_eq!(ShareMode::parse("Grill_Us").unwrap(), ShareMode::GrillUs);
+        assert_eq!(ShareMode::parse("SOKA").unwrap(), ShareMode::Soka);
+        assert!(ShareMode::parse("bogus").is_err());
+        assert!(!ShareMode::Soka.allows_graph_mutation());
+        assert!(!ShareMode::GrillUs.allows_graph_mutation());
+        assert!(ShareMode::Canvas.allows_graph_mutation());
+    }
+
+    #[test]
+    fn url_decode_handles_query_escapes() {
+        assert_eq!(url_decode("a+b%20c%41"), "a b cA");
+        assert_eq!(url_decode("%zz"), "%zz");
+    }
+}
