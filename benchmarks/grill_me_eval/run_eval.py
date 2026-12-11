@@ -779,27 +779,85 @@ def judge_scores(scenario: dict, result: dict, provider: str, model: str | None,
     return heuristic_scores(scenario, result)
 
 
+def aggregate_seed_results(results: list[dict]) -> list[dict]:
+    """Mean/min/max per (scenario, system) cell across seed repetitions.
+
+    Groups the flat run list by cell; per metric and for the per-run cell
+    mean (average of the four metrics) reports mean/min/max across runs.
+    With a single run per cell this degenerates to that run's scores.
+    """
+    groups: dict[tuple, list[dict]] = {}
+    for r in results:
+        groups.setdefault((r.get("scenario_id"), r.get("system")), []).append(r)
+    aggregated: list[dict] = []
+    for (sid, system), runs in sorted(groups.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        def _vals(key: str) -> list[float]:
+            return [float((r.get("scores") or {}).get(key, 0) or 0) for r in runs]
+
+        def _stat(vals: list[float]) -> dict:
+            if not vals:
+                return {"mean": 0.0, "min": 0.0, "max": 0.0}
+            return {"mean": round(sum(vals) / len(vals), 4), "min": round(min(vals), 4), "max": round(max(vals), 4)}
+
+        metrics = {k: _stat(_vals(k)) for k in METRIC_KEYS}
+        cell_vals = [sum(_vals(k)[i] for k in METRIC_KEYS) / len(METRIC_KEYS) for i in range(len(runs))] if runs else []
+        aggregated.append({
+            "scenario_id": sid,
+            "system": system,
+            "runs": len(runs),
+            "seed_indices": [r.get("seed_index") for r in runs if "seed_index" in r],
+            "metrics": metrics,
+            "cell_mean": _stat(cell_vals),
+            "judge_sources": sorted({str((r.get("scores") or {}).get("judge_source", "n/a")) for r in runs}),
+        })
+    return aggregated
+
+
 def print_scorecard(results: list[dict]) -> None:
     print("\n=== SCORECARD (0-1 per metric) ===")
     for r in results:
         s = r.get("scores") or {}
+        seed_suffix = f" seed={r.get('seed')}" if "seed_index" in r else ""
         print(
-            f"{r.get('scenario_id')} [{r.get('system')}] "
+            f"{r.get('scenario_id')} [{r.get('system')}]" + (f" [seed {r.get('seed_index')}]" if "seed_index" in r else "") + " "
             f"breadth={s.get('possibility_breadth', 0)} "
             f"conflict_catch={s.get('cross_domain_conflict_catch_rate', 0)} "
             f"warrant={s.get('unspoken_warrant_discovery', 0)} "
-            f"held_out={s.get('held_out_boundary_accuracy', 0)} "
+            f"held_out={s.get('held_out_boundary_accuracy', 0)}{seed_suffix} "
             f"(judge: {s.get('judge_source', 'n/a')})"
         )
+    aggregated = aggregate_seed_results(results)
+    if any(a["runs"] > 1 for a in aggregated):
+        labels = {
+            "possibility_breadth": "breadth",
+            "cross_domain_conflict_catch_rate": "conflict_catch",
+            "unspoken_warrant_discovery": "warrant",
+            "held_out_boundary_accuracy": "held_out",
+        }
+        print("\n=== SEED-AGGREGATED CELLS (mean [min, max]) ===")
+        for a in aggregated:
+            cm = a["cell_mean"]
+            parts = " ".join(
+                f"{labels[k]}={a['metrics'][k]['mean']:.3f} [{a['metrics'][k]['min']:.3f}, {a['metrics'][k]['max']:.3f}]"
+                for k in METRIC_KEYS
+            )
+            print(f"{a['scenario_id']} [{a['system']}] runs={a['runs']} cell_mean={cm['mean']:.3f} [{cm['min']:.3f}, {cm['max']:.3f}] {parts}")
     systems = sorted({r.get('system') for r in results})
     if len(systems) > 1:
-        print("\n--- head-to-head deltas (prospector - grill-me) ---")
+        print("\n--- head-to-head deltas (prospector - grill-me; per-cell means across seeds) ---")
         scenarios = sorted({r.get('scenario_id') for r in results})
         for sid in scenarios:
-            by_system = {r.get('system'): r.get('scores') or {} for r in results if r.get('scenario_id') == sid}
-            if "prospector" in by_system and "grill-me" in by_system:
+            means: dict[str, dict[str, float]] = {}
+            for system in ("prospector", "grill-me"):
+                runs = [r for r in results if r.get('scenario_id') == sid and r.get('system') == system]
+                if runs:
+                    means[system] = {
+                        k: sum(float((r.get('scores') or {}).get(k, 0) or 0) for r in runs) / len(runs)
+                        for k in METRIC_KEYS
+                    }
+            if "prospector" in means and "grill-me" in means:
                 deltas = " ".join(
-                    f"{k}={by_system['prospector'].get(k, 0) - by_system['grill-me'].get(k, 0):+.3f}"
+                    f"{k}={means['prospector'][k] - means['grill-me'][k]:+.3f}"
                     for k in METRIC_KEYS
                 )
                 print(f"{sid}: {deltas}")
@@ -823,11 +881,14 @@ def main() -> int:
     parser.add_argument("--judge-api-key", default=None, help="Optional API key for --judge-provider openai-compat.")
     parser.add_argument("--scenario", default="hardware_sensor", help="Scenario ID or 'all'.")
     parser.add_argument("--turns", type=int, default=6)
+    parser.add_argument("--seeds", type=int, default=1, help="Independent repetitions per (scenario, system) cell (default 1). With N>1 the flat results list carries seed_index/seed per run and a mean/min/max aggregate is printed (plus a <.aggregated.json> sidecar next to --out).")
     parser.add_argument("--out", default=None, help="Optional JSON output path.")
     parser.add_argument("--binary", default=None, help="Path to the prospector binary (auto-built if missing).")
     parser.add_argument("--no-judge", action="store_true", help="Skip the LLM judge; use the heuristic scorer.")
     parser.add_argument("--tool-calling", action="store_true", help="Prospector openai-compat only: attach native OpenAI tool definitions (binary also handles tool_calls automatically without this).")
     args = parser.parse_args()
+    if args.seeds < 1:
+        parser.error("--seeds must be >= 1")
 
     scenarios = load_scenarios()
     if args.validate_only:
@@ -854,59 +915,64 @@ def main() -> int:
     try:
         target_ids = list(scenarios.keys()) if args.scenario == "all" else [args.scenario]
         results = []
-        for sid in target_ids:
-            if sid not in scenarios:
-                print(f"Unknown scenario: {sid}", file=sys.stderr)
-                return 1
-            scenario = scenarios[sid]
-            for system in systems:
-                print(f"Running {system} on '{sid}' ({args.turns} turns via system={args.provider}/{args.model}, user={user_provider}/{user_model})...")
-                try:
-                    if system == "prospector":
-                        result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key, tool_calling=args.tool_calling)
-                    else:
-                        result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
-                except Exception as exc:
-                    # One stochastic failure must not abort the whole matrix:
-                    # record an explicit failed run (zero scores) and continue.
-                    # For tiny local models, failure-to-produce-a-spec is itself
-                    # a headline finding, not a harness bug to hide.
-                    print(f"  RUN FAILED ({system} on '{sid}'): {exc}", file=sys.stderr)
-                    result = {
-                        "scenario_id": sid,
-                        "system": system,
-                        "provider": args.provider,
-                        "model": args.model,
-                        "user_provider": user_provider,
-                        "user_model": user_model,
-                        "turns": args.turns,
-                        "transcript": [],
-                        "final_spec": "",
-                        "error": str(exc)[:2000],
-                    }
+        for seed_index in range(args.seeds):
+            for sid in target_ids:
+                if sid not in scenarios:
+                    print(f"Unknown scenario: {sid}", file=sys.stderr)
+                    return 1
+                scenario = scenarios[sid]
+                for system in systems:
+                    print(f"Running {system} on '{sid}' seed {seed_index + 1}/{args.seeds} ({args.turns} turns via system={args.provider}/{args.model}, user={user_provider}/{user_model})...")
+                    try:
+                        if system == "prospector":
+                            result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key, tool_calling=args.tool_calling)
+                        else:
+                            result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
+                    except Exception as exc:
+                        # One stochastic failure must not abort the whole matrix:
+                        # record an explicit failed run (zero scores) and continue.
+                        # For tiny local models, failure-to-produce-a-spec is itself
+                        # a headline finding, not a harness bug to hide.
+                        print(f"  RUN FAILED ({system} on '{sid}'): {exc}", file=sys.stderr)
+                        result = {
+                            "scenario_id": sid,
+                            "system": system,
+                            "provider": args.provider,
+                            "model": args.model,
+                            "user_provider": user_provider,
+                            "user_model": user_model,
+                            "turns": args.turns,
+                            "transcript": [],
+                            "final_spec": "",
+                            "error": str(exc)[:2000],
+                        }
+                        result["judge_provider"] = judge_provider
+                        result["judge_model"] = judge_model
+                        result["scores"] = {
+                            **{k: 0.0 for k in METRIC_KEYS},
+                            "held_out_per_scenario": [],
+                            "judge_source": "run_failed",
+                            "evidence": f"run failed before scoring: {str(exc)[:500]}",
+                        }
+                        result["seed_index"] = seed_index
+                        result["seed"] = seed_index + 1
+                        results.append(result)
+                        if args.out:
+                            Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+                        continue
                     result["judge_provider"] = judge_provider
                     result["judge_model"] = judge_model
-                    result["scores"] = {
-                        **{k: 0.0 for k in METRIC_KEYS},
-                        "held_out_per_scenario": [],
-                        "judge_source": "run_failed",
-                        "evidence": f"run failed before scoring: {str(exc)[:500]}",
-                    }
+                    result["scores"] = judge_scores(scenario, result, judge_provider, judge_model, args.no_judge, base_url=judge_base_url, api_key=judge_api_key)
+                    print(
+                        f"  scored ({result['scores']['judge_source']}): "
+                        + " ".join(f"{k}={result['scores'][k]}" for k in METRIC_KEYS)
+                    )
+                    result["seed_index"] = seed_index
+                    result["seed"] = seed_index + 1
                     results.append(result)
                     if args.out:
+                        # Incremental write: completed runs survive a later failure.
                         Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-                    continue
-                result["judge_provider"] = judge_provider
-                result["judge_model"] = judge_model
-                result["scores"] = judge_scores(scenario, result, judge_provider, judge_model, args.no_judge, base_url=judge_base_url, api_key=judge_api_key)
-                print(
-                    f"  scored ({result['scores']['judge_source']}): "
-                    + " ".join(f"{k}={result['scores'][k]}" for k in METRIC_KEYS)
-                )
-                results.append(result)
-                if args.out:
-                    # Incremental write: completed runs survive a later failure.
-                    Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
     finally:
         if args.provider == "openai-compat":
@@ -916,6 +982,10 @@ def main() -> int:
     if args.out:
         Path(args.out).write_text(payload + "\n", encoding="utf-8")
         print(f"Wrote results to {args.out}")
+        if args.seeds > 1:
+            aggregated_path = str(Path(args.out).with_suffix("")) + ".aggregated.json"
+            Path(aggregated_path).write_text(json.dumps(aggregate_seed_results(results), indent=2) + "\n", encoding="utf-8")
+            print(f"Wrote seed-aggregated results to {aggregated_path}")
     else:
         print(payload)
     return 0

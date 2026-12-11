@@ -950,31 +950,35 @@ fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>()) }
 }
 
-/// Deterministic synthesis appendix for hybrid finalize: locked,
-/// archetypes, ruled-out (incl. explicit rejections), warrants/spikes
-/// and gates sections from [`synthesis_lines`], each capped at 16 lines
-/// and 5500 chars total so it survives downstream truncation intact.
+/// Deterministic synthesis appendix for hybrid finalize: Conflict
+/// Ledger first (Iteration 4), then warrants/spikes, archetypes,
+/// ruled-out (incl. explicit rejections), locked decisions and gates
+/// sections from [`synthesis_lines`]. Priority ordering (not synthesis
+/// order) guarantees the ledger and warrants survive the total-char
+/// cap intact instead of being truncated mid-tail; per-section caps
+/// keep the whole hybrid inside a 12k-char judging window.
 fn capped_synthesis_appendix(graph: &ProspectGraph) -> String {
-    const KEEP: [&str; 5] = [
-        "### Locked Decisions & Rationale", "### Archetypes Considered",
-        "### Ruled-Out Options & Why", "### Unspoken Warrants & Spikes",
-        "### Active Gates / Wait Rules",
+    const PRIORITY: [&str; 6] = [
+        "### Conflict Ledger", "### Unspoken Warrants & Spikes",
+        "### Archetypes Considered", "### Ruled-Out Options & Why",
+        "### Locked Decisions & Rationale", "### Active Gates / Wait Rules",
     ];
-    let mut out: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut kept_in_section = 0usize;
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
     for line in synthesis_lines(graph) {
         if line.starts_with("### ") {
-            current = line.clone();
-            kept_in_section = 0;
-            if !KEEP.contains(&current.as_str()) { continue; }
+            sections.push((line.clone(), vec![line]));
+        } else if let Some((_, lines)) = sections.last_mut() {
+            lines.push(line);
         }
-        if !KEEP.contains(&current.as_str()) { continue; }
-        if kept_in_section >= 16 && !line.starts_with("### ") { continue; }
-        kept_in_section += 1;
-        out.push(line);
     }
-    truncate_chars(&out.join("\n"), 5500)
+    let mut out: Vec<String> = Vec::new();
+    for heading in PRIORITY {
+        let Some((_, lines)) = sections.iter().find(|(h, _)| h == heading) else { continue };
+        let cap = if heading == "### Conflict Ledger" { 48 } else if heading == "### Unspoken Warrants & Spikes" { 20 } else { 16 };
+        out.extend(lines.iter().take(cap).cloned());
+        out.push(String::new());
+    }
+    truncate_chars(&out.join("\n"), 6500)
 }
 
 /// Strip one outer markdown code fence (``` or ```lang ... ```) wrapping
@@ -1045,7 +1049,8 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
     let brief = build_solver_brief(state, &diag);
     let transcript = session_transcript(state);
     let prompt = format!(
-        "You are synthesizing the FINAL specification from a Prospector elicitation interview. Use BOTH sources below: the conversation transcript (what the human actually said \u{2014} nuance must not be lost) and the verified solver ground truth (Rust solver output \u{2014} technical truth must not be invented over).\n\nGROUND RULES:\n- Preserve EVERY locked decision, EVERY explicitly rejected candidate WITH its reason, EVERY unspoken warrant WITH its verification spike/mitigation, EVERY boundary-scenario decision, border/gate number, and WAIT rule, exactly as named \u{2014} never drop or rename them.\n- If the transcript states a fact the report missed, include it prominently; if the report contradicts the transcript, follow the transcript and note the correction.\n- Structure: recommendation (chosen archetype and why), alternatives considered and why each was rejected, constraints/vetoes and boundary decisions (\u{201c}if X happens, do Y\u{201d}), unspoken warrants & spikes still to verify, gates/timeline, open questions. Be decisive where the interview decided; be explicit where a spike is still owed.\n- Concise: under 1200 words. Return ONLY the markdown specification, no preamble.\n\n=== CONVERSATION TRANSCRIPT ===\n{}\n\n=== SOLVER DIAGNOSTIC BRIEF (5 lines) ===\n{}\n\n=== VERIFIED SOLVER GROUND TRUTH (deterministic report) ===\n{}",
+        "You are synthesizing the FINAL specification from a Prospector elicitation interview. Use BOTH sources below: the conversation transcript (what the human actually said \u{2014} nuance must not be lost) and the verified solver ground truth (Rust solver output \u{2014} technical truth must not be invented over).\n\nGROUND RULES:\n- Preserve EVERY locked decision, EVERY explicitly rejected candidate WITH its reason, EVERY unspoken warrant WITH its verification spike/mitigation, EVERY boundary-scenario decision, border/gate number, and WAIT rule, exactly as named \u{2014} never drop or rename them.
+- Include a prominent Conflict Ledger section naming: every active conflict with its preferred minimal relaxation (drop exactly the named items), every STNU squeeze with declared contingent window vs allowed/deadline window plus its WAIT/parallel fallback rule, every rejected or rule-eliminated candidate with the exact constraint/veto that killed it, and ALL archetypes ever surfaced (surviving and ruled-out) with why \u{2014} breadth must never collapse after locking.\n- If the transcript states a fact the report missed, include it prominently; if the report contradicts the transcript, follow the transcript and note the correction.\n- Structure: recommendation (chosen archetype and why), alternatives considered and why each was rejected, constraints/vetoes and boundary decisions (\u{201c}if X happens, do Y\u{201d}), unspoken warrants & spikes still to verify, gates/timeline, open questions. Be decisive where the interview decided; be explicit where a spike is still owed.\n- Concise: under 1200 words. Return ONLY the markdown specification, no preamble.\n\n=== CONVERSATION TRANSCRIPT ===\n{}\n\n=== SOLVER DIAGNOSTIC BRIEF (5 lines) ===\n{}\n\n=== VERIFIED SOLVER GROUND TRUTH (deterministic report) ===\n{}",
         truncate_chars(&transcript, 8000),
         brief,
         truncate_chars(&report, 24000),
@@ -1054,10 +1059,11 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
         Ok(polished) if strip_outer_code_fence(&polished).len() >= 400 && !polished.contains("VERIFIED SOLVER GROUND TRUTH") => {
             // Cap both halves so the whole hybrid spec fits a 12k-char
             // judging window: synthesis first, ground-truth appendix
-            // (locked/archetypes/ruled-out/warrants/gates, per-section
-            // capped) immediately after \u{2014} never a 170k appendix tail
-            // that buries warrants/rejections past the cut.
-            let body = truncate_chars(strip_outer_code_fence(&polished), 6000);
+            // (Conflict Ledger first, then warrants/archetypes/ruled-out/
+            // locked/gates, per-section capped) immediately after \u{2014}
+            // never a 170k appendix tail that buries the ledger,
+            // warrants, or rejections past the cut.
+            let body = truncate_chars(strip_outer_code_fence(&polished), 5000);
             let appendix = capped_synthesis_appendix(&state.graph);
             format!("{}\n\n---\n## Verified Ground Truth Appendix (deterministic solver)\n\n{}\n", body.trim(), appendix.trim())
         }

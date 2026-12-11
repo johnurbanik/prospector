@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::epistemic::ExpandedChoice;
 use crate::models::{DecisionStatus, ProspectGraph, ScenarioTest};
 use crate::morphology::{MorphologicalField, MorphologicalPropagationResult};
+use crate::workspace_solver::WorkspaceDiagnostics;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentModuleTask {
@@ -441,8 +442,323 @@ fn none_or(lines: Vec<String>) -> Vec<String> {
     if lines.is_empty() { vec!["- None recorded yet.".to_string()] } else { lines }
 }
 
+// ---------------------------------------------------------------------------
+// Conflict Ledger (Iteration 4)
+// ---------------------------------------------------------------------------
+
+fn ledger_slug(text: &str) -> String {
+    text.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>().trim_matches('_').to_string()
+}
+
+fn ledger_token_set(text: &str) -> BTreeSet<String> {
+    const STOP: &[&str] = &["the", "and", "for", "with", "that", "this", "must", "should", "would", "from", "into", "over", "under", "only", "than", "then", "them", "they", "were", "been", "have", "has", "are", "was", "will", "your", "you", "our", "its", "it", "is", "a", "an", "per", "all"];
+    text.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| t.len() >= 3 && !STOP.contains(t)).map(str::to_string).collect()
+}
+
+fn ledger_text_mentions(text: &str, needle: &str) -> bool {
+    let hay = text.to_ascii_lowercase();
+    let need = needle.trim().to_ascii_lowercase();
+    if !need.is_empty() && hay.contains(&need) { return true; }
+    let need_tokens = ledger_token_set(needle);
+    if need_tokens.is_empty() { return false; }
+    let hay_tokens = ledger_token_set(text);
+    let hits = need_tokens.iter().filter(|t| hay_tokens.contains(*t)).count();
+    (need_tokens.len() == 1 && hits == 1) || (hits >= 2 && hits as f64 / need_tokens.len() as f64 >= 0.6)
+}
+
+fn ledger_diag(graph: &ProspectGraph) -> Option<WorkspaceDiagnostics> {
+    // Preserve the P1-3 bounded-render invariant: for oversized fields the
+    // full unified-solver pass is skipped and the ledger falls back to the
+    // graph's incompatibility/nogood cores verbatim (still deterministic).
+    if let Some(field) = &graph.morphology {
+        let mut formal: usize = 1;
+        for dim in &field.dimensions {
+            formal = formal.saturating_mul(dim.options.len().max(1));
+            if formal > 250_000 { return None; }
+        }
+    }
+    Some(crate::workspace_solver::WorkspaceSolver::new().analyze(graph))
+}
+
+struct LedgerArchetype { label: String, purpose: String }
+
+fn ledger_archetypes(graph: &ProspectGraph) -> Vec<LedgerArchetype> {
+    let mut out: Vec<LedgerArchetype> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let push = |out: &mut Vec<LedgerArchetype>, seen: &mut BTreeSet<String>, label: String, purpose: String| {
+        if !label.trim().is_empty() && seen.insert(ledger_slug(&label)) { out.push(LedgerArchetype { label, purpose }); }
+    };
+    if let Some(field) = &graph.morphology
+        && let Some(dim) = field.dimensions.iter().find(|d| d.id == "archetype")
+    {
+        for opt in &dim.options {
+            let purpose = graph.modules.iter()
+                .find(|m| m.id.starts_with("arch-") && (m.name == *opt || m.purpose.starts_with(opt.as_str())))
+                .map_or_else(|| opt.clone(), |m| m.purpose.clone());
+            push(&mut out, &mut seen, opt.clone(), purpose);
+        }
+    }
+    for module in graph.modules.iter().filter(|m| m.id.starts_with("arch-")) {
+        push(&mut out, &mut seen, module.name.clone(), module.purpose.clone());
+    }
+    out
+}
+
+fn ledger_explicit_rejected(graph: &ProspectGraph) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for module in &graph.modules {
+        for arg in &module.arguments {
+            if let Some(rest) = arg.claim.strip_prefix("Rejected:") {
+                let text = rest.trim();
+                let (candidate, rest_reason) = match text.split_once(" \u{2014} ") {
+                    Some((name, reason)) => (name.trim().to_string(), reason.trim().to_string()),
+                    None => (text.to_string(), String::new()),
+                };
+                let grounds = arg.grounds.join("; ");
+                let reason = if !grounds.is_empty() { grounds } else if !rest_reason.is_empty() { rest_reason } else { text.to_string() };
+                if !candidate.is_empty() && seen.insert(ledger_slug(&candidate)) { out.push((candidate, reason)); }
+            }
+        }
+    }
+    for sc in graph.scenarios.iter().filter(|s| s.context == "Explicitly rejected candidate") {
+        let candidate = sc.stimulus.trim().to_string();
+        let reason = sc.expected_outcome.trim().strip_prefix("Do not use:").unwrap_or(sc.expected_outcome.trim()).trim().to_string();
+        if !candidate.is_empty() && seen.insert(ledger_slug(&candidate)) { out.push((candidate, reason)); }
+    }
+    out
+}
+
+fn ledger_killed_by(graph: &ProspectGraph, candidate: &str, reason: &str) -> String {
+    let mut rules: Vec<String> = Vec::new();
+    for ng in &graph.morphology_commitments.nogoods {
+        if ng.options.iter().any(|o| ledger_text_mentions(candidate, &o.option)) {
+            let opts: Vec<String> = ng.options.iter().map(|o| format!("{}={}", o.dimension, o.option)).collect();
+            rules.push(format!("nogood [{}] \u{2014} {}", opts.join(", "), ng.reason));
+        }
+    }
+    if let Some(field) = &graph.morphology {
+        for r in &field.incompatibilities {
+            if ledger_text_mentions(candidate, &r.opt_a) || ledger_text_mentions(candidate, &r.opt_b) {
+                rules.push(format!("incompatible pair {}={} x {}={} \u{2014} {}", r.dim_a, r.opt_a, r.dim_b, r.opt_b, r.reason));
+            }
+        }
+    }
+    let cand_reason_tokens = ledger_token_set(&format!("{candidate} {reason}"));
+    for sc in graph.scenarios.iter().filter(|s| s.is_veto_invariant) {
+        let scen_tokens = ledger_token_set(&format!("{} {}", sc.stimulus, sc.expected_outcome));
+        let overlap = cand_reason_tokens.intersection(&scen_tokens).count();
+        if overlap >= 2 || ledger_text_mentions(&format!("{} {}", sc.stimulus, sc.expected_outcome), candidate) {
+            rules.push(format!("veto scenario `{}`: when {} -> {}", sc.id, sc.stimulus, sc.expected_outcome));
+        }
+    }
+    for b in &graph.resource_borders {
+        if reason.to_ascii_lowercase().contains(&b.id.to_ascii_lowercase()) || ledger_text_mentions(reason, &b.label) && ["cap", "budget", "cost", "ceiling", "limit"].iter().any(|k| reason.to_ascii_lowercase().contains(k)) {
+            rules.push(format!("border `{}` {} <= {} {}", b.id, b.label, b.ceiling, b.unit));
+        }
+    }
+    if rules.is_empty() {
+        format!("explicit rejection record: {reason}")
+    } else {
+        format!("{reason} | exact rule: {}", rules.join("; "))
+    }
+}
+
+fn ledger_archetype_line(graph: &ProspectGraph, diag: Option<&WorkspaceDiagnostics>, survival: Option<&MorphologicalPropagationResult>, arch: &LedgerArchetype) -> String {
+    let locked = graph.morphology_commitments.locked.get("archetype").is_some_and(|o| ledger_slug(o) == ledger_slug(&arch.label));
+    let brave: Option<Vec<String>> = diag.and_then(|d| d.morphology.as_ref()).and_then(|m| m.brave.get("archetype").cloned())
+        .or_else(|| survival.and_then(|s| s.brave_viable_options.get("archetype").cloned()));
+    let viable = brave.as_ref().is_some_and(|v| v.iter().any(|o| ledger_slug(o) == ledger_slug(&arch.label)));
+    let mut reasons: Vec<String> = Vec::new();
+    for ng in &graph.morphology_commitments.nogoods {
+        if ng.options.iter().any(|o| o.dimension == "archetype" && ledger_slug(&o.option) == ledger_slug(&arch.label)) {
+            let opts: Vec<String> = ng.options.iter().map(|o| format!("{}={}", o.dimension, o.option)).collect();
+            reasons.push(format!("nogood [{}] \u{2014} {}", opts.join(", "), ng.reason));
+        }
+    }
+    if let Some(field) = &graph.morphology {
+        for r in &field.incompatibilities {
+            if (r.dim_a == "archetype" && ledger_slug(&r.opt_a) == ledger_slug(&arch.label)) || (r.dim_b == "archetype" && ledger_slug(&r.opt_b) == ledger_slug(&arch.label)) {
+                reasons.push(format!("incompatible pair {}={} x {}={} \u{2014} {}", r.dim_a, r.opt_a, r.dim_b, r.opt_b, r.reason));
+            }
+        }
+    }
+    for module in &graph.modules {
+        for arg in &module.arguments {
+            if arg.claim.starts_with("Rejected:") && ledger_text_mentions(&arg.claim, &arch.label) {
+                reasons.push(truncate_words(arg.claim.trim_start_matches("Rejected:").trim(), 200));
+            }
+        }
+    }
+    for sc in graph.scenarios.iter().filter(|s| s.context == "Explicitly rejected candidate") {
+        if ledger_text_mentions(&sc.stimulus, &arch.label) {
+            reasons.push(format!("rejected candidate `{}`: {}", sc.stimulus, sc.expected_outcome));
+        }
+    }
+    if let Some(locked_opt) = graph.morphology_commitments.locked.get("archetype")
+        && ledger_slug(locked_opt) != ledger_slug(&arch.label)
+    {
+        reasons.push(format!("archetype locked to `{locked_opt}`"));
+    }
+    let status = if locked {
+        "LOCKED (explicit lock \u{2014} every other archetype stays listed here with why)".to_string()
+    } else if viable {
+        "still viable".to_string()
+    } else if !reasons.is_empty() {
+        "ruled out".to_string()
+    } else if brave.is_some() {
+        "ruled out (no surviving configuration uses it)".to_string()
+    } else {
+        "surfaced".to_string()
+    };
+    let why = if reasons.is_empty() {
+        match (&status, locked) {
+            (s, _) if s.starts_with("LOCKED") => "explicit user/system lock".to_string(),
+            (s, _) if s == "still viable" => "appears in a surviving feasible configuration".to_string(),
+            _ => "recorded at enumeration/discovery".to_string(),
+        }
+    } else { reasons.join("; ") };
+    let purpose = if arch.purpose.is_empty() || arch.purpose == arch.label { String::new() } else { format!(" \u{2014} {}", truncate_words(&arch.purpose, 200)) };
+    format!("- Archetype `{}`: {status} \u{2014} why: {why}{purpose}", arch.label)
+}
+
+/// Deterministic Conflict Ledger (Iteration 4): every active QuickXplain
+/// conflict with its preferred minimal relaxation, every STNU squeeze /
+/// conditional WAIT gate with contingent window vs deadline-side
+/// requirement windows and the fallback/parallelisation rule, every
+/// explicitly rejected or rule-eliminated candidate paired with the exact
+/// constraint/veto that killed it, and ALL archetypes ever surfaced
+/// (surviving and ruled-out, with why) so breadth never collapses after
+/// locking. Derived only from the graph + unified solver diagnostics.
+pub fn conflict_ledger_lines(graph: &ProspectGraph) -> Vec<String> {
+    let survival = morph_survival(graph);
+    conflict_ledger_lines_with_survival(graph, survival.as_ref())
+}
+
+pub fn conflict_ledger_lines_with_survival(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> Vec<String> {
+    let diag = ledger_diag(graph);
+    let mut out: Vec<String> = vec![
+        "### Conflict Ledger".to_string(), String::new(),
+        "- Deterministic record (QuickXplain conflicts, STNU squeezes/WAIT gates, rejected/rule-eliminated candidates, ALL archetypes): breadth is preserved even after locking \u{2014} ruled-out options stay listed with the rule that eliminated them.".to_string(),
+        String::new(),
+        "**Active QuickXplain conflicts**".to_string(), String::new(),
+    ];
+    match &diag {
+        Some(d) if !d.conflicts.is_empty() => {
+            for (i, conflict) in d.conflicts.iter().enumerate() {
+                let members: Vec<String> = conflict.members.iter().map(|m| m.label.clone()).collect();
+                out.push(format!("- Conflict {} (cross_domain={}; domains={:?}): {} \u{2014} these colliding items must not all hold together.", i + 1, conflict.cross_domain, conflict.domains, members.join(" + ")));
+            }
+            if !d.preferred_relaxation.is_empty() {
+                let drop: Vec<String> = d.preferred_relaxation.iter().map(|m| m.label.clone()).collect();
+                let mut line = format!("- Preferred minimal relaxation: drop [{}] (preferred minimal correction set restoring feasibility).", drop.join("; "));
+                if !d.alternative_relaxations.is_empty() {
+                    let alts: Vec<String> = d.alternative_relaxations.iter().map(|alt| alt.iter().map(|m| m.label.clone()).collect::<Vec<_>>().join("; ")).collect();
+                    line.push_str(&format!(" Alternative relaxations: [{}].", alts.join(" | ")));
+                }
+                out.push(line);
+            }
+        }
+        Some(d) => out.push(format!("- No active QuickXplain conflict (feasible={}).", d.feasible)),
+        None => {
+            let mut cores: Vec<String> = Vec::new();
+            if let Some(field) = &graph.morphology {
+                for r in &field.incompatibilities {
+                    cores.push(format!("- Conflict core (graph rule): {}={} x {}={} \u{2014} {} (preferred relaxation: drop one side of this pair).", r.dim_a, r.opt_a, r.dim_b, r.opt_b, r.reason));
+                }
+            }
+            for ng in &graph.morphology_commitments.nogoods {
+                let opts: Vec<String> = ng.options.iter().map(|o| format!("{}={}", o.dimension, o.option)).collect();
+                cores.push(format!("- Conflict core (graph rule): nogood [{}] \u{2014} {} (preferred relaxation: retire one option in this nogood).", opts.join(", "), ng.reason));
+            }
+            if cores.is_empty() { out.push("- No incompatibility/nogood conflict cores recorded.".to_string()); } else { out.extend(cores); }
+        }
+    }
+    out.push(String::new());
+    out.push("**STNU squeezes & conditional WAIT gates**".to_string());
+    out.push(String::new());
+    if graph.temporal_links.is_empty() {
+        out.push("- No temporal links recorded: no STNU squeeze or conditional WAIT gate.".to_string());
+    } else {
+        if diag.is_none() {
+            out.push("- Squeeze/WAIT derivation skipped for this oversized field; contingent and requirement windows are listed verbatim below.".to_string());
+        }
+        let squeezed_full: BTreeMap<&str, &(f64, f64)> = diag.as_ref().and_then(|d| d.temporal.as_ref()).map(|t| t.squeezed_contingencies.iter().map(|s| (s.link_id.as_str(), &s.allowed)).collect()).unwrap_or_default();
+        let wait_by_event: BTreeMap<&str, &str> = diag.as_ref().and_then(|d| d.temporal.as_ref()).map(|t| t.wait_rules.iter().map(|w| (w.event.as_str(), w.description.as_str())).collect()).unwrap_or_default();
+        if let Some(t) = diag.as_ref().and_then(|d| d.temporal.as_ref()) {
+            for s in &t.squeezed_contingencies {
+                out.push(format!("- Squeezed contingent `{}`: declared contingent window [{:.1},{:.1}] narrowed to allowed [{:.1},{:.1}] by the deadline/requirement window \u{2014} the full contingent range cannot fit. Fallback/parallelisation: parallelise independent work, WAIT to observe the contingent event (or its expiry) before the dependent step, and if the allowed window cannot hold, relax the deadline or switch to the parallel fallback; never proceed blind on the nominal date.", s.link_id, s.declared.0, s.declared.1, s.allowed.0, s.allowed.1));
+            }
+            for w in &t.wait_rules {
+                out.push(format!("- Conditional WAIT gate at `{}`: {}. Fallback/parallelisation: parallelise independent work while waiting; do not start the dependent step before the contingent event or its expiry.", w.event, w.description));
+            }
+        }
+        for link in &graph.temporal_links {
+            let deadline_ids: Vec<String> = graph.temporal_links.iter()
+                .filter(|other| other.kind == crate::solvers::stnu::LinkKind::Requirement && (other.target_event == link.target_event || other.source_event == link.source_event))
+                .map(|other| other.id.clone()).collect();
+            let deadline_suffix = if deadline_ids.is_empty() { String::new() } else { format!(" Requirement/deadline windows it must fit inside: [{}].", deadline_ids.join(", ")) };
+            match link.kind {
+                crate::solvers::stnu::LinkKind::Contingent => {
+                    if squeezed_full.contains_key(link.id.as_str()) {
+                        out.push(format!("- Contingent `{}`: {} -> {} declared [{:.1},{:.1}] (squeezed; see above).{deadline_suffix}", link.id, link.source_event, link.target_event, link.lower, link.upper));
+                    } else if let Some(desc) = wait_by_event.get(link.target_event.as_str()) {
+                        out.push(format!("- Contingent `{}`: {} -> {} in [{:.1},{:.1}] \u{2014} WAIT: {desc}.{deadline_suffix}", link.id, link.source_event, link.target_event, link.lower, link.upper));
+                    } else {
+                        out.push(format!("- Contingent `{}`: {} -> {} in [{:.1},{:.1}] \u{2014} conditional WAIT: observe completion before the dependent step (or its expiry); parallelise independent work meanwhile.{deadline_suffix}", link.id, link.source_event, link.target_event, link.lower, link.upper));
+                    }
+                }
+                crate::solvers::stnu::LinkKind::Requirement => {
+                    out.push(format!("- Requirement (deadline-side) `{}`: {} -> {} in [{:.1},{:.1}] \u{2014} the window contingent windows must fit inside; if a contingent window cannot fit, relax this deadline or parallelise.", link.id, link.source_event, link.target_event, link.lower, link.upper));
+                }
+            }
+        }
+    }
+    out.push(String::new());
+    out.push("**Explicitly rejected / rule-eliminated candidates**".to_string());
+    out.push(String::new());
+    let mut rejected_lines: Vec<String> = Vec::new();
+    for (candidate, reason) in ledger_explicit_rejected(graph) {
+        rejected_lines.push(format!("- Explicitly rejected `{candidate}` \u{2014} killed by: {}", ledger_killed_by(graph, &candidate, &reason)));
+    }
+    for ng in &graph.morphology_commitments.nogoods {
+        let opts: Vec<String> = ng.options.iter().map(|o| format!("{}={}", o.dimension, o.option)).collect();
+        rejected_lines.push(format!("- Rule-eliminated: nogood [{}] \u{2014} {}", opts.join(", "), ng.reason));
+    }
+    if let Some(field) = &graph.morphology {
+        for r in &field.incompatibilities {
+            let eliminated_hit = diag.as_ref().and_then(|d| d.morphology.as_ref()).is_some_and(|m| {
+                m.eliminated.get(&r.dim_a).is_some_and(|v| v.contains(&r.opt_a)) || m.eliminated.get(&r.dim_b).is_some_and(|v| v.contains(&r.opt_b))
+            });
+            let locked_hit = graph.morphology_commitments.locked.get(&r.dim_a).is_some_and(|o| o == &r.opt_b) || graph.morphology_commitments.locked.get(&r.dim_b).is_some_and(|o| o == &r.opt_a);
+            if diag.is_none() || eliminated_hit || locked_hit {
+                rejected_lines.push(format!("- Rule-eliminated pair: {}={} x {}={} \u{2014} {}", r.dim_a, r.opt_a, r.dim_b, r.opt_b, r.reason));
+            }
+        }
+    }
+    if rejected_lines.is_empty() {
+        rejected_lines.push("- None recorded: no explicit rejection, nogood, or eliminated pair.".to_string());
+    }
+    out.extend(rejected_lines);
+    out.push(String::new());
+    out.push("**Archetype preservation (ALL archetypes ever surfaced)**".to_string());
+    out.push(String::new());
+    let archetypes = ledger_archetypes(graph);
+    if archetypes.is_empty() {
+        out.push("- No archetypes recorded yet.".to_string());
+    } else {
+        for arch in &archetypes {
+            out.push(ledger_archetype_line(graph, diag.as_ref(), survival, arch));
+        }
+    }
+    out
+}
+
 /// Grounded synthesis block shared by every human-facing format:
-/// Locked Decisions & Rationale, Archetypes Considered, Ruled-Out Options
+/// Conflict Ledger (Iteration 4: QuickXplain conflicts + preferred
+/// relaxation, STNU squeezes/WAIT gates with fallback rules, rejected/
+/// rule-eliminated candidates with the exact killing rule, ALL archetypes
+/// preserved with why), Locked Decisions & Rationale, Archetypes Considered, Ruled-Out Options
 /// & Why (including every explicitly rejected candidate with its reason),
 /// Unspoken Warrants & Spikes (every surfaced Toulmin warrant with its
 /// verification spike), Active Gates / Wait Rules, Open Challenges, and
@@ -458,10 +774,11 @@ pub fn synthesis_lines_with_survival(
     graph: &ProspectGraph,
     survival: Option<&MorphologicalPropagationResult>,
 ) -> Vec<String> {
-    let mut out: Vec<String> = vec![
-        "## Synthesis".to_string(), String::new(),
-        "### Locked Decisions & Rationale".to_string(), String::new(),
-    ];
+    let mut out: Vec<String> = vec!["## Synthesis".to_string(), String::new()];
+    out.extend(conflict_ledger_lines_with_survival(graph, survival));
+    out.push(String::new());
+    out.push("### Locked Decisions & Rationale".to_string());
+    out.push(String::new());
     let mut locked_lines: Vec<String> = Vec::new();
     for (dim, opt) in &graph.morphology_commitments.locked {
         locked_lines.push(format!("- **{dim} = {opt}** (locked morphology commitment)"));
@@ -1376,6 +1693,40 @@ mod tests {
         assert!(report.contains("Survives cold"), "{report}");
         assert!(report.contains("coin"), "{report}");
         assert!(report.contains("Verify leakage"), "{report}");
+    }
+
+
+    #[test]
+    fn conflict_ledger_preserves_conflicts_stnu_rejections_and_all_archetypes() {
+        let mut g = sample_graph();
+        g.morphology.as_mut().unwrap().dimensions.push(MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Alpha path".to_string(), "Beta path".to_string(), "Gamma path".to_string()] });
+        g.morphology_commitments.locked.insert("archetype".to_string(), "Alpha path".to_string());
+        g.morphology_commitments.nogoods.push(NaryIncompatibility { options: vec![ChoiceRef { dimension: "archetype".to_string(), option: "Beta path".to_string() }], layer: ConsistencyLayer::Empirical, reason: "Beta path busts the unit BOM hard cap".to_string() });
+        g.morphology_commitments.option_costs.push(OptionCost { dimension: "archetype".to_string(), option: "Alpha path".to_string(), border_id: "bom".to_string(), lower: 5.0, upper: 5.0 });
+        g.morphology_commitments.option_costs.push(OptionCost { dimension: "archetype".to_string(), option: "Gamma path".to_string(), border_id: "bom".to_string(), lower: 5.0, upper: 5.0 });
+        g.resource_borders[0].ceiling = 9.0;
+        for (id, name) in [("arch-alpha_path", "Alpha path"), ("arch-beta_path", "Beta path"), ("arch-gamma_path", "Gamma path")] {
+            g.modules.push(Module { id: id.to_string(), name: name.to_string(), purpose: format!("{name} :: concrete {name} description"), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new() });
+        }
+        g.modules.push(Module { id: "rejected_options".to_string(), name: "Rejected Options".to_string(), purpose: "Candidates ruled out.".to_string(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![ArgumentNode { id: "rej-beta".to_string(), claim: "Rejected: Beta path \u{2014} busts the unit BOM hard cap".to_string(), grounds: vec!["unit BOM hard cap".to_string()], warrant: String::new(), rebutters: vec![], undercutters: vec![], supports: vec![] }], resource_draws: BTreeMap::new() });
+        g.temporal_links[0].lower = 10.0;
+        g.temporal_links[0].upper = 24.0;
+        g.temporal_links.push(TemporalLink { id: "jig".to_string(), source_event: "order".to_string(), target_event: "lock_jig".to_string(), lower: 5.0, upper: 12.0, kind: LinkKind::Requirement });
+        g.temporal_links.push(TemporalLink { id: "sync".to_string(), source_event: "lock_jig".to_string(), target_event: "arrive".to_string(), lower: -6.0, upper: 2.0, kind: LinkKind::Requirement });
+        let report = compile_human_report(&g);
+        assert!(report.contains("### Conflict Ledger"), "{report}");
+        assert!(report.find("### Conflict Ledger").unwrap() < report.find("### Locked Decisions").unwrap(), "ledger must be prominent/first in synthesis:\n{report}");
+        let ledger = report.split("### Conflict Ledger").nth(1).unwrap().split("### Locked").next().unwrap();
+        assert!(ledger.contains("QuickXplain"), "{ledger}");
+        assert!(ledger.contains("Preferred minimal relaxation") && ledger.contains("drop ["), "{ledger}");
+        assert!(ledger.contains("Squeezed contingent `fab`") && ledger.contains("declared") && ledger.contains("allowed"), "{ledger}");
+        assert!(ledger.contains("WAIT") && ledger.contains("parallel"), "{ledger}");
+        assert!(ledger.contains("Explicitly rejected `Beta path`") && ledger.contains("killed by:") && ledger.contains("busts the unit BOM"), "{ledger}");
+        assert!(ledger.contains("Archetype `Alpha path`: LOCKED"), "{ledger}");
+        assert!(ledger.contains("Archetype `Beta path`: ruled out"), "{ledger}");
+        assert!(ledger.contains("Archetype `Gamma path`:"), "{ledger}");
+        let recipe = render_output_format(&g, &OutputFormat::Recipe);
+        assert!(recipe.contains("### Conflict Ledger"), "{recipe}");
     }
 
     #[test]

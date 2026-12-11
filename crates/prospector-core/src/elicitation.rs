@@ -32,7 +32,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::brain::{MemoryChip, MemoryEntry, chips_from_entries, format_chips_for_turn0, format_priors_for_turn0};
-use crate::domains::DomainPack;
+use crate::domains::{DomainPack, effective_crux_checklist};
 use crate::epistemic::{ExpandedChoice, ProbeResponse, RelativeOddsBand};
 use crate::models::{
     ArgumentNode, DecisionStatus, Module, ProspectGraph, ResourceBorder, ScenarioTest, Seam,
@@ -358,11 +358,13 @@ fn strip_think_blocks(raw: &str) -> String {
 /// and the cleaned value after the colon. Leading markdown decoration
 /// (`#`, `*`, `_`, backticks, bullets, numbering) and decoration around
 /// the head/colon are stripped, so `**ARCHETYPE:** x`, `**CAP**: ...`,
-/// `### VETO:` and backtick-wrapped lines all parse. Directive tags are
-/// accepted ONLY in exact UPPERCASE (`ARCHETYPE:`, `VETO:`, `CAP:`,
-/// `REJECT:`, `WARRANT:`, `LEAD:`, `ASK:`, plus aliases `CONSTRAINT:` /
-/// `QUESTION:`) so ordinary prose (`Constraint: I need to think`) can
-/// never inject facts.
+/// `### VETO:` and backtick-wrapped lines all parse. The seven canonical
+/// tags are accepted in exact UPPERCASE or exact lowercase (`archetype:`,
+/// `veto:`, `cap:`, `reject:`, `warrant:`, `lead:`, `ask:` — tiny-model
+/// drift tolerance without false positives); title/mixed case is rejected.
+/// Aliases `CONSTRAINT:` / `QUESTION:` stay UPPERCASE-only, so ordinary
+/// prose (`Constraint: I need to think`, `constraint: ...`) can never
+/// inject facts.
 fn micro_directive(line: &str) -> Option<(&'static str, String)> {
     let mut t = strip_micro_leading_decor(line.trim());
     // Numbered lists (`1. ARCHETYPE: ...`) emitted by small models.
@@ -379,15 +381,16 @@ fn micro_directive(line: &str) -> Option<(&'static str, String)> {
     if head.is_empty() || head.split_whitespace().count() != 1 {
         return None;
     }
-    // Uppercase-only: exact match, no case folding.
+    // Exact match only, no case folding: the seven canonical tags accept
+    // UPPERCASE or lowercase; aliases CONSTRAINT/QUESTION are UPPERCASE-only.
     let canonical = match head {
-        "ARCHETYPE" => "ARCHETYPE",
-        "VETO" | "CONSTRAINT" => "VETO",
-        "CAP" => "CAP",
-        "REJECT" => "REJECT",
-        "WARRANT" => "WARRANT",
-        "LEAD" => "LEAD",
-        "ASK" | "QUESTION" => "ASK",
+        "ARCHETYPE" | "archetype" => "ARCHETYPE",
+        "VETO" | "veto" | "CONSTRAINT" => "VETO",
+        "CAP" | "cap" => "CAP",
+        "REJECT" | "reject" => "REJECT",
+        "WARRANT" | "warrant" => "WARRANT",
+        "LEAD" | "lead" => "LEAD",
+        "ASK" | "ask" | "QUESTION" => "ASK",
         _ => return None,
     };
     let rest = rest
@@ -558,8 +561,9 @@ fn micro_lead_to_constraint(value: &str) -> Option<String> {
 /// Zero JSON braces/quoting/escaping: each directive is one line, so a
 /// reply truncated mid-line by a 0.9B/1.7B model still yields every
 /// preceding valid directive with no retry. `<think>...</think>` blocks
-/// are stripped first and directive tags must be UPPERCASE, so prose and
-/// reasoning can never inject facts. Incomplete CAP/LEAD lines (missing
+/// are stripped first and the seven canonical tags accept only exact
+/// UPPERCASE or exact lowercase (aliases stay UPPERCASE-only), so prose
+/// and reasoning can never inject facts. Incomplete CAP/LEAD lines (missing
 /// unit, HARD/SOFT sentinel, or range) are dropped; other directives keep their value
 /// verbatim (cleaned) for the deterministic [`facts_to_diff`] stage.
 /// Returns `None` when no valid directive line is present, so callers
@@ -1427,6 +1431,175 @@ fn atomic_question_probe(question: &str, idx: usize, graph: &ProspectGraph, new_
     probe
 }
 
+/// Distinct archetype labels ever surfaced in this session: the
+/// `archetype` morphology dimension options union the per-archetype
+/// (`arch-*`) modules. Locking/eliminating an option never removes it
+/// from either record, so breadth here only grows (Iteration 4
+/// archetype-preservation invariant).
+pub fn explored_archetypes(state: &ElicitationSessionState) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let add = |label: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>| {
+        let label = label.trim();
+        let key = slugify(label);
+        if !label.is_empty() && key != "item" && seen.insert(key) {
+            out.push(label.to_string());
+        }
+    };
+    if let Some(field) = &state.graph.morphology
+        && let Some(dim) = field.dimensions.iter().find(|d| d.id == "archetype")
+    {
+        for opt in &dim.options { add(opt, &mut out, &mut seen); }
+    }
+    for module in state.graph.modules.iter().filter(|m| m.id.starts_with("arch-")) {
+        add(&module.name, &mut out, &mut seen);
+    }
+    out
+}
+
+/// Some(reason) when the archetype-count coverage gate fails. The gate
+/// applies only to sessions that ever had an archetype dimension or
+/// per-archetype modules; legacy/manual graphs without either are exempt.
+/// Passes with >= 3 distinct archetypes, or an explicit archetype lock
+/// after at least one alternative was on the table (>= 2 explored).
+/// Liveness (PR #11 P2-1): once the coverage probe itself
+/// (`space_splitter-coverage-archetypes`, or an emergency
+/// `hidden_warrant-coverage-gate-*` probe) has been asked, the block
+/// clears — a legitimately 2-option problem whose user confirmed no
+/// third archetype must be able to stop instead of looping to the
+/// external turn cap.
+fn archetype_coverage_block(state: &ElicitationSessionState) -> Option<String> {
+    let applicable = state.graph.morphology.as_ref().is_some_and(|f| f.dimensions.iter().any(|d| d.id == "archetype"))
+        || state.graph.modules.iter().any(|m| m.id.starts_with("arch-"));
+    if !applicable { return None; }
+    if already_asked(state, "space_splitter-coverage-archetypes")
+        || already_asked(state, "hidden_warrant-coverage-gate")
+    {
+        return None;
+    }
+    let explored = explored_archetypes(state);
+    if explored.len() >= 3 { return None; }
+    let locked_after_alternatives = state.graph.morphology_commitments.locked.contains_key("archetype") && explored.len() >= 2;
+    if locked_after_alternatives { return None; }
+    Some(format!(
+        "only {} distinct archetypes explored [{}]; need at least 3 (or an explicit lock after seeing alternatives)",
+        explored.len(), explored.join(", ")
+    ))
+}
+
+/// User-answer turns completed (the Turn-0 enumeration answer is empty
+/// and never counts). Coverage requires at least 3 unless every border,
+/// veto and crux is explicitly addressed (see [`coverage_block_reason`]).
+fn completed_user_turns(state: &ElicitationSessionState) -> usize {
+    state.turn_history.iter().filter(|t| !t.user_answer.trim().is_empty()).count()
+}
+
+fn checklist_probe_id(item: &str) -> String {
+    format!("hidden_warrant-checklist-{}", slug_truncate(item, 48))
+}
+
+/// Checklist items surfaced in prompts/brief: the pack checklist when the
+/// session pack carries one, else the general fallback.
+fn surfacing_checklist_items(state: &ElicitationSessionState) -> Vec<String> {
+    effective_crux_checklist(state.domain_pack.as_ref())
+}
+
+/// Checklist items that *gate* stopping: a pack's own checklist, or (for
+/// pack-less sessions that actually enumerated archetypes) the general
+/// fallback. Pack-less legacy/manual states stay exempt so converged
+/// unit fixtures with no domain pack can still stop.
+fn gated_checklist_items(state: &ElicitationSessionState) -> Vec<String> {
+    match &state.domain_pack {
+        Some(pack) => pack.crux_checklist.clone(),
+        None if !explored_archetypes(state).is_empty() => effective_crux_checklist(None),
+        None => Vec::new(),
+    }
+}
+
+fn checklist_haystack_tokens(state: &ElicitationSessionState) -> Vec<String> {
+    let graph = &state.graph;
+    let mut texts: Vec<String> = vec![state.goal.clone(), graph.vision_statement.clone()];
+    texts.extend(graph.non_goals.iter().cloned());
+    // PR #11 P2-2: provisional/default pack-seeded borders (zero user
+    // facts behind them) must NOT count toward addressing a checklist
+    // item — only confirmed (non-provisional) borders do. Turn-t
+    // user-stated caps clear `provisional` on application, so they count.
+    texts.extend(graph.resource_borders.iter().filter(|b| !b.provisional).map(|b| format!("{} {}", b.id, b.label)));
+    texts.extend(graph.scenarios.iter().map(|s| format!("{} {} {}", s.context, s.stimulus, s.expected_outcome)));
+    texts.extend(graph.modules.iter().flat_map(|m| {
+        let mut parts = vec![format!("{} {}", m.name, m.purpose)];
+        parts.extend(m.decisions.iter().map(|d| d.title.clone()));
+        parts.extend(m.arguments.iter().flat_map(|a| {
+            let mut p = vec![a.claim.clone(), a.warrant.clone()];
+            p.extend(a.grounds.iter().cloned());
+            p.extend(a.undercutters.iter().cloned());
+            p.extend(a.rebutters.iter().cloned());
+            p
+        }));
+        parts
+    }));
+    texts.extend(graph.temporal_links.iter().map(|l| format!("{} {} {}", l.id, l.source_event, l.target_event)));
+    texts.extend(state.turn_history.iter().map(|t| t.user_answer.clone()));
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for text in &texts {
+        for token in significant_fact_tokens(text) {
+            if seen.insert(token.clone()) { out.push(token); }
+        }
+    }
+    out
+}
+
+fn checklist_item_addressed(item: &str, haystack: &[String]) -> bool {
+    let mut item_tokens: Vec<String> = Vec::new();
+    for token in significant_fact_tokens(item) {
+        if !item_tokens.contains(&token) { item_tokens.push(token); }
+    }
+    if item_tokens.is_empty() { return true; }
+    let hits = item_tokens.iter().filter(|token| {
+        haystack.iter().any(|hay| hay == *token || (token.len() >= 4 && hay.len() >= 4 && (hay.contains(token.as_str()) || token.contains(hay.as_str()))))
+    }).count();
+    hits >= 2 || (item_tokens.len() <= 3 && hits >= 1) || hits * 2 >= item_tokens.len()
+}
+
+/// Items neither addressed in the graph/transcript nor already probed.
+fn unaddressed_checklist_items(state: &ElicitationSessionState, items: &[String]) -> Vec<String> {
+    let haystack = checklist_haystack_tokens(state);
+    items.iter()
+        .filter(|item| !checklist_item_addressed(item, &haystack) && !already_asked(state, &checklist_probe_id(item)))
+        .cloned()
+        .collect()
+}
+
+fn gated_unaddressed_checklist_items(state: &ElicitationSessionState) -> Vec<String> {
+    unaddressed_checklist_items(state, &gated_checklist_items(state))
+}
+
+/// Coverage gate (Iteration 4): `Some(reason)` while EIG/behavioural
+/// stopping must NOT halt on an impoverished graph — line-5 cruxes or
+/// provisional borders unaddressed, fewer than 3 archetypes explored
+/// (without an explicit lock after alternatives), fewer than 3 user
+/// turns completed without every border/veto/crux explicitly addressed,
+/// or a gated domain checklist item still unaddressed.
+pub fn coverage_block_reason(state: &ElicitationSessionState, diag: &WorkspaceDiagnostics) -> Option<String> {
+    let unprobed = has_unprobed_cruxes(state, diag);
+    let mut parts: Vec<String> = Vec::new();
+    if unprobed {
+        parts.push("Solver Brief line-5 unprobed cruxes or provisional borders remain unaddressed".to_string());
+    }
+    if let Some(block) = archetype_coverage_block(state) {
+        parts.push(block);
+    }
+    let completed = completed_user_turns(state);
+    if completed < 3 && unprobed {
+        parts.push(format!("only {completed} of at least 3 turns completed, and borders/vetoes/cruxes are not all explicitly confirmed"));
+    }
+    if let Some(item) = gated_unaddressed_checklist_items(state).first() {
+        parts.push(format!("domain checklist item unaddressed: {}", truncate(item, 140)));
+    }
+    if parts.is_empty() { None } else { Some(parts.join("; ")) }
+}
+
 /// Crisp five-line solver diagnostic brief for prompts and finalize
 /// synthesis: line 1 conflicts, line 2 borders, line 3 STNU, line 4
 /// warrants/arguments, line 5 unprobed cruxes. Exactly five lines.
@@ -1498,7 +1671,17 @@ pub fn build_solver_brief(state: &ElicitationSessionState, diag: &WorkspaceDiagn
                 unprobed.push(format!("veto scenario {}", sc.id));
             }
         }
-        if unprobed.is_empty() { "Unprobed: no known cruxes remain".to_string() } else { format!("Unprobed: {}", truncate(&unprobed.join("; "), 300)) }
+        // Iteration 4 coverage: archetype-count deficit and the first
+        // unaddressed domain checklist item surface on line 5 so tiny
+        // models confirm/probe them instead of inventing off-target cruxes.
+        if let Some(block) = archetype_coverage_block(state) {
+            unprobed.push(format!("archetype coverage: {}", truncate(&block, 160)));
+        }
+        let surfacing = surfacing_checklist_items(state);
+        if let Some(first) = unaddressed_checklist_items(state, &surfacing).first() {
+            unprobed.push(format!("checklist: {}", truncate(first, 170)));
+        }
+        if unprobed.is_empty() { "Unprobed: no known cruxes remain".to_string() } else { format!("Unprobed: {}", truncate(&unprobed.join("; "), 520)) }
     };
     [line1, line2, line3, line4, line5].join("\n")
 }
@@ -2062,6 +2245,13 @@ pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>
         }
         _ => { let _ = writeln!(out, "- id=budget_usd label=Budget unit=USD hard_limit=true"); }
     }
+    // Iteration 4: general domain blind-spot checklist seeds. Tiny models
+    // only have to confirm/probe each item (record it or ASK about it),
+    // never invent off-target cruxes or settled facts to tick boxes.
+    let _ = writeln!(out, "\nDOMAIN CRUX CHECKLIST (general blind-spot checks for this domain; address each in VETO/CAP/LEAD/WARRANT/ASK \u{2014} confirm or probe, never invent a settled fact):");
+    for item in effective_crux_checklist(pack) {
+        let _ = writeln!(out, "- {}", one_line(&item));
+    }
     let _ = writeln!(out, "\nREQUIREMENTS:");
     let _ = writeln!(out, "- ARCHETYPE (REQUIRED, 3-4 lines): ARCHETYPE: \"<short concrete name> :: <how it works, key components> :: <main tradeoff: cost/time/risk>\". The name must be a real choice a person could pick (a named dish+method, a named game loop+failure rule, a named power+radio+build path, a named study design) \u{2014} never an abstract label, a dimension name, or \"approach A\". Make the archetypes genuinely contrast on cost, timeline, environment, and failure behaviour; include at least one contrarian wildcard that breaks the obvious framing. Each archetype must also describe a concrete moment of use \u{2014} what the person actually does in the first session, job, serving or field day, what can go wrong at the worst realistic moment, and what persists afterwards; if a genre, style or category label would fit the name/description just as well, it is too abstract \u{2014} rewrite it as a concrete situation. Use the SEED_DIMENSIONS and DEFAULT_BORDERS above only as hints for what the archetypes must differ on.");
     let _ = writeln!(out, "- VETO: every hard limit, veto, non-negotiable and explicit exclusion stated in or clearly implied by the goal, one plain sentence per entry (e.g. \"No X because Y\", \"Must survive Z\"). Include operating-environment extremes and schedule/equipment limits when the goal implies them. Numbers belong here only as part of a sentence; Pure numeric caps go in CAP lines.");
@@ -2069,7 +2259,8 @@ pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>
     let _ = writeln!(out, "- LEAD: lead/prep/fabrication windows, LEAD: <task> <min>..<max> <unit>, one line per window.");
     let _ = writeln!(out, "- REJECT: obvious tempting candidates that already fail a stated constraint, \"<candidate> :: <reason it fails>\" (e.g. budget bust, environment impossibility, schedule squeeze). Omit REJECT lines if none is clear yet \u{2014} do not invent rejections.");
     let _ = writeln!(out, "- WARRANT (2-4 lines): hidden bridge assumptions that must hold for the archetypes to actually work, WARRANT: <claim> :: assumes <unspoken assumption or what could break it>. Name the assumption underneath values, physics, food safety, scope, or other people \u{2014} not generic risks.");
-    let _ = writeln!(out, "- ASK (2-3 lines): sharp, natural opening questions for the human targeting (a) hidden vetoes / non-negotiables / environment extremes, (b) hard budget, timeline or equipment caps, and (c) the #1 unspoken warrant. Ask about concrete things (\u{201c}does anyone have allergies or dietary restrictions?\u{201d}, \u{201c}what temperature range must this survive?\u{201d}), never abstract labels (genre, style, \u{201c}what do you prefer?\u{201d}).");
+    let _ = writeln!(out, "- ASK (2-3 lines): sharp, natural opening questions for the human targeting (a) hidden vetoes / non-negotiables / environment extremes, (b) hard budget, timeline or equipment caps, (c) the #1 unspoken warrant, and (d) any DOMAIN CRUX CHECKLIST item above the goal does not already settle. Ask about concrete things (\u{201c}does anyone have allergies or dietary restrictions?\u{201d}, \u{201c}what temperature range must this survive?\u{201d}), never abstract labels (genre, style, \u{201c}what do you prefer?\u{201d}).");
+    let _ = writeln!(out, "- CHECKLIST: for each DOMAIN CRUX CHECKLIST item, record it (VETO/CAP/LEAD/WARRANT) only when the goal clearly implies it; otherwise ask about it in ASK \u{2014} never invent a settled fact to tick it off.");
     let _ = writeln!(out, "- DELTA ONLY: emit each fact at most once, never repeat unchanged facts; omit a directive with nothing new. One short line per fact, no JSON.");
     let _ = writeln!(out, "\nOUTPUT FORMAT:\n{}\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts). No JSON, no prose, no markdown fences.", atomic_schema_hint());
     out
@@ -2140,6 +2331,16 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
     }
     let _ = writeln!(out, "\n## SOLVER DIAGNOSTIC BRIEF (exactly 5 lines, verified Rust solver output on the graph BEFORE this answer)");
     let _ = writeln!(out, "{}", build_solver_brief(state, diag));
+    // Iteration 4: explicit checklist state (brief line 5 also carries the
+    // first unaddressed item) so tiny models confirm/probe, not invent.
+    let _ = writeln!(out, "\n## DOMAIN CRUX CHECKLIST (confirm or probe unaddressed items; never invent settled facts)");
+    {
+        let haystack = checklist_haystack_tokens(state);
+        for item in surfacing_checklist_items(state) {
+            let mark = if checklist_item_addressed(&item, &haystack) { "addressed" } else { "unaddressed" };
+            let _ = writeln!(out, "- [{}] {}", mark, one_line(&item));
+        }
+    }
     let _ = writeln!(out, "\nGRAPH_DIMENSIONS:");
     match &graph.morphology {
         Some(field) => {
@@ -2206,7 +2407,7 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
     let _ = writeln!(out, "\nINSTRUCTIONS:");
     let _ = writeln!(out, "- Convert ONLY what the user just stated (USER_ANSWER, in light of ASKED_THIS_TURN and the transcript) into Micro-DSL delta lines \u{2014} never leave a stated fact as prose only: vetoes/non-negotiables/allergy-style prohibitions and environment extremes => VETO (one line each, \"No X because Y\"); numeric budget/schedule/time caps the user states or confirms => CAP (<metric> <= <num> <unit> HARD); lead/prep/bake/build windows => LEAD (<task> <min>..<max> <unit>); candidates the user rules out or that fail a stated constraint => REJECT (<candidate> :: <reason>); hidden assumptions the answer reveals => WARRANT (<claim> :: assumes <what could break it>). If the user clearly CHOSE one named archetype over another, emit ONLY the chosen archetype (exact earlier name) as an ARCHETYPE line and each beaten alternative as a REJECT line \"<alternative> :: user chose <chosen> instead\". If the answer says roughly-equal/depends/defer/not sure, do NOT force a choice and do NOT re-ask the abstract label \u{2014} instead surface concrete contrasting archetypes or boundary scenarios in ASK lines (and ARCHETYPE lines when a genuinely new concrete option emerges) so latent preferences surface through concrete choices.");
     let _ = writeln!(out, "- NEVER ask the user to confirm a budget, time, scope or equipment limit that the opening goal or transcript already states \u{2014} those are settled facts, not probes. Spend questions on hidden vetoes, solver conflicts (brief lines 1-3), warrants (line 4) and unprobed cruxes (line 5) instead.");
-    let _ = writeln!(out, "- ASK (2-3 lines): razor-sharp natural questions grounded in BOTH the transcript and the Solver Diagnostic Brief: (a) resolve any conflict / border tail-risk / STNU squeeze from brief lines 1-3 (name the exact members, ceilings or squeezed link from the brief); (b) explicitly challenge the #1 unspoken warrant or blind spot from brief line 4 (\u{201c}what if <assumption> is false \u{2014} would you still pick X?\u{201d}); (c) confirm or probe the unprobed cruxes from brief line 5 (provisional caps, unasked veto scenarios, wide-open dimensions) with concrete contrasting archetypes or boundary cases (\u{201c}what happens if \u{2026}?\u{201d}). Reference concrete names, numbers and ceilings from the brief/transcript; never ask abstract genre/style/category labels.");
+    let _ = writeln!(out, "- ASK (1-2 lines): the sharpest grill-style follow-ups, each grounded in BOTH the transcript and the Solver Diagnostic Brief and naming the exact evidence: (a) resolve any detected conflict/tension, border tail-risk or STNU squeeze from brief lines 1-3 (name the exact members, ceilings or squeezed link from the brief \u{2014} never a generic question); (b) explicitly challenge the #1 unspoken assumption/warrant or blind spot from brief line 4 (\u{201c}what if <assumption> is false \u{2014} would you still pick X?\u{201d}); (c) confirm or probe the first unaddressed DOMAIN CRUX CHECKLIST item and the unprobed cruxes from brief line 5 (provisional caps, unasked veto scenarios, wide-open dimensions) with concrete contrasting archetypes or boundary cases at their worst realistic moment (\u{201c}what happens if \u{2026}?\u{201d}). Whenever the user is unsure or roughly equal, offer concrete contrasting archetypes by full name/description instead of an abstract label. Reference concrete names, numbers and ceilings from the brief/transcript; never ask abstract genre/style/category labels and never ask the user to re-confirm a limit already stated.");
     let _ = writeln!(out, "- DELTA ONLY: never repeat facts already recorded in earlier turns unless the user restated or corrected them; omit a directive entirely when nothing new was stated (ASK lines for the next probe are still expected). One short line per fact, no numbers except inside CAP/LEAD lines.");
     let _ = writeln!(out, "OUTPUT FORMAT:\n{}\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts). No JSON, no prose, no markdown fences.", atomic_schema_hint());
     out
@@ -2413,7 +2614,11 @@ fn probe_priority_tier(state: &ElicitationSessionState, diag: &WorkspaceDiagnost
             let is_concrete_clash = probe.id == "boundary_scenario-concrete-archetype-clash";
             if is_user_veto || is_stnu { 0 } else if is_atomic_veto || is_concrete_clash { 1 } else { 3 }
         }
-        ElicitationMoveKind::SpaceSplitter => if is_resplit(state, probe) { 4 } else { 1 },
+        ElicitationMoveKind::SpaceSplitter => {
+            // Coverage archetype probe is a first-class crux, never a resplit.
+            if probe.id == "space_splitter-coverage-archetypes" { 1 }
+            else if is_resplit(state, probe) { 4 } else { 1 }
+        }
         ElicitationMoveKind::ExpandedTradeoff => {
             let is_provisional = probe.target_ids.iter().any(|t| state.graph.resource_borders.iter().any(|b| &b.id == t && b.provisional));
             let is_at_risk = probe.target_ids.iter().any(|t| diag.resource_borders.iter().any(|b| &b.id == t && matches!(b.state, BorderState::Overrun | BorderState::TailRisk | BorderState::Stretch)));
@@ -2710,6 +2915,50 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
             }
         }
     }
+    // 9. Iteration 4 coverage probes: the first gated domain-checklist
+    // item still unaddressed, and the archetype-count minimum. These keep
+    // STOP gated (see coverage_block_reason) while giving the user one
+    // concrete thing to settle per turn instead of an abstract re-ask.
+    if let Some(item) = gated_unaddressed_checklist_items(state).first().cloned() {
+        let probe_id = checklist_probe_id(&item);
+        if !already_asked(state, &probe_id) {
+            probes.push(base_probe(
+                probe_id,
+                ElicitationMoveKind::HiddenWarrant,
+                format!("Domain checklist crux: {item}. Is this settled as a veto, cap, or warrant \u{2014} or still an open spike? What would change the leading archetype?"),
+                "Coverage gate: unaddressed general domain checklist item from Solver Brief line 5 \u{2014} confirm or probe it instead of inventing an off-target crux.".to_string(),
+                "Settled \u{2014} record it as a veto, cap, or warrant",
+                "Still open \u{2014} add a spike or fallback",
+                vec![], None, 1.05, vec![format!("checklist: {item}")], BTreeMap::new(),
+            ));
+        }
+    }
+    if let Some(block) = archetype_coverage_block(state)
+        && !already_asked(state, "space_splitter-coverage-archetypes")
+    {
+        let explored = explored_archetypes(state);
+        let has_arch_dim = graph.morphology.as_ref().is_some_and(|f| f.dimensions.iter().any(|d| d.id == "archetype"));
+        let full = |opt: &str| graph.modules.iter()
+            .find(|m| m.id.starts_with("arch-") && (m.name == opt || m.purpose.starts_with(opt)))
+            .map_or_else(|| opt.to_string(), |m| truncate(&m.purpose, 200));
+        let contrast = explored.iter().take(2).map(|o| full(o)).collect::<Vec<_>>().join(" \u{2014} versus \u{2014} ");
+        let question = if contrast.is_empty() {
+            format!("Coverage gate: {block}. Name a genuinely contrasting concrete archetype we have not tried, at its worst realistic moment.")
+        } else {
+            format!("Coverage gate: {block}. Confront {contrast} at their worst realistic moment \u{2014} and name a genuinely contrasting concrete archetype we have not tried, or confirm none beats these.")
+        };
+        probes.push(base_probe(
+            "space_splitter-coverage-archetypes".to_string(),
+            ElicitationMoveKind::SpaceSplitter,
+            question,
+            "Coverage-gated stopping: at least 3 distinct archetypes must be explored (or one explicitly locked after seeing alternatives) before EIG may halt.".to_string(),
+            explored.first().map(String::as_str).unwrap_or("Propose a new concrete archetype"),
+            explored.get(1).map(String::as_str).unwrap_or("Confirm no better contrasting archetype exists"),
+            vec!["archetype".to_string()],
+            has_arch_dim.then_some("archetype".to_string()),
+            1.0, vec![block], BTreeMap::new(),
+        ));
+    }
     // Dedup by id, first (most urgent) wins.
     let mut seen = BTreeSet::new();
     probes.retain(|p| seen.insert(p.id.clone()));
@@ -2814,6 +3063,11 @@ fn has_unprobed_cruxes(state: &ElicitationSessionState, diag: &WorkspaceDiagnost
     {
         return true;
     }
+    // Iteration 4 coverage cruxes: archetype-count deficit and any
+    // gated domain-checklist item still unaddressed/unprobed count as
+    // line-5 cruxes for stopping purposes.
+    if archetype_coverage_block(state).is_some() { return true; }
+    if !gated_unaddressed_checklist_items(state).is_empty() { return true; }
     false
 }
 
@@ -2828,8 +3082,28 @@ fn is_crux_probe(state: &ElicitationSessionState, probe: &ProbeCard) -> bool {
         ElicitationMoveKind::ExpandedTradeoff => probe.target_ids.iter().any(|t| state.graph.resource_borders.iter().any(|b| &b.id == t && b.provisional)),
         ElicitationMoveKind::BoundaryScenario => (is_stnu_probe(probe) && !state.graph.temporal_links.is_empty())
             || probe.target_ids.iter().any(|t| state.graph.scenarios.iter().any(|s| &s.id == t && s.is_veto_invariant && !scenario_confirmed(state, &s.id))),
-        ElicitationMoveKind::HiddenWarrant => false,
+        ElicitationMoveKind::HiddenWarrant => probe.id.starts_with("hidden_warrant-checklist-"),
     }
+}
+
+/// Last-resort coverage probe used when every stop path is gated but no
+/// synthesized/candidate probe remains: ask for the missing concrete
+/// fact directly. The turn-indexed id keeps it askable on later turns
+/// (each answer advances the minimum-turns coverage) without looping
+/// on one identical card within the same turn.
+fn emergency_coverage_probe(state: &ElicitationSessionState, reason: &str) -> ProbeCard {
+    let id = format!("hidden_warrant-coverage-gate-{}", state.turn_history.len());
+    let mut probe = base_probe(
+        id,
+        ElicitationMoveKind::HiddenWarrant,
+        format!("Coverage gate before stopping: {reason}. What concrete archetype, veto, cap, or warrant are we still missing \u{2014} and what would change the leading plan?"),
+        "Coverage-gated stopping (Iteration 4): EIG must not halt on an impoverished graph; surface the missing crux before converging.".to_string(),
+        "Settled \u{2014} record the missing fact as a veto, cap, or warrant",
+        "Still open \u{2014} add a spike or a contrasting archetype",
+        vec![], None, 1.0, vec![reason.to_string()], BTreeMap::new(),
+    );
+    probe.sanitize();
+    probe
 }
 
 fn finish_probe_selection(state: &mut ElicitationSessionState, chosen: ProbeCard, ranked: Vec<ProbeCard>, divergence: f64, plan_mass: BTreeMap<String, f64>) -> ProbeSelection {
@@ -2862,6 +3136,9 @@ pub fn select_next_probe(state: &mut ElicitationSessionState) -> ProbeSelection 
     if state.diagnostics.is_none() { state.diagnostics = Some(WorkspaceSolver::new().analyze(&state.graph)); }
     let diag = state.diagnostics.clone().expect("diagnostics just ensured");
     let unprobed_cruxes = has_unprobed_cruxes(state, &diag);
+    // Iteration 4 coverage gate: EIG/behavioural stopping may never halt
+    // on an impoverished graph (see coverage_block_reason).
+    let coverage_reason = coverage_block_reason(state, &diag);
     let mut divergence = 0.0f64;
     let mut plan_mass: BTreeMap<String, f64> = BTreeMap::new();
     if !state.hypotheses.is_empty() {
@@ -2871,9 +3148,11 @@ pub fn select_next_probe(state: &mut ElicitationSessionState) -> ProbeSelection 
             divergence = stopping.divergence;
             plan_mass = stopping.plan_mass.clone();
             state.divergence = Some(divergence);
-            if stopping.halt && unprobed_cruxes {
+            if stopping.halt && (unprobed_cruxes || coverage_reason.is_some()) {
                 // STOP suppressed: core dimensions or provisional borders
-                // remain unprobed; fall through to normal selection below.
+                // remain unprobed, or the coverage gate blocks (archetype
+                // count / minimum turns / checklist); fall through to
+                // normal selection below.
             } else if stopping.halt {
                 // Behavioral convergence stops *plan-selection* probing (space
                 // splitters), but solver-diagnostic probes (tensions, open
@@ -2906,7 +3185,7 @@ pub fn select_next_probe(state: &mut ElicitationSessionState) -> ProbeSelection 
                 return finish_stop_selection(state, stopping.reason.clone(), vec![], divergence, plan_mass);
             }
         }
-    } else if let Some(m) = &diag.morphology && !m.feasibility_count_capped && m.feasibility_surviving == 1 && !unprobed_cruxes {
+    } else if let Some(m) = &diag.morphology && !m.feasibility_count_capped && m.feasibility_surviving == 1 && !unprobed_cruxes && coverage_reason.is_none() {
             let reason = "Exactly one feasible morphological configuration survives: further probing cannot split the space.".to_string();
             state.divergence = Some(0.0);
             return finish_stop_selection(state, reason, vec![], 0.0, plan_mass);
@@ -2937,10 +3216,17 @@ pub fn select_next_probe(state: &mut ElicitationSessionState) -> ProbeSelection 
             let chosen = ordered[0].clone();
             return finish_probe_selection(state, chosen, ordered, divergence, plan_mass);
         }
+        if let Some(reason) = &coverage_reason {
+            // Coverage-gated STOP: no candidate remains but the graph is
+            // still impoverished — ask for the missing fact directly
+            // instead of halting (Iteration 4).
+            let emergency = emergency_coverage_probe(state, reason);
+            return finish_probe_selection(state, emergency.clone(), vec![emergency], divergence, plan_mass);
+        }
         let reason = "No remaining candidate probes: surviving space is fully probed or forced.".to_string();
         return finish_stop_selection(state, reason, ranked, divergence, plan_mass);
     }
-    if !unprobed_cruxes && !state.hypotheses.is_empty() && ranked[0].plan_eig_bits.is_some_and(|e| e < MIN_PLAN_EIG_BITS) {
+    if !unprobed_cruxes && coverage_reason.is_none() && !state.hypotheses.is_empty() && ranked[0].plan_eig_bits.is_some_and(|e| e < MIN_PLAN_EIG_BITS) {
         let reason = "No remaining probe discriminates between winning plans (Plan-Decision EIG below threshold): behavioral convergence — route open items to a scout or spike.".to_string();
         return finish_stop_selection(state, reason, ranked, divergence, plan_mass);
     }
@@ -3110,6 +3396,32 @@ fn bundle_probe_addressed(probe: &ProbeCard, answer: &str, diff: &GraphDiff) -> 
     // by a list of vetoes recorded as constraints/rejections). Without
     // this, a bundled atomic question the user plainly answered would be
     // re-asked next turn and burn the budget.
+    // Iteration 4: checklist/coverage probes count as addressed when the
+    // answer or translated facts either add an archetype dimension or
+    // engage at least two significant tokens of the probe evidence text
+    // (the checklist item / coverage deficit), mirroring llm_atomic-.
+    if probe.id.starts_with("hidden_warrant-checklist-") || probe.id == "space_splitter-coverage-archetypes" {
+        if diff.dimensions_add.iter().any(|d| d.id == "archetype") { return true; }
+        let mut hay = answer.to_ascii_lowercase();
+        for s in diff.scenarios_add.iter().flat_map(|s| [s.stimulus.clone(), s.expected_outcome.clone()])
+            .chain(diff.arguments_add.iter().flat_map(|a| {
+                let mut parts = vec![a.argument.claim.clone(), a.argument.warrant.clone()];
+                parts.extend(a.argument.undercutters.iter().cloned());
+                parts.extend(a.argument.grounds.iter().cloned());
+                parts
+            }))
+            .chain(diff.dimensions_add.iter().flat_map(|d| d.options.iter().cloned()))
+            .chain(diff.non_goals_add.iter().cloned())
+            .chain(diff.notes.iter().cloned())
+            .chain(diff.borders_add.iter().chain(diff.borders_update.iter()).flat_map(|b| [b.id.clone(), b.label.clone()]))
+        {
+            hay.push(' ');
+            hay.push_str(&s.to_ascii_lowercase());
+        }
+        let evidence_text = probe.solver_evidence.join(" ");
+        let hits = significant_fact_tokens(&evidence_text).iter().filter(|t| hay.contains(t.as_str())).count();
+        if hits >= 2 { return true; }
+    }
     if probe.id.starts_with("llm_atomic-") {
         let mut hay = answer.to_ascii_lowercase();
         for s in diff.scenarios_add.iter().flat_map(|s| [s.stimulus.clone(), s.expected_outcome.clone()])
@@ -3243,6 +3555,7 @@ mod tests {
                 crate::domains::DomainDimensionSeed { id: "power_architecture".to_string(), label: "Power Source".to_string(), description: "Primary cell chemistry".to_string() },
                 crate::domains::DomainDimensionSeed { id: "compute_and_rf".to_string(), label: "Compute & RF".to_string(), description: "Radio choice".to_string() },
             ],
+            crux_checklist: vec![],
             scouts: BTreeMap::new(), compilers: BTreeMap::new(),
         }
     }
@@ -4003,6 +4316,124 @@ mod tests {
     }
 
     #[test]
+    fn coverage_gate_blocks_premature_stop_on_impoverished_graph() {
+        // Converged hypotheses + archetype splitter already asked, but only
+        // 2 archetypes explored: EIG must not halt (Iteration 4 gate).
+        let mut graph = empty_graph();
+        graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Alpha approach".to_string(), "Beta approach".to_string()] }], incompatibilities: vec![] });
+        let mut state = ElicitationSessionState::new(graph, "goal");
+        state.hypotheses = vec![hyp_of("h1", "archetype=Alpha approach"), hyp_of("h2", "archetype=Alpha approach")];
+        let key = splitter_probe_id("archetype", &["Alpha approach".to_string(), "Beta approach".to_string()]);
+        state.turn_history.push(SessionTurn { turn: 1, user_answer: "Alpha approach fits best".to_string(), probe_id: Some(key), probe_ids: vec![], probe_kind: Some(ElicitationMoveKind::SpaceSplitter), observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        assert!(coverage_block_reason(&state, &diag).is_some(), "coverage gate must block");
+        let selection = select_next_probe(&mut state);
+        assert!(!selection.stopped, "STOP fired on impoverished graph: {selection:?}");
+        let probe = selection.probe.expect("coverage probe emitted");
+        assert_eq!(probe.id, "space_splitter-coverage-archetypes", "{probe:?}");
+    }
+
+    #[test]
+    fn coverage_gate_allows_stop_with_three_archetypes_and_confirmed_turns() {
+        let mut graph = empty_graph();
+        graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Alpha approach".to_string(), "Beta approach".to_string(), "Gamma approach".to_string()] }], incompatibilities: vec![] });
+        graph.morphology_commitments.locked.insert("archetype".to_string(), "Alpha approach".to_string());
+        let mut state = ElicitationSessionState::new(graph, "goal");
+        state.domain_pack = Some(pack());
+        state.hypotheses = vec![hyp_of("h1", "archetype=Alpha approach"), hyp_of("h2", "archetype=Alpha approach")];
+        for turn in 1..=3usize {
+            state.turn_history.push(SessionTurn { turn, user_answer: format!("answer {turn}"), probe_id: None, probe_ids: vec![], probe_kind: None, observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        }
+        assert_eq!(completed_user_turns(&state), 3);
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        assert!(coverage_block_reason(&state, &diag).is_none(), "coverage satisfied");
+        let selection = select_next_probe(&mut state);
+        assert!(selection.stopped && selection.probe.is_none(), "{selection:?}");
+    }
+
+    #[test]
+    fn coverage_archetype_block_clears_once_coverage_probe_asked_p2_1() {
+        // Legitimately 2-option problem: gate blocks until the coverage
+        // probe has been asked, then clears so the session can stop.
+        let mut graph = empty_graph();
+        graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Alpha approach".to_string(), "Beta approach".to_string()] }], incompatibilities: vec![] });
+        let mut state = ElicitationSessionState::new(graph, "goal");
+        state.domain_pack = Some(pack());
+        state.hypotheses = vec![hyp_of("h1", "archetype=Alpha approach"), hyp_of("h2", "archetype=Alpha approach")];
+        assert!(archetype_coverage_block(&state).is_some(), "2 archetypes must block before any coverage probe");
+        let splitter_key = splitter_probe_id("archetype", &["Alpha approach".to_string(), "Beta approach".to_string()]);
+        state.turn_history.push(SessionTurn { turn: 1, user_answer: "roughly equal".to_string(), probe_id: Some(splitter_key), probe_ids: vec![], probe_kind: Some(ElicitationMoveKind::SpaceSplitter), observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        assert!(archetype_coverage_block(&state).is_some(), "archetype splitter alone does not clear the coverage block");
+        state.turn_history.push(SessionTurn { turn: 2, user_answer: "no third archetype exists".to_string(), probe_id: Some("space_splitter-coverage-archetypes".to_string()), probe_ids: vec![], probe_kind: Some(ElicitationMoveKind::SpaceSplitter), observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        assert!(archetype_coverage_block(&state).is_none(), "coverage probe asked must clear the block (liveness)");
+        state.turn_history.push(SessionTurn { turn: 3, user_answer: "confirmed".to_string(), probe_id: None, probe_ids: vec![], probe_kind: None, observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        assert!(coverage_block_reason(&state, &diag).is_none(), "no remaining coverage block");
+        let selection = select_next_probe(&mut state);
+        assert!(selection.stopped && selection.probe.is_none(), "{selection:?}");
+        // Emergency coverage-gate probes clear the block the same way.
+        let mut state2 = ElicitationSessionState::new(state.graph.clone(), "goal");
+        state2.domain_pack = Some(pack());
+        assert!(archetype_coverage_block(&state2).is_some());
+        state2.turn_history.push(SessionTurn { turn: 1, user_answer: "settled".to_string(), probe_id: Some("hidden_warrant-coverage-gate-1".to_string()), probe_ids: vec![], probe_kind: Some(ElicitationMoveKind::HiddenWarrant), observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        assert!(archetype_coverage_block(&state2).is_none(), "emergency coverage probe asked must clear the block");
+    }
+
+    #[test]
+    fn provisional_default_borders_do_not_address_checklist_p2_2() {
+        // A provisional pack-seeded border label alone must not mark a
+        // checklist item addressed; confirming the border (clearing
+        // `provisional`) does.
+        let mut p = pack();
+        p.crux_checklist = vec!["All-in unit & NRE cost ceiling".to_string()];
+        let mut graph = empty_graph();
+        graph.resource_borders.push(ResourceBorder { provisional: true, id: "unit_bom_usd".to_string(), label: "Target Unit BOM Cost".to_string(), ceiling: 100.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None });
+        let mut state = ElicitationSessionState::new(graph, "goal");
+        state.domain_pack = Some(p);
+        let haystack = checklist_haystack_tokens(&state);
+        assert!(!checklist_item_addressed("All-in unit & NRE cost ceiling", &haystack), "provisional seeded border must not address: {haystack:?}");
+        assert_eq!(gated_unaddressed_checklist_items(&state).len(), 1);
+        state.graph.resource_borders[0].provisional = false;
+        let haystack2 = checklist_haystack_tokens(&state);
+        assert!(checklist_item_addressed("All-in unit & NRE cost ceiling", &haystack2), "confirmed border must address: {haystack2:?}");
+        assert!(gated_unaddressed_checklist_items(&state).is_empty());
+    }
+
+    #[test]
+    fn checklist_surfaces_in_brief_line5_and_synthesizes_probe_until_addressed() {
+        let mut p = pack();
+        p.crux_checklist = vec![
+            "operating environment enclosure protection field".to_string(),
+            "energy source duty cycle lifetime budget".to_string(),
+        ];
+        let mut graph = empty_graph();
+        graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Alpha approach".to_string(), "Beta approach".to_string(), "Gamma approach".to_string()] }], incompatibilities: vec![] });
+        let mut state = ElicitationSessionState::new(graph, "goal");
+        state.domain_pack = Some(p.clone());
+        state.hypotheses = vec![hyp_of("h1", "archetype=Alpha approach")];
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        let brief = build_solver_brief(&state, &diag);
+        let lines: Vec<&str> = brief.lines().collect();
+        assert_eq!(lines.len(), 5, "{brief}");
+        assert!(lines[4].contains("checklist:") && lines[4].contains("operating environment"), "line5: {}", lines[4]);
+        let probes = synthesize_probes(&state, &diag);
+        assert!(probes.iter().any(|pr| pr.id.starts_with("hidden_warrant-checklist-")), "{probes:?}");
+        let t0 = build_turn0_prompt("goal", "hardware-design", Some(&p));
+        assert!(t0.contains("DOMAIN CRUX CHECKLIST") && t0.contains("operating environment enclosure protection field"), "{t0}");
+        let tp = build_turn_prompt(&state, "answer");
+        assert!(tp.contains("DOMAIN CRUX CHECKLIST") && tp.contains("[unaddressed]"), "{tp}");
+        assert!(tp.contains("ASK (1-2 lines)"), "{tp}");
+        // Addressing the first item in the graph moves the probe/brief on.
+        state.graph.scenarios.push(ScenarioTest { id: "sc_thermal".to_string(), module_id: None, stimulus: "operating environment and enclosure protection verified in the field".to_string(), context: "enclosure".to_string(), expected_outcome: "operating environment enclosure protection holds".to_string(), is_veto_invariant: false });
+        let diag2 = WorkspaceSolver::new().analyze(&state.graph);
+        let brief2 = build_solver_brief(&state, &diag2);
+        assert!(!brief2.lines().nth(4).unwrap().contains("operating environment enclosure protection field"), "{brief2}");
+        let probes2 = synthesize_probes(&state, &diag2);
+        let first_item = "operating environment enclosure protection field";
+        assert!(probes2.iter().all(|pr| pr.id != checklist_probe_id(first_item)), "{probes2:?}");
+    }
+
+    #[test]
     fn unsure_answer_triggers_concrete_archetype_clash_and_splitter_quotes_full_archetypes() {
         let mut graph = empty_graph();
         graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Robot repair workshop".to_string(), "Memory garden restoration".to_string(), "Postcard delivery".to_string()] }], incompatibilities: vec![] });
@@ -4230,10 +4661,18 @@ mod tests {
         assert!(thought.archetypes[0].starts_with("Real arch"), "{thought:?}");
         assert!(thought.constraints_or_vetoes.is_empty(), "think-block veto must not inject: {thought:?}");
         assert!(parse_micro_dsl("<think>ARCHETYPE: Fake :: x\nVETO: never closed").is_none(), "unclosed think block drops the rest");
-        // P1-5: uppercase-only tags — ordinary prose never injects facts.
-        assert!(parse_micro_dsl("archetype: lower :: x\nask: why?").is_none());
+        // Iteration 4: the seven canonical tags accept exact lowercase;
+        // aliases and title/mixed case stay rejected so prose never injects.
+        let lower = parse_micro_dsl("archetype: lower :: x\nask: why?\nveto: No x anywhere\ncap: budget <= 30 USD HARD\nreject: y :: z\nwarrant: claim :: assumes d\nlead: task 1..2 days").expect("lowercase canonical tags");
+        assert_eq!(lower.archetypes.len(), 1, "{lower:?}");
+        assert_eq!(lower.next_questions, vec!["why?".to_string()]);
+        assert_eq!(lower.constraints_or_vetoes.len(), 2, "veto + lead-as-constraint: {lower:?}");
+        assert_eq!(lower.caps_or_borders.len(), 1, "{lower:?}");
+        assert_eq!(lower.rejected_with_reason.len(), 1, "{lower:?}");
+        assert_eq!(lower.unspoken_warrants.len(), 1, "{lower:?}");
+        assert!(parse_micro_dsl("constraint: lower alias\nquestion: lower alias?").is_none(), "lowercase aliases must not parse");
         assert!(parse_micro_dsl("Constraint: I need to think\nQuestion: why not?").is_none());
-        assert!(parse_micro_dsl("Archetype: Mixed case :: x").is_none());
+        assert!(parse_micro_dsl("Archetype: Mixed case :: x").is_none(), "titlecase canonical tags must not parse");
         // UPPERCASE aliases still work.
         let alias = parse_micro_dsl("CONSTRAINT: No peanuts\nQUESTION: Which cap?").expect("uppercase aliases");
         assert_eq!(alias.constraints_or_vetoes.len(), 1);
