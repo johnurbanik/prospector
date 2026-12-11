@@ -254,12 +254,15 @@ impl LlmProvider {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.2,
-            // Structured GraphDiff JSON never legitimately needs anywhere
-            // near this many tokens; the cap bounds runaway generations
-            // from tiny local models against very large server contexts
-            // (observed: K2-Horizon step generations exceeding the socket
-            // read timeout). Remote frontier endpoints ignore or accept it.
-            "max_tokens": 8192,
+            // AtomicFacts JSON content is small, but reasoning models
+            // (LFM3-1.7B) burn ~8-25k tokens in reasoning_content BEFORE
+            // emitting any content \u{2014} an 8192 cap starved LFM3 to
+            // finish_reason=length with empty content (observed directly).
+            // 24576 bounds runaways (K2-Horizon step generations once
+            // exceeded the socket read timeout uncapped against a 131k
+            // context) while letting reasoning finish. Remote frontier
+            // endpoints ignore or accept it.
+            "max_tokens": 24576,
         }).to_string();
         let display = display_base_url(&base_url);
         let (_status, text) = http_request("POST", &base_url, "/chat/completions", api_key.as_deref(), Some(&body))?;
@@ -295,6 +298,58 @@ impl LlmProvider {
             .unwrap_or_else(|| "default".to_string());
         if let Ok(mut guard) = cache.lock() { guard.insert(key, discovered.clone()); }
         discovered
+    }
+
+    /// Elicitation v2 bridge completion: parse AtomicFacts (the flat
+    /// 6-key schema), translate deterministically to a GraphDiff against
+    /// `graph`, and return the diff. A legacy GraphDiff reply (provider
+    /// ignoring the AtomicFacts prompt) is accepted as-is when non-empty.
+    /// Exactly one validate-and-repair round runs when neither parse
+    /// yields content; a reply that parses to an empty object is a no-op
+    /// diff (session seeding / deterministic narrowing still apply),
+    /// matching the previous GraphDiff `{}` behaviour.
+    pub fn complete_atomic_or_diff(&self, prompt: &str, graph: &prospector_core::models::ProspectGraph) -> Result<prospector_core::elicitation::GraphDiff, String> {
+        use prospector_core::elicitation::{AtomicFacts, GraphDiff, facts_to_diff};
+        fn nonempty_diff(d: &GraphDiff) -> bool {
+            d.title.is_some() || d.vision_statement.is_some() || !d.non_goals_add.is_empty()
+                || !d.dimensions_add.is_empty() || !d.incompatibilities_add.is_empty() || !d.nogoods_add.is_empty()
+                || !d.option_costs_add.is_empty() || !d.locked_add.is_empty() || !d.borders_add.is_empty()
+                || !d.borders_update.is_empty() || !d.modules_add.is_empty() || !d.arguments_add.is_empty()
+                || !d.seams_add.is_empty() || !d.scenarios_add.is_empty() || !d.temporal_links_add.is_empty()
+                || !d.hypotheses_add.is_empty() || d.hypotheses_replace.as_ref().is_some_and(|h| !h.is_empty())
+                || !d.probes.is_empty() || !d.notes.is_empty()
+        }
+        fn attempt(raw: &str, graph: &prospector_core::models::ProspectGraph) -> Result<Option<GraphDiff>, String> {
+            if let Ok(facts) = parse_json::<AtomicFacts>(raw)
+                && !facts.is_empty() { return Ok(Some(facts_to_diff(&facts, graph))); }
+            if let Ok(diff) = parse_json::<GraphDiff>(raw) {
+                if nonempty_diff(&diff) { return Ok(Some(diff)); }
+                return Ok(None);
+            }
+            Err("no parseable AtomicFacts or GraphDiff JSON".to_string())
+        }
+        let raw = self.complete(prompt)?;
+        match attempt(&raw, graph) {
+            Ok(Some(diff)) => Ok(diff),
+            Ok(None) => {
+                let repair = repair_prompt(prompt, "expected AtomicFacts JSON with exactly the 6 keys archetypes/constraints_or_vetoes/caps_or_borders/rejected_with_reason/unspoken_warrants/next_questions, each an array of strings", &raw);
+                let raw2 = self.complete(&repair)?;
+                match attempt(&raw2, graph) {
+                    Ok(Some(diff)) => Ok(diff),
+                    Ok(None) => Ok(GraphDiff::default()),
+                    Err(e) => Err(format!("JSON validation failed after 1 repair round: {e}")),
+                }
+            }
+            Err(first_err) => {
+                let repair = repair_prompt(prompt, &first_err, &raw);
+                let raw2 = self.complete(&repair)?;
+                match attempt(&raw2, graph) {
+                    Ok(Some(diff)) => Ok(diff),
+                    Ok(None) => Ok(GraphDiff::default()),
+                    Err(e) => Err(format!("JSON validation failed after 1 repair round: {e} (first error: {first_err})")),
+                }
+            }
+        }
     }
 
     /// Completion parsed as JSON value `T`, with exactly one deterministic
@@ -745,6 +800,52 @@ fn node_stub(kind: &str, id: &str, title: &str) -> serde_json::Value {
 /// as scalars, and list-shaped fields as objects. Normalise those shapes
 /// onto the canonical schema before typed parsing.
 fn normalize_container_drift(map: &mut serde_json::Map<String, serde_json::Value>) {
+    // Elicitation v2 AtomicFacts drift: alias keys onto the canonical six,
+    // bare strings/numbers become one-element lists, and object entries
+    // ({"name": ..., "description": ...}) flatten to "name :: description".
+    for (alias, canonical) in [
+        ("archetype", "archetypes"), ("constraints", "constraints_or_vetoes"),
+        ("vetoes", "constraints_or_vetoes"), ("caps", "caps_or_borders"),
+        ("borders", "caps_or_borders"), ("rejected", "rejected_with_reason"),
+        ("rejected_candidates", "rejected_with_reason"), ("warrants", "unspoken_warrants"),
+        ("unspoken_warrant", "unspoken_warrants"), ("next_question", "next_questions"),
+        ("questions", "next_questions"),
+    ] {
+        if let Some(v) = map.remove(alias) {
+            match map.get_mut(canonical) {
+                None => { map.insert(canonical.to_string(), v); }
+                Some(existing) => {
+                    let wrap = |x: serde_json::Value| match x { serde_json::Value::Array(a) => a, other => vec![other] };
+                    let mut merged = wrap(existing.clone());
+                    merged.extend(wrap(v));
+                    *existing = serde_json::Value::Array(merged);
+                }
+            }
+        }
+    }
+    for key in ["archetypes", "constraints_or_vetoes", "caps_or_borders", "rejected_with_reason", "unspoken_warrants", "next_questions"] {
+        let flattened: Option<serde_json::Value> = match map.get(key).cloned() {
+            Some(v @ serde_json::Value::String(_)) | Some(v @ serde_json::Value::Number(_)) | Some(v @ serde_json::Value::Bool(_)) => Some(serde_json::Value::Array(vec![serde_json::Value::String(match v { serde_json::Value::String(s) => s, other => other.to_string() })])),
+            Some(serde_json::Value::Array(items)) => Some(serde_json::Value::Array(items.iter().map(|item| match item {
+                serde_json::Value::String(_) => item.clone(),
+                serde_json::Value::Object(o) => {
+                    let head = ["name", "title", "label", "candidate", "question", "text", "id"].iter().find_map(|k| o.get(*k).and_then(|x| x.as_str())).unwrap_or_default().to_string();
+                    let tail = ["description", "detail", "details", "reason", "warrant", "spike", "content", "statement"].iter().find_map(|k| o.get(*k).and_then(|x| x.as_str())).unwrap_or_default().to_string();
+                    let text = match (head.is_empty(), tail.is_empty()) {
+                        (false, false) => format!("{head} :: {tail}"),
+                        (false, true) => head,
+                        (true, false) => tail,
+                        (true, true) => serde_json::Value::Object(o.clone()).to_string(),
+                    };
+                    serde_json::Value::String(text)
+                }
+                other => serde_json::Value::String(other.to_string()),
+            }).collect())),
+            Some(serde_json::Value::Object(o)) => Some(serde_json::Value::Array(vec![serde_json::Value::String(serde_json::Value::Object(o).to_string())])),
+            _ => None,
+        };
+        if let Some(v) = flattened { map.insert(key.to_string(), v); }
+    }
     for key in ["decisions", "arguments"] { if let Some(v) = map.get_mut(key) { normalize_node_list(v, key); } }
     if let Some(serde_json::Value::String(s)) = map.get("argument").cloned() {
         let stub = node_stub("arguments", &s, &s);
@@ -1197,7 +1298,7 @@ fn normalize_value(v: &mut serde_json::Value) {
 /// Deterministic repair prompt: original request (truncated), the exact
 /// validation error, and the offending output (truncated).
 pub fn repair_prompt(original: &str, error: &str, bad_output: &str) -> String {
-    format!("REPAIR: your previous reply was not valid GraphDiff JSON.\nVALIDATION_ERROR: {}\n\nORIGINAL_REQUEST:\n{}\n\nINVALID_REPLY:\n{}\n\nReturn ONLY one corrected JSON object matching the schema in the original request. No prose, no markdown fences.", error, truncate(original, 9000), truncate(bad_output, 12000))
+    format!("REPAIR: your previous reply was not valid JSON for the requested schema.\nVALIDATION_ERROR: {}\n\nORIGINAL_REQUEST:\n{}\n\nINVALID_REPLY:\n{}\n\nReturn ONLY one corrected JSON object matching the schema in the original request. No prose, no markdown fences.", error, truncate(original, 9000), truncate(bad_output, 12000))
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1303,70 +1404,57 @@ fn provisional_ceiling(unit: &str) -> f64 {
     }
 }
 
-fn hardware_turn0_json(goal: &str) -> String {
-    let dim = |id: &str, label: &str, opts: &[&str]| serde_json::json!({"id": id, "label": label, "options": opts});
-    let cost = |d: &str, o: &str, lo: f64, hi: f64| serde_json::json!({"dimension": d, "option": o, "border_id": "unit_bom_usd", "lower": lo, "upper": hi});
-    let hyp = |id: &str, prior: f64, plan: &str| serde_json::json!({"id": id, "prior": prior, "winning_plan": plan, "answer_model": {}});
+fn hardware_turn0_json(_goal: &str) -> String {
     serde_json::json!({
-        "title": "Outdoor Environmental Sensor Node",
-        "vision_statement": goal,
-        "non_goals_add": ["No cellular modem or recurring SIM fees in Rev 1", "No OTA updates in the pilot"],
-        "dimensions_add": [
-            dim("power_architecture", "Power Source & Rail Topology", &["li_socl2_hybrid_cap", "lipo_rechargeable", "lifepo4_solar_trickle", "coin_cell_wildcard"]),
-            dim("compute_and_rf", "Compute / MCU & Connectivity", &["lora_sub_ghz_module", "ble_mesh", "wifi_radio", "lte_m_contrarian"]),
-            dim("mechanical_and_thermal", "Enclosure, Ingress & Thermal Path", &["ip67_sealed_abs", "ip65_pc_vented"]),
-            dim("schedule_and_fab", "Schedule & Fabrication Path", &["off_shelf_dev_carrier", "custom_2layer_carrier", "custom_4layer_pcb_contrarian"]),
-            dim("firmware_strategy", "Firmware Duty Strategy", &["duty_cycled_hourly", "event_driven_burst", "always_on_streaming_contrarian"]),
+        "archetypes": [
+            "Li-SOCl2 primary cell + hybrid pulse cap + off-the-shelf LoRa carrier :: primary lithium cell with pulse capacitor buffering LoRa TX bursts on a dev-board carrier for the pilot :: survives winter, no custom PCB delay, higher unit cost",
+            "LiFePO4 + small solar trickle + custom 2-layer carrier PCB :: rechargeable LiFePO4 topped up by a small panel on a simple custom board :: cheaper at volume, solar helps cloudy-duty budget, board lead time risk",
+            "BLE mesh + central solar gateway :: low-power BLE between nodes with one solar gateway relaying onward :: cheapest nodes, fails if sensor spacing exceeds about 80m"
         ],
-        "incompatibilities_add": [
-            {"dim_a": "power_architecture", "opt_a": "coin_cell_wildcard", "dim_b": "compute_and_rf", "opt_b": "lora_sub_ghz_module", "layer": "empirical", "reason": "Coin cell cannot source LoRa TX bursts"},
-            {"dim_a": "power_architecture", "opt_a": "coin_cell_wildcard", "dim_b": "compute_and_rf", "opt_b": "wifi_radio", "layer": "logical", "reason": "Wi-Fi TX peak exceeds coin-cell rating"},
-            {"dim_a": "compute_and_rf", "opt_a": "lte_m_contrarian", "dim_b": "power_architecture", "opt_b": "coin_cell_wildcard", "layer": "empirical", "reason": "LTE-M burst current far exceeds coin cell"},
+        "constraints_or_vetoes": [
+            "Must survive -20C winter nights without brownout because the orchard freezes",
+            "Custom PCBA fabrication lead time is 14-28 days, squeezing the 6-week pilot",
+            "No cellular modem or recurring SIM fees in Rev 1"
         ],
-        "option_costs_add": [
-            cost("power_architecture", "li_socl2_hybrid_cap", 4.5, 6.0), cost("power_architecture", "lipo_rechargeable", 0.5, 0.8),
-            cost("power_architecture", "lifepo4_solar_trickle", 3.0, 4.0), cost("power_architecture", "coin_cell_wildcard", 0.2, 0.3),
-            cost("compute_and_rf", "lora_sub_ghz_module", 6.0, 8.0), cost("compute_and_rf", "ble_mesh", 2.0, 3.0),
-            cost("compute_and_rf", "wifi_radio", 3.0, 4.0), cost("compute_and_rf", "lte_m_contrarian", 12.0, 16.0),
-            cost("mechanical_and_thermal", "ip67_sealed_abs", 3.0, 4.0), cost("mechanical_and_thermal", "ip65_pc_vented", 1.5, 2.0),
-            cost("schedule_and_fab", "off_shelf_dev_carrier", 12.0, 18.0), cost("schedule_and_fab", "custom_2layer_carrier", 8.0, 12.0),
-            cost("schedule_and_fab", "custom_4layer_pcb_contrarian", 18.0, 24.0),
+        "caps_or_borders": ["$30 USD HARD max unit BOM at qty 100", "42 days HARD pilot deadline"],
+        "rejected_with_reason": [
+            "Wi-Fi radio :: cannot cover 20 acres or last 24 months on battery",
+            "Standard LiPo pack :: cannot charge or deliver reliably at -20C",
+            "LTE-M cellular module :: module plus SIM fees bust the $30 BOM cap and the no-SIM non-goal"
         ],
-        "borders_add": [
-            {"id": "unit_bom_usd", "label": "Target Unit BOM Cost", "ceiling": 30.0, "unit": "USD", "hard_limit": true, "stretch_ceiling": null},
-            {"id": "avg_power_mw", "label": "Average System Power Budget", "ceiling": 80.0, "unit": "mW", "hard_limit": true, "stretch_ceiling": null},
-            {"id": "mass_grams", "label": "Total Assembly Mass", "ceiling": 300.0, "unit": "g", "hard_limit": false, "stretch_ceiling": 450.0},
-            {"id": "schedule_days", "label": "Prototype Bring-Up Horizon", "ceiling": 42.0, "unit": "days", "hard_limit": true, "stretch_ceiling": null},
+        "unspoken_warrants": [
+            "Li-SOCl2 meets 24-month life ONLY IF a hybrid pulse capacitor buffers the LoRa TX passivation voltage dip ; spike: measure rail dip after 90 days idle at -20C",
+            "Hybrid capacitor leakage at +60C summer enclosure peak stays low enough for 24-month life ; spike: datasheet check plus bench leakage test at +60C"
         ],
-        "modules_add": [
-            {"id": "power_mod", "name": "Power Subsystem", "purpose": "Supply regulated rail for 2-year battery life.", "aggregate_summary": "Primary cell plus pulse buffering", "phase": "possibility_space", "decisions": [], "arguments": [], "resource_draws": {}},
-            {"id": "rf_mod", "name": "RF & Compute", "purpose": "Sub-GHz telemetry across the orchard.", "aggregate_summary": "Radio plus MCU", "phase": "possibility_space", "decisions": [], "arguments": [], "resource_draws": {}},
-        ],
-        "scenarios_add": [
-            {"id": "mock_cold_tx", "module_id": "power_mod", "stimulus": "Radio TX burst at -20C after 90 days idle", "context": "Outdoor winter deployment", "expected_outcome": "Rail stays above brownout threshold without reset", "is_veto_invariant": true},
-        ],
-        "hypotheses_replace": [
-            hyp("h_lora_socl2", 2.0, "power_architecture=li_socl2_hybrid_cap|compute_and_rf=lora_sub_ghz_module|mechanical_and_thermal=ip67_sealed_abs|schedule_and_fab=off_shelf_dev_carrier|firmware_strategy=duty_cycled_hourly"),
-            hyp("h_lora_solar", 1.0, "power_architecture=lifepo4_solar_trickle|compute_and_rf=lora_sub_ghz_module|mechanical_and_thermal=ip65_pc_vented|schedule_and_fab=custom_2layer_carrier|firmware_strategy=duty_cycled_hourly"),
-            hyp("h_ble_gateway", 1.0, "power_architecture=li_socl2_hybrid_cap|compute_and_rf=ble_mesh|mechanical_and_thermal=ip67_sealed_abs|schedule_and_fab=off_shelf_dev_carrier|firmware_strategy=event_driven_burst"),
-        ],
-        "notes": ["mock Turn-0 enumeration (offline, deterministic)"]
+        "next_questions": [
+            "What temperature extremes and outdoor conditions must the node survive?",
+            "What hard BOM cap and pilot deadline must not be crossed?",
+            "How far apart are the sensors, and where could a gateway sit?"
+        ]
     }).to_string()
 }
 
 fn generic_turn0_json(prompt: &str) -> String {
-    let goal = goal_of(prompt);
     let seeds = parse_seed_dims(prompt);
-    let seeds = if seeds.is_empty() { vec![("context_and_constraints".to_string(), "Context".to_string()), ("approach_alternatives".to_string(), "Approach".to_string()), ("resources_and_schedule".to_string(), "Resources".to_string()), ("risks_and_acceptance".to_string(), "Risks".to_string())] } else { seeds };
-    let options = ["standard_approach", "lean_minimal_approach", "wildcard_contrarian_approach"];
-    let dims: Vec<serde_json::Value> = seeds.iter().map(|(id, label)| serde_json::json!({"id": id, "label": label, "options": options})).collect();
-    let borders: Vec<serde_json::Value> = parse_default_borders(prompt).iter().map(|(id, unit, hard)| serde_json::json!({"id": id, "label": id, "ceiling": provisional_ceiling(unit), "unit": unit, "hard_limit": hard, "stretch_ceiling": null})).collect();
-    let patterns: [[usize; 3]; 3] = [[0, 0, 0], [1, 2, 1], [2, 1, 2]];
-    let hyps: Vec<serde_json::Value> = (0..3).map(|c| {
-        let plan: Vec<String> = seeds.iter().enumerate().map(|(i, (id, _))| format!("{}={}", id, options[patterns[c][i % 3] % options.len()])).collect();
-        serde_json::json!({"id": format!("hypothesis_{}", c + 1), "prior": 1.0, "winning_plan": plan.join("|"), "answer_model": {}})
+    let seed_hint = if seeds.is_empty() { String::new() } else { format!(" across {}", seeds.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>().join(", ")) };
+    let caps: Vec<String> = parse_default_borders(prompt).iter().map(|(id, unit, hard)| {
+        format!("{} {} {} ({})", provisional_ceiling(unit), unit, if *hard { "HARD" } else { "soft" }, id)
     }).collect();
-    serde_json::json!({"vision_statement": goal, "dimensions_add": dims, "borders_add": borders, "hypotheses_replace": hyps, "notes": ["mock generic Turn-0 enumeration (offline, deterministic)"]}).to_string()
+    serde_json::json!({
+        "archetypes": [
+            format!("Standard approach :: conventional components and schedule for the goal{seed_hint} :: balanced cost and risk"),
+            "Lean minimal approach :: smallest scope that proves the core value :: less polish, fastest to test",
+            "Wildcard contrarian approach :: deliberately opposite framing to break fixation :: higher uncertainty, potentially better fit"
+        ],
+        "constraints_or_vetoes": ["No irreversible commitment before the core assumption is tested"],
+        "caps_or_borders": caps,
+        "rejected_with_reason": [],
+        "unspoken_warrants": ["The chosen approach works for the real user in context ; spike: test with one real user or scenario before scaling"],
+        "next_questions": [
+            "What hard budget, timeline or equipment limits must not be crossed?",
+            "What would make this fail in the worst realistic boundary case?"
+        ]
+    }).to_string()
 }
 
 fn parse_prompt_dimensions(prompt: &str) -> Vec<(String, Vec<String>)> {
@@ -1387,16 +1475,50 @@ fn parse_prompt_dimensions(prompt: &str) -> Vec<(String, Vec<String>)> {
 fn mock_step_diff_json(prompt: &str) -> String {
     let answer = line_after(prompt, "USER_ANSWER:");
     let lower = answer.to_ascii_lowercase();
-    let mut locked = serde_json::Map::new();
-    for (dim, opts) in parse_prompt_dimensions(prompt) {
-        for opt in &opts {
-            if lower.contains(&opt.to_ascii_lowercase()) { locked.insert(dim.clone(), serde_json::Value::String(opt.clone())); }
+    let dims = parse_prompt_dimensions(prompt);
+    let mut chosen: Option<String> = None;
+    let mut mentioned: Vec<String> = Vec::new();
+    for (_dim, opts) in &dims {
+        for opt in opts {
+            if lower.contains(&opt.to_ascii_lowercase()) {
+                mentioned.push(opt.clone());
+                if chosen.is_none() { chosen = Some(opt.clone()); }
+            }
         }
     }
+    let unsure = lower.contains("not sure") || lower.contains("roughly equal") || lower.contains("both acceptable");
+    let mut archetypes: Vec<String> = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
+    if unsure {
+        if let Some((_dim, opts)) = dims.first() { archetypes = opts.iter().take(4).cloned().collect(); }
+    } else if let Some(c) = &chosen {
+        archetypes.push(c.clone());
+        // A clear preference for one named option rejects its siblings on
+        // the same dimension (mock stand-in for the LLM encoding choice).
+        let siblings: Vec<String> = dims.iter().flat_map(|(_, opts)| opts.iter()).filter(|o| mentioned.contains(o) || dims.iter().any(|(_d, os)| os.contains(*o) && os.contains(c))).cloned().collect();
+        let mut seen_other = Vec::new();
+        for other in siblings.into_iter().chain(mentioned.iter().cloned()).filter(|o| o != c) {
+            if !seen_other.contains(&other) {
+                seen_other.push(other.clone());
+                rejected.push(format!("{other} :: user chose {c} instead"));
+            }
+        }
+    }
+    let veto_words = ["no ", "never", "must", "cannot", "veto", "allergy", "allergic"];
+    let constraints: Vec<String> = if veto_words.iter().any(|w| lower.contains(w)) && !unsure {
+        vec![truncate(&answer, 240)]
+    } else { Vec::new() };
+    let caps: Vec<String> = if answer.contains('$') { vec![truncate(&answer, 160)] } else { Vec::new() };
+    let warrants: Vec<String> = if ["spike", "defer", "don't know", "do not know"].iter().any(|w| lower.contains(w)) {
+        vec![format!("A deferred unknown must be verified before locking ; spike: {}", truncate(&answer, 160))]
+    } else { Vec::new() };
     serde_json::json!({
-        "locked_add": serde_json::Value::Object(locked),
-        "probes": [{"id": "mock-boundary-probe", "kind": "boundary_scenario", "question": "What boundary case would change your answer?", "rationale": "Mock deterministic candidate probe (offline)", "option_a_label": "Must hold", "option_b_label": "Depends on context", "target_ids": [], "cognitive_cost": 1.2}],
-        "notes": [format!("mock deterministic step diff (offline); answer recorded: {}", truncate(&answer, 160))]
+        "archetypes": archetypes,
+        "constraints_or_vetoes": constraints,
+        "caps_or_borders": caps,
+        "rejected_with_reason": rejected,
+        "unspoken_warrants": warrants,
+        "next_questions": ["What boundary case would change your answer?", "What must be true for the leading option to hold?"]
     }).to_string()
 }
 
@@ -1415,7 +1537,7 @@ pub fn mock_complete(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prospector_core::elicitation::GraphDiff;
+    use prospector_core::elicitation::{AtomicFacts, GraphDiff};
 
     /// Read a full HTTP request from a stub connection: loop until the
     /// header terminator AND the Content-Length body have arrived.
@@ -1454,18 +1576,34 @@ mod tests {
         let t0 = "TURN_0_POSSIBILITY_ENUMERATION\nDOMAIN_ID: hardware-design\nGOAL: cheap orchard sensor\n";
         let a = mock_complete(t0);
         assert_eq!(a, mock_complete(t0));
-        let diff: GraphDiff = serde_json::from_str(&a).unwrap();
-        assert_eq!(diff.dimensions_add.len(), 5);
-        assert!(diff.dimensions_add[1].options.contains(&"lora_sub_ghz_module".to_string()));
-        assert_eq!(diff.hypotheses_replace.as_ref().unwrap().len(), 3);
-        let step_prompt = "TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS\nUSER_ANSWER: I prefer lora_sub_ghz_module\nGRAPH_DIMENSIONS:\n- compute_and_rf (RF): options=[lora_sub_ghz_module, ble_mesh] locked=-\nGRAPH_BORDERS:\n";
-        let diff2: GraphDiff = serde_json::from_str(&mock_complete(step_prompt)).unwrap();
-        assert_eq!(diff2.locked_add.get("compute_and_rf").map(|s| s.as_str()), Some("lora_sub_ghz_module"));
-        // complete_json happy path through the mock provider.
+        let facts: AtomicFacts = serde_json::from_str(&a).unwrap();
+        assert_eq!(facts.archetypes.len(), 3);
+        assert!(facts.archetypes.iter().any(|s| s.contains("Li-SOCl2")), "{facts:?}");
+        assert!(facts.unspoken_warrants.iter().any(|w| w.contains("spike:")), "{facts:?}");
+        assert_eq!(facts.next_questions.len(), 3);
+        let step_prompt = "TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS\nUSER_ANSWER: I prefer lora_sub_ghz_module over ble_mesh\nGRAPH_DIMENSIONS:\n- compute_and_rf (RF): options=[lora_sub_ghz_module, ble_mesh] locked=-\nGRAPH_BORDERS:\n";
+        let facts2: AtomicFacts = serde_json::from_str(&mock_complete(step_prompt)).unwrap();
+        assert_eq!(facts2.archetypes, vec!["lora_sub_ghz_module".to_string()]);
+        assert!(facts2.rejected_with_reason[0].contains("ble_mesh"));
+        // complete_atomic_or_diff happy path through the mock provider:
+        // flat facts translate into an archetype dimension + hypotheses.
         let provider = LlmProvider { kind: LlmProviderKind::Mock, model: None };
-        let parsed: GraphDiff = provider.complete_json(t0).unwrap();
-        assert_eq!(parsed.dimensions_add.len(), 5);
+        let graph = prospector_core::models::ProspectGraph { id: "g".into(), title: "G".into(), domain_id: "hardware-design".into(), vision_statement: String::new(), non_goals: vec![], phase: prospector_core::models::WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![] };
+        let diff = provider.complete_atomic_or_diff(t0, &graph).unwrap();
+        assert!(diff.dimensions_add.iter().any(|d| d.id == "archetype" && d.options.len() == 3), "{diff:?}");
+        assert_eq!(diff.hypotheses_add.len(), 3);
         assert!(repair_prompt("p", "err", "bad").contains("VALIDATION_ERROR: err"));
+        // AtomicFacts drift: bare string -> one-element list, object entries
+        // flatten, alias keys merge onto canonical keys.
+        let drift = r#"{"archetypes":"Solo archetype :: does things","constraints":["No X because Y",{"text":"No Z"}],"caps":"$60 USD HARD","rejected":[{"name":"Wi-Fi","reason":"cannot cover the orchard"}],"warrants":[{"assumption":"grid power holds"}]}"#;
+        // `assumption` is not a flattened head/tail key, so that object
+        // rides through as compact JSON text \u{2014} still a usable string.
+        let parsed: AtomicFacts = parse_json(drift).expect("atomic drift parse");
+        assert_eq!(parsed.archetypes, vec!["Solo archetype :: does things"]);
+        assert_eq!(parsed.constraints_or_vetoes.len(), 2);
+        assert_eq!(parsed.caps_or_borders, vec!["$60 USD HARD"]);
+        assert_eq!(parsed.rejected_with_reason, vec!["Wi-Fi :: cannot cover the orchard"]);
+        assert_eq!(parsed.unspoken_warrants.len(), 1);
     }
 
     #[test]

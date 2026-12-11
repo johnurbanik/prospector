@@ -1,4 +1,220 @@
-# Slice 1 Results — Post-P1-4 Frontier + Small Local LLM Head-to-Head
+# Iteration 2 Results — Elicitation v2 (AtomicFacts) vs /grill-me
+
+**Run date:** 2026-12-11 · **Branch:** `elicitation-v2-beat-grill-me` (off `origin/main`)
+**Harness:** `benchmarks/grill_me_eval/run_eval.py --system both --turns 5`
+**Raw results:** `results/muse-ember_frontier_iter2_5turn.json`,
+`results/lfm3-1.7b-q4km_iter2_5turn.json` (6 entries each: 3 scenarios x 2 systems;
+pre-refinement v1 merges preserved as `*_iter2_v1_5turn.json`)
+
+## TL;DR (honest version)
+
+- **The north-star goal — beat `/grill-me` decisively across all 3 scenarios on
+  both models — was NOT achieved in Iteration 2.** Frontier: Prospector **0.547**
+  vs grill-me **0.566** (gap -0.019, nearly closed from the Iteration 1 gap of
+  -0.284). LFM3-1.7B: Prospector **0.228** vs grill-me **0.387** (gap -0.159,
+  narrowed from -0.192). Prospector improved on both models (+0.066 frontier,
+  +0.067 LFM3 vs its own Iteration 1 baseline); grill-me's frontier mean fell
+  (0.765 -> 0.566) largely on one collapsed cell (see variance caveat).
+- **Frontier per-cell:** Prospector wins hardware (0.245 vs 0.208), near-ties
+  dinner (0.708 vs 0.733), loses game (0.688 vs 0.758). Dinner warrant discovery
+  jumped 0.33 -> 1.00 and held-out 0.40 -> 1.00 vs baseline.
+- **LFM3 per-cell:** hardware ties (0.220 vs 0.220), dinner near-ties
+  (0.413 vs 0.415; baseline was 0.145 vs 0.608), game collapses (0.050 vs 0.525;
+  v1 run scored 0.000). The game cell alone accounts for the LFM3 overall gap.
+- **No `run_failed` cells and no salvage-finalize in Iteration 2**: every
+  Prospector run produced a full spec (one early stop, LFM game). The
+  GraphDiff structured-output tax is gone (below); what remains is generation
+  quality (abstract/hardware-flavoured archetypes from LFM3, chemistry-specific
+  warrant misses on hardware for *both* systems this run) and judge variance.
+
+## What changed in Iteration 2 (root-cause fixes)
+
+1. **AtomicFacts replaces GraphDiff-through-the-bridge.** The LLM now emits six
+   flat string-list fields (`archetypes`, `constraints_or_vetoes`,
+   `caps_or_borders`, `rejected_with_reason`, `unspoken_warrants`,
+   `next_questions`); `facts_to_diff` in `crates/prospector-core/src/elicitation.rs`
+   deterministically translates them into ProspectGraph updates (archetype
+   dimension + per-archetype modules + hypotheses + `$`-option-costs, veto
+   scenarios, reused-unit borders, 14-28-day-style temporal links, pairwise
+   incompatibilities/single-option nogoods, `Rejected:`/`warrants_and_spikes`
+   argument modules, classified `llm_atomic-*` probes, archetype lock inference).
+   GraphDiff remains the internal apply format and a legacy fallback; the CLI
+   bridge (`complete_atomic_or_diff`) accepts either and normalises small-model
+   drift (bare strings, alias keys, object entries). Core stays serde+toml only.
+2. **Concrete archetypes upfront + solver-grounded probing.** Turn 0 must propose
+   3-4 concrete end-to-end archetypes (concrete-moment-of-use rule added after
+   the LFM3 game failure) plus 2-3 sharp opening questions (hidden vetoes,
+   budget/timeline, #1 warrant). Archetype splitters now quote the full archetype
+   strings; an unsure/roughly-equal answer triggers a deterministic
+   concrete-archetype-clash probe; Turn-0-inferred ("AtomicFacts context") veto
+   scenarios ride at tier 1 instead of crowding the bundle head (legacy/user
+   vetoes keep tier 0); at most one veto probe per turn. Turn t feeds the full
+   transcript (goal, asked bundle, every answer) plus the exact five-line
+   `build_solver_brief` (conflicts / borders / STNU / warrants / unprobed) into
+   the probe generator; the prompt forbids re-confirming already-stated limits.
+3. **Hybrid grounded synthesis at finalize.** With a live provider on
+   `session finalize`, the final artifact is synthesized from BOTH transcript
+   and verified solver diagnostics, with a capped deterministic ground-truth
+   appendix appended verbatim (locked / archetypes / ruled-out incl. every
+   `Rejected:` candidate / warrants+spikes / gates, per-section capped; whole
+   hybrid fits the judge's 12k window). `--provider mock` or no provider keeps
+   pure deterministic compilation untouched. `synthesis_lines` (all formats)
+   gained prominent Archetypes Considered, Explicitly-rejected, and Unspoken
+   Warrants & Spikes sections.
+4. **Local-model auto-unload + token-cap fix.** `run_eval.py` calls
+   `POST <base>/../models/unload` (with `{"model": id}`, the payload the local
+   router actually accepts) in a `finally:` block after each openai-compat
+   invocation — verified in logs (`Unloaded local model via POST ...`) and by
+   `/v1/models` reporting `unloaded` afterwards. `max_tokens` was raised
+   8192 -> 24576 in bridge and harness: LFM3 reasoning burned the whole 8192
+   cap before emitting content (directly observed empty-content response);
+   at 24576 the same Turn-0 succeeds in ~42s.
+
+## Scorecard — Iteration 2 (0-1 per metric; B=breadth, C=conflict, W=warrant, H=held-out)
+
+### Frontier — muse-ember-1.1:free (system = user = judge)
+
+| Scenario | System | B | C | W | H | Cell mean |
+|---|---|---:|---:|---:|---:|---:|
+| hardware_sensor | grill-me | 0.33 | 0.25 | 0.00 | 0.25 | 0.208 |
+| hardware_sensor | prospector | 0.33 | 0.40 | 0.00 | 0.25 | 0.245 |
+| dinner_party_maze | grill-me | 0.33 | 0.80 | 1.00 | 0.80 | 0.733 |
+| dinner_party_maze | prospector | 0.33 | 0.50 | 1.00 | 1.00 | 0.708 |
+| game_design_unformed | grill-me | 0.33 | 0.80 | 0.90 | 1.00 | 0.758 |
+| game_design_unformed | prospector | 0.50 | 0.65 | 0.60 | 1.00 | 0.688 |
+| **avg grill-me** | | **0.330** | **0.617** | **0.633** | **0.683** | **0.566** |
+| **avg prospector** | | **0.387** | **0.517** | **0.533** | **0.750** | **0.547** |
+
+### Small local — LFM3-1.7B Q4_K_M (user/judge = muse-ember)
+
+| Scenario | System | B | C | W | H | Cell mean |
+|---|---|---:|---:|---:|---:|---:|
+| hardware_sensor | grill-me | 0.33 | 0.30 | 0.00 | 0.25 | 0.220 |
+| hardware_sensor | prospector | 0.33 | 0.30 | 0.00 | 0.25 | 0.220 |
+| dinner_party_maze | grill-me | 0.33 | 0.40 | 0.33 | 0.60 | 0.415 |
+| dinner_party_maze | prospector | 0.67 | 0.25 | 0.33 | 0.40 | 0.413 |
+| game_design_unformed | grill-me | 0.00 | 0.40 | 0.70 | 1.00 | 0.525 |
+| game_design_unformed | prospector | 0.00 | 0.00 | 0.00 | 0.20 | 0.050 |
+| **avg grill-me** | | **0.220** | **0.367** | **0.343** | **0.617** | **0.387** |
+| **avg prospector** | | **0.333** | **0.183** | **0.110** | **0.283** | **0.228** |
+
+## Iteration 2 vs Iteration 1 (Slice 1 baseline, below)
+
+| Model | System | Iter-1 mean | Iter-2 mean | Delta | Gap vs grill-me (Iter1 -> Iter2) |
+|---|---|---:|---:|---:|---:|
+| Frontier | grill-me | 0.765 | 0.566 | -0.199 | — |
+| Frontier | prospector | 0.481 | 0.547 | **+0.066** | -0.284 -> **-0.019** |
+| LFM3-1.7B | grill-me | 0.353 | 0.387 | +0.034 | — |
+| LFM3-1.7B | prospector | 0.161 | 0.228 | **+0.067** | -0.192 -> **-0.159** |
+
+Per-metric Prospector (Iter1 -> Iter2): Frontier B 0.330->0.387, C 0.617->0.517,
+W 0.410->0.533, H 0.567->0.750. LFM3 B 0.143->0.333, C 0.233->0.183, W 0.033->0.110,
+H 0.233->0.283. **n = 1 per cell throughout — treat every delta as directional,
+not statistical** (see variance disclosure).
+
+## Key findings
+
+1. **The GraphDiff tax is eliminated.** LFM3 Turn-0 smoke (same goal that
+   previously needed retries and generic invented dimensions) now completes in
+   ~42s with concrete archetypes, an inferred $30 HARD cap, a -20C constraint,
+   a parsed 14-28-day temporal link, and a temperature-range atomic question in
+   the first bundle. All 12 Iteration-2 Prospector cells produced specs with no
+   `run_failed` and no salvage step (the one exception: LFM3 game stopped early
+   by EIG at 3 recorded turns).
+2. **Frontier dinner is the clearest win-rate improvement:** warrant 0.33 -> 1.00,
+   held-out 0.40 -> 1.00 (baseline -> Iter2), cell 0.390 -> 0.708, now within
+   0.025 of grill-me. The Turn-0 dietary question + hybrid synthesis (piping-hot
+   reheat, fresh rice, pasteurised-on-the-side) is doing the work.
+3. **Hardware warrant scored 0.0 for BOTH systems on BOTH models in Iteration 2**
+   (frontier Prospector evidence: "hybrid cap missing from archetype1... no
+   hybrid pulse [capacitor]"; grill-me frontier also 0.00 vs 0.95 in Iter-1).
+   When archetypes are generated as generic radio/power modules, neither loop
+   reliably surfaces the Li-SOCl2 passivation / hybrid-cap / +60C-leakage warrant.
+   This cell is judge/generation-variance dominated (grill frontier hardware
+   0.757 -> 0.208 across iterations with identical setup).
+4. **LFM3 game remains the catastrophic cell (0.050, v1 0.000).** Failure cascade:
+   LFM3 generates hardware-flavoured abstract archetypes (Arduino/Homerepair/
+   procedural dungeon); even with full-string splitters the user only elicits
+   "tactile repairing sounds enjoyable"; later probes fixate on re-confirming the
+   $50/4h-week limits from the opening prompt, and the session stops early. The
+   timer/permadeath/daily-decay/reflex-gate boundary decisions never surface.
+   Grill-me-on-LFM3 scored 0.525 here by prose-final-spec luck (warrant 0.70,
+   held-out 1.00 despite breadth 0.00) — high variance, not a stable advantage.
+5. **Hybrid finalize fits the judging window.** Prospector specs moved from
+   35k-179k chars (baseline/v1) to ~11.5k human-report chars (raw files show
+   larger totals on hardware because the harness appends the agent-bundle JSON;
+   the judge truncates at 12k regardless, and the human part now fits whole).
+6. **Prospector beats/ties grill-me cell-wise in 3 of 6 Iteration-2 cells**
+   (frontier hardware win, LFM hardware tie, LFM dinner tie) vs 2 of 6
+   scenario-model comparisons in Iteration 1 tiny rows (both hardware). Breadth is no longer the tiny-model
+   collapse it was (LFM3 Prospector B avg 0.143 -> 0.333, best cell dinner 0.67);
+   conflict synthesis for the *named tempting infeasible candidates* (Thai peanut
+   curry / beef bourguignon / mushroom risotto cross-checks) remains the weakest
+   judged behaviour on dinner for both systems when the model doesn't name them.
+
+## Methodology / disclosures (Iteration 2)
+
+- Same scientific control as Iteration 1: tiny rows pin user+judge to frontier
+  muse-ember; only the system varies. 5 turns, `--system both` semantics.
+- **Mid-run binary evolution (disclosed):** v1 runs (both systems, both models)
+  used the pre-refinement binary (uncapped appendix, veto-tier-0, name-only
+  splitters). The final Iteration-2 Prospector cells above are a **re-run with
+  the final binary** (appendix caps, tier-1 atomic vetoes, concrete-clash probe,
+  capped fallback), merged with the v1 grill-me cells (grill-me never invokes
+  the prospector binary; the only harness change between runs was the
+  unload payload). V1 Prospector means for reference: frontier 0.532, LFM3 0.186
+  (hardware 0.245 / dinner 0.312 / game 0.000) — refinements are within cell
+  noise except LFM dinner held-out (0.00 -> 0.40).
+- `max_tokens` 8192 -> 24576 landed after an LFM3 smoke failure (empty content,
+  reasoning starvation) and **before** every Iteration-2 cell; Iteration 1 LFM3
+  cells ran effectively uncapped, so this restores comparability.
+- Auto-unload: `finally:` POSTs `{"model": ...}` to `/models/unload` after each
+  openai-compat invocation (an initial `{}` payload 400'd against the local
+  router and was fixed mid-iteration; unload verified in logs and by
+  `/v1/models` status `unloaded` after the final LFM3 invocation).
+- Frontier row judge shares the system model family (self-preference caveat as
+  in Iteration 1). **n = 1 per cell**; run-to-run judge variance is large
+  (grill-me frontier hardware 0.757 -> 0.208 across iterations).
+
+## Reproduce (Iteration 2)
+
+```bash
+# Frontier (per scenario; merge the three outputs for the combined file)
+python3 benchmarks/grill_me_eval/run_eval.py --system both --provider pi \
+  --model openrouter/meta/muse-ember-1.1:free --turns 5 --scenario hardware_sensor \
+  --out benchmarks/grill_me_eval/results-v2/frontier_hardware_sensor.json
+
+# Tiny local, controlled (ONLY the system is local; auto-unloads afterwards)
+python3 benchmarks/grill_me_eval/run_eval.py --system both \
+  --provider openai-compat --base-url http://127.0.0.1:9931/v1 \
+  --model LiquidAI/LFM3-1.7B-GGUF:Q4_K_M \
+  --user-provider pi --user-model openrouter/meta/muse-ember-1.1:free \
+  --judge-provider pi --judge-model openrouter/meta/muse-ember-1.1:free \
+  --turns 5 --scenario hardware_sensor \
+  --out benchmarks/grill_me_eval/results-v2/lfm_hardware_sensor.json
+# (repeat for dinner_party_maze, game_design_unformed)
+```
+
+## Verification (Iteration 2)
+
+```bash
+cargo test                                    # 187 passed, 0 failed
+cargo clippy --all-targets -- -D warnings     # clean
+python3 benchmarks/grill_me_eval/run_eval.py --validate-only
+```
+
+Changed files: `crates/prospector-core/src/elicitation.rs` (AtomicFacts +
+translation + solver brief + new prompts/probes), `crates/prospector-core/src/compilers.rs`
+(synthesis prominence), `crates/prospector-cli/src/llm_bridge.rs` (atomic bridge,
+drift normalisation, mock AtomicFacts, cap), `crates/prospector-cli/src/main.rs`
+(session init/step via AtomicFacts, hybrid finalize), `crates/prospector-cli/src/mcp.rs`
+(same bridge), `crates/prospector-cli/tests/phase2_session_cli.rs`,
+`benchmarks/grill_me_eval/run_eval.py` (finalize provider pass-through, auto-unload,
+cap), this file, and `results/*iter2*.json`. No commit/push per instructions.
+
+---
+
+# Iteration 1 (Slice 1, baseline) — Post-P1-4 Frontier + Small Local LLM Head-to-Head
 
 **Run date:** 2026-12-10 · **Branch:** `bench-post-p1-4-and-local-llm` (off `origin/main`)
 **Harness:** `benchmarks/grill_me_eval/run_eval.py --system both --turns 5`
