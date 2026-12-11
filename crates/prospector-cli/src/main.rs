@@ -8,7 +8,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use prospector_core::compilers::{compile_agent_bundle, compile_human_report};
-use prospector_core::domains::load_domain_packs;
+use prospector_core::domains::{DomainPack, load_domain_packs, parse_domain_pack};
+use prospector_core::elicitation::{
+    ElicitationSessionState, GraphDiff, apply_turn, build_turn0_prompt, build_turn_prompt,
+    init_session,
+};
 use prospector_core::morphology::{
     ChoiceRef, ConsistencyLayer, CrossConsistencyRule, MorphologicalDimension, MorphologicalField,
     OptionCost,
@@ -21,6 +25,10 @@ use prospector_core::models::{
     ScenarioTest, Seam, WorkspacePhase,
 };
 
+mod llm_bridge;
+
+use llm_bridge::LlmProvider;
+
 fn sample_hardware_graph() -> ProspectGraph {
     ProspectGraph {
         id: "hw-sensor-rev1".into(),
@@ -29,7 +37,7 @@ fn sample_hardware_graph() -> ProspectGraph {
         vision_statement: "2-year outdoor field sensor under $30 unit BOM.".into(),
         non_goals: vec!["No cellular modem in Rev 1".into()],
         phase: WorkspacePhase::PossibilitySpace,
-        resource_borders: vec![ResourceBorder {
+        resource_borders: vec![ResourceBorder { provisional: false,
             id: "bom_usd".into(),
             label: "Unit BOM".into(),
             ceiling: 30.0,
@@ -271,7 +279,10 @@ fn print_usage() {
            prospector demo [--target human|agent]     Compile built-in hardware demo graph\n\
            prospector demo --check [--json]           Run all solver kernels on the built-in demo\n\
            prospector compile <file.json> [--target human|agent]\n\
-           prospector check <file.json> [--json]      Unified feasibility / conflict / DSM / STNU check\n"
+           prospector check <file.json> [--json]      Unified feasibility / conflict / DSM / STNU check\n\
+           prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock> [--model <m>] --out <state.json>\n\
+           prospector session step --state <state.json> --answer <text> --provider <...> [--model <m>]\n\
+           prospector session finalize --state <state.json> --target <human|agent|both>\n"
     );
 }
 
@@ -357,11 +368,187 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "session" => session_command(&args[1..]),
         other => {
             eprintln!("error: unknown command '{other}'");
             print_usage();
             ExitCode::FAILURE
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2.1 headless elicitation session CLI
+// ---------------------------------------------------------------------------
+
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    // A following `--flag` token means the value is missing (e.g.
+    // `--goal --provider`): fail cleanly instead of swallowing the flag.
+    args.windows(2)
+        .find(|w| w[0] == name)
+        .map(|w| w[1].clone())
+        .filter(|v| !v.starts_with("--"))
+}
+
+fn fail(msg: impl std::fmt::Display) -> ExitCode {
+    eprintln!("error: {msg}");
+    ExitCode::FAILURE
+}
+
+fn canonical_domain(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hardware_sensor" | "hardware" | "hardware-design" => "hardware-design".to_string(),
+        "research_study" | "research" => "research".to_string(),
+        "exec_deck" | "presentation-decks" | "presentation" => "presentation-decks".to_string(),
+        "personal_career" | "personal-introspection" | "personal" => "personal-introspection".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn find_domains_dir(explicit: Option<String>) -> Option<PathBuf> {
+    if let Some(d) = explicit { return Some(PathBuf::from(d)); }
+    if let Ok(d) = env::var("PROSPECTOR_DOMAINS_DIR") && !d.is_empty() { return Some(PathBuf::from(d)); }
+    let cwd = env::current_dir().ok()?;
+    for anc in cwd.ancestors() {
+        let candidate = anc.join("domains");
+        if candidate.join("hardware-design.toml").exists() { return Some(candidate); }
+    }
+    None
+}
+
+fn embedded_domain_pack(canonical_id: &str) -> Option<String> {
+    // Embedded at compile time so the single binary works from any cwd.
+    let raw = match canonical_id {
+        "hardware-design" => include_str!("../../../domains/hardware-design.toml"),
+        "research" => include_str!("../../../domains/research.toml"),
+        "presentation-decks" => include_str!("../../../domains/presentation-decks.toml"),
+        "personal-introspection" => include_str!("../../../domains/personal-introspection.toml"),
+        _ => return None,
+    };
+    Some(raw.to_string())
+}
+
+fn resolve_domain_pack(raw_id: &str, domains_dir_flag: Option<String>) -> Result<Option<DomainPack>, String> {
+    let canonical = canonical_domain(raw_id);
+    if canonical == "general" { return Ok(None); }
+    if let Some(dir) = find_domains_dir(domains_dir_flag)
+        && let Ok(packs) = load_domain_packs(&dir)
+        && let Some(pack) = packs.get(&canonical)
+    {
+        return Ok(Some(pack.clone()));
+    }
+    if let Some(raw) = embedded_domain_pack(&canonical) {
+        return parse_domain_pack(&raw).map(Some);
+    }
+    Err(format!("unknown domain '{raw_id}' (known: hardware-design, research, presentation-decks, personal-introspection, general; or pass --domains-dir)"))
+}
+
+fn load_state(path: &str) -> Result<ElicitationSessionState, String> {
+    let content = fs::read_to_string(path).map_err(|e| format!("reading state '{path}': {e}"))?;
+    serde_json::from_str::<ElicitationSessionState>(&content).map_err(|e| format!("parsing state '{path}': {e}"))
+}
+
+fn save_state(path: &str, state: &ElicitationSessionState) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    fs::write(path, format!("{json}\n")).map_err(|e| format!("writing state '{path}': {e}"))
+}
+
+fn emit_selection(state: &ElicitationSessionState, turn: usize, state_path: &str) -> ExitCode {
+    let issues: Vec<String> = state.diagnostics.as_ref().map(|d| d.issues.clone()).unwrap_or_default();
+    let payload = serde_json::json!({
+        "status": if state.stopped { "stop" } else { "probe" },
+        "turn": turn,
+        "probe": state.pending_probe,
+        "stop_reason": state.stop_reason,
+        "divergence": state.divergence,
+        "diagnostics_issues": issues,
+        "feasible": state.diagnostics.as_ref().map(|d| d.feasible),
+        "state": state_path,
+    });
+    match serde_json::to_string_pretty(&payload) {
+        Ok(s) => { println!("{s}"); ExitCode::SUCCESS }
+        Err(e) => fail(e),
+    }
+}
+
+fn session_command(rest: &[String]) -> ExitCode {
+    match rest.first().map(|s| s.as_str()) {
+        Some("init") => session_init(rest),
+        Some("step") => session_step(rest),
+        Some("finalize") => session_finalize(rest),
+        _ => {
+            eprintln!("error: expected 'session init|step|finalize'");
+            print_usage();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn session_init(args: &[String]) -> ExitCode {
+    let domain_raw = flag_value(args, "--domain").unwrap_or_else(|| "general".to_string());
+    let Some(goal) = flag_value(args, "--goal") else { return fail("missing --goal <text>"); };
+    let provider_raw = flag_value(args, "--provider").unwrap_or_else(|| "pi".to_string());
+    let model = flag_value(args, "--model");
+    let out = flag_value(args, "--out").unwrap_or_else(|| "prospector-session.json".to_string());
+    let pack = match resolve_domain_pack(&domain_raw, flag_value(args, "--domains-dir")) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let canonical = pack.as_ref().map_or_else(|| canonical_domain(&domain_raw), |p| p.id.clone());
+    let provider = match LlmProvider::new(&provider_raw, model.clone()) { Ok(p) => p, Err(e) => return fail(e) };
+    let prompt = build_turn0_prompt(&goal, &canonical, pack.as_ref());
+    let diff: GraphDiff = match provider.complete_json(&prompt) { Ok(d) => d, Err(e) => return fail(e) };
+    let mut state = match init_session(goal, pack, diff) { Ok(s) => s, Err(e) => return fail(e) };
+    state.provider = provider.kind_name().to_string();
+    state.model = model;
+    if let Err(e) = save_state(&out, &state) { return fail(e); }
+    emit_selection(&state, 0, &out)
+}
+
+fn session_step(args: &[String]) -> ExitCode {
+    let Some(state_path) = flag_value(args, "--state") else { return fail("missing --state <state.json>"); };
+    let Some(answer) = flag_value(args, "--answer") else { return fail("missing --answer <text>"); };
+    let mut state = match load_state(&state_path) { Ok(s) => s, Err(e) => return fail(e) };
+    // Already stopped: step is a no-op (no LLM call, no appended turns).
+    if state.stopped {
+        let out_path = flag_value(args, "--out").unwrap_or_else(|| state_path.clone());
+        if out_path != state_path && let Err(e) = save_state(&out_path, &state) { return fail(e); }
+        let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
+        return emit_selection(&state, turn, &out_path);
+    }
+    let provider_raw = flag_value(args, "--provider").unwrap_or_else(|| if state.provider.is_empty() { "pi".to_string() } else { state.provider.clone() });
+    let model = flag_value(args, "--model").or_else(|| state.model.clone());
+    let provider = match LlmProvider::new(&provider_raw, model.clone()) { Ok(p) => p, Err(e) => return fail(e) };
+    let prompt = build_turn_prompt(&state, &answer);
+    let diff: GraphDiff = match provider.complete_json(&prompt) { Ok(d) => d, Err(e) => return fail(e) };
+    let _selection = apply_turn(&mut state, &answer, diff);
+    state.provider = provider.kind_name().to_string();
+    state.model = model;
+    let out_path = flag_value(args, "--out").unwrap_or_else(|| state_path.clone());
+    if let Err(e) = save_state(&out_path, &state) { return fail(e); }
+    let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
+    emit_selection(&state, turn, &out_path)
+}
+
+fn session_finalize(args: &[String]) -> ExitCode {
+    let Some(state_path) = flag_value(args, "--state") else { return fail("missing --state <state.json>"); };
+    let target = flag_value(args, "--target").unwrap_or_else(|| "human".to_string());
+    let state = match load_state(&state_path) { Ok(s) => s, Err(e) => return fail(e) };
+    let graph = &state.graph;
+    match target.as_str() {
+        "human" => { print!("{}", compile_human_report(graph)); ExitCode::SUCCESS }
+        "agent" => match serde_json::to_string_pretty(&compile_agent_bundle(graph)) {
+            Ok(s) => { println!("{s}"); ExitCode::SUCCESS }
+            Err(e) => fail(e),
+        },
+        "both" => {
+            let payload = serde_json::json!({"human_report": compile_human_report(graph), "agent_bundle": compile_agent_bundle(graph)});
+            match serde_json::to_string_pretty(&payload) {
+                Ok(s) => { println!("{s}"); ExitCode::SUCCESS }
+                Err(e) => fail(e),
+            }
+        }
+        other => fail(format!("unknown target '{other}' (expected human|agent|both)")),
     }
 }
 

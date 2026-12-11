@@ -226,7 +226,7 @@ fn simonian_graph_dual_compilers_and_domain_packs() {
         vision_statement: "2-year field sensor under $30 BOM.".into(),
         non_goals: vec!["No cellular modem in Rev 1".into()],
         phase: WorkspacePhase::PossibilitySpace,
-        resource_borders: vec![ResourceBorder {
+        resource_borders: vec![ResourceBorder { provisional: false,
             id: "bom_usd".into(),
             label: "Unit BOM".into(),
             ceiling: 30.0,

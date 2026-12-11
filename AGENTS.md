@@ -27,7 +27,6 @@ Read these documents before making architectural changes:
 5. **Research Corpus Discipline:**
    - `research/texts/` (140 full-text `.txt` papers) is intentionally tracked in git for agent grounding and self-improvement loops.
    - `research/pdfs/` is `.gitignore`d (255 MB binary cache) — never force-add PDFs.
-   - `legacy/2020-streamlit/` is archived historical reference — do not modify it.
 
 ---
 
@@ -57,4 +56,4 @@ cargo run -p prospector-cli -- demo --target agent
   ```sh
   PATH="/c/Users/jurbanik/.local/bin:/c/Users/jurbanik/AppData/Local/Programs/herdr-core:/c/Python314:$PATH" deck msg send <target-term> "<summary>" --deliver
   ```
-- **Keep PRs focused by phase** (one phase per branch/PR into `master`).
+- **Keep PRs focused by phase** (one phase per branch/PR into `main`).

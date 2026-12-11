@@ -444,7 +444,7 @@ fn workspace_graph(ceiling: f64, defeated_argument: bool, cyclic_seams: bool) ->
         phase: WorkspacePhase::PossibilitySpace,
         modules: vec![module("power", 10.0, arguments), module("rf", 14.0, vec![])],
         seams,
-        resource_borders: vec![ResourceBorder {
+        resource_borders: vec![ResourceBorder { provisional: false,
             id: "bom".into(),
             label: "BOM".into(),
             ceiling,

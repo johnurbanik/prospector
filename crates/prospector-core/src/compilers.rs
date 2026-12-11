@@ -35,6 +35,9 @@ pub struct AgentExecutionBundle {
     pub non_goals: Vec<String>,
     pub border_warnings: Vec<String>,
     pub module_tasks: Vec<AgentModuleTask>,
+    /// Locked morphological dimension -> option commitments.
+    #[serde(default)]
+    pub morphology_commitments: BTreeMap<String, String>,
     pub research_spikes: Vec<SpikeTask>,
 }
 
@@ -130,6 +133,7 @@ pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
         non_goals: graph.non_goals.clone(),
         border_warnings: graph.check_resource_borders(),
         module_tasks,
+        morphology_commitments: graph.morphology_commitments.locked.clone(),
         research_spikes: spikes,
     }
 }
@@ -172,7 +176,13 @@ pub fn compile_human_report(graph: &ProspectGraph) -> String {
     }
 
     if let Some(morph) = &graph.morphology {
-        let feas = morph.propagate(&BTreeMap::new(), false);
+        // Honour locks + n-ary eliminations: locked/eliminated options must
+        // not be reported as viable (they are commitments, not possibilities).
+        let feas = morph.propagate_with(
+            &graph.morphology_commitments.locked,
+            false,
+            &graph.morphology_commitments.nogoods,
+        );
         lines.push(String::new());
         lines.push("## Morphological Solution Space (Feasibility-First CCA)".to_string());
         lines.push(String::new());
@@ -185,6 +195,19 @@ pub fn compile_human_report(graph: &ProspectGraph) -> String {
             "- **Surviving Feasible Configurations:** {} / {}",
             surviving_txt, feas.total_formal_configurations
         ));
+        for dim in &morph.dimensions {
+            let viable = feas.brave_viable_options.get(&dim.id).map(|v| v.join(", ")).unwrap_or_default();
+            let forced = feas.cautious_forced_options.get(&dim.id).filter(|v| !v.is_empty());
+            let locked = graph.morphology_commitments.locked.get(&dim.id);
+            lines.push(format!(
+                "- **{}** (`{}`): viable [{}]{}{}",
+                dim.label,
+                dim.id,
+                viable,
+                forced.map_or(String::new(), |f| format!(" FORCED [{}]", f.join(", "))),
+                locked.map_or(String::new(), |o| format!(" locked={}={}", dim.id, o)),
+            ));
+        }
     }
 
     if !graph.modules.is_empty() {

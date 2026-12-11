@@ -1159,7 +1159,7 @@ mod tests {
                     unresolved_tension: None,
                 },
             ],
-            resource_borders: vec![ResourceBorder {
+            resource_borders: vec![ResourceBorder { provisional: false,
                 id: "bom".into(),
                 label: "BOM".into(),
                 ceiling: 30.0,

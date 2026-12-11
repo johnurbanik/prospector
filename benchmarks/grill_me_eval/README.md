@@ -30,4 +30,14 @@ python benchmarks/grill_me_eval/run_eval.py --validate-only
 
 # Run the /grill-me baseline using your local CLI subscription (claude, pi, or codex)
 python benchmarks/grill_me_eval/run_eval.py --system grill-me --provider pi --turns 6 --scenario hardware_sensor
+
+# Run Prospector headlessly (session init -> step x turns -> finalize) on the same budget/provider
+python benchmarks/grill_me_eval/run_eval.py --system prospector --provider pi --model openrouter/meta/muse-ember-1.1:free --turns 5 --scenario hardware_sensor --out benchmarks/grill_me_eval/results_hardware_sensor_5turn_pi.json
+
+# Head-to-head on identical turn budget + provider/model, with automated structured Judge scoring:
+python benchmarks/grill_me_eval/run_eval.py --system both --provider pi --model openrouter/meta/muse-ember-1.1:free --turns 5 --scenario hardware_sensor --out benchmarks/grill_me_eval/results_both.json
 ```
+
+`--system both` runs `/grill-me` and `prospector` back-to-back per scenario, then an independent LLM judge (same provider/model) scores the final spec on all 4 metrics above and prints a scorecard with per-metric deltas. `--no-judge` falls back to the deterministic keyword-coverage scorer, as does the offline `--provider mock` plumbing path (fast, no network; the prospector binary is auto-built if missing, or pass `--binary <path>` / `PROSPECTOR_BIN`).
+
+The prospector driver speaks the binary's session protocol: `prospector session init --domain <id> --goal <text> --provider <...> --out <state.json>` emits the first solver-ranked probe card as JSON; each `session step --state <state.json> --answer <text> --provider <...>` converts the simulated user's answer to a graph diff, re-runs the unified solver, and emits the next highest-EIG probe (or a `stop` status on behavioral-divergence convergence); `session finalize --target both` compiles the dual human/agent specification used as the judged final spec.
