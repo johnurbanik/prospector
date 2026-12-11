@@ -46,6 +46,11 @@ python benchmarks/grill_me_eval/run_eval.py --system both --provider pi --model 
 # Local small LLM via any OpenAI-compatible server (llama.app / llama.cpp, LM Studio, Ollama), stdlib-only:
 python benchmarks/grill_me_eval/run_eval.py --system both --provider openai-compat --base-url http://localhost:8080/v1 --model <model-id> --turns 5 --scenario hardware_sensor
 python benchmarks/grill_me_eval/run_eval.py --system both --provider openai-compat --base-url http://localhost:8080/v1 --turns 5 --scenario dinner_party_maze  # model auto-discovered from GET /v1/models
+
+# Scientifically controlled tiny-local benchmark: ONLY the system under test runs on the
+# 0.9B-1.7B local model; a strong frontier model plays BOTH the simulated user and the judge
+# (`--user-*` / `--judge-*` default to `--provider/--model/--base-url` when omitted):
+python benchmarks/grill_me_eval/run_eval.py --system both --provider openai-compat --base-url http://127.0.0.1:9931/v1 --model LiquidAI/LFM3-1.7B-GGUF:Q4_K_M --user-provider pi --user-model openrouter/meta/muse-ember-1.1:free --judge-provider pi --judge-model openrouter/meta/muse-ember-1.1:free --turns 5 --scenario hardware_sensor --out benchmarks/grill_me_eval/results/lfm3-1.7b_hardware_sensor_5turn.json
 ```
 
 `--system both` runs `/grill-me` and `prospector` back-to-back per scenario, then an independent LLM judge (same provider/model) scores the final spec on all 4 metrics above and prints a scorecard with per-metric deltas. `--no-judge` falls back to the deterministic keyword-coverage scorer, as does the offline `--provider mock` plumbing path (fast, no network; the prospector binary is auto-built if missing, or pass `--binary <path>` / `PROSPECTOR_BIN`).

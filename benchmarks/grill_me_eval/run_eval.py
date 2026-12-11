@@ -9,6 +9,19 @@ runs both and scores every run with an automated structured Judge over the
 4 metrics (Possibility Breadth, Cross-Domain Conflict Catch Rate, Unspoken
 Warrant Discovery, Held-Out Boundary Scenario Accuracy). The deterministic
 offline `--provider mock` plumbing path uses a keyword-overlap heuristic scorer.
+
+Scientific control for small-local-model benchmarks: `--provider/--model/--base-url`
+select ONLY the system under test (the `/grill-me` advisor prompt or the
+Prospector binary's LLM bridge), while `--user-provider/--user-model` and
+`--judge-provider/--judge-model` (plus optional `--user-base-url`/`--judge-base-url`)
+select the simulated user and the judge. When omitted, user/judge fall back to
+the system provider/model/base-url, preserving the original single-model
+behaviour. To benchmark a tiny local model fairly, pin user+judge to a strong
+consistent frontier model and vary only the system, e.g.:
+
+    --provider openai-compat --base-url http://127.0.0.1:9931/v1 --model <tiny-local>
+    --user-provider pi --user-model openrouter/meta/muse-ember-1.1:free
+    --judge-provider pi --judge-model openrouter/meta/muse-ember-1.1:free
 """
 
 from __future__ import annotations
@@ -37,6 +50,27 @@ METRIC_KEYS = [
     "unspoken_warrant_discovery",
     "held_out_boundary_accuracy",
 ]
+
+
+def _resolve_role(provider, model, base_url, api_key, *, fallback_provider, fallback_model, fallback_base_url, fallback_api_key):
+    """Resolve a user/judge role endpoint against the system-under-test defaults.
+
+    If no explicit provider is given, the role inherits the fallback
+    provider, and any omitted model/base-url/api-key inherit the fallback's
+    (so `--user-model X` alone keeps the system provider; omitting all
+    `--user-*` reproduces the original single-model behaviour exactly).
+    If a provider IS given, omitted model/base-url/api-key stay unset
+    (provider-CLI default model / openai-compat env-or-localhost default)
+    rather than silently inheriting the system-under-test's model.
+    """
+    if provider is None:
+        return (
+            fallback_provider,
+            model if model is not None else fallback_model,
+            base_url if base_url is not None else fallback_base_url,
+            api_key if api_key is not None else fallback_api_key,
+        )
+    return (provider, model, base_url, api_key)
 
 
 def load_scenarios() -> dict[str, dict]:
@@ -176,10 +210,13 @@ def call_openai_compat(prompt: str, model: str | None = None, base_url: str | No
         "model": chosen,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.2,
+        # Bound runaway tiny-local generations (see llm_bridge.rs);
+        # structured specs/diffs never legitimately approach this cap.
+        "max_tokens": 8192,
     }).encode("utf-8")
     req = urllib.request.Request(f"{base}/chat/completions", data=payload, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=300) as resp:
+        with urllib.request.urlopen(req, timeout=1200) as resp:
             text = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:800] if exc.fp else ""
@@ -284,7 +321,11 @@ def extract_json_object(text: str) -> dict | None:
     return None
 
 
-def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str | None, base_url: str | None = None, api_key: str | None = None) -> dict:
+def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str | None, base_url: str | None = None, api_key: str | None = None, user_provider: str | None = None, user_model: str | None = None, user_base_url: str | None = None, user_api_key: str | None = None) -> dict:
+    user_provider, user_model, user_base_url, user_api_key = _resolve_role(
+        user_provider, user_model, user_base_url, user_api_key,
+        fallback_provider=provider, fallback_model=model, fallback_base_url=base_url, fallback_api_key=api_key,
+    )
     advisor_sys = BASELINE_PROMPT.read_text(encoding="utf-8").strip()
     transcript: list[dict[str, str]] = [
         {"role": "user", "content": scenario["opening_prompt"]}
@@ -317,7 +358,7 @@ def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str |
             f"ADVISOR: {advisor_reply}\n\n"
             "Reply naturally as the user (3-6 sentences max)."
         )
-        user_reply = call_subscription_cli(provider, user_prompt, model, base_url, api_key)
+        user_reply = call_subscription_cli(user_provider, user_prompt, user_model, user_base_url, user_api_key)
         transcript.append({"role": "user", "content": user_reply})
 
     final_spec = transcript[-1]["content"]
@@ -325,6 +366,9 @@ def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str |
         "scenario_id": scenario["id"],
         "system": "grill-me",
         "provider": provider,
+        "model": model,
+        "user_provider": user_provider,
+        "user_model": user_model,
         "turns": turns,
         "transcript": transcript,
         "final_spec": final_spec,
@@ -445,7 +489,11 @@ def simulate_user_answer(scenario: dict, probe_text: str, history_text: str, pro
     return call_subscription_cli(provider, prompt, model, base_url, api_key)
 
 
-def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path, base_url: str | None = None, api_key: str | None = None) -> dict:
+def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path, base_url: str | None = None, api_key: str | None = None, user_provider: str | None = None, user_model: str | None = None, user_base_url: str | None = None, user_api_key: str | None = None) -> dict:
+    user_provider, user_model, user_base_url, user_api_key = _resolve_role(
+        user_provider, user_model, user_base_url, user_api_key,
+        fallback_provider=provider, fallback_model=model, fallback_base_url=base_url, fallback_api_key=api_key,
+    )
     fd, state_path_str = tempfile.mkstemp(prefix=f"prospector-{scenario['id']}-", suffix=".json")
     os.close(fd)
     Path(state_path_str).unlink(missing_ok=True)
@@ -476,14 +524,21 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
             probe_text = render_probe_bundle(current_bundle)
             transcript.append({"role": "advisor", "content": probe_text})
             history_text = "\n\n".join(f"{m['role'].upper()}: {m['content']}" for m in transcript[:-1])
-            answer = simulate_user_answer(scenario, probe_text, history_text, provider, model, base_url, api_key)
+            answer = simulate_user_answer(scenario, probe_text, history_text, user_provider, user_model, user_base_url, user_api_key)
             transcript.append({"role": "user", "content": answer})
-            step_raw = run_prospector_cli_with_retry(binary, [
-                "session", "step",
-                "--state", state_path_str,
-                "--answer", answer,
-                *provider_args(provider, model, base_url, api_key),
-            ])
+            try:
+                step_raw = run_prospector_cli_with_retry(binary, [
+                    "session", "step",
+                    "--state", state_path_str,
+                    "--answer", answer,
+                    *provider_args(provider, model, base_url, api_key),
+                ])
+            except RuntimeError as exc:
+                # Stochastic bridge failure on one turn (common for tiny
+                # local models): keep the transcript/graph so far and let
+                # finalize compile what the interview established.
+                print(f"  prospector step failed after retries ({exc}); finalizing with graph so far.", file=sys.stderr)
+                break
             step_out = extract_json_object(step_raw) or {}
             current_probe = step_out.get("probe")
             current_bundle = step_out.get("probe_bundle") or ([current_probe] if current_probe else [])
@@ -532,6 +587,9 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
             "scenario_id": scenario["id"],
             "system": "prospector",
             "provider": provider,
+            "model": model,
+            "user_provider": user_provider,
+            "user_model": user_model,
             "turns": turns,
             "transcript": transcript,
             "final_spec": final_spec,
@@ -688,10 +746,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Prospector vs. /grill-me evaluation harness.")
     parser.add_argument("--validate-only", action="store_true", help="Validate scenario files and exit.")
     parser.add_argument("--system", choices=["grill-me", "prospector", "both"], default="grill-me")
-    parser.add_argument("--provider", choices=["pi", "claude", "codex", "mock", "openai-compat"], default="pi")
-    parser.add_argument("--model", default=None, help="Optional model override for the CLI provider.")
-    parser.add_argument("--base-url", default=None, help="OpenAI-compatible base URL for --provider openai-compat (default http://localhost:8080/v1).")
-    parser.add_argument("--api-key", default=None, help="Optional API key for --provider openai-compat (or env OPENAI_API_KEY).")
+    parser.add_argument("--provider", choices=["pi", "claude", "codex", "mock", "openai-compat"], default="pi", help="System-under-test provider (/grill-me advisor or Prospector binary bridge).")
+    parser.add_argument("--model", default=None, help="Optional model override for the system-under-test provider.")
+    parser.add_argument("--base-url", default=None, help="OpenAI-compatible base URL for system-under-test --provider openai-compat (default http://localhost:8080/v1).")
+    parser.add_argument("--api-key", default=None, help="Optional API key for system-under-test --provider openai-compat (or env OPENAI_API_KEY).")
+    parser.add_argument("--user-provider", choices=["pi", "claude", "codex", "mock", "openai-compat"], default=None, help="Simulated-user provider (defaults to --provider/--model/--base-url if omitted). Pin to a strong model when benchmarking tiny locals.")
+    parser.add_argument("--user-model", default=None, help="Simulated-user model override (defaults to --model only when --user-provider is omitted).")
+    parser.add_argument("--user-base-url", default=None, help="OpenAI-compatible base URL for --user-provider openai-compat.")
+    parser.add_argument("--user-api-key", default=None, help="Optional API key for --user-provider openai-compat.")
+    parser.add_argument("--judge-provider", choices=["pi", "claude", "codex", "mock", "openai-compat"], default=None, help="Judge provider (defaults to --provider/--model/--base-url if omitted). Pin to a strong model when benchmarking tiny locals.")
+    parser.add_argument("--judge-model", default=None, help="Judge model override (defaults to --model only when --judge-provider is omitted).")
+    parser.add_argument("--judge-base-url", default=None, help="OpenAI-compatible base URL for --judge-provider openai-compat.")
+    parser.add_argument("--judge-api-key", default=None, help="Optional API key for --judge-provider openai-compat.")
     parser.add_argument("--scenario", default="hardware_sensor", help="Scenario ID or 'all'.")
     parser.add_argument("--turns", type=int, default=6)
     parser.add_argument("--out", default=None, help="Optional JSON output path.")
@@ -711,6 +777,15 @@ def main() -> int:
 
     systems = ["grill-me", "prospector"] if args.system == "both" else [args.system]
     binary = find_prospector_binary(args.binary) if "prospector" in systems else None
+    user_provider, user_model, user_base_url, user_api_key = _resolve_role(
+        args.user_provider, args.user_model, args.user_base_url, args.user_api_key,
+        fallback_provider=args.provider, fallback_model=args.model, fallback_base_url=args.base_url, fallback_api_key=args.api_key,
+    )
+    judge_provider, judge_model, judge_base_url, judge_api_key = _resolve_role(
+        args.judge_provider, args.judge_model, args.judge_base_url, args.judge_api_key,
+        fallback_provider=args.provider, fallback_model=args.model, fallback_base_url=args.base_url, fallback_api_key=args.api_key,
+    )
+    print(f"Roles: system={args.provider}/{args.model} user={user_provider}/{user_model} judge={judge_provider}/{judge_model}")
 
     target_ids = list(scenarios.keys()) if args.scenario == "all" else [args.scenario]
     results = []
@@ -720,12 +795,45 @@ def main() -> int:
             return 1
         scenario = scenarios[sid]
         for system in systems:
-            print(f"Running {system} on '{sid}' ({args.turns} turns via {args.provider})...")
-            if system == "prospector":
-                result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key)
-            else:
-                result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key)
-            result["scores"] = judge_scores(scenario, result, args.provider, args.model, args.no_judge, base_url=args.base_url, api_key=args.api_key)
+            print(f"Running {system} on '{sid}' ({args.turns} turns via system={args.provider}/{args.model}, user={user_provider}/{user_model})...")
+            try:
+                if system == "prospector":
+                    result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
+                else:
+                    result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
+            except Exception as exc:
+                # One stochastic failure must not abort the whole matrix:
+                # record an explicit failed run (zero scores) and continue.
+                # For tiny local models, failure-to-produce-a-spec is itself
+                # a headline finding, not a harness bug to hide.
+                print(f"  RUN FAILED ({system} on '{sid}'): {exc}", file=sys.stderr)
+                result = {
+                    "scenario_id": sid,
+                    "system": system,
+                    "provider": args.provider,
+                    "model": args.model,
+                    "user_provider": user_provider,
+                    "user_model": user_model,
+                    "turns": args.turns,
+                    "transcript": [],
+                    "final_spec": "",
+                    "error": str(exc)[:2000],
+                }
+                result["judge_provider"] = judge_provider
+                result["judge_model"] = judge_model
+                result["scores"] = {
+                    **{k: 0.0 for k in METRIC_KEYS},
+                    "held_out_per_scenario": [],
+                    "judge_source": "run_failed",
+                    "evidence": f"run failed before scoring: {str(exc)[:500]}",
+                }
+                results.append(result)
+                if args.out:
+                    Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+                continue
+            result["judge_provider"] = judge_provider
+            result["judge_model"] = judge_model
+            result["scores"] = judge_scores(scenario, result, judge_provider, judge_model, args.no_judge, base_url=judge_base_url, api_key=judge_api_key)
             print(
                 f"  scored ({result['scores']['judge_source']}): "
                 + " ".join(f"{k}={result['scores'][k]}" for k in METRIC_KEYS)
