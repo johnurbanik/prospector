@@ -1,0 +1,2528 @@
+HAAS Studio: A Tool for Simulating, Benchmarking,
+and Governing Human-AI Work Allocation
+Vicente Pelechano
+Valencian Research Institute for Artificial Intelligence (VRAIN)
+Universitat Politècnica de València
+pele@vrain.upv.es
+Abstract
+We present HAAS Studio, a simulation and decision-support tool implementing the HAAS
+framework for policy-aware adaptive task allocation between humans and AI systems [13]. HAAS
+Studio operationalises that framework as an interactive tool for examining how work can be
+allocated between humans and AI systems. The tool targets a practical question that is still
+poorly supported by current software: before deploying AI in a real workflow, how can a team
+compare candidate allocation strategies, inspect governance trade-offs, and derive a defensible
+operating model at task level? HAAS Studio combines a five-dimensional cognitive representation
+of subtasks, a five-mode collaboration spectrum, adaptive allocation with multi-armed bandits
+(UCB1, Discounted-UCB, LinUCB, Thompson Sampling), oracle counterfactual regret analysis,
+contract-based governance with four independent guards, and a multi-criteria decision-support
+layer with a responsible screen that separates efficiency winners from deployable options. The
+tool additionally models Human-AI co-evolution across six layers (L1–L6), monitors deskilling
+risk through sliding-window exposure metrics and dedicated benchmark runners, and supports
+persistent worker modelling through Live Twin and forward-looking Planning modules. Three
+domain packs are included (software engineering, manufacturing, and healthcare), each with
+its own task catalog, worker profiles, and KPI vocabulary; the architecture is designed so that
+new domains can be added without modifying the simulation core. The release also ships 16
+company profiles and six governance benchmark suites. This document focuses on the tool itself:
+its modeling assumptions, layered architecture, interaction workflow, and built-in evidence assets.
+Eleven task-oriented recipes covering the full operational workflow are included, together with
+five case-study protocols; a compact demonstration snapshot on two representative scenarios
+illustrates the tool’s key outputs in reproducible form. A dedicated decision-guidance layer
+translates benchmark outputs into deployment decisions through structured patterns, heuristics,
+and a decision matrix.
+Keywords. Human-AI collaboration, task allocation, decision support, bandit learning, governance,
+digital twin, deskilling, simulation.
+1
+arXiv:2606.20596v1 [cs.HC] 18 May 2026
+
+--- PAGE ---
+
+Contents
+1 Introduction 4
+2 Quick Start 5
+3 Core Concepts 6
+4 Tool Scope and Modeling Choices 7
+4.1 Subtasks as the unit of decision . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 7
+4.2 A five-mode collaboration spectrum . . . . . . . . . . . . . . . . . . . . . . . . . . . . 7
+4.3 Governed adaptation instead of unconstrained optimization . . . . . . . . . . . . . . 8
+4.4 Oracle counterfactual and regret . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 9
+5 System Overview 10
+5.1 Governed allocation loop . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 10
+5.2 Domains and scenarios . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 11
+5.3 Human-AI co-evolution (layers L1–L6) . . . . . . . . . . . . . . . . . . . . . . . . . . 11
+5.4 Deskilling and human sustainability . . . . . . . . . . . . . . . . . . . . . . . . . . . 13
+6 User Workflow 14
+6.1 Setup wizard . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 14
+6.2 Recommended defaults for new users . . . . . . . . . . . . . . . . . . . . . . . . . . . 17
+6.3 How to use the wizard well . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 20
+6.4 Results surfaces . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 20
+6.5 The Decision support tab . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 34
+6.6 The Strategy priorities tab . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 40
+6.7 Persistent worker analysis . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 40
+6.8 How to read the workspace without getting lost . . . . . . . . . . . . . . . . . . . . . 45
+6.9 Task-oriented recipes . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 46
+7 How to Turn Results into Decisions 56
+7.1 Decision patterns by user intent . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 56
+7.2 From signal to action . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 59
+7.3 Common interpretation errors . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 60
+7.4 Practical heuristics . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 60
+7.5 Decision matrix . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 61
+2
+
+--- PAGE ---
+
+8 Study Protocols and Analytical Evidence 62
+8.1 Representative case-study protocols . . . . . . . . . . . . . . . . . . . . . . . . . . . . 62
+8.2 Software Maintenance: recommendation under guarded quality . . . . . . . . . . . . 63
+8.3 Manufacturing Quality Crisis: benchmark plus deployment reading . . . . . . . . . . 64
+8.4 Advanced scenarios: co-evolution, deskilling, and prospective planning . . . . . . . . 68
+9 Availability and Implementation 71
+9.1 Availability and access . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 71
+9.2 Layered architecture . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 71
+9.3 Models, state, and reproducibility . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 73
+10 Operational Checklist 73
+10.1 Before running . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 73
+10.2 After running . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 73
+10.3 Before accepting a deployment recommendation . . . . . . . . . . . . . . . . . . . . . 73
+11 Limitations and Correct Use 74
+12 Conclusion 74
+A Advanced Operational Recipes 74
+B Analytical Recipes 83
+3
+
+--- PAGE ---
+
+1 Introduction
+Organizations are no longer asking whether AI should be used at work, but where, how much,
+and under which constraints. Those choices are not binary. A team may want AI autonomy for
+repetitive tasks, human control for ambiguous tasks, and shared execution for safety-critical tasks.
+The main problem is that such decisions are often made with fragmented evidence: one dashboard
+for productivity, another for quality, and no integrated view of human sustainability, governance
+risk, or deployment transitions.
+Classic work on human-automation interaction already showed that automation is a spectrum rather
+than a switch [12], and situation-awareness research demonstrated that inappropriate automation
+degrades operator competence over time [5]. Later human-centered AI frameworks emphasized
+transparency, oversight, and responsibility as first-class design goals [14], and the human-machine
+teaming literature has repeatedly shown that the best allocation is neither full-human nor full-AI but
+context-dependent [4]. In parallel, adaptive allocation methods based on bandit learning provide an
+attractive mechanism for sequential decision-making under uncertainty [8]. Regulatory frameworks
+such as ISO/IEC 42001 [1] and the NIST AI Risk Management Framework [10] further require
+that AI deployments remain governed and auditable. What is still missing in many environments
+is a usable tool that brings these ideas together in one artifact: not only a simulator, but also a
+workflow for configuration, comparison, recommendation, and governance review.
+HAAS Studio was built to address that gap. It is a Python and Streamlit application that implements
+the HAAS policy-aware framework [13] for simulating Human-AI work allocation at the level of
+subtasks, comparing strategies under configurable business contracts, and translating benchmark
+traces into deployment-oriented recommendations. The broader project documentation currently
+includes a detailed system report and a manual with step-by-step study protocols; this paper
+condenses those materials into a tool-focused description of the artifact and its guided use.
+The paper covers six practical areas:
+• it presents the conceptual foundations of the tool: the stable vocabulary of eleven operational
+terms, the five-dimensional cognitive subtask representation, the five-mode collaboration spectrum,
+the governed adaptation loop, and the oracle counterfactual regret analysis;
+• it describes the system architecture, including the governed allocation loop, three domain packs
+(software, manufacturing, healthcare), the six-layer Human-AI co-evolution model, and the
+deskilling and worker sustainability monitoring mechanisms;
+• it documents the user-facing interaction model, from the setup wizard and company profiles
+through benchmark interpretation, Live Twin, and Planning, including four task-oriented opera￾tional recipes;
+• it provides a decision framework for converting tool outputs into deployment decisions, covering
+five recurring user intents, a five-step signal-to-action filter, common interpretation errors, and a
+decision matrix;
+• it presents the built-in evidence assets: five representative case-study protocols and six governance
+benchmark suites that support reproducible use across domains and allocators; and
+4
+
+--- PAGE ---
+
+• it covers the operational and scope information needed to use the tool correctly: installation,
+layered architecture, a pre- and post-run checklist, and an explicit statement of scope limitations.
+Table 1 positions HAAS Studio relative to two common alternatives practitioners encounter:
+traditional manual planning and unconstrained simulation.
+Table 1: HAAS Studio positioned against common alternatives.
+Feature Manual planning Unconstrained
+simulation
+HAAS Studio
+Allocation granularity Job-level Configurable Subtask-level with
+cognitive profile
+Collaboration model Binary (human / AI) Binary or single-mode Five-mode spectrum
+Adaptive learning No Optional Bandit allocators
+(UCB1, LinUCB, TS,
+Discounted-UCB)
+Governance constraints Manual policy None Contract guards: fatigue,
+deskilling, trust, RLHF
+Oracle counterfactual No No Yes, per subtask
+Co-evolution monitoring No No Six-layer model (L1–L6)
+Deskilling protection No No Sliding-window exposure
+guard
+Persistent worker state External tools None Live Twin across
+sessions
+Decision recommendation No No Responsible screen and
+transition plan
+This is intentionally a tool-oriented paper. Its goal is not to claim a universal optimal allocation
+policy, but to show how the tool structures the problem, what kinds of evidence it produces, and
+how it can support practitioner-facing operating decisions through a guided workflow.
+2 Quick Start
+For a first contact with HAAS Studio, the fastest useful path is:
+1. open the setup wizard and select Simulation + Benchmark;
+2. choose Software / Maintenance or Software / Standard Sprint as the scenario;
+3. select a mid-level or senior worker profile;
+4. use UCB1 as the allocator and a balanced company profile such as Balanced_Wellbeing or a
+quality-oriented profile such as Software_Quality_Architecture;
+5. keep a modest run length (10–12 cycles) and default exploration;
+6. set three explicit contract constraints: a quality floor, a fatigue cap, and a cost target;
+5
+
+--- PAGE ---
+
+7. run the simulation and benchmark; then read the outputs in this order: Run overview, Operational
+impact, Decision support, History.
+The first question to answer is not which strategy ranked first, but did any strategy remain deployable
+under the configured contract? If the answer is yes, continue with the task-level transition plan. If
+the answer is no, use the corrective actions and watchlist views to see whether the configuration
+failed because of quality, cost, fatigue, or deskilling exposure.
+First-run recommendation. New users should prefer Simulation + Benchmark over pure
+Simulation. It is the shortest path to seeing both the operational trace of one configuration
+and the comparative decision layer that separates benchmark winners from deployable options.
+3 Core Concepts
+The interface and the analytical views repeatedly use a stable vocabulary. Reading the rest of the
+document is much easier if these concepts are fixed early:
+• Subtask: the atomic decision unit used by the simulator. Work is not assigned monolithically;
+each scenario is decomposed into subtasks with a cognitive profile.
+• Collaboration mode: the operational relationship between human and AI for a subtask. HAAS
+Studio uses five modes: HUMAN_ONLY, COPILOT, PEER, SUPERVISED, AUTONOMOUS.
+• Allocator: the adaptive decision policy that proposes collaboration modes from observed
+outcomes. The current tool exposes UCB1, Discounted-UCB, LinUCB, and Thompson Sampling.
+• Contract: the active operational constraints configured by the user, typically including quality
+floor, cost target, time or fatigue bounds, and any hard restrictions on task ownership.
+• Guardrails: the governance layer that can demote autonomy when the run drifts into unaccept￾able fatigue, deskilling, trust, or Reinforcement Learning from Human Feedback (RLHF) health
+conditions.
+• Feasible set: the subset of benchmarked strategies that satisfy the active contract.
+• Responsible screen: a second-stage filter applied after feasibility. A strategy may remain
+feasible yet fail the responsible screen if it still creates excessive deskilling exposure or unsafe
+co-evolution dynamics.
+• Deployment decision: the tool’s operational verdict on whether a strategy is deployable,
+conditional, or non-deployable under the current decision frame.
+• Transition plan: the task-level recommendation that says how specific task types should move
+across collaboration modes.
+• Oracle counterfactual: the non-operational ceiling used for diagnosis. It shows what would
+have happened if each subtask had been assigned with perfect hindsight.
+• Live Twin: the persistent state of one worker across sessions, including fatigue, skill evolution,
+trust, and accumulated learning traces.
+6
+
+--- PAGE ---
+
+• Planning: the forward-looking module that simulates future trajectories from the current
+persistent worker state.
+4 Tool Scope and Modeling Choices
+4.1 Subtasks as the unit of decision
+HAAS Studio does not allocate entire jobs monolithically. Its basic decision unit is the subtask.
+This is important because the same workflow may contain highly automatable activities and strongly
+human-centered activities. For example, in software engineering, documentation or regression testing
+may be good candidates for AI-led execution, while architecture design or incident triage may
+require stronger human control. The same principle appears in manufacturing and healthcare.
+Each subtask is represented by five normalized cognitive dimensions repeatedly used throughout
+the tool:
+1. Repetitiveness
+2. Technical depth
+3. Creativity
+4. Ambiguity
+5. Human interaction
+These dimensions are used to estimate the initial fit between a subtask and each party. They are
+also the context features used by the contextual allocator LinUCB, and they provide a common
+language for the analytics tabs. The default AI-affinity scoring function is:
+AAI(s) = 0.35rs + 0.25ts + 0.20(1 − cs) + 0.10(1 − as) + 0.10(1 − hs)
+where r, t, c, a, h denote the five dimensions of subtask s. The weights are explicit, interpretable,
+and calibratable rather than hidden inside the model.
+Design rationale. The purpose of the cognitive model is not to provide a universal ontology of
+work. Its purpose is to create a stable, cross-domain representation that remains simple enough
+for users to interpret, yet structured enough for adaptive allocation and sensitivity analysis.
+This choice follows the project documentation, which consistently treats the five dimensions as
+the bridge between scenario design, allocation, and explanation.
+4.2 A five-mode collaboration spectrum
+The tool also avoids a binary human vs. AI view. It models five operational collaboration modes,
+summarized in Table 2.
+7
+
+--- PAGE ---
+
+Table 2: Canonical collaboration modes used by HAAS Studio.
+Mode Human share AI share Execution pattern
+HUMAN_ONLY 1.0 0.0 Human executes alone.
+COPILOT > AI < human Human leads, AI assists.
+PEER ≈ 0.5 ≈ 0.5 Human and AI split the work equally.
+SUPERVISED < AI > human AI leads, human validates.
+AUTONOMOUS 0.0 1.0 AI executes alone.
+This spectrum operationalizes the idea that delegation should be gradual and governed, not all-or￾nothing [12]. It also matters for measurement: the same subtask executed in PEER or SUPERVISED
+mode may have similar productivity but very different implications for fatigue, trust, learning, and
+deskilling exposure.
+4.3 Governed adaptation instead of unconstrained optimization
+When HAAS Studio allocates a subtask, the decision is adaptive but not fully free. Four learning
+algorithms are available in the current version: UCB1 [2], Discounted-UCB [6], LinUCB [9], and
+Thompson Sampling [15]. They learn from accumulated outcomes, but their choices are constrained
+by a governance layer that operates through four independent guards:
+• Fatigue guard: caps delegation when projected fatigue exceeds the configured threshold,
+preventing unsustainable workloads [16].
+• Deskilling guard: limits AI share when recent exposure is too high, protecting human skill
+maintenance over time.
+• Trust guard: reduces AI autonomy after repeated quality failures, requiring human oversight to
+restore confidence [5].
+• RLHF guard: applies an autonomy cap when the AI model is in an unstable exploration phase
+(low rlhf_health_index).
+This is a central modeling decision of the tool. In HAAS Studio, the best average reward is not
+automatically the best deployment option. The tool separates what wins the benchmark from what
+remains acceptable under the active contract and governance constraints [1, 10]. That distinction
+shapes both the internals of the simulator and the structure of the results UI.
+Reward function. The quantity the allocators optimize is the per-subtask reward Rt
+, computed
+by the engine’s reward module. In the comprehensive four-outcome mode it is a weighted combination
+of four outcome dimensions:
+Rt = wq qt + wτ τt + wγ γt + whs HSt
+where qt ∈ [0, 1] is execution quality, τt
+is a soft time score, γt
+is a soft cost score (both using an
+exponential penalty e
+− ln 4·ratio so that on-budget performance scores 0.5), and HSt ∈ [0, 1] is the
+8
+
+--- PAGE ---
+
+human sustainability component. Default weights are wq = 0.30, wτ = 0.20, wγ = 0.10, whs = 0.40;
+they are exposed in the setup wizard and directly calibratable through company profiles.
+The sustainability term decomposes human-centered risk into five sub-signals:
+HSt = 1 − ωfFt − ωmMt − ωdDt − ωeEt + ωrΓt
+where Ft
+is the normalized fatigue increment, Mt = rs · λs is a monotony burden (repetitiveness ×
+human share), Dt
+is the per-subtask deskilling exposure (defined in Section 5.4), Et
+is a cognitive
+exclusion term, and Γt
+is a fatigue-relief bonus. The four guards described above act on this
+signal and on accumulated sliding-window statistics, ensuring that high Rt cannot be achieved by
+systematically depleting the worker.
+4.4 Oracle counterfactual and regret
+A distinctive analytical component of HAAS Studio is the oracle counterfactual. Before each real
+allocation decision, the engine silently simulates two mirror executions without committing agent
+state: one with the human agent and one with the AI. This produces a theoretical upper bound for
+each subtask decision. The regret of the actual choice is then:
+regrets = max
+r
+H
+s
+, rA
+s
+
+− r
+real
+s
+where r
+H
+s and r
+A
+s are the estimated rewards for human and AI execution respectively, and r
+real
+s
+is
+the reward of the selected mode. Cumulative regret RC =
+P
+s
+regrets
+tracks how much value was
+left on the table by suboptimal assignments. A decreasing regret curve is direct evidence that the
+allocator is learning. The normalized form R¯C = RC/Roracle enables comparison across runs of
+different length. In the benchmark configurations documented in this manual, adaptive allocators
+often approach R¯C < 0.10 by cycle 5–6, meaning that most of the theoretical value available under
+the current model has already been captured.
+This is not a post-hoc metric. The counterfactual trace is stored per subtask and feeds the temporal
+analysis surfaces, the recommendation layer, and the local replay capability that lets users re-examine
+specific decisions. The oracle also appears as an explicit benchmark baseline (Oracle counterfactual
+baseline) that assigns every subtask to the theoretically best agent, serving as a performance ceiling
+for strategy comparison [4]. Figure 1 illustrates this mechanism.
+Current subtask
+and cogni￾tive profile
+Mirror execution
+human only
+r
+H
+s
+Actual allocation
+selected mode
+r
+real
+s Mirror execution
+AI only
+r
+A
+s
+Oracle ceiling
+max(r
+H
+s
+, rA
+s
+)
+Stored trace
+regrets
+and RC
+Mirror executions
+do not commit state.
+The trace feeds trends,
+replay, ranking, and
+recommendation.
+Figure 1: Oracle counterfactual mechanism. Each real allocation decision is compared with human￾only and AI-only mirror executions; the gap to the best mirror outcome becomes per-subtask regret
+and accumulates into the learning diagnostic used throughout the tool.
+9
+
+--- PAGE ---
+
+5 System Overview
+HAAS Studio is a web application implemented in Streamlit over a layered Python engine.
+5.1 Governed allocation loop
+The allocation loop is the operational core of HAAS Studio. Instead of making one coarse decision
+for an entire scenario, the system breaks each cycle into concrete subtasks and decides, for each
+one, how much work should be handled by the human and how much by the AI. The same simple
+sequence is repeated for every subtask:
+1. the scenario selects the next subtask and describes its cognitive dimensions: repetitiveness,
+technical depth, creativity, ambiguity, and human interaction;
+2. the policy layer first applies non-negotiable rules, for example tasks that must remain human-only
+or tasks whose criticality limits AI autonomy;
+3. when no rule blocks the choice, the allocator recommends one collaboration mode: human-only,
+copilot, peer, supervised, or autonomous;
+4. the execution engine simulates what happens when the subtask is performed under that col￾laboration mode, estimating the resulting quality, time, cost, fatigue, trust, and other state
+changes;
+5. governance guards then check whether the proposed autonomy is still acceptable; if fatigue, low
+trust, or deskilling risk is too high, the system reduces autonomy before recording the result;
+6. the observed outcome is stored in the run trace and used as feedback for the allocator, so later
+decisions can adapt to what happened;
+7. the accumulated trace is then turned into decision-support outputs: it ranks allocation strategies,
+flags subtasks or profiles that need attention, shows how performance evolves over time, and
+supports transition plans for increasing or reducing autonomy.
+This order matters. HAAS Studio is designed so that governance is not a post-processing patch
+applied after optimization. It is part of the allocation loop itself. Figure 2 summarizes the same
+control flow as a closed decision cycle.
+10
+
+--- PAGE ---
+
+Scenario
+subtask stream
+Policy rules
+hard restrictions
+Allocator
+UCB1,
+Disc-UCB,
+LinUCB, TS
+Collaboration
+mode decision
+Execution engine
+quality, cost,
+fatigue, trust
+Governance
+guards
+demote or
+cap autonomy
+Run trace
+outcomes, regret,
+worker state
+Decision support
+ranking,
+watchlist,
+transition plan
+Figure 2: Governed allocation loop. HAAS Studio treats policy rules, adaptive allocation, execution
+effects, guard interventions, and decision-support outputs as one auditable cycle rather than as
+separate post-hoc analyses.
+5.2 Domains and scenarios
+The current documentation describes three implemented domains, each with its own task catalog,
+worker profiles, scenarios, and KPI vocabulary. Table 3 summarizes them.
+Table 3: Domain packs currently documented in HAAS Studio.
+Domain Example scenarios Representative KPIs
+Software engineering Standard Sprint, High Complexity,
+Maintenance, Deadline Crunch
+lead_time_h, defect_escape_rate,
+cost_per_feature
+Manufacturing Standard Production, Quality Crisis,
+Scheduled Stop, New Product
+Ramp-Up
+scrap_rate, cost_per_batch, oee
+Healthcare Standard Screening, High-Volume Day,
+Complex Cases Session, Alarm Fatigue
+diagnostic_accuracy,
+false_positive_rate,
+alert_fatigue_index
+This separation is not cosmetic. It allows the same simulation core to be reused while changing
+task pools, business constraints, and interpretive language. The project documentation repeatedly
+emphasizes that new domains can be added by extending the catalog layer rather than rewriting
+the engine.
+5.3 Human-AI co-evolution (layers L1–L6)
+Sustained collaboration between a human and an AI system is not a static process: both parties
+change. Humans learn, fatigue, and gain or lose trust; the AI accumulates quality signal and adjusts
+its allocation posture. HAAS Studio models this joint dynamic through a six-layer co-evolution
+system [4, 5]:
+• L1 – Observability and attribution. After each subtask the engine computes an attribution
+confidence χt ∈ [0, 1] (how much the outcome can be credited to the assigned agent) and a
+11
+
+--- PAGE ---
+
+synergy score κt (whether the joint result exceeded each agent’s individual prediction).
+• L2 – Synergy metrics. The κt history builds a collaborative-effectiveness indicator per task
+type, identifying human-AI pairs that generate value beyond their individual contributions.
+• L3 – Internal worker model. The bandit allocator maintains a per-cognitive-dimension skill
+model of the worker, built from observed outcomes. Allocation decisions thus become informed
+about real human capability, not just aggregate reward.
+• L4 – RLHF propagation and AI learning phases. Human corrections on AI output
+propagate as a lightweight RLHF signal [3, 11]. The system tracks three phases (exploration,
+convergence, saturation) and exposes a rlhf_health_index that indicates whether the AI is still
+improving or has plateaued.
+• L5 – Comparative advantage ledger. A per-dimension register ∆adv
+d
+tracks where the human
+consistently outperforms the AI and vice versa, steering allocation toward modes that exploit
+each agent’s strengths.
+• L6 – Co-evolution guards. The four guards described in Section 4 act as safety brakes against
+lock-in: the fatigue, deskilling, trust, and RLHF guards prevent the system from drifting into
+irreversible over-delegation.
+The co-evolution system encodes four design assumptions that matter for interpreting the tool’s
+outputs: (C1) the collaboration mode chosen today conditions tomorrow’s available capabilities;
+(C2) skill transfer is dimension-specific, not generalized; (C3) allocation can improve when the
+worker model (L3) is taken into account; and (C4) governance guards are needed to reduce the
+risk of lock-in under repeated delegation. These assumptions are operationalized directly in the
+simulation logic and in the benchmark surfaces described throughout the paper. Figure 3 shows the
+six-layer structure.
+L1 – Observability and attribution: attribution confidence χt and outcome
+origin are computed after each subtask.
+L2 – Synergy metrics: κt records whether collaboration exceeds individual
+predicted value.
+L3 – Internal worker model: per-dimension human capability is updated from
+observed outcomes.
+L4 – RLHF propagation: human corrections shape AI learning phase and
+rlhf_health_index.
+L5 – Comparative advantage ledger: ∆adv
+d
+tracks human and AI advantage by
+cognitive dimension.
+L6 – Co-evolution guards: fatigue, deskilling, trust, and RLHF guards prevent
+harmful lock-in.
+mode caps
+and recovery
+Figure 3: Six-layer co-evolution model. The lower guard layer can feed back into future allocation by
+capping autonomy or triggering recovery actions when the observed human-AI trajectory becomes
+unsafe.
+12
+
+--- PAGE ---
+
+5.4 Deskilling and human sustainability
+Deskilling—the progressive loss of human skills caused by excessive delegation to AI—is one of the
+most documented sociotechnical risks of automation [12]. HAAS Studio models and monitors it at
+three levels of granularity.
+Exposure metric. For each worker and cycle the engine computes deskilling_exposure_recent:
+the fraction of recent cycles (default window: five sprints) in which the AI received a high share of
+work. Crucially, this is disaggregated by cognitive dimension. A worker may be well-protected in
+creativity but overexposed in repetitiveness if the AI systematically absorbs routine tasks.
+The per-subtask exposure signal is:
+Ds = hs · αs · max
+0, 1 − λs
+
+where hs ∈ [0, 1] is the human affinity of subtask s (how cognitively suitable the task is for humans),
+αs is the AI share, and λs is the human share. The product captures the intuition that deskilling
+risk is highest when a task a human should perform is instead delegated to the AI. Ds lies in [0, 1];
+typical values in software-maintenance runs with mixed collaboration modes range from 0.50 to
+0.70, reflecting the interplay between high human affinity (hs ≈ 0.8) and partial AI delegation
+(αs ≈ 0.6–0.9). The deployment-planning module uses Ds directly to evaluate the responsible screen:
+a strategy is flagged as responsible only when its mean Ds across assigned subtasks does not exceed
+a configured ceiling θresp (default 0.60). This ceiling is set on the [0, 1] scale of Eq. (5) and is
+therefore independent of the per-sprint penalty rate ρ used by the sliding-window guard.
+The sliding-window guard monitors the W-sprint rolling average of the AI ratio α¯W . When
+α¯W > θd = 0.80 for at least κ = 3 consecutive sprints, the L6 guard activates and applies a
+per-sprint skill penalty:
+∆ skillt = −ρ ( ¯αW − θd), ρ = 0.003
+This penalty is applied per-dimension and per task type, making deskilling traceable and recoverable
+through targeted mode reassignments rather than through global rollbacks. The L6 guard applies a
+delegation cap when exposure exceeds the configured threshold. Figure 4 shows how this calculation
+becomes a guard intervention rather than a descriptive warning.
+13
+
+--- PAGE ---
+
+Subtask s
+human affinity hs
+Observed mode
+AI share αs
+human share λs
+Exposure signal
+Ds =
+hsαs max(0, 1 − λs)
+Rolling window
+α¯W > θd
+for κ sprints
+L6 guard fires
+delegation cap
+or demotion
+Recovery plan
+Copilot / Hu￾man Only
+on affected tasks
+next cycles
+Figure 4: Deskilling guard logic. HAAS Studio converts repeated AI-heavy allocation on human￾suitable tasks into a rolling exposure signal; when the threshold persists, the guard changes future
+allocation rather than merely reporting risk.
+These assets transform deskilling from an anecdotal concern into a measurable, governable parameter
+of the deployment decision.
+6 User Workflow
+One of the strengths of HAAS Studio is that it does not expose the simulator as raw parameters
+only. It organizes interaction as a workflow from configuration to interpretation. The landing view
+organises the tool’s interaction model around a single starting surface: Figure 5 shows the workspace
+entry point with its recommended workflow navigation, routing users to the setup wizard and the
+analysis screens.
+6.1 Setup wizard
+Configuration is performed in a five-step wizard. The steps reflect the main questions a user must
+answer before running a scenario. Figure 6 shows the wizard with its five-step progression visible in
+the top navigation bar, illustrating how the tool structures configuration as an ordered evidence
+protocol rather than a flat parameter form.
+14
+
+--- PAGE ---
+
+Figure 5: Overview workspace of HAAS Studio. The landing screen introduces the tool and its
+recommended workflow.
+15
+
+--- PAGE ---
+
+Figure 6: Setup wizard of HAAS Studio — the five-step progression is visible in the navigation bar.
+16
+
+--- PAGE ---
+
+Table 4: Main steps of the setup workflow.
+Step What is configured Why it matters
+Objective Explore, compare, or request
+recommendation; operating preset.
+Controls the intended evidence path and
+execution breadth.
+Context Domain, scenario, backend, human profile,
+costs, cycles.
+Determines the task pool and evaluation
+setting.
+Strategy Allocator, reward profile, exploration,
+company profile.
+Defines how allocation learns and what it
+optimizes.
+Guardrails KPI targets, quality floor, fatigue cap, rules,
+restrictions.
+Defines what counts as feasible and
+acceptable.
+Review Final configuration before run or benchmark. Makes the experiment auditable and
+reproducible.
+6.2 Recommended defaults for new users
+Users who are learning the tool for the first time should avoid configuring the full space from scratch.
+A reliable starting configuration is:
+• Execution mode: Simulation + Benchmark
+• Domain: Software
+• Scenario: Maintenance or Standard Sprint
+• Worker profile: Mid or Senior
+• Allocator: UCB1
+• Objective: a balanced or quality-oriented company profile
+• Cycles: 10–12
+• Contract: one quality floor, one fatigue cap, and one cost target
+This baseline works well because it exposes the main decision surfaces without requiring specialized
+domain interpretation. It is also the shortest path to seeing both the detailed execution trace and
+the benchmark-based recommendation layer.
+Safe default. If you are unsure how strict the contract should be, start with a moderate
+quality floor, a visible fatigue cap, and a realistic cost target. An extremely loose contract
+produces weak recommendations; an extremely strict one often makes every strategy fail, which
+is informative but not ideal for a first run.
+Operating context. The Context step is where the practitioner specifies the simulation environ￾ment: application domain, scenario, AI backend, developer profile, labour and AI unit costs, and the
+number of cycles to run. Figure 7 shows this step with all its configuration fields visible—domain selec￾tor, scenario picker, backend choice, profile assignment, cost inputs, and cycle count—demonstrating
+17
+
+--- PAGE ---
+
+how a single screen consolidates all variables that define the evaluation setting. An embedded Cycle
+Guidance panel translates cycle count into practical expectations (3–5 for a quick check, 6–10 for a
+learning signal, 12–20 for a stability view). An Active Company Profile card previews the reward
+weights and guardrail defaults that the profile will inject into the next configuration step, helping
+users align context and strategy before proceeding.
+Figure 7: Setup wizard — Operating Context step. The practitioner selects domain, scenario,
+backend, developer and company profile, costs, and cycle count.
+Strategy and allocator. The Strategy step defines how allocation learns and what it opti￾mizes. Figure 8 shows the step with its allocation-policy selector, optimization-objective picker,
+exploration-cycle guidance panel, and adaptive-algorithm selector all visible, illustrating how each
+choice maps to a distinct learning and governance posture. The user selects the initial allocation
+policy (adaptive learning or manager-defined), the optimization objective (Efficiency, Quality First,
+Symbiosis, or Four Outcome), and the number of initial exploration cycles before the bandit takes
+over. The step also exposes the adaptive learning algorithm selector: UCB1, Discounted-UCB,
+LinUCB, or Thompson Sampling. Finally, it includes a company profile selector — pre-configured
+bundles of reward weights, guardrail thresholds, and AI share caps that encode a specific orga￾nizational value stance. The current release ships 16 profiles. In this paper we refer to them
+using English display labels, including cross-domain profiles such as Balanced_Wellbeing and
+Scalable_Automation, and domain-specific profiles such as Software_Quality_Architecture
+and Manufacturing_Safety_Quality. Selecting a profile automatically populates the reward and
+guardrail configuration, giving practitioners a starting point grounded in recognizable operational
+postures rather than raw numeric weights.
+The source manual is useful here because it treats the wizard not as a generic form, but as an
+evidence protocol. The recommended order of configuration is part of the methodology: define the
+18
+
+--- PAGE ---
+
+Figure 8: Setup wizard — Strategy step, showing allocation policy, optimization objective, explo￾ration cycle guidance, and allocator selection.
+19
+
+--- PAGE ---
+
+operational question first, then the scenario, then the learning strategy, and only then the contract
+and guardrails.
+6.3 How to use the wizard well
+Each setup step answers a different operational question:
+• Objective: what kind of evidence do I need?
+• Context: what environment am I simulating?
+• Strategy: how should the tool learn, and what should it value?
+• Guardrails: what outcomes are acceptable?
+• Review: is the run auditable before launch?
+Common setup mistakes are predictable:
+• running Simulation and then expecting benchmark-only views such as Decision support;
+• leaving the contract implicit and later interpreting the ranking as a deployment recommendation;
+• choosing an aggressive automation posture before seeing a balanced baseline;
+• changing scenario, contract, and profile at the same time and then trying to attribute the outcome
+difference to only one factor.
+6.4 Results surfaces
+HAAS Studio offers three execution modes, each producing a different set of analysis surfaces.
+Understanding which mode was used is essential for interpreting what the workspace displays.
+Simulation Runs a single strategy for the configured number of cycles. Produces a detailed
+operational trace for that strategy. Available surfaces: Run overview, Operational impact,
+Co-evolution, Learning evolution, History, Live Twin, Planning.
+Benchmark Runs all active allocators across multiple random seeds. Produces comparative evi￾dence across strategies under uncertainty. Available surfaces: Decision support, Strategy
+priorities, History.
+Simulation + Benchmark Combines both: a single-strategy trace and a multi-seed comparative
+run. All surfaces are available.
+After execution, HAAS Studio routes the user to the analysis workspace. The tabs that appear
+depend on the execution mode; surfaces requiring benchmark data (Decision support, Strategy
+priorities) are only populated when at least one benchmark has been run. Figure 9 shows
+the results workspace after a Simulation + Benchmark run, with all nine analysis tabs active
+simultaneously, illustrating the full scope of evidence surfaces available when both execution modes
+are combined.
+20
+
+--- PAGE ---
+
+Figure 9: Results workspace of HAAS Studio after a Simulation + Benchmark run, showing all
+analysis surfaces active.
+21
+
+--- PAGE ---
+
+Table 5: Analysis surfaces of HAAS Studio and their execution-mode availability. • = always
+available; ◦ = requires benchmark data; ⋆ = requires persistent worker (Live Twin enabled).
+Tab Main content Sim. Bench. Sim.+B.
+Run overview Summary metrics, allocation views, last-cycle detail,
+reports/downloads.
+• •
+Operational impact KPI contract, trends, well-being, corrective actions,
+subtask detail.
+• •
+Co-evolution Skill trajectories, capability ledger, governance guards. • •
+Decision support Ranking, feasible set, Pareto frontier, deployment view. ◦ ◦
+Strategy priorities Preference-sensitive ranking, strategy profiles. ◦ ◦
+Learning evolution Allocation evolution, learning status, cross-domain
+comparison.
+• •
+History Saved runs and longitudinal comparison. • • •
+Live Twin Persistent worker state, alerts, drift monitor. ⋆ ⋆
+Planning Multi-horizon projections and fatigue/trust forecasts. ⋆ ⋆
+The tool encourages a specific reading order within each mode. For Simulation runs, users should
+first verify contract compliance in Operational impact, then inspect temporal trends and well￾being in Co-evolution and Learning evolution before drawing conclusions. For Benchmark runs,
+the recommended entry point is Decision support, which aggregates multi-seed results into a
+ranked, filtered recommendation. This ordering prevents premature conclusions from single-run
+metrics or from efficiency rankings that ignore governance constraints.
+Run overview. The first tab populated after any simulation run. It presents the top-level
+summary of the run through aggregate KPIs (quality, cost, human/AI split, symbiosis health),
+allocation views, and last-cycle detail. The tab is split into Summary and Reports: the first supports
+quick reading of the run, while the second groups export and reporting artifacts. It answers the
+question what did this run look like at a glance? before the user moves to the contract and trend
+views.
+The Summary view is already illustrated in the general results workspace (Figure 9 shows all analysis
+tabs active after a Simulation + Benchmark run); Figure 10 focuses instead on the Reports subtab,
+which complements the summary view with export and reporting artifacts, showing what is available
+for download once a run is complete.
+Operational impact. The core diagnostic tab for simulation runs. It is organized into four
+subtabs: KPI contract, Trends and trade-offs, Well-being, and Corrective actions. In this
+paper, the tab is documented through five captures: one for KPI contract, one for Trends and
+trade-offs, one for Well-being, and two consecutive captures for Corrective actions, which is
+visually longer than a single page-sized screenshot. Together these views show the contract status,
+cycle-by-cycle trends for quality, fit, allocation, fatigue, cost, and counterfactual regret, the human￾load and monotony views, and the corrective recommendation workflow used when the current run
+22
+
+--- PAGE ---
+
+Figure 10: Run overview tab — Reports subtab after a completed simulation run, showing export
+and reporting artifacts for the current run.
+23
+
+--- PAGE ---
+
+requires operational adjustment. The KPI contract subtab also includes a subtask-detail view for
+inspecting which task types drove the observed human–AI split. The five corresponding views are
+documented sequentially: Figure 11 shows the contract compliance panel with governance events
+log; Figure 12 shows cycle-by-cycle quality, fit, allocation, fatigue, cost, and regret trajectories,
+revealing when the run drifted; Figure 13 shows fatigue, monotony, repetitive exposure, and human￾load detail, supporting well-being diagnosis; Figure 14 shows the redistribution recommendation
+and initial-vs-recommended configuration comparison; and Figure 15 shows the cognitive-weight
+sensitivity ranking and diagnostic report that guide the corrective action workflow.
+Figure 11: Operational impact tab — contract compliance panel and subtask distribution by task
+type, with the governance events log visible.
+Co-evolution. The co-evolution model is surfaced to the user through four analytical panels.
+Contribution attribution charts the proportion of human-led, AI-led, and collaborative outcomes
+across cycles, with the synergy score κt overlaid. Human skill dynamics shows per-dimension
+skill trajectories as a heatmap, making deskilling trends visible at the cognitive level rather than
+in aggregate. Capability ledger displays the ∆adv
+d
+register per cognitive dimension and flags
+inversion alerts when the AI has gained comparative advantage in a dimension the human previously
+dominated. Recovery planning translates active inversion alerts into corrective-action suggestions,
+24
+
+--- PAGE ---
+
+Figure 12: Operational impact tab — Trends and trade-offs subtab, showing cycle-by-cycle
+quality, fit, allocation, fatigue, cost, and regret trajectories.
+25
+
+--- PAGE ---
+
+Figure 13: Operational impact tab — Well-being subtab, showing fatigue, monotony, repetitive
+exposure, and the human-load detail table for the current run.
+26
+
+--- PAGE ---
+
+Figure 14: Operational impact tab — Corrective actions subtab (part 1), showing the redis￾tribution recommendation, the initial-vs-recommended configuration comparison, and the task￾ownership changes proposed for the current run.
+27
+
+--- PAGE ---
+
+Figure 15: Operational impact tab — Corrective actions subtab (part 2), showing the
+cognitive-weight sensitivity ranking and the diagnostic report generated for the current run.
+28
+
+--- PAGE ---
+
+such as reassigning specific task types back to Copilot or Human Only for a fixed number of cycles.
+Learning evolution. The tab that makes the allocator’s adaptation pattern visible. It is organized
+into three subtabs: Allocation evolution, Learning status, and Cross-domain comparison.
+In this paper, the tab should be documented through separate captures of these three subtabs
+rather than through a single condensed view. The first compares initial or heuristic task-type
+allocations with the currently learned ones. The second summarizes learned preferences, reward
+convergence, changes relative to the initial heuristic, and final human skills for the current run.
+The third runs the same setup across the three domains to show how allocator behavior changes
+with context. Together they answer the question how did the allocator’s behavior evolve, and what
+kind of preference structure did it learn? Figure 16 shows the allocation evolution subtab for the
+active allocator, making learned task-type preferences directly visible. Figure 17 shows the learning
+status subtab with convergence indicators and the current allocation posture, confirming whether
+the bandit has stabilised. Figure 18 shows the cross-domain comparison subtab with the same
+setup running across software, manufacturing, and healthcare, illustrating how context changes the
+allocator’s learned behaviour.
+Figure 16: Learning evolution tab — Allocation evolution subtab for the active allocator.
+History. A persistent record of all saved runs and benchmarks. In the paper, this tab should be
+described explicitly as a two-part workspace: a saved-run register and a longitudinal comparison
+view. The register lets users reopen prior runs and benchmarks (Figure 19 shows the saved-run and
+saved-benchmark register with all prior executions listed and accessible, confirming that simulation
+history is preserved across sessions), while the comparison view loads two or more saved runs side
+by side (Figure 20 shows this longitudinal comparison view with KPI evolution visible across runs,
+enabling direct inspection of how deployment parameters and outcome metrics changed between
+configurations). It is the recommended entry point for stress-testing a deployment recommendation
+by comparing variants across saved configurations.
+29
+
+--- PAGE ---
+
+Figure 17: Learning evolution tab — Learning status subtab, summarizing the allocator’s
+learned preferences, convergence indicators, and current posture.
+30
+
+--- PAGE ---
+
+Figure 18: Learning evolution tab — Cross-domain comparison subtab, showing how the same
+setup evolves across software, manufacturing, and healthcare.
+31
+
+--- PAGE ---
+
+Figure 19: History tab — saved-run and saved-benchmark register, showing the persistent workspace
+used to reopen prior executions.
+32
+
+--- PAGE ---
+
+Figure 20: History tab — longitudinal comparison view, used to inspect two or more saved runs
+side by side.
+33
+
+--- PAGE ---
+
+6.5 The Decision support tab
+The Decision support tab is the main comparative workspace for benchmark-based decisions. It is
+organized into four subtabs: Benchmark ranking, Deployment decision, Deployment planning,
+and Advanced comparison. Together they help the user move from raw benchmark results to an
+operational deployment choice.
+Benchmark ranking presents the compared strategies in ranked form and makes visible which
+options remain acceptable under the current benchmark. Deployment decision summarizes the
+deployability signal derived from the benchmark and separates strong benchmark performers
+from strategies that remain suitable under the active contract. Deployment planning turns the
+benchmark into an actionable operating view through the viable set, Pareto frontier, recommended
+operating models, risk watchlist, and transition plan. Advanced comparison supports deeper side￾by-side inspection when the user needs to study trade-offs beyond the headline recommendation.
+Internally, the recommendation logic combines feasible-set filtering, Pareto analysis, and multi￾criteria comparison [7]. From the user perspective, what matters is the separation between best
+benchmark result and deployable operating choice.
+Three design decisions shape the Pareto frontier shown in Deployment planning and are worth
+making explicit. (i) Human-participation pre-filter. Before computing dominance, the engine
+removes any strategy whose mean human participation falls below a configurable floor (default 15 %).
+Fully autonomous baselines therefore never appear on the frontier regardless of their efficiency score;
+the comparison is always among strategies that preserve a minimum level of human involvement, in
+line with the governance contract. (ii) Lexicographic treatment of responsible strategies.
+The responsible screen is not an objective to be optimised alongside quality and fatigue: it is a
+first-order constraint. Any strategy that passes the responsible screen is always shown on the
+frontier even if it is dominated on quality or fatigue by a non-responsible strategy. This prevents
+a purely efficient but governance-unsafe option from hiding the responsible alternative from the
+decision-maker. (iii) Minimum-cardinality padding. When the surviving set contains fewer
+than three Pareto-optimal strategies (e.g. under a very tight quality contract), the visualisation is
+padded to at least three entries by appending the highest-scoring non-dominated candidates from
+the full strategy pool. Padded entries are included for legibility only; they are not formal members
+of the Pareto set and should not be interpreted as contract-admissible recommendations.
+Benchmark ranking. This subtab is the direct ranking table for the current benchmark. Figure 21
+shows the full table with strategies ranked by efficiency alongside responsibility, KPI value, cost,
+time, fatigue, and deployability columns, illustrating how a single view separates raw performance
+order from governance-filtered acceptability.
+• How to read it. First identify which rows remain deployable under the active benchmark
+contract. Only then compare the surviving strategies by efficiency rank and responsible rank.
+• What the example shows. Counterfactual oracle baseline appears near the top on raw
+efficiency (rank 2, KPI value 77.6375, fatigue 0.316, cost 310.55 EUR) but does not receive the
+deployability checks. By contrast, UCB1 + policies on is only efficiency rank 6 yet becomes
+responsible rank 1 and retains all three green deployment checks.
+34
+
+--- PAGE ---
+
+• Interpretation. If a strategy looks strong on raw KPI or time but weak on the responsible
+screen, the figure should be read as a warning that benchmark performance alone is not sufficient
+for deployment. The table is therefore not asking only “who won?” but also “who won without
+creating an unacceptable operational or governance profile?”
+Figure 21: Decision support — Benchmark ranking subtab, showing the benchmark table with
+efficiency rank, responsible rank, KPI value, cost, time, fatigue, and deployability-oriented columns.
+Deployment decision. This subtab is the clearest place to understand what the tool is actually
+recommending. Figure 22 shows the staged deployment-decision view—benchmark pool, acceptance
+stage, recommended configuration, and deployment watchpoints—demonstrating how the tool
+translates a benchmark result into an explicit go/no-go deployment signal.
+• How to read it. Read the figure from top to bottom as a narrowing funnel: benchmark pool,
+acceptance stage, recommended configuration, then deployment watchpoints.
+• What the example shows. The benchmark starts from 11 evaluated strategies, only 4 pass
+the acceptability screen, and the responsible recommendation becomes UCB1 + policies on.
+• Why the result is not “fully clear”. The panel still labels the outcome Conditional and
+reports that no strategy passes the full contract. The reason is visible in the metrics: governance
+violations remain at 0.000, deskilling risk at 0.000%, and responsible score at 68.2%, but modeled
+fatigue is still relatively high at 0.827.
+• Interpretation. A recommendation here is not merely the top-scoring strategy; it is the strategy
+that remains defensible once the contract, constraints, and visible risks are applied. The yellow
+note makes that fragility explicit: if priorities shift toward cost and time or toward human
+sustainability, the preferred option changes to Human + scheduler baseline.
+35
+
+--- PAGE ---
+
+Figure 22: Decision support — Deployment decision subtab, summarizing the benchmark pool,
+acceptance stage, recommended configuration, and deployment watchpoints.
+36
+
+--- PAGE ---
+
+Deployment planning. This subtab translates the benchmark into an operational plan. In the
+current UI, this is where the feasible set, Pareto frontier table, recommended operating models,
+risk watchlist, observed mode overrides, and task-level transition plan are consolidated. Figure 23
+shows this subtab with the viable set, Pareto frontier section, recommended operating models, risk
+watchlist, and mode-transition plan all visible in a single scrollable workspace, confirming that the
+Pareto view and the transition plan belong together here rather than in a separate standalone tab.
+• How to read it. Move through the subtab in sequence: viable set, Pareto frontier, recommended
+operating models, risk watchlist, and finally the transition plan.
+• What the example shows first. The Viable strategies counter is 0, so there is no fully
+admissible strategy under the current contract, yet the Pareto frontier still contains non-dominated
+options drawn from strategies that satisfy the minimum human-participation floor (see the design￾decision note above).
+• What the frontier means here. The frontier entries make the trade-off concrete: strategies
+with lower fatigue and cost appear at the left of the scatter plot, while those with higher quality
+appear higher on the vertical axis. At least one diamond marker identifies any strategy that also
+passes the responsible screen, providing a governance-safe reference point even when no strategy
+is fully contract-admissible.
+• How the plan becomes operational. The transition plan converts those differences into
+task-level action. For example, the figure recommends moving architecture_design from peer
+to autonomous because the best counterfactual score (0.591) exceeds the best observed supervised
+outcome (0.557), while documentation remains autonomous because observed and counterfactual
+evidence align.
+• Interpretation. This subtab should be read less as a static report and more as the bridge
+between analytical selection and operational rollout. The watchlist clarifies the governance
+meaning of the result: the plan is useful, but it is still a frontier-based guidance layer rather than
+confirmed contract clearance.
+Advanced comparison. This subtab is a deeper comparison workspace. It is useful when the user
+needs to inspect benchmark families and strategy trade-offs beyond the headline recommendation
+and the deployment plan. Figure 24 shows the unified strategy comparison view with all strategies
+laid out for side-by-side inspection, illustrating how the subtab supports detailed analysis that
+would otherwise require manual cross-tab navigation.
+• How to read it. Read this figure comparatively rather than sequentially: scan across strategies
+to detect where one family consistently dominates, where trade-offs cross over, and where two
+candidates are effectively tied on outcomes but differ in risk exposure or governance fit.
+• What the example shows. The AI-only baseline is rank 1 on raw efficiency, with KPI value
+38.4868, cost 153.95 EUR, time 16.48 hours, and fatigue 0.123, but it has responsible rank 11
+and receives no deployability checks.
+37
+
+--- PAGE ---
+
+Figure 23: Decision support — Deployment planning subtab, showing the viable set, Pareto
+frontier section, recommended operating models, risk watchlist, and mode-transition plan.
+38
+
+--- PAGE ---
+
+• What changes under responsible reading. By contrast, LinUCB + policies on is only
+rank 3 on efficiency, yet it reaches responsible rank 2 with responsible score 0.6782 and all three
+green deployability checks. UCB1 + policies on shows the same pattern even more strongly:
+rank 6 by efficiency, but responsible rank 1 with responsible score 0.6836.
+• Interpretation. When the headline recommendation feels too close to call, this view helps the
+user justify why one benchmark family is more robust, more balanced, or simply easier to defend
+than another. It is precisely the place where a bandit family can be shown to be operationally
+preferable even though a baseline remains faster or cheaper on the surface.
+Figure 24: Decision support — Advanced comparison subtab, showing the unified strategy
+comparison view for deeper side-by-side inspection.
+39
+
+--- PAGE ---
+
+6.6 The Strategy priorities tab
+Whereas Decision support filters and ranks strategies by their compliance with the active contract,
+Strategy priorities addresses a complementary question: how does the ranking change when
+the user’s own value preferences are made explicit? The tab provides a set of interactive preference
+sliders that let the user encode a priority order over the four outcome dimensions (quality, cost,
+time, well-being) as numerical weights. The ranking is recomputed in real time, making visible how
+sensitive the top recommendation is to the organisation’s actual priorities.
+The key analytical use of this tab is identifying robustly good strategies: those that rank in the top
+tier under all reasonable weight configurations. A strategy that only dominates under a narrow
+weight combination should be treated as locally optimal rather than generally deployable.
+The tab also includes a secondary Strategy profiles subtab, but this is best understood as a
+visual profile view derived from the same priority settings rather than as a separate decision layer.
+For documentation purposes, the main reference view is the ranking subtab. Figure 25 shows the
+preference sliders over the four outcome dimensions alongside the recomputed strategy ranking.
+The figure makes explicit how the top recommendation shifts as organisational priorities change.
+Recipe 9 in Appendix B walks through a structured sensitivity analysis using this tab.
+• What the sliders encode in the example. The figure visibly privileges quality (60), fatigue
+(50), cost (40), time (30), and cumulative regret (25), while leaving human participation, shared
+mode, reward, and counterfactual regret at zero.
+• What the example ranking becomes. Under that weighting, the best strategy becomes
+AI-only baseline with a weighted score of 0.986, followed by Counterfactual oracle baseline
+at 0.907, with a substantial drop to LinUCB + policies on at 0.693.
+• Why that strategy wins. The summary line makes the reason explicit: the winning baseline
+is best of the 11 on time (16.480 h), cost (153.950 EUR), fatigue (0.123), and cumulative regret
+(-391.508), while still remaining second on quality (0.515).
+• Interpretation. The tab should not be read as a replacement for deployability screening,
+but as a demonstration that once the user emphasizes pure performance and de-emphasizes
+governance-relevant human factors, the ranking can move sharply toward highly automated
+options. The bar chart and normalized profile view reinforce that point by showing a wide gap
+between the top two strategies and the rest of the field.
+6.7 Persistent worker analysis
+Two advanced modules extend the standard run-and-benchmark workflow:
+• Live Twin stores worker state across sessions, including fatigue, skill evolution, trust, and
+learning traces;
+• Planning performs forward-looking simulations from that state to estimate fatigue, trust, and
+risk over a configurable horizon.
+40
+
+--- PAGE ---
+
+Figure 25: Strategy priorities tab showing the preference sliders over the four outcome dimen￾sions and the recomputed strategy ranking for the current weight configuration.
+41
+
+--- PAGE ---
+
+These modules are important because they transform the tool from a single-run simulator into a
+longitudinal decision-support environment. The manual uses them especially in advanced cases
+such as New Product Ramp-Up, where the question is not only what works now, but whether the
+human can sustain the next set of cycles without critical fatigue or skill erosion. In practical terms,
+these views are populated by repeated Run twin session executions with the same persistent
+worker ID inside the Live Twin workflow. Standard Simulation runs and benchmark runs alone
+are not sufficient: the tabs require accumulated twin state across sessions before the Live Twin tab
+(Figure 26 shows the persistent worker state after several sessions, including current fatigue, skill
+level, trust score, active alerts, and the longitudinal evolution trace, demonstrating how repeated
+executions build a multi-session worker history) and the Planning tab (Figure 27 shows the multi￾horizon fatigue and trust projections with risk threshold bands, illustrating the forward-looking
+capability unlocked by accumulated twin state) become informative. The figures make the distinction
+between state, recent history, and forward risk concrete.
+Reading the Live Twin view.
+• What the saved state says. In Figure 26, the saved worker state for the tecnico profile shows
+trust already at 1.000 and current fatigue at 0.000 by sprint 12, which might look fully stable if
+read in isolation.
+• What the recent session adds. The recent four-sprint session immediately adds nuance:
+average quality is only 0.454, average fatigue is 0.397, and fatigue rose from 0.176 to 0.538 before
+easing to 0.479.
+• What the alerts mean. There are no critical or warning alerts, but there are 3 informational
+alerts and the drift monitor still recommends recalibration, with a fatigue drift magnitude of
+0.045 and a quality drift magnitude of 0.094.
+• Interpretation. The twin view separates “the worker is safe right now” from “the model is still
+seeing behaviour worth rechecking.”
+Reading the Planning view.
+• What the horizon setup is. In Figure 27, 6 future sprints are projected with 3 Monte Carlo
+samples.
+• What the summary badges say. Fatigue stays safe, trust stays healthy, but AI share peaks
+at 91%, creating a deskilling risk signal.
+• What the table shows numerically. Projected fatigue remains below the warning threshold
+of 0.70, peaking at 0.679 in sprint 15, while projected trust remains fixed at 1.000 and projected
+quality rises from 0.435 to 0.520 by sprint 18. Yet sprint 17 projects an AI share of 90.8%.
+• Interpretation. The message is not “future risk is low” in a general sense, but rather “physiologi￾cal and trust risk look controlled while capability-exposure risk may accumulate through excessive
+automation.” Together, the two figures show why persistent worker analysis is a longitudinal
+governance layer rather than only a worker-status dashboard.
+42
+
+--- PAGE ---
+
+Figure 26: Live Twin tab for a persistent worker after several accumulated sessions, showing current
+fatigue, skill level, trust score, active alerts, and the longitudinal evolution trace.
+43
+
+--- PAGE ---
+
+Figure 27: Planning tab showing multi-horizon projections of fatigue and trust from the current
+worker state, with risk threshold bands indicated.
+44
+
+--- PAGE ---
+
+6.8 How to read the workspace without getting lost
+The workspace is easiest to interpret if each tab is treated as answering one primary question:
+• Run overview: what happened overall in this run?
+• Operational impact: did the run satisfy the contract, and where did it drift?
+• Co-evolution: is the human–AI relationship improving, degrading, or locking into a risky
+pattern?
+• Learning evolution: how did the allocator adapt?
+• Decision support: which strategies remain deployable?
+• Strategy priorities: does the recommendation remain stable if organizational priorities
+change?
+• History: is the result robust across saved variants?
+• Live Twin / Planning: is the worker state sustainable across sessions and future horizons?
+The recommended reading sequence depends on execution mode:
+1. For Simulation: Run overview → Operational impact → Learning evolution → History.
+2. For Benchmark: Decision support → Strategy priorities → History.
+3. For Simulation + Benchmark: Run overview → Operational impact → Decision support
+→ History, using Co-evolution and Learning evolution to explain why the recommendation
+looks the way it does.
+45
+
+--- PAGE ---
+
+6.9 Task-oriented recipes
+The subsections above describe the tool’s surfaces; this subsection describes how to operate them.
+Each recipe names a concrete question about running, configuring, or navigating the tool, and
+lists the steps needed to answer it. To keep the main text focused on the artifact rather than
+on exhaustive step-by-step usage, Table 6 summarizes four representative workflows. Advanced
+operational recipes (R5–R7) and analytical recipes (R8–R11) are collected in the appendices.
+Table 6: Representative workflows retained in the main text. Advanced operational and analytical
+recipes are collected in the appendices.
+# Workflow question Primary tabs
+1 Explore a single run Run overview, Operational impact
+2 Compare strategies; select deployment option Decision support, History
+3 Monitor co-evolution; detect skill degradation Co-evolution, Learning evolution (requires full
+simulation)
+4 Track a persistent worker across sessions Live Twin, Planning
+Recipe 1 — Explore a single run and read its results. Question: how does a given allocator
+behave on a specific domain and scenario, and does it satisfy the operational contract?
+1. In the wizard, set Objective to Explore simulation and keep the Operating preset at
+Standard evaluation.
+2. In Context, choose a domain (e.g. Software), a scenario (e.g. Maintenance), and a human profile
+that reflects the target worker. Set run length to 10 cycles.
+3. In Strategy, select UCB1 as allocator and Quality First as reward profile. Leave exploration
+cycles at the default (3).
+4. In Guardrails, set a cost target, a minimum quality floor (e.g. 0.80), and a fatigue cap (e.g.
+0.45). These define the operational contract against which the run will be evaluated.
+5. Run the simulation. On completion, open the Run overview tab (Figure 10 shows the Reports
+subtab with export and reporting artifacts, which complements the aggregate KPI summary
+visible in the Summary subtab). It is fed directly from the simulation trace and aggregates the
+cycle-level outcomes into a top-level snapshot organised in three layers that should be inspected
+in order:
+• Headline KPI cards. Four cards summarise the run averages. In the reference run shown in
+Figure 10: cost_per_feature 152 € (well below the 190 target, the efficiency signal looks
+healthy), average_quality 50/100 (moderate), average_fatigue 63/100 (elevated, flag for
+the well-being check in step 6) and average_cost 607 €/cycle (operational, contextual rather
+than contractual).
+• Summary sub-tab — co-evolution signals. Consolidates the human–AI adaptation indicators
+(Section 5.3): AI–preference alignment 0.82, human skill growth +0.172, profile overrides 927
+46
+
+--- PAGE ---
+
+(a high count signals strong governance pressure) and bidirectional index 0.50. The Preventive
+Tutor Mode card flags any sustained risk; in the reference run “no sustained activation, 2 cycles
+in the risk zone” is a soft warning, not yet actionable.
+• Allocation distribution. The Global allocation distribution donut and the Last cycle — allocation
+details table close the tab. Use them to confirm that the human/AI split (71 % / 29 % in the
+reference run) is consistent with the task pool and the company profile selected in step 3.
+6. Open Operational impact (Figure 11 shows the KPI contract subtab with the contract com￾pliance panel, subtask distribution by task type, and the governance events log visible below the
+traffic lights, illustrating how contractual pass/fail is decomposed at the KPI level). This is the
+contractual reading of the run, organised in four sub-tabs that should be inspected in order:
+• KPI contract shows the target KPI and its current value against the configured target. In
+the reference run lead_time_h is 20.278 against a target of 18.000, so both Active contract
+and Full contract indicators are red (“Does not meet”). The five Contract traffic lights below
+decompose the failure (objective, full quality, full fatigue, active and full contract). The KPI
+table at the bottom lists every contractual indicator with its preferred direction; the first
+row whose direction is wrong is the proximate cause of the failure (here defect_escape_rate
+50.90 % and rework_pct 27.78 % both pull lead time up).
+• Trends and trade-offs plots the cycle-by-cycle evolution of quality, fatigue and cost together
+with the Accumulated counterfactual regret curve RC (see Section 4.4). Use it to localise when
+the run drifted: a quality dip in a specific sprint, a fatigue spike, or a regret slope that does
+not flatten by cycle 6.
+• Well-being carries the per-cycle fatigue, trust and skill trajectories. Inspect this whenever
+average_fatigue from step 5 sits above the cap configured in step 4.
+• Corrective actions hosts the governance events log and the suggested adjustments emitted
+by the policy engine — the actionable handoff to step 7.
+Cross-check the headline cards from step 5 against the contract signals here: the cards summarise
+averages across the run, whereas this tab evaluates feasibility against the operational contract. A
+run can post a healthy average and still fail the contract on a single binding KPI.
+7. If the contract is not met (any red traffic light in step 6), the question to answer is which knob to
+turn, not whether to retry. Translate the diagnostics from Well-being and Corrective actions
+into one of three response patterns:
+• Sustainability fix. If the Well-being trace shows the fatigue cap from step 4 crossed in two or
+more consecutive cycles, the failure is human-side. Either tighten the fatigue guardrail (lower
+cap in step 4) so the policy engine can demote autonomy earlier, or reduce autonomy directly
+in step 3 by enforcing Copilot on tasks currently allowed to run Supervised.
+• Allocator/policy fix. If the governance events log in Corrective actions shows repeated
+firings on the same task type, and the profile overrides count from step 5 is high (927 in the
+reference run), the allocator is fighting the policy. Revisit the company profile or the reward
+weights in step 3 — relaxing guardrails here would only mask the conflict.
+47
+
+--- PAGE ---
+
+• Convergence fix. If neither pattern holds and the failure is concentrated on a handful of cycles
+(especially the early ones), the bandit has not converged. Increase exploration cycles in step 3
+or extend run length in step 2.
+Re-run with the adjusted setup and save the new run to History alongside the failing baseline.
+Recipe 3 compares runs side by side — both runs together establish the causal chain between
+guardrail tuning and contract feasibility, which is what makes a deployment recommendation
+defensible.
+What to look for. A passing run should show quality at or above the floor across all cycles,
+fatigue below the cap, and a subtask distribution consistent with the task pool. If the run fails
+the contract, the corrective actions panel will suggest which guardrail or reward weight to adjust
+before re-running.
+Recipe 2 — Compare strategies and select a deployment option. Question: which
+allocation strategy is most defensible for deployment, accounting for performance, governance, and
+risk?
+1. In the wizard, set Objective to Compare strategies and keep the Operating preset at
+Standard evaluation.
+2. Configure context and guardrails as in Recipe 1. Select a company profile in the Strategy step
+(e.g. Software_Quality_Architecture) to anchor the reward weights and guardrail defaults to
+a recognizable operational posture.
+3. Run the benchmark. The tool will execute the configured scenario across multiple allocators
+(UCB1, Thompson Sampling, LinUCB, Discounted-UCB) and seeds.
+4. Open Decision support and read the subtabs in this order:
+a. Benchmark ranking subtab: Figure 28 shows the strategy ranking table with feasible-set
+and responsible-screen columns visible alongside average quality, cost, time, and fatigue,
+illustrating the separation between the efficiency winner (top row by reward) and the deployment
+recommendation (the strategy that also passes the responsible screen).
+b. Deployment decision subtab: Figure 22 shows the responsible screen with the deployability
+signal (deploy / conditional / no-deploy), the acceptable set filtered for fatigue ceiling,
+quality floor, deskilling cap, and governance level, and contract-gap bars showing how close
+the best available strategy came to each unmet threshold, confirming that the deployment
+recommendation is drawn only from strategies that pass both the viable-set filter and this
+screen.
+c. Deployment planning subtab. Read its panels in this internal order:
+i. Viable set: Figure 23 shows the viable-set panel with Active contract, Full contract,
+and Responsible score columns for each strategy, making explicit which options satisfy all
+guardrails and which are disqualified regardless of benchmark rank.
+48
+
+--- PAGE ---
+
+ii. Pareto frontier: Figure 29 shows the Pareto frontier scatter plot (x = avg fatigue, y =
+avg quality; marker size ∝ cost; diamond = passes responsible screen) together with the
+detail table, illustrating which frontier strategies are also governably deployable.
+iii. Risk watchlist: the same Figure 23 shows the risk watchlist inside the Deployment
+planning workspace. Read this panel as the benchmark-generated list of instability flags,
+governance failures, or deskilling exposure. Any item listed here should be resolved before
+committing to a deployment plan.
+iv. Transition plan and Mode transition by task type: Figure 29 shows the mode￾transition table with suggested mode shifts per task type (e.g. Code generation toward
+Supervised; Architecture review toward Copilot). Each row lists Current mode, Recom￾mended mode, Confidence, and Rationale. This view requires a full simulation trace
+— it is not populated by a benchmark-only run. To unlock it, run Explore simulation
+or Get recommendation from the Setup tab first, then return to Decision support and
+click Generate transition plan.
+5. Save the run to History. To stress-test the recommendation, duplicate the configuration, change
+one variable (e.g. company profile or cost ratio), re-run, and compare in the History tab.
+Figure 28: Decision support tab — strategy ranking table with the feasible-set and responsible-screen
+columns visible, showing the separation between efficiency winner and deployment recommendation.
+Key distinction. The efficiency winner and the deployment recommendation are often different
+strategies. The tool makes this separation explicit: use the responsible screen result, not the
+ranking position, as the basis for any deployment decision.
+Recipe 3 — Monitor co-evolution and detect skill degradation. Question: is the allocation
+strategy preserving human skills over the run, or is it creating deskilling exposure in critical cognitive
+dimensions?
+1. Set Strategy to LinUCB, reward profile to Four Outcome, and co-evolution horizon to balanced.
+Use a scenario with task diversity (e.g. Software / Standard Sprint, 12 cycles, Senior profile).
+49
+
+--- PAGE ---
+
+Figure 29: Deployment planning subtab showing (top to bottom): the Pareto frontier scatter plot
+(quality vs. fatigue, marker size proportional to cost, diamond = passes responsible screen), the
+Pareto frontier detail table, and the Mode transition by task type table.
+50
+
+--- PAGE ---
+
+2. Run a full simulation: use Explore simulation or Run sim + benchmark from the Setup wizard.
+A benchmark-only run is not sufficient — the Co-evolution tab requires the subtask-level
+trace produced by a simulation. Figure 30 shows the kind of simulation-plus-results workflow
+needed for this recipe, ending with the Co-evolution tab open on the loaded run.
+3. Open Co-evolution and read its panels in this order:
+a. Contribution attribution: Figure 31 shows how outcome quality is attributed across origin
+types. In the displayed run, AI-led subtasks have the highest average quality (0.516 across
+63 subtasks), while Human correction covers the largest volume (107 subtasks) at a lower
+average quality of 0.473. The time-series is useful because it shows a sharp AI-attributed
+quality drop around cycle 4 (to roughly 0.21) even though the confidence signal xt remains
+high at about 0.97–0.98. That combination indicates a performance shock rather than a simple
+low-confidence episode.
+b. Human skill dynamics: start with the run-level task-type trajectory in Figure 30, which
+shows that several task types dip sharply around cycle 4 and then recover by cycles 6–8. Then
+switch to the cognitive dimension view in Figure 32, which is the cleaner governance diagnostic.
+In that figure, all five dimensions are improving rather than degrading: technical depth grows
+from 0.871 to 0.990 (∆ = 0.119), ambiguity from 0.863 to 0.939 (∆ = 0.076), and even the
+weakest gain, creativity, still rises from 0.860 to 0.884 (∆ = 0.025). The correct interpretation
+is that this run shows short-term volatility by task type, but not deskilling in the modeled
+cognitive dimensions.
+c. Capability ledger: Figure 33 translates capability change into an audit trail for inversion risk.
+The most important pattern in the example is temporal: cycle 1 shows a large negative relative
+human gain (-0.4571) and one inversion candidate, but from cycle 5 onward the inversion
+candidate count drops to 0. By the latest cycle, the strongest comparative AI advantage
+remains in repetitiveness (0.1235), while technical depth is close to neutral (0.0056). This is the
+panel that tells the reader whether a temporary AI edge is consolidating into a structurally
+risky reversal.
+d. Recovery planning: Figure 34 converts the ledger into action. In the example, only
+repetitiveness is flagged, with AI advantage 0.201 and the likely task types documentation
+and testing. The recommended response is explicit: Return to human –- high inversion
+risk. The remaining dimensions all show No action needed. This is the point where the
+user moves from diagnosis to intervention.
+4. Open Learning evolution and inspect how task-type allocations changed under LinUCB relative
+to the initial heuristic. Figure 35 shows a clear contextual reallocation pattern. architecture
+design moves from Copilot to Supervised. code generation, code review, debugging,
+refactoring, and testing all move from Human Only to Supervised. documentation re￾mains Autonomous, while requirements analysis settles at Peer. This is exactly the kind of
+task-type specialization that contextual allocation should reveal.
+If needed, use Cross-domain comparison (Figure 18) to test whether the same setup behaves
+differently across software, manufacturing, and healthcare.
+51
+
+--- PAGE ---
+
+Figure 30: Recipe 3 setup and entry into the Co-evolution workflow for a LinUCB simulation run,
+ending on the Human skill dynamics task-type trajectory view.
+Figure 31: Co-evolution tab — Contribution attribution subtab, showing the breakdown of
+outcome quality across AI-led, human-correction, human-led, and collaborative origins, together
+with their cycle-level trajectories.
+52
+
+--- PAGE ---
+
+Figure 32: Co-evolution tab — Human skill dynamics subtab in Cognitive dimensions view,
+showing modeled human skill trajectories by dimension and the initial/final comparison table.
+What to look for. Treat Recipe 3 as a progression from diagnosis to action. First verify
+whether attribution shocks are temporary (Figure 31) or persistent. Then check whether the
+cognitive dimensions are actually declining (Figure 32) rather than assuming that a short-term
+quality dip implies deskilling. After that, use the ledger and recovery panels (Figures 33–34) to
+decide whether the observed AI advantage is operationally acceptable or requires rebalancing.
+Finally, confirm in Learning evolution (Figure 35) that LinUCB has learned a task-type
+allocation pattern that is interpretable rather than arbitrary.
+Recipe 4 — Track a persistent worker across sessions. Question: how is a specific worker
+evolving across multiple simulation sessions, and what fatigue or trust risks are projected in the
+next planning horizon?
+1. Complete at least one simulation run for the target domain and scenario (e.g. Manufacturing /
+New Product Ramp-Up, Thompson Sampling, 15 cycles, Operator profile).
+2. Open the Live Twin tab. Assign a stable Worker ID (e.g. rampup-op-01), select the matching
+domain and profile, and enable Pre-sprint forecast. Run the twin session. The tool stores
+the worker’s fatigue level, skill state, trust score, and learning trace so that later sessions and
+forecasts start from the same accumulated state instead of from a clean slate.
+3. Read the resulting twin state before moving to planning. Figure 36 shows the persistent worker
+snapshot for rampup-op-01: a 4-sprint session with average quality 0.486 and average fatigue
+0.554. The sprint table makes the intra-session pattern visible: fatigue drops to 0.192 in sprint 2,
+53
+
+--- PAGE ---
+
+Figure 33: Co-evolution tab — Capability ledger subtab, showing sprint-level ledger values,
+inversion-candidate tracking, and the latest per-dimension comparative AI advantage snapshot.
+Figure 34: Co-evolution tab — Recovery planning subtab, mapping flagged dimensions to likely
+task types and concrete human-rebalancing actions.
+54
+
+--- PAGE ---
+
+Figure 35: Learning evolution tab — Allocation evolution subtab, comparing the initial
+heuristic proposal with the learned mode allocation by task type.
+then climbs back to 0.619 and 0.714 in sprints 3–4, while quality remains in a narrower band
+between 0.455 and 0.532.
+This is the point of the saved state: it records not only the final level, but also the shape of the
+recent trajectory that future forecasts will inherit.
+4. Check the governance panels in the same view. In Figure 36, Actionable alerts reports no
+critical or warning events, but three informational alerts and 100% Model health. That means
+the worker is not yet in an emergency state, but the twin is already surfacing signals worth
+monitoring.
+The Drift monitor below then sharpens that reading: it marks Drift detected –- recalibration
+recommended, with a quality error of 0.005 and a larger fatigue error of 0.089.
+Interpret this asymmetry carefully. The twin is still tracking quality well, but its fatigue
+projection is diverging enough from observations to justify recalibration before using the state for
+longer-horizon planning.
+5. Open the Planning tab. Set a horizon of 6 sprints, select 3 Monte Carlo samples, and associate
+the same Worker ID. Run the forward projection.
+6. Read the horizon chart in the same order the interface presents it. Figure 37 starts with the alert
+badges: fatigue reaches the critical threshold at sprint 20, trust stays healthy, and AI share peaks
+at 100%, flagging a deskilling risk.
+Then read the chart: the orange fatigue trajectory rises from 0.042 ± 0.007 at sprint 17 to
+0.337 ± 0.043 at sprint 19, spikes to 0.991 ± 0.016 at sprint 20, and only later falls back to
+0.503 ± 0.106 and 0.174 ± 0.111. Because the chart also shows the warning line at 0.70, the
+critical line at 0.90, and the Monte Carlo uncertainty band around the fatigue curve, the user can
+see both when the risk materialises and how uncertain the projection remains around that point.
+7. Use the table under the chart to confirm whether the alert is local or systemic. In Figure 37,
+projected quality stays in a relatively narrow interval from 0.401 to 0.531, and projected trust
+55
+
+--- PAGE ---
+
+remains pinned at 1.000 ± 0.000 across the full horizon, so the dominant short-term problem is
+not generalized collapse but a fatigue spike concentrated at sprint 20.
+The Fatigue risk column confirms this reading by marking sprint 20 as critical while the
+other projected sprints remain ok.
+8. Treat the two panels together as a causal chain. Figure 36 explains why the forecast deserves
+attention: the worker already shows rising late-session fatigue and a non-trivial fatigue drift
+signal. Figure 37 then extends that same saved state into the next six sprints and shows what
+happens if the operating conditions are not rebalanced in time.
+Read the pair as state diagnosis first, forward risk translation second. That sequence makes the
+logic of the recipe much easier to follow.
+What to look for. Read persistent-worker analysis in two passes. First ask whether the twin
+state is trustworthy enough to project: Figure 36 should show stable model health and alerts
+that are informative rather than catastrophic. Then ask whether the horizon forecast isolates
+a specific risk mechanism or a general breakdown. In Figure 37, trust and quality remain
+comparatively stable while fatigue alone crosses the 0.90 critical line, so the correct conclusion
+is not “the worker is failing” but “the current operating pattern is likely to produce a fatigue
+spike unless the plan is rebalanced before sprint 20.”
+Advanced benchmark-suite operation, task-level deployment prescription, and allocator-selection
+heuristics are collected in Appendix A so that the main text can stay focused on representative
+workflows.
+7 How to Turn Results into Decisions
+HAAS Studio is most useful when its outputs are treated as a decision workflow rather than as
+disconnected charts. The core practical question is always the same: given what the tool is showing,
+what should the user do next? This section organizes that question into recurring decision patterns,
+action-oriented reading rules, common mistakes, and a compact decision matrix.
+Interpretation rule. First ask did the run or strategy pass the contract? Then ask did it
+also survive the responsible screen and watchlist? Only after those two filters should the user
+compare efficiency or act on the transition plan.
+7.1 Decision patterns by user intent
+In practice, most user goals fall into one of five patterns:
+• Single-run diagnosis. Use Run overview and Operational impact when the immediate goal
+is to understand whether one specific configuration behaved as intended.
+• Strategy selection. Use Decision support and Strategy priorities when the goal is to
+choose one strategy that is both effective and deployable under the active contract.
+56
+
+--- PAGE ---
+
+Figure 36: Live Twin tab — persistent worker state for rampup-op-01, with session metrics, alert
+summary, and drift monitor after repeated sessions.
+57
+
+--- PAGE ---
+
+Figure 37: Planning tab — 6-sprint horizon forecast with fatigue threshold crossing, trust status,
+deskilling alert, and Monte Carlo uncertainty band around the projected trajectories.
+58
+
+--- PAGE ---
+
+• Deployment specification. Use Deployment decision, Deployment planning, and the
+watchlist when the goal is not merely to rank strategies, but to derive a task-level operat￾ing model.
+• Worker sustainability. Use Co-evolution, Live Twin, and Planning when the main question
+is not only current performance, but whether the present posture is sustainable over repeated
+sessions.
+• Policy adjustment. Use the watchlist, corrective actions, replay surfaces, and saved-run
+comparison when the recommendation is conditional or non-deployable and the user needs to
+understand what to change.
+These five patterns cover most real uses of the tool. A reader who identifies their intent early
+will reach the relevant surfaces faster and avoid mixing diagnosis, comparison, and deployment
+interpretation in the same reading pass.
+7.2 From signal to action
+The most reliable way to convert outputs into decisions is to move through the same ordered filter
+every time:
+1. Confirm feasibility. Check whether the run or strategy meets the active contract. If it fails
+here, do not interpret ranking or allocation elegance as deployability.
+2. Check responsibility. A feasible strategy may still fail the responsible screen or produce a
+watchlist signal that makes deployment unsafe or unstable.
+3. Inspect transition logic. If the strategy is feasible and responsible, open the transition plan to
+see how the recommendation is distributed across task types rather than treating the result as a
+single scalar verdict.
+4. Stress-test the recommendation. Use History and Strategy priorities to see whether
+the recommendation remains acceptable when priorities or one operating assumption change.
+5. Decide whether to accept, revise, or escalate. Accept a stable deployable strategy; revise a
+conditional one; escalate to corrective actions, policy overrides, or a new benchmark if no strategy
+remains acceptable.
+In action terms, the most common branches are:
+• if a strategy passes the contract and the responsible screen, move to task-level deployment
+planning;
+• if a strategy passes the contract but fails the watchlist or responsibility filters, treat it as
+conditionally useful and inspect the problematic task types before accepting it;
+• if the recommendation is conditional, compare saved variants and use sensitivity views before
+freezing a deployment posture;
+• if no strategy is feasible, return to the contract and corrective actions before changing allocators
+or domains.
+59
+
+--- PAGE ---
+
+Five-step decision rule. Confirm contract compliance; check responsibility and watchpoints;
+inspect the transition plan; stress-test the recommendation in History or Strategy priorities;
+only then accept or revise the operating model.
+7.3 Common interpretation errors
+The same misreadings appear repeatedly in practice:
+• Confusing benchmark winner with deployment recommendation. The first is the best
+raw performer; the second is the best option that survives the active contract and governance
+screen.
+• Reading high AI share as a success signal. A high automation share can still create fatigue,
+deskilling, trust, or governance problems.
+• Treating the oracle counterfactual as an operational target. The oracle is a diagnostic
+ceiling, not a deployable policy.
+• Ignoring the watchlist because the top-level recommendation is green. A strategy can
+be deployable and still sit close to unstable or undesirable boundaries.
+• Interpreting one good run as robustness. Robustness should be checked in History,
+Strategy priorities, or benchmark suites.
+• Changing too many inputs at once. If domain, profile, allocator, and contract all change
+together, the comparison is hard to interpret.
+Two confusions deserve special emphasis. First, green does not mean optimal; it means acceptable
+under the current decision frame. Second, first in rank does not mean first to deploy; the whole
+point of the governed workflow is to preserve that distinction.
+7.4 Practical heuristics
+The following heuristics are useful when the result is not immediately clear:
+• Repeat a benchmark when the top two strategies are close and small priority changes invert
+the ranking.
+• Change the allocator when the learning status remains unstable, the regret curve does not
+flatten, or the scenario is clearly contextual/non-stationary and the current strategy is not
+adapting.
+• Adjust guardrails when every strategy fails feasibility for the same reason, especially if the
+thresholds are tighter than the operating reality the user is trying to model.
+• Use Live Twin and Planning whenever a strategy looks good in one run but may create
+medium-horizon fatigue, trust, or deskilling exposure for a persistent worker.
+• Use policy rules or task locks when the same task type repeatedly appears in the watchlist
+or systematically diverges from what the user considers an acceptable operating mode.
+60
+
+--- PAGE ---
+
+A useful rule of thumb is to change only one major decision dimension at a time: allocator, contract,
+scenario, or worker profile. Otherwise, the user often learns that the result changed, but not why it
+changed.
+7.5 Decision matrix
+Table 7 summarizes the most common signals produced by the tool, how they should be interpreted,
+where they should be verified, and what the next action should usually be.
+Table 7: Decision matrix: how to turn common HAAS Studio outputs into next actions.
+Observed signal What it usually means Where to verify it Recommended next action
+Top strategy is
+deployable and
+stable
+The current operating
+frame admits a clear
+recommendation
+Decision support,
+Strategy priorities,
+History
+Move to transition planning
+and define the operating
+specification
+Top strategy is
+conditional
+The strategy is useful,
+but depends on load,
+contract, or profile
+assumptions
+Deployment decision,
+watchlist, History
+Stress-test one variable at a
+time and document the
+condition before adoption
+No feasible
+strategy
+The contract is stricter
+than the current
+strategy set can satisfy
+Operational impact,
+Decision support,
+Corrective actions
+Review the contract,
+guardrails, or scenario
+assumptions before changing
+the whole model
+Feasible but not
+responsible
+The benchmark result
+is acceptable on KPI
+terms but unsafe on
+co-evolution or
+human-sustainability
+terms
+Responsible screen,
+watchlist, Co-evolution,
+Planning
+Treat the strategy as
+non-deployable until the
+flagged risk is mitigated
+Strong ranking
+instability under
+priorities
+The recommendation
+depends heavily on
+value weighting
+Strategy priorities,
+History
+Keep more than one strategy
+as viable and make the
+priority trade-off explicit
+Deskilling alert
+with good
+productivity
+The current operating
+posture may be efficient
+but harmful to long-run
+human capability
+Co-evolution, watchlist,
+Planning
+Reduce autonomy for the
+affected task types or add
+task-level constraints
+Persistent
+divergence from
+the oracle on one
+task type
+The allocator may be
+misassigning a specific
+class of tasks
+Learning evolution,
+replay, oracle views
+Re-examine that task type
+and consider policy overrides
+or allocator change
+Mini-example. Suppose Strategy A ranks first in the benchmark but fails the responsible screen
+because it pushes fatigue and deskilling exposure too close to the configured limit, while Strategy B
+ranks second and remains feasible, responsible, and stable under moderate changes in priorities.
+The correct reading is not that Strategy A is the best choice. The correct reading is that Strategy A
+61
+
+--- PAGE ---
+
+is the efficiency ceiling under the current benchmark, while Strategy B is the candidate deployment
+option because it survives the full decision workflow.
+8 Study Protocols and Analytical Evidence
+The configuration space of HAAS Studio—combining domain, scenario, allocator, governance
+contract, and human profile—admits a large number of distinct study protocols. The companion
+manual documents five representative cases that jointly exercise the main features of the tool;
+Table 8 summarizes them from the perspective of this paper. The following subsections describe
+three of these cases from an analytical reading perspective: what question motivated each one, and
+what the tool’s surfaces reveal in response.
+8.1 Representative case-study protocols
+Table 8: Representative built-in study protocols documented for HAAS Studio.
+Case Main purpose Key features
+Software / Maintenance / UCB1 Produce a full
+recommendation for
+a maintenance team
+under quality and
+cost constraints.
+Recommendation
+workflow, contract
+reading, transition
+plan.
+Manufacturing / Quality Crisis / UCB1 Benchmark
+strategies in a safety￾and quality-sensitive
+production context.
+Four-outcome
+benchmark, watch￾list, stability
+validation.
+Software / Standard Sprint / LinUCB Examine contextual
+allocation and
+co-evolution in a
+varied sprint.
+LinUCB, Co￾evolution, Learn￾ing evolution,
+Planning.
+Manufacturing / New Product Ramp-Up / Thompson Inspect deskilling
+risk and longitudinal
+worker evolution in a
+ramp-up phase.
+Live Twin, Plan￾ning, reduced con￾tracts, deskilling
+focus.
+Healthcare / Alarm Fatigue / Discounted-UCB Explore
+safety-oriented
+allocation under
+repeated
+false-positive alerts.
+Healthcare do￾main, temporal
+adaptation, clini￾cal guardrails.
+For a tool paper, these protocols matter because they are effectively curated demonstration scripts.
+They show that the artifact is not just a configurable engine but also a guided experimental
+environment with repeatable walkthroughs.
+62
+
+--- PAGE ---
+
+8.2 Software Maintenance: recommendation under guarded quality
+The Software / Maintenance protocol asks a practical question: how much routine work can be
+absorbed by AI without breaking a quality floor or losing decision traceability? In the documented
+baseline, the user selects the Maintenance scenario, a Mid developer profile, the UCB1 allocator,
+a Quality First objective, explicit guardrails over cost_per_feature (target ≤ €190), minimum
+quality (0.72), and maximum fatigue (0.45), and runs in Simulation + Benchmark mode so that
+both the operational trace and the Decision support tab are populated.
+From a tool-paper perspective, this case is important because it exercises the full decision path:
+1. the setup wizard captures the operational question and contract;
+2. the run produces cycle-level traces of quality, fatigue, and human/AI distribution;
+3. the results tabs show whether documentation, testing, and refactoring move toward AI-led or
+shared execution;
+4. the decision layer compares strategies and distinguishes efficiency from deployment acceptability;
+5. the final output is a task-level transition plan rather than a single scalar score.
+This illustrates the intended use of HAAS Studio: not a binary verdict on AI adoption, but a graded
+answer at the task level.
+Figure 38 makes that distinction concrete. The efficiency winner is AI-only baseline, with a lead
+time of 14.6833 h, average quality 0.544, average fatigue 0.101, and average cost €128.78. Yet it
+falls to responsible rank 9 with a responsible score of 0.3962. By contrast, UCB1 + policies off
+is only efficiency rank 7, with a slower lead time of 20.8271 h, higher fatigue of 0.737, and higher
+cost of €618.33. Still, it rises to responsible rank 1 and is the row marked as both Acceptable and
+Reasonable.
+The point is therefore not “which strategy is fastest?” It is “which strategy remains admissible once
+efficiency is filtered through the contract?”.
+Which parts of the workflow can move first is answered by the transition plan. Figure 40 shows that
+the recommended changes are not uniform.
+architecture_design is the clearest candidate for movement. It shifts from Human Only to
+Autonomous, with ∆quality +0.161, ∆cost −€113.34, ∆time −1.37 h, support 12, and similarity
+0.79. By contrast, documentation, testing, refactoring, and code_review already remain in
+Autonomous. Their observed and counterfactual evidence aligns, with best-observed quality values
+of 0.617, 0.589, 0.631, and 0.676, respectively.
+The same panel also shows where caution is still needed. debugging changes from Supervised
+to Autonomous with confidence 0.4617. requirements_analysis moves from Human Only to
+Autonomous with confidence 0.4512. code_generation stays Supervised with the lowest dis￾played confidence (0.3882). This is why the output is a transition map rather than a blanket “more
+AI” recommendation.
+Under what conditions is answered by the contract. In Figure 39, Stage 1 starts from 11 benchmarked
+strategies, Stage 2 leaves only 1 passing the acceptability screen, and Stage 3 issues the responsible
+63
+
+--- PAGE ---
+
+recommendation UCB1 + policies off with a CONDITIONAL deployment signal rather than an
+unconditional go-ahead. The recommended configuration is summarized with quality 50.0%, average
+fatigue 0.737, human participation 29.5%, deskilling risk 0.000%, shared-mode use 43.9%, responsible
+score 68.7%, and 0.000 governance violations.
+Those values show exactly what the contract is tolerating and what it is still watching.
+With what residual risks is answered by the same decision-support workspace. Figure 39 does not
+hide the remaining exposure. The recommendation is accompanied by watchpoints and by concrete
+“How to reach DEPLOYABLE” adjustments.
+The panel suggests shifting 10 subtasks from Autonomous to Supervised to increase human partici￾pation, 8 subtasks from Human Only to Copilot to reduce fatigue, and 14 subtasks from Autonomous
+to Peer to limit deskilling.
+Residual risk is therefore made operational. The tool does not just rank a strategy; it shows which
+specific collaboration-mode changes would be needed to convert a conditional recommendation into
+a safer deployment posture.
+Figure 38: Software / Maintenance — Benchmark ranking subtab: all strategies ranked by efficiency
+and responsible criteria under the configured contract.
+8.3 Manufacturing Quality Crisis: benchmark plus deployment reading
+The Manufacturing / Quality Crisis protocol highlights a different strength of the tool. The
+documented baseline uses the Quality Crisis scenario, an Engineer operator profile, the UCB1
+allocator, a Four-outcome objective, and guardrails over cost_per_batch (target ≤ €220), minimum
+quality (0.78), and maximum fatigue (0.40), running in Simulation + Benchmark mode so that
+both the operational trace and the Decision support tab are populated. The scenario mixes
+automatable activities such as visual inspection with safety-critical tasks that must retain stronger
+human control, and the objective is not merely to rank strategies by efficiency but to identify which
+ones remain deployable under the full contract.
+This case is especially useful for demonstrating three features:
+64
+
+--- PAGE ---
+
+Figure 39: Software / Maintenance — Deployment decision subtab: recommendation card,
+acceptability screens, deployment signal, recommended configuration, and monitoring plan for the
+selected strategy.
+65
+
+--- PAGE ---
+
+Figure 40: Software / Maintenance — Deployment planning subtab: task-level transition plan
+showing target collaboration mode, confidence, and recommended action for each task type.
+• domain-specific structure: the task catalog encodes real distinctions between inspection,
+diagnosis, and safety management;
+• governed recommendation: under the default contract (quality ≥ 0.78, fatigue ≤ 0.40), the
+Quality Crisis scenario is likely to produce a non-deployable or conditional verdict rather than a
+clean approval—this is the intended result, and it shows the governance layer acting as a real
+filter rather than a cosmetic label; and
+• robustness workflow: after the initial benchmark, the user re-runs with two or three different
+seeds to verify that the strategy ranking is stable and not an artifact of a single random draw;
+a second variant with tighter machine availability or a different company profile then checks
+whether the recommended strategy still holds under changed operational conditions.
+This illustrates how HAAS Studio can support an operational question that is common in practice:
+not merely which strategy is most efficient, but which one remains defensible under quality and
+safety pressure. Figure 41 shows the benchmark and deployment reading for this case with the
+deployability badge, acceptability screen failures, and the KPI watchlist visible, demonstrating the
+governance layer acting as a real filter that produces non-deployable or conditional verdicts rather
+than silently re-ranking strategies.
+The captured Deployment decision screen should be read from top to bottom. The three-stage
+DSS strip first shows the benchmark pool (11 evaluated strategies), then the acceptability screen,
+where no strategy passes and all benchmarked configurations are rejected, and finally the responsible
+recommendation stage, which remains empty because there is no admissible candidate. The red
+NO-DEPLOY banner is therefore the central result: the tool does not simply select the best-scoring
+strategy, but refuses deployment when the active contract cannot be satisfied. The lower panels
+explain why the rejection is actionable rather than opaque. The suggestion panel separates possible
+66
+
+--- PAGE ---
+
+Figure 41: Manufacturing / Quality Crisis case study. Recommended view: benchmark and
+deployment reading under quality and safety constraints.
+67
+
+--- PAGE ---
+
+interventions into threshold adjustment, collaboration-mode shifts, and objective re-weighting; the
+yellow watchpoint panel warns the user not to force a benchmark winner; and the deployment
+specification records the active contract thresholds and the no-deploy decision. The KPI cards at
+the top keep the operational drivers visible, including quality, fatigue, and cost_per_batch, so the
+rejection can be traced back to concrete deployment criteria instead of to an unexplained ranking
+score.
+8.4 Advanced scenarios: co-evolution, deskilling, and prospective planning
+The more advanced documented cases broaden the picture. The Software / Standard Sprint /
+LinUCB protocol runs in Simulation mode and emphasizes the Co-evolution and Learning evolution
+tabs, showing how contextual allocation can specialize by task type and how capability balance
+evolves over time. The Manufacturing / New Product Ramp-Up / Thompson Sampling protocol
+also runs in Simulation mode but requires Live Twin to be enabled, which activates the Live
+Twin and Planning tabs and makes explicit the link between present allocation and future worker
+sustainability. Finally, the Healthcare / Alarm Fatigue / Discounted-UCB case runs in Simulation
+mode and shows that the same artifact can express domain-specific risk logic in a clinical setting.
+Taken together, these cases show that HAAS Studio is not limited to one demonstration style. It
+supports:
+• pointwise recommendation,
+• multi-strategy benchmark comparison,
+• longitudinal worker monitoring (Figure 42 shows the Co-evolution or Learning evolution view
+with capability or allocation changes across cycles, illustrating how the tool tracks the human–AI
+capability balance over time), and
+• forward-looking risk planning (Figure 43 shows the Live Twin or Planning view with worker state
+persistence or horizon projections, demonstrating that HAAS Studio operates as a multi-session
+longitudinal environment rather than a one-shot simulator).
+Figure 42 shows the Co-evolution tab in its Contribution attribution view. The upper sum￾mary table separates outcomes by origin—AI-led, human-led, human correction, and collaborative—
+and reports how much quality is attributed to each side after applying the attribution confidence
+signal. The adjacent trend chart makes the same distinction temporal: the AI-attributed and
+human-attributed quality traces can be compared cycle by cycle while the confidence signal remains
+visible. The detailed table below then expands the aggregate view to individual subtasks, exposing
+the cycle, task type, origin, human quality, AI quality, attributed quality, synergy score, and
+confidence value. Finally, the quality-by-origin chart at the bottom shows whether one origin is
+consistently stronger or whether performance alternates across cycles. This screen is therefore the
+evidence surface for the co-evolution claim: the tool does not only report a final KPI, but records
+who contributed to each outcome and whether the collaboration pattern changes over time.
+Figure 43 shows the Live Twin view for a persistent worker. The top controls identify the worker,
+domain, profile, sprint horizon, and seed, while the saved-state cards summarize the worker state
+68
+
+--- PAGE ---
+
+Figure 42: Advanced analysis view. Recommended target: either Co-evolution or Learning evolution,
+showing how capabilities or allocations change over time.
+69
+
+--- PAGE ---
+
+Figure 43: Longitudinal analysis view. Recommended target: either Live Twin or Planning, showing
+worker state persistence or horizon projections.
+70
+
+--- PAGE ---
+
+carried across sessions rather than recomputed from a single run. The session section reports the
+latest warm-start execution, including average quality, average fatigue, session type, and the quality–
+fatigue trajectory over the simulated sprints. The central value of the screen is the longitudinal
+governance layer: actionable alerts classify detected conditions by severity, and the drift monitor
+flags when the twin no longer matches observations closely enough and recalibration is recommended.
+The lower history panel then summarizes trust and fatigue, cognitive-skill trajectory, recent mode
+distribution, AI comparative advantage, and aggregate collaboration metrics such as average synergy
+and deskilling exposure. This is the visual evidence that HAAS Studio maintains worker state across
+sessions and can reason about future sustainability, not only about the last simulated batch.
+9 Availability and Implementation
+9.1 Availability and access
+HAAS Studio is implemented in Python 3 using Streamlit as the UI framework and is publicly
+available as a web application at http://3.248.226.75:8501.
+The application is accessed through the provided web address rather than through a local installation
+process. Access is controlled by the application administrator: users must either request access or
+be registered in the system, and they can start using the tool once permission has been granted.
+For normal use, the operational path is:
+1. access the web application at the provided address;
+2. request access or register a user account;
+3. log in once the application administrator has granted access;
+4. select an execution mode in the setup wizard;
+5. run a simulation, benchmark, or combined session;
+6. inspect the populated analysis surfaces.
+The implementation includes the required backend components for simulation execution, bench￾marking, and analysis, together with reproducibility scripts for benchmark suites and deskilling
+runners.
+The default simulated backend is sufficient for the full decision workflow documented in this manual.
+External AI backends are optional extensions, not prerequisites for using the tool.
+9.2 Layered architecture
+The artifact is organized around a small number of separable layers, shown in Table 9. This structure
+is consistent with the broader system documentation and helps keep the simulation, governance,
+and interface concerns distinct.
+71
+
+--- PAGE ---
+
+dashboard/: Streamlit UI, setup wizard, analysis tabs, reports
+simulation/: run engine, KPI ser￾vices, oracle traces, Live Twin, Planning
+core/: immutable models, policy engine, allo￾cators, human agent, collaboration decisions
+config/: reward weights, guardrail thresh￾olds, KPI catalog, calibration defaults
+domains/: task catalogs, scenarios, worker
+profiles, domain-specific KPI vocabulary
+storage/: SQLite runs,
+histories, worker state
+scripts/: benchmark suites,
+ablations, deskilling studies
+persistence reproducibility
+Figure 44: Layered implementation architecture. User interaction remains in the Streamlit layer,
+while simulation, allocation, configuration, domain catalogs, persistence, and reproducibility scripts
+remain separately auditable.
+Table 9: High-level architecture of HAAS Studio.
+Layer Responsibility
+dashboard/ Streamlit user interface, setup wizard, tabs, reports, guided and expert modes.
+simulation/ Execution engine, cycle logic, KPI services, Digital Twin, forecasting.
+core/ Immutable models, human agent, allocators, policy engine, collaboration logic.
+config/ Settings, weight calibration, policy thresholds, KPI catalog.
+domains/ Scenario packs, task catalogs, human profiles, domain-specific KPIs.
+storage/ SQLite persistence for runs, histories, and worker state.
+The internal model relies on immutable Pydantic objects, which makes state transitions explicit and
+easier to audit. This is especially important in a tool where a recommendation may later need to be
+justified from stored traces.
+72
+
+--- PAGE ---
+
+9.3 Models, state, and reproducibility
+All state transitions are implemented through immutable Pydantic models with frozen=True; muta￾tion is performed exclusively via model_copy(update={...}). The five-mode CollaborationMode
+enum uses (str, Enum) to enable direct serialization and string comparison across the stack. Re￾producibility is ensured through explicit random seeds on all stochastic components. The tool has
+no external AI-service dependency in its default simulated backend; real AI backends (claude_cli,
+codex_cli, groq, anthropic, gemini, ollama) are optional extensions that do not affect the
+simulation core.
+10 Operational Checklist
+Before running a study or making a recommendation, use the following checklist.
+10.1 Before running
+• confirm the execution mode (Simulation, Benchmark, or Simulation + Benchmark);
+• make the contract explicit: quality floor, cost target, fatigue cap, and any hard task restrictions;
+• decide whether the goal is diagnosis, comparison, deployment recommendation, or longitudinal
+worker monitoring;
+• keep only one major change between comparable runs whenever possible.
+10.2 After running
+• check contract compliance before reading the ranking;
+• inspect the watchlist and responsible screen before treating a strategy as deployable;
+• confirm that the task-level transition plan is consistent with the observed task pool;
+• save the run to History if it may be used for comparison later.
+10.3 Before accepting a deployment recommendation
+• verify that the recommendation survives both feasibility and responsibility filters;
+• confirm that no critical task type is flagged as unstable or overdelegated;
+• check whether the recommendation remains acceptable under small changes in priorities or
+contract settings;
+• if Live Twin is active, inspect whether the worker state remains sustainable over the next
+planning horizon.
+73
+
+--- PAGE ---
+
+11 Limitations and Correct Use
+HAAS Studio has several deliberate scope limitations that are worth making explicit. First, the
+simulation model is parameterized rather than empirically calibrated: the cognitive profiles, reward
+functions, and fatigue dynamics are grounded in the literature but not fitted to observed human￾AI collaboration data. The tool should therefore be read as a structured decision-support and
+comparison environment, not as a predictor of exact field performance. Second, the current co￾evolution model captures six layers of adaptation but does not model team-level dynamics; workers
+are simulated individually, without peer effects or organizational hierarchy. Third, the domain
+packs (Software, Manufacturing, Healthcare) are representative rather than exhaustive; their task
+catalogs encode domain knowledge that should be reviewed by domain experts before use in a
+specific deployment context. Finally, benchmark outputs remain conditional on the active reward
+profile, guardrail configuration, and scenario catalog, so recommendations should be interpreted
+as model-based operating guidance within the configured decision frame rather than as universal
+policy claims [1, 10].
+12 Conclusion
+This document presented HAAS Studio, a simulation and decision-support tool for Human-AI
+work allocation. Its value lies not in introducing a new algorithm, but in packaging allocation
+logic, governance constraints, co-evolution monitoring, and forward-looking planning into a single
+environment that can be configured, run, and interpreted before any real deployment.
+The tool is meant to help organizations make more defensible and auditable decisions about how AI
+assistance should enter a workflow: where to keep human control, where to allow shared execution,
+and where higher automation may be acceptable under explicit guardrails.
+The eleven task-oriented recipes—the first four presented in Section 6 and the remaining seven
+collected in the appendices—are designed to make the tool usable by readers who want not only to
+understand the artifact, but also to see how its outputs should be read in practice.
+A Advanced Operational Recipes
+This appendix collects the operational recipes omitted from the main body in order to keep the
+paper focused on representative workflows.
+Recipe 5 — Compare strategies across reward profiles. Question: if the organisation
+changes what it values most—quality, balanced outcomes, or efficiency—does the same strategy still
+rank near the top, or was it only the winner because one reward profile favored it?
+This recipe tests whether a recommendation is robust to changes in priorities. The scenario and
+guardrails stay fixed; only the reward profile changes. If the same strategy remains strong under
+several profiles, it is a more defensible candidate for deployment. If it only wins under one profile, it
+should be read as a profile-specific choice rather than as a generally robust strategy.
+74
+
+--- PAGE ---
+
+1. Decide on the scenario and guardrail configuration before starting. Keep them identical across
+all runs in this recipe so that any ranking differences are attributable to the reward profile, not
+to context changes.
+2. In the wizard, set Objective to Compare strategies. Set the reward profile to Quality First
+and run the benchmark. Save the run to History before proceeding.
+3. Change the reward profile to Four Outcome and run again. Save to History.
+4. Change the reward profile to Efficiency and run again. Save to History.
+5. Open Decision support and navigate to Benchmark ranking. Note which strategies appear
+in the top 3 under the current profile. Then open History and repeat for the other two saved
+runs. Strategies that rank highly under all three profiles are robustly good; strategies that only
+dominate under one profile are context-sensitive.
+6. Open the Advanced comparison panel. Use the family filter to compare Bandits, Baselines,
+and Oracles separately. Figure 45 shows this panel with all families visible, illustrating the
+performance gap between adaptive strategies and fixed baselines and the distance from the oracle
+ceiling.
+7. To verify that the top-ranked strategy is stable and not an artefact of a single run, open Decision
+support → Deployment decision and use the Validate stability (7 seeds) button. A
+winner with low seed agreement should not be recommended for deployment.
+8. Export the results using the download buttons in the Run overview → Reports subtab.
+Figure 45: Advanced comparison panel after running Compare strategies, with the family filter
+set to All so that bandit, baseline, and oracle strategies are visible together.
+Figure 45 is the cross-family view used in this recipe. The table places fixed baselines, adaptive
+bandits, and oracle references in the same ranking, so the reader can see whether the selected
+75
+
+--- PAGE ---
+
+strategy is genuinely robust or only attractive under the current reward profile. In this captured
+run the cost-oriented ranking favours the AI-only baseline, while the counterfactual oracle and
+the LinUCB/UCB1 variants remain visible as comparators. This is precisely the diagnostic point of
+the recipe: the recommendation must be interpreted together with the value profile that generated
+the ranking.
+What to look for. A strategy is considered robust if it ranks in the top 3 under at least two
+of the three reward profiles and passes the responsible screen. Strategies that only dominate
+under a specific reward profile should be treated as locally optimal, not generally deployable.
+Use the Validate stability (7 seeds) button in Deployment decision to confirm that the
+top-ranked strategy is consistent across runs, not an artefact of a single initialisation.
+Recipe 6 — Prescribe a task-level mode assignment that meets given operational
+criteria. Question: once the organisation has fixed its minimum quality, maximum fatigue,
+and cost target, which collaboration mode should each task type use in production: Human Only,
+Copilot, Peer, Supervised, or Autonomous?
+This recipe turns benchmark results into an operating rulebook. The goal is not to choose the best
+allocator in the abstract, but to produce a concrete table that says how each task type should be
+handled in production. A good answer looks like: requirements analysis stays Copilot, routine
+documentation can move to Autonomous, and safety-critical review remains Human Only, because
+that combination satisfies the quality, fatigue, and cost constraints.
+1. Define the criteria before opening the wizard. Write down, explicitly: the minimum acceptable
+quality score, the maximum fatigue level, the cost target per unit (feature, batch, or case), and
+any non-negotiable mode constraints for safety-critical or fully automatable tasks. These criteria
+will drive every subsequent configuration decision.
+2. In the wizard, set Objective to Get recommendation and enable Advanced mode in the sidebar.
+This activates the full recommendation path, including the transition plan output.
+3. In Guardrails, translate the criteria into contract parameters: set the quality floor, fatigue
+cap, and cost target as active constraints. For tasks that must remain human-controlled (e.g.
+safety-critical inspection, clinical edge-case review), open the Subtask mode overrides panel in
+the Guardrails step and lock them to Human Only. For tasks that are fully automatable (e.g.
+image preprocessing, routine report formatting), lock them to Autonomous. Locked tasks are
+excluded from bandit learning and always execute in the assigned mode.
+4. Run the benchmark using Compare strategies. The tool will evaluate all available allocators
+subject to the active contract, after applying the locked assignments and governance guards.
+5. Open Decision support and navigate to Deployment planning. This view shows the recom￾mended mode per task type derived from the benchmark trace — it is the primary output of this
+recipe. Read each row as an operating rule: current mode, best observed mode, best counterfac￾tual mode, best local replay mode when available, recommended mode, recommendation basis,
+confidence, and rationale.
+76
+
+--- PAGE ---
+
+6. Cross-reference with the Risk watchlist. Any task type flagged for deskilling exposure or insta￾bility should not be assigned the benchmark-recommended mode directly; check the Co-evolution
+tab to verify that the mode preserves the relevant cognitive dimensions before confirming the
+assignment.
+7. To test sensitivity, change one criterion at a time and re-run:
+• Tighten the quality floor by 0.05 and observe which task types shift from Supervised to
+Copilot or Peer.
+• Tighten the fatigue cap and observe which high-load tasks are demoted from AI-heavy modes.
+• Raise the cost target and observe whether any task types currently assigned Copilot can
+migrate to Supervised without breaching quality.
+Each variation should be saved to History so that the mode-assignment tables can be compared
+side by side.
+8. In Deployment planning, run Revalidate modes with local replay. This replays represen￾tative subtasks for each observed task type and compares the mode suggested before and after
+replay evidence. Focus on rows where the recommendation is conditional or where the Best
+observed, Best counterfactual, and Best local replay columns disagree. Figure 47 shows
+this replay validation view: it reports the current mode, counterfactual best mode, replay best
+mode, final recommended mode, basis, and confidence for each task type, so the operating
+specification is grounded in local evidence rather than only in aggregate benchmark averages.
+9. Produce the final operating specification by combining: (a) the locked assignments from step 3; (b)
+the high-confidence assignments from Deployment planning; (c) any manual overrides justified
+by the watchlist or replay analysis. Figure 46 shows the resulting task-type mode assignment
+table with the current mode, counterfactual evidence, recommended mode, recommendation basis,
+confidence, and rationale per task type, which forms the concrete operating specification output
+of this recipe. Export it using the download buttons in the Run overview → Reports subtab.
+77
+
+--- PAGE ---
+
+Figure 46: Deployment planning view — task-type mode assignment table showing the current
+mode, counterfactual best mode, recommended mode, recommendation basis, confidence, and
+rationale per task type.
+Figure 46 shows the deployment-planning output used to build the task-level operating specifi￾cation. The transition plan lists task types such as machine_operation, quality_inspection,
+and logistics, and states whether their current collaboration mode should be kept or moved
+toward another mode. The Mode transition by task type table then turns those sentences into
+an auditable specification: for each task type it records the current mode, observed evidence, coun￾terfactual evidence, local replay evidence, recommended mode, lead actor, recommendation basis,
+confidence, and rationale. Rows such as process_optimization and predictive_maintenance
+are especially useful because the observed best mode differs from the counterfactual/local-replay
+best mode, making the recommendation conditional on the evidence source rather than a simple
+aggregate winner.
+78
+
+--- PAGE ---
+
+Figure 47: Deployment planning after running Revalidate modes with local replay, showing
+task-type mode recommendations before and after replay evidence.
+Figure 47 captures the same planning workspace after Revalidate modes with local replay.
+The upper part of the screen records the governance context: no strategy satisfies the active contract,
+79
+
+--- PAGE ---
+
+the Pareto frontier is limited, and the risk watchlist warns that the operating model is not yet
+directly deployable. The Mode overrides observed table shows why the raw recommendation
+cannot simply be applied: several autonomous requests are executed as Supervised because policy
+caps intervene. The lower Replay impact by task type table is the validation layer for the recipe;
+it compares the recommendation before and after local replay and shows whether the recommended
+mode, basis, or confidence changes once representative subtasks are replayed. This is the evidence
+used to decide which assignments can enter the operating specification and which must remain
+conditional.
+What to look for. The transition plan and deployment planning view should converge on a
+mode assignment for each task type. Divergence between them (e.g. transition plan suggests
+Supervised while deployment planning shows Peer as stable) signals that the task type is
+sensitive to load or profile — treat it as conditional and document the condition in the operating
+specification. A well-formed specification will have at most one or two conditional assignments;
+if more than half the task types are conditional, the criteria are likely too tight for the scenario
+and should be relaxed before finalising.
+Recipe 7 — Identify which allocator fits the operational context. Question: which
+learning allocator should be used for this scenario, and how can we check that choice instead of
+guessing?
+This recipe helps choose between UCB1, Discounted-UCB, LinUCB, and Thompson Sampling. The
+practical issue is simple: some scenarios are stable, some change over time, and some contain very
+different task types. An allocator that works well in one setting may be a poor fit in another. The
+recipe first narrows the candidate allocators from the scenario properties, then uses benchmark
+evidence to verify the choice.
+1. Characterise the scenario before running anything. Answer three questions:
+a. Is the reward environment stationary? If the scenario involves changing conditions mid-run (e.g.
+Quality Crisis, New Product Ramp-Up, Alarm Fatigue), the reward distributions shift over
+time. If it involves stable, repetitive conditions (e.g. Maintenance, Standard Production),
+the environment is approximately stationary.
+b. Is there task-type diversity with observable features? If the scenario has task types with
+meaningfully different cognitive profiles (e.g. Standard Sprint mixing routine, creative, and
+high-ambiguity tasks), contextual information is available and can be exploited. If all tasks
+are similar in profile, contextual information adds little.
+c. What is the risk profile? High-stakes or safety-sensitive scenarios require conservative explo￾ration (low regret during learning), favouring algorithms with tighter confidence bounds.
+2. Use the answers to narrow the candidate set before benchmarking:
+• UCB1: suited for stationary environments with moderate task diversity. Reliable baseline;
+converges predictably. Best starting point when no strong prior on the environment exists.
+80
+
+--- PAGE ---
+
+• Discounted-UCB (γ ≈ 0.90): suited for non-stationary environments where recent outcomes
+should outweigh older ones. Use when conditions shift within a run (load spikes, fatigue
+accumulation mid-session, quality crises).
+• LinUCB (contextual): suited for scenarios with diverse task types whose cognitive profiles
+differ substantially. The allocator conditions its estimate on the five-dimensional task profile,
+producing specialised assignments per task type. Requires more cycles to converge; favour
+runs of 10 cycles or more.
+• Thompson Sampling: suited for non-stationary environments where uncertainty should
+drive exploration more aggressively. Performs well when the correct mode for a task type
+changes across cycles (e.g. ramp-up phases, recovery from governance demotions). More robust
+to sudden distributional shifts than Discounted-UCB.
+3. Run Compare strategies with the same scenario and guardrail configuration for each candidate
+allocator identified in step 2. Save each run to History before changing the allocator.
+4. In Benchmark ranking, compare the candidates on three axes:
+a. Average reward across seeds (efficiency).
+b. Regret convergence speed in Operational impact (Trends and trade-offs): how many
+cycles does each allocator need to reach R¯C < 0.10? A faster-converging allocator is preferable
+in short-run or high-cost exploration settings.
+c. Stability across seeds: expressed as the standard deviation of the reward distribution.
+A narrower distribution indicates the allocator is less sensitive to initialisation, which is a
+practical requirement for deployment.
+5. If the scenario is non-stationary, also inspect the Allocation evolution panel in Learning
+evolution. An allocator that fails to shift its mode distribution after a mid-run change (e.g. a
+fatigue spike or a quality drop) has not adapted to the distributional shift and should be replaced.
+6. Confirm the selection by running Compare strategies on a second scenario in the same domain
+using the chosen allocator. A robust allocator should retain its performance advantage across
+scenarios, not only the one used for selection. Figures 48 and 49 split the Benchmark ranking
+table into its left and right sides, because the full table is too wide to remain legible in a single
+paper figure.
+Taken together, Figures 48 and 49 make the allocator selection auditable rather than impressionistic.
+Figure 48 is used to identify which allocator or baseline ranks best on the operational objective and
+how far each candidate sits from the oracle or reference baseline. Figure 49 is then used to check
+whether that apparent advantage is statistically supported and whether the candidate satisfies the
+deployment contract. In this example, the left side shows that several learning strategies can be
+compared against fixed baselines on cost, time, quality, fatigue, and regret, while the right side
+shows that a high-ranking strategy still needs to be read through the governance columns: statistical
+significance alone is not enough if the contract-compliance columns remain negative.
+81
+
+--- PAGE ---
+
+Figure 48: Left side of the Benchmark ranking table after running Compare strategies on
+Software / Standard Sprint. The visible columns show the efficiency rank, responsible rank, strategy
+name, target KPI, KPI value, average quality, fatigue, cost, time, regret, and responsible score.
+Figure 49: Right side of the same Benchmark ranking table. This continuation shows the accept￾ability flags, responsible-recommendation flags, statistical comparison against the reference strategy,
+sample size, p-value, effect size, significance flag, and contract-compliance columns.
+82
+
+--- PAGE ---
+
+Decision heuristic. Start with UCB1 as the baseline in any new scenario. If the environment
+is non-stationary, test Discounted-UCB and Thompson Sampling in parallel. If the scenario
+has high task diversity (three or more meaningfully different task types), add LinUCB to the
+comparison. Use the convergence speed and seed stability, not only the average reward, as the
+final selection criteria. An allocator that wins on average but shows high variance across seeds
+is not a reliable choice for deployment.
+B Analytical Recipes
+This appendix collects the analytical reading patterns associated with the artifact’s output surfaces.
+Recipe 8 — Assess whether human and AI are genuinely co-evolving or merely
+substituting. Question: are the human and the AI becoming a better team over time, or is the
+AI simply taking over work that the human used to do?
+This recipe distinguishes useful collaboration from plain substitution. A run can look efficient
+because the AI is doing more work, but that does not prove that the human-AI pair is improving.
+The evidence to look for is whether collaborative outcomes grow, whether synergy improves, and
+whether the human keeps or loses capability in important cognitive dimensions.
+1. Run a benchmark of at least 10 cycles with the Co-evolution horizon set to balanced. Use a
+scenario with meaningful task diversity (e.g. Software / Standard Sprint or Manufacturing
+/ New Product Ramp-Up).
+2. Open the Co-evolution tab and navigate to Contribution attribution. Figure 50 shows
+the contribution attribution chart with the proportion of human-led, AI-led, and collaborative
+outcomes across cycles, and the synergy score κt overlaid, making the substitution-vs-co-evolution
+distinction directly readable. Check whether the split shifts across cycles: pure substitution shows
+a monotonic increase in AI-led outcomes and a corresponding decrease in human-led outcomes
+with no growth in the collaborative category; co-evolution shows a growing collaborative share
+alongside stable human-led capacity. In the captured example, the summary table reports 78
+AI-led subtasks, 126 Human correction subtasks, only 5 Collaborative subtasks, and 18 Human-led
+subtasks, so the run should be read as supervision-heavy rather than strongly co-evolutionary.
+3. Navigate to AI learning from feedback. The synergy score κt measures whether collaborative￾mode outcomes exceed what either agent would have achieved alone. A value above 1.0 confirms
+synergy; a value near 1.0 indicates additive co-production; a value below 1.0 indicates that
+collaboration is underperforming individual execution (a signal of coordination friction or mode
+misassignment).
+4. Navigate to Capability ledger. Figure 51 shows the capability ledger with comparative
+advantage scores (∆adv,d) per cognitive dimension and human and AI advantage columns visible
+alongside any inversion alerts, enabling the reader to see at a glance which agent dominates each
+dimension. In the Comparative AI advantage column, positive values indicate an AI edge in
+83
+
+--- PAGE ---
+
+that dimension and negative values indicate that the human remains stronger. Check for two
+patterns:
+• Healthy specialisation: humans dominate in high-ambiguity and high-interaction dimensions;
+AI dominates in repetitive and low-ambiguity dimensions. Each agent operates in its zone of
+advantage.
+• Capability inversion: the AI has gained a strong negative score in a dimension where the
+human was previously the leader. This signals that human practice has been crowded out, not
+that the AI has genuinely become superior.
+5. Open Inversion & alerts. Any flagged inversion should be treated as a governance signal, not
+a performance gain. Cross-reference with the skill trajectory in Human skill dynamics: a
+declining skill curve in the same dimension confirms that the inversion is driven by under-practice,
+not by a genuine shift in relative capability.
+6. Navigate to Recovery planning. If inversions are present, the tool generates corrective-action
+suggestions (e.g. reassigning specific task types back to Copilot or Human Only for a fixed number
+of cycles). Implement the suggestion with the highest impact score first.
+7. To verify improvement, repeat from step 2 after implementing the corrections. κt should increase
+and the flagged inversions should clear within 3–5 cycles.
+84
+
+--- PAGE ---
+
+Figure 50: Co-evolution tab — contribution attribution chart showing the proportion of human-led,
+AI-led, and collaborative outcomes across cycles, with the synergy score κt overlaid.
+85
+
+--- PAGE ---
+
+Figure 51: Co-evolution tab — capability ledger showing comparative advantage scores (∆adv,d) per
+cognitive dimension, with human and AI advantage columns and any inversion alert flagged.
+Figure 50 corresponds to a 12-cycle software run and gives a concrete example of the distinction
+made in the recipe. The attribution summary is not balanced: AI-led outcomes are the strongest
+on average quality (0.524) and account for 78 subtasks, while Human correction accounts for
+126 subtasks with average quality 0.472. By contrast, the Collaborative category appears only 5
+times and has the weakest average quality (0.252). The line chart tells the same story over time:
+AI-attributed quality dominates most cycles, while human-attributed quality stays much lower.
+Read against the recipe, this is evidence of effective oversight and AI execution, but only weak
+evidence of genuine co-evolution because the collaborative share remains small.
+Figure 51 adds the capability-side interpretation. At the portfolio level, the ledger shows 1–2
+inversion candidates from cycles 3 to 8 and then 0 inversion candidates from cycle 9 onward,
+which suggests that the early inversion pressure is later stabilised rather than compounded. In
+the latest-cycle dimension table, the clearest AI edge appears in repetitiveness (Comparative AI
+advantage = 0.0662), while creativity (-0.0522), ambiguity (-0.0635), technical depth (-0.0147), and
+human interaction (-0.0752) remain on the human side. That pattern is consistent with healthy
+specialisation: the AI is strongest on routine work, but the human retains the advantage on the
+86
+
+--- PAGE ---
+
+more ambiguous and interaction-heavy dimensions. Together, Figures 50 and 51 show a run that is
+capability-safe by the end of the horizon, yet still closer to substitution-plus-supervision than to
+strong collaborative lift.
+Synergy vs. substitution. The clearest diagnostic is the joint trajectory of κt and the
+collaborative share. If κt > 1 and the collaborative attribution share is growing, the system
+is co-evolving. If κt ≈ 1 and AI-led attribution is growing at the expense of both human and
+collaborative categories, the system is substituting. The capability ledger will confirm which
+cognitive dimensions are at risk.
+Recipe 9 — Select the right reward objective and contract for the operational priorities.
+Question: how should the reward objective and contract thresholds be set so that the recommendation
+matches what the organisation actually cares about?
+This recipe is about translating priorities into configuration. If quality is non-negotiable, the reward
+profile and contract should make low-quality strategies fail even if they are fast or cheap. If efficiency
+matters more, the tool should be allowed to prefer lower-cost strategies as long as the minimum
+contract is still satisfied. The recipe compares profiles and thresholds to check whether the final
+recommendation really reflects the stated priorities.
+1. Before running any benchmark, state the priorities explicitly in order of importance (e.g. quality
+first, then fatigue, then cost). This prevents post-hoc rationalisation of a result produced by the
+default weights.
+2. Run Compare strategies three times on the same scenario (Software / Maintenance) and
+guardrails, using Thompson Sampling as the allocator and changing only the reward profile each
+time: first Quality First, then Four Outcome, then Efficiency. Save each run to History
+before changing the reward profile. Use Thompson Sampling rather than UCB1: UCB1 converges
+to autonomous or copilot modes and does not assign enough risky tasks to shared modes (PEER
+or SUPERVISED) to pass the responsible screen; Thompson Sampling explores collaborative
+modes more broadly and is the allocator most likely to produce diamond markers on the Pareto
+frontier.
+3. In Decision support, compare the strategy rankings across the three profiles. Note which
+strategies appear in the top 3 under all profiles (robustly good) and which only appear under one
+profile (context-sensitive).
+4. After each run, open Decision support → Deployment planning (not Deployment decision)
+and scroll to the Pareto frontier section. Figures 52, 53, and 54 show the three Pareto
+frontiers, one per profile. Each point represents a non-dominated strategy: no other strategy
+beats it simultaneously on quality and fatigue. Strategies that also pass the responsible screen
+(deskilling risk, human participation, and workload constraints all within threshold) are shown
+as diamonds; the rest are circles. Panel (a) (Quality First) concentrates three strategies in
+a compact, high-quality band (avg. quality 0.51–0.55) at moderate fatigue, none passing the
+responsible screen because quality pressure forces high AI share. Panel (b) (Four Outcome)
+expands the frontier horizontally across a wider fatigue range (0.55–0.89), reflecting the balanced
+87
+
+--- PAGE ---
+
+weight across all four outcome dimensions; four strategies appear but none clears the responsible￾screen threshold under this profile. Panel (c) (Efficiency) shows the most spread frontier, with one
+strategy (UCB1 + policies on) earning a diamond marker: cost pressure pushes the allocator
+toward shared collaboration modes (PEER / SUPERVISED) that satisfy the deskilling-risk and
+human-participation constraints. Identify the frontier point in the panel that corresponds to the
+stated priority order from step 1.
+5. Navigate to Strategy priorities. Use the priority sliders to encode the stated priority order
+numerically (e.g. quality weight 0.6, fatigue weight 0.25, cost weight 0.15). Observe how the
+ranking changes. If the top-ranked strategy under the slider weights is not on the Pareto frontier,
+the priorities contain an internal inconsistency that should be resolved before proceeding.
+6. Test contract sensitivity. Run the same benchmark twice: once with the full contract (all four
+outcome dimensions active) and once with a reduced contract (e.g. quality and well-being only,
+dropping cost and time as hard constraints). Compare the size of the feasible set and the top
+recommendation under each contract. A reduced contract typically expands the feasible set; if
+the top recommendation changes substantially, the cost and time constraints are binding — they
+should be kept in the full contract.
+7. Set cost sensitivity. Return to the Setup wizard and adjust the human and AI hourly cost inputs,
+then re-run Compare strategies. Observe at what cost ratio the ranking between the top two
+strategies inverts. If the inversion happens at a ratio that is within realistic variation for the
+organisation, treat both strategies as viable and document both in the deployment specification.
+Figure 52: Pareto frontier — Quality First profile (Software / Maintenance, Thompson Sampling,
+7 seeds). Three strategies form a compact frontier at high quality (0.51–0.55) and moderate fatigue.
+No strategy clears the responsible screen (all circles) because the quality objective drives the allocator
+toward AI-heavy modes. Marker area is proportional to cost (€).
+What to look for. A recommendation is stable if the same strategy appears in the top 3 under
+all three reward profiles and under both the full and reduced contracts. A recommendation that
+only survives under a specific reward profile or a tight contract is locally optimal, not generally
+deployable. The Pareto frontier should guide the choice, not the efficiency ranking alone.
+Recipe 10 — Verify that governance guardrails are correctly calibrated. Question:
+are the guardrails firing at the right time, or are they too strict, too weak, or too expensive in
+88
+
+--- PAGE ---
+
+Figure 53: Pareto frontier — Four Outcome profile (same scenario and seeds as Fig. 52). Four
+strategies span a wider fatigue range (0.55–0.89) as the balanced objective trades well-being against
+quality and cost. No diamond: no strategy clears the responsible screen under this profile.
+Figure 54: Pareto frontier — Efficiency profile (same scenario and seeds as Fig. 52). The frontier
+is the broadest of the three profiles (quality 0.47–0.55). UCB1 + policies on earns a diamond (⋄):
+cost pressure guides the allocator toward PEER and SUPERVISED collaboration modes, which
+satisfy the deskilling-risk and human-participation thresholds of the responsible screen. Marker area
+is proportional to cost (€).
+89
+
+--- PAGE ---
+
+performance terms?
+This recipe checks whether the governance layer is calibrated. A useful guard fires when fatigue,
+deskilling, trust, or RLHF risk becomes real. A guard that fires constantly may be blocking otherwise
+acceptable strategies; a guard that never fires may be too loose. The recipe compares guarded and
+relaxed runs to measure both the safety value and the efficiency cost of each guard.
+1. Run a single simulation (not a benchmark) with all four guards active (fatigue, deskilling, trust,
+RLHF) on Manufacturing / Quality Crisis, UCB1, 10 cycles, fatigue cap 38/100. Record the
+average reward and total governance events shown in the Run overview headline card.
+2. Open Decision support and navigate to Deployment planning. Scroll past the Pareto frontier
+to the Mode overrides observed section. Figure 55 shows this table for a Manufacturing /
+Quality Crisis run with fatigue cap 0.38 and UCB1. Two guard types appear: the fatigue_guard,
+which fires when the human fatigue metric reaches the warning limit (e.g. fatigue=0.87 >=
+warn_limit=0.70) or the hard limit (fatigue=1.00 >= hard_limit=0.90), demoting the re￾quested mode one step toward higher human involvement; and the autonomy_cap, which fires
+when the operator profile (here tecnico) sets a ceiling on autonomous delegation based on expe￾rience, risk, process, and budget signals. In both cases the executed mode is more conservative
+than the requested mode — Autonomous becomes Supervised, and Supervised becomes Peer
+— preventing the allocator from compounding fatigue or exceeding the delegation ceiling. Count
+the firing frequency per guard type over the full run; this is the primary evidence for calibration
+diagnosis.
+3. Diagnose over-constraint. If a guard fires more than once every 2 cycles, the corresponding
+threshold may be set too tight. Symptoms: the strategy is frequently demoted mid-run; quality
+is high but well above the floor; cost is well above target despite the efficiency allocator winning
+the benchmark.
+4. Diagnose under-constraint. If a guard never fires across 5+ seeds, the threshold may be set too
+loose. Symptoms: fatigue trend is rising but no guard activates; deskilling exposure metric is
+near the threshold but no demotion occurs.
+5. For each guard that fired frequently, return to the Setup wizard, go to the Guardrails step, and
+disable that specific guard (available in Advanced mode). Re-run the benchmark with the same
+configuration. Measure the delta in average reward between the guarded and unguarded runs.
+This is the efficiency cost of the guard. If the cost is below 5%, the guard is well-calibrated. If
+the cost is above 15%, the threshold should be relaxed slightly and the run repeated.
+6. Adjust thresholds incrementally. Increase the fatigue cap by 0.03, or raise the deskilling exposure
+threshold by 0.05. Re-run. If the guard now fires at a frequency of one event per 3–4 cycles, the
+threshold is calibrated. Save the run to History to preserve the calibration evidence.
+7. Verify that relaxing a guard does not breach the operational contract. After each threshold
+adjustment, check Operational impact to confirm that the quality floor and cost target are still
+met. A guard is correctly calibrated when it fires rarely enough to allow the allocator to learn
+freely, but reliably enough to prevent sustained exposure to fatigue or deskilling.
+90
+
+--- PAGE ---
+
+Figure 55: Decision support — Deployment planning, Mode overrides observed table. Man￾ufacturing / Quality Crisis, UCB1, 10 cycles, fatigue cap 0.38. Each row is one guard-firing
+event showing the cycle number, subtask, requested collaboration mode (what the allocator chose),
+executed mode (after the guard override), and the override reason. Two guard types are active:
+fatigue_guard (fires at the warning limit fatigue >= 0.70 and hard limit fatigue >= 0.90,
+demoting Supervised → Peer and Autonomous → Supervised respectively) and autonomy_cap
+(fires when the tecnico operator profile cap is exceeded based on experience, risk, process, and
+budget signals, demoting Autonomous → Supervised). The Source column confirms both guards
+are applied jointly (allocator+autonomy_cap).
+Key distinction. Guards are not performance penalties; they are safety mechanisms. Removing
+a guard that produces a large efficiency gain signals not that the guard was wrong, but that the
+system was relying on over-delegation to achieve performance. The correct response is to adjust
+the threshold, not to disable the guard.
+Recipe 11 — Measure how far the current strategy is from the theoretical optimum.
+Question: how far is the chosen strategy from the best outcome that would have been possible with
+perfect hindsight, and is that gap shrinking over time?
+This recipe uses the oracle counterfactual as a diagnostic ceiling. The oracle is not a deployable
+strategy: it knows, after the fact, which agent would have done best on each subtask. Comparing
+the real allocator with that ceiling shows where value is being lost, which task types are most often
+misassigned, and whether learning is reducing the gap across cycles.
+1. Run any benchmark that includes the Oracle counterfactual baseline in the strategy set
+(this baseline is automatically included in all benchmark modes). The oracle assigns every subtask
+to whichever agent — human or AI — would have produced the higher reward on that specific
+instance, using perfect hindsight.
+2. In Benchmark ranking, locate the oracle baseline row. Figure 57 shows the full ranking table
+for a Software / Standard Sprint benchmark. The Counterfactual oracle baseline appears
+at efficiency rank 2 with KPI 18.364 (lead time in hours) and zero counterfactual regret (by
+definition, the oracle has no regret against itself). The best learned strategy (AI-only baseline,
+rank 1) achieves a lower lead time of 16.021 h but carries a responsible score of 0 and does not pass
+91
+
+--- PAGE ---
+
+the governance filters. Among responsible strategies, LinUCB + policies off (efficiency rank 3,
+responsible rank 1) is the closest deployable option to the oracle ceiling, with a counterfactual
+regret of 23.4 — meaning it forfeits roughly 23 lead-time units per run relative to perfect
+hindsight. This gap is the quantified opportunity cost of operating under uncertainty and
+governance constraints.
+3. Open Operational impact and navigate to Trends and trade-offs. Figure 56 shows the full
+cycle-by-cycle evolution panel, with the Regret convergence chart at the bottom: green bars
+show per-cycle regret and the yellow line is the cumulative regret RC =
+P
+s
+regrets
+. The heuristic
+(warm-up) phase and the adaptive learning phase are marked by the shaded background. The
+curve rises steeply in the first three cycles, inflects around cycle 4–5, and flattens toward the end
+of the run, indicating that the allocator has converged on most of the learnable signal. A curve
+that continues to rise steeply beyond cycle 8 indicates that the environment is too non-stationary
+for the allocator to converge within the run length.
+4. Compute the normalized regret R¯C = RC/Roracle. Values below 0.10 at the end of the run
+indicate that the allocator is capturing more than 90% of the theoretical value. Values above
+0.20 indicate significant room for improvement — either from a different allocator, a longer
+exploration phase, or better guardrail calibration.
+5. Navigate to Decision support and open the Risk watchlist. Look for entries flagged as
+distance large between observed mode and counterfactual optimum: these identify the specific task
+types where the allocator is systematically diverging from what the oracle would have chosen.
+These are the highest-priority targets for manual policy intervention.
+6. Use Local replay in the Advanced comparison panel to re-examine individual subtask decisions
+for the flagged task types. For each replayed decision, the tool shows the reward that would have
+resulted from each alternative mode. If the oracle mode consistently outperforms the allocator’s
+choice by a large margin, consider locking that task type to the oracle-preferred mode using a
+policy rule (see Recipe 6, step 3).
+7. To verify whether the gap is closing, compare regret across three time windows: cycles 1–4
+(exploration), cycles 5–8 (convergence), and cycles 9+ (exploitation). The regret rate (slope of
+RC) should be highest in the first window and close to zero in the third. If the slope in the
+exploitation window is still non-trivial, increase the run length and re-examine.
+What to look for. The oracle baseline is a useful diagnostic ceiling, not a deployment target
+— it is unreachable in practice because it requires knowledge of future outcomes. A learned
+strategy that achieves R¯C < 0.10 at cycle 8 is operating near the practical optimum for the
+scenario. The most actionable output of this recipe is the watchlist of task types with large
+counterfactual divergence: these are candidates for policy overrides or allocator replacement,
+not for guardrail adjustment.
+92
+
+--- PAGE ---
+
+Figure 56: Operational impact — Trends and trade-offs subtab, showing the full cycle-by-cycle
+evolution panel for a Software / Standard Sprint run. The Regret convergence (counterfactual
+oracle) chart at the bottom plots per-cycle regret (green bars) and accumulated regret RC (yellow
+line). The heuristic warm-up phase and adaptive learning phase are distinguished by background
+shading. The steep initial rise flattens progressively from cycle 4 onward, indicating allocator
+convergence. The remaining panels show quality and AI evolution (top row), developer fatigue and
+cost per cycle (middle row), and time lost due to fatigue and stochastic delay (bottom row).
+93
+
+--- PAGE ---
+
+Figure 57: Decision support — Benchmark ranking table for the same run. The Counterfactual
+oracle baseline (efficiency rank 2, KPI 18.364 h lead time, counterfactual regret 0) sets the
+theoretical ceiling. The best learned strategy (AI-only baseline, rank 1, KPI 16.021 h) achieves a
+lower lead time but carries zero responsible score and fails governance filters. The closest responsible
+and deployable option (LinUCB + policies off, responsible rank 1) has a counterfactual regret
+of 23.4 — the quantified opportunity cost of learning under uncertainty and governance constraints.
+Acknowledgements
+The author thanks the colleagues and reviewers who provided feedback on earlier drafts of this work.
+Development of HAAS Studio was carried out within the research activities of the VRAIN institute
+at Universitat Politècnica de València. This work was developed with the support of the Spanish
+Ministry of Science and Innovation under Project PRODIGIOUS PID2023-146224OB-I00. The
+funders had no role in study design, data collection and analysis, decision to publish, or preparation
+of the manuscript.
+References
+[1] ISO/IEC 42001:2023 – artificial intelligence – management system. Standard, International
+Organization for Standardization, 2023.
+[2] Peter Auer, Nicolò Cesa-Bianchi, and Paul Fischer. Finite-time analysis of the multiarmed
+bandit problem. Machine Learning, 47(2–3):235–256, 2002.
+[3] Paul F. Christiano, Jan Leike, Tom B. Brown, Miljan Martic, Shane Legg, and Dario Amodei.
+Deep reinforcement learning from human preferences. In Advances in Neural Information
+Processing Systems (NeurIPS), volume 30, pages 4299–4307, 2017.
+[4] Mary L. Cummings. Man versus machine or man + machine? IEEE Intelligent Systems,
+29(5):62–69, 2014.
+94
+
+--- PAGE ---
+
+[5] Mica R. Endsley. Automation and situation awareness. Automation and Human Performance:
+Theory and Applications, pages 163–181, 1996.
+[6] Aurélien Garivier and Olivier Moulines. On upper-confidence bound policies for switching
+bandit problems. In Proceedings of the 22nd International Conference on Algorithmic Learning
+Theory (ALT), pages 174–188, 2011.
+[7] Ching-Lai Hwang and Kwangsun Yoon. Multiple attribute decision making: Methods and
+applications. In Lecture Notes in Economics and Mathematical Systems, volume 186, Berlin,
+1981. Springer.
+[8] Tor Lattimore and Csaba Szepesvári. Bandit algorithms. Cambridge University Press, 2020.
+Available at https://tor-lattimore.com/downloads/book/book.pdf.
+[9] Lihong Li, Wei Chu, John Langford, and Robert E. Schapire. A contextual-bandit approach to
+personalized news article recommendation. In Proceedings of the 19th International Conference
+on World Wide Web (WWW), pages 661–670, 2010.
+[10] National Institute of Standards and Technology. AI Risk Management Framework (AI RMF
+1.0). Technical Report NIST AI 100-1, NIST, 2023.
+[11] Long Ouyang, Jeffrey Wu, Xu Jiang, Diogo Almeida, Carroll L. Wainwright, Pamela Mishkin,
+Chong Zhang, Sandhini Agarwal, Katarina Slama, Alex Ray, John Schulman, Jacob Hilton,
+Fraser Kelton, Luke Miller, Maddie Simens, Amanda Askell, Peter Welinder, Paul Christiano,
+Jan Leike, and Ryan Lowe. Training language models to follow instructions with human
+feedback. In Advances in Neural Information Processing Systems (NeurIPS), volume 35, pages
+27730–27744, 2022.
+[12] Raja Parasuraman, Thomas B. Sheridan, and Christopher D. Wickens. A model for types
+and levels of human interaction with automation. IEEE Transactions on Systems, Man, and
+Cybernetics – Part A, 30(3):286–297, 2000.
+[13] Vicente Pelechano, Antoni Mestre, Manoli Albert, and Miriam Gil. Haas: A policy-aware
+framework for adaptive task allocation between humans and artificial intelligence systems, 2026.
+arXiv:2605.02832 [cs.AI].
+[14] Ben Shneiderman. Human-Centered AI. Oxford University Press, Oxford, 2022.
+[15] William R. Thompson. On the likelihood that one unknown probability exceeds another in
+view of the evidence of two samples. Biometrika, 25(3–4):285–294, 1933.
+[16] Christopher D. Wickens, William S. Helton, Frédéric Dehais, and Rebecca A. Grier. Fatigue,
+workload, and performance. Human Factors, 63(1):5–9, 2021.
+95

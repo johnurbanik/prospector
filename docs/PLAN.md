@@ -48,16 +48,18 @@ This plan turns the 140-paper research synthesis (`research/LITERATURE_SYNTHESIS
 
 ---
 
-## Phase 2 — Subscription-First LLM Bridge, Corpus Scouts & Local Server (`crates/prospector-cli`)
-**Goal:** Connect Prospector to users' existing LLM subscriptions, add async local scouts, and serve the local WebSocket/CRDT/MCP daemon.
+## Phase 2 — Subscription-First LLM Bridge, `/grill-me` Eval Harness, Personal Brain & Local Server
+**Goal:** Connect Prospector to users' existing LLM subscriptions, prove measurable superiority over `/grill-me` via TDD benchmarking, add the hierarchical Personal Brain, and serve the local WebSocket/CRDT/MCP daemon.
 
-- [ ] **2.1 Subscription CLI Bridge & Optional HTTP Client:**
-  - Subprocess drivers for `claude`, `codex`, `pi`, and `gemini` CLIs + optional direct Anthropic/OpenAI/Gemini/Ollama HTTP client.
+- [ ] **2.1 Subscription CLI Bridge & `/grill-me` Head-to-Head Eval Harness (`benchmarks/grill_me_eval/`):**
+  - Subprocess drivers for `claude -p`, `codex exec`, `pi -p`, and `gemini` CLIs + optional direct Anthropic/OpenAI/Gemini/Ollama HTTP client.
   - Standard JSON Schema + 1-step deterministic validate-and-repair compiler turning rough user stickies/answers into valid `ProspectGraph` diffs.
-- [ ] **2.2 Native MCP Server (`prospector mcp`):**
-  - Expose `prospect_init`, `prospect_next_probe`, `prospect_answer`, `prospect_check`, and `prospect_compile` over stdio MCP so subscribed coding/research agents can drive Prospector directly.
-- [ ] **2.3 Lightweight Local Corpus & Repo Scouts:**
-  - Embedded BM25/full-text scout over `research/texts/` (140 papers), local workspace files, and optional `paperclip`/web lookup—enforcing the **Scout-First Rule** so empirical unknowns are resolved asynchronously instead of taxing the user.
+  - Run automated head-to-head evals against a strong `/grill-me` baseline across all 4 starter domains measuring **Possibility Breadth**, **Cross-Domain Conflict Catch Rate**, **Turns to Behavioral Convergence**, and **Held-Out Boundary Scenario Accuracy** (`Mind the Gap`).
+- [ ] **2.2 Hierarchical Personal Brain (`~/.prospector/brain/`) & Opt-In Transcript Mining:**
+  - Ancestor-only scoped TOML/Markdown memory tree (`root` $\to$ `life/*`, `work/*`, `side-projects/*`), full CRUD/move/forget CLI + Studio Brain Explorer, and local-redacted opt-in transcript mining (`claude`, `pi`, `codex`) with a human triage inbox.
+- [ ] **2.3 Native MCP Server (`prospector mcp`) & Lightweight Local Corpus Scouts:**
+  - Expose `prospect_init`, `prospect_next_probe`, `prospect_answer`, `prospect_check`, and `prospect_compile` over stdio MCP.
+  - Embedded BM25/full-text scout over `research/texts/` (168 papers), local workspace files, and optional `paperclip`/web lookup—enforcing the **Scout-First Rule**.
 - [ ] **2.4 Local HTTP/WS Server & Ephemeral Tunnel Manager (`prospector share`):**
   - Axum local server serving embedded UI assets, WebSocket + `Loro` CRDT sync, and 1-click ephemeral tunnel spawning (`cloudflared` / `ngrok` / `zrok` / Tailscale Funnel) with scoped capability tokens (`grill-us`, `canvas`, `soka`).
 

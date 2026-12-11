@@ -1,0 +1,1023 @@
+Positive & Negative Critiquing for VAE-based Recommenders
+Diego Antognini
+École Polytechnique Fédérale de Lausanne
+Lausanne, Switzerland
+diego.antognini@epfl.ch
+Boi Faltings
+École Polytechnique Fédérale de Lausanne
+Lausanne, Switzerland
+boi.faltings@epfl.ch
+ABSTRACT
+Providing explanations for recommended items allows users to re￾fine the recommendations by critiquing parts of the explanations. As
+a result of revisiting critiquing from the perspective of multimodal
+generative models, recent work has proposed M&Ms-VAE, which
+achieves state-of-the-art performance in terms of recommendation,
+explanation, and critiquing. M&Ms-VAE and similar models al￾low users to negatively critique (i.e., explicitly disagree). However,
+they share a significant drawback: users cannot positively critique
+(i.e., highlight a desired feature). We address this deficiency with
+M&Ms-VAE+
+, an extension of M&Ms-VAE that enables positive and
+negative critiquing. In addition to modeling users’ interactions and
+keyphrase-usage preferences, we model their keyphrase-usage dis￾likes. Moreover, we design a novel critiquing module that is trained
+in a self-supervised fashion. Our experiments on two datasets show
+that M&Ms-VAE+ matches or exceeds M&Ms-VAE in recommenda￾tion and explanation performance. Furthermore, our results demon￾strate that representing positive and negative critiques differently
+enables M&Ms-VAE+
+to significantly outperform M&Ms-VAE and
+other models in positive and negative multi-step critiquing.
+1 INTRODUCTION
+Critiquing is a conversational recommendation method that in￾crementally adapts recommendations in response to user prefer￾ences [4]. Several studies have revisited critiquing with neural
+models [3, 9–11, 15]. They allow users to critique the recommenda￾tion by interacting with a set of attributes mined from user reviews.
+Recently, [2] proposed a multimodal variational-autoencoder, called
+M&Ms-VAE, that achieves state-of-the-art performance in terms of
+recommendation, explanation, and multi-step critiquing. Although
+M&Ms-VAE has made important contributions, it shares an im￾portant deficiency with other models: users can only express an
+explicit disagreement (i.e., negative critiquing); there is no means
+of highlighting a desired feature (i.e., positive critiquing) [12, 16].
+One way to enable positive critiquing is to embed the positive
+critique identically to the negative one, with the advantage that the
+recommender remains the same. As we demonstrate empirically in
+Section 4.4, it underperforms in positive multi-step critiquing com￾pared to negative critiquing. Another means of enabling positive
+critiquing consists of modeling the positive and negative critiques
+within the recommender. Although this approach improves cri￾tiquing performance, it affects recommendation and explanation
+performance, in a way that limits their practice performance.
+This paper is published under the Creative Commons Attribution-NonCommercial￾NoDerivs 4.0 International (CC-BY-NC-ND 4.0) license. Authors reserve their rights to
+disseminate the work on their personal web sites with the appropriate attribution.
+arXiv, 2022, USA
+© 2022
+.
+In this study, we present M&Ms-VAE+
+, an extension of M&Ms￾VAE, to enable positive critiquing. We take advantage of the multi￾modal modeling to introduce a third modality that represents users’
+keyphrase-usage dislikes along with their interactions and keyphrase￾usage preferences. Finally, we design a method to critique positively
+and negatively, which trained in a self-supervision manner.
+We evaluate our method using two real-world, publicly available
+datasets. The results show that M&Ms-VAE+
+(1) matches or exceeds
+M&Ms-VAE in recommendation and explanation performance and
+(2) outperforms M&Ms-VAE and other strong models by a large
+margin on positive and negative multi-step critiquing.
+2 MIXTURE-OF-EXPERTS MULTIMODAL VAE
+Notation. Before proceeding, we define the following notation:
+• 𝑈 , 𝐼, and 𝐾: The user, item, and keyphrase sets, respectively.
+• R ∈ R
+|𝑈 |× |𝐼 |
+: The binary user-by-item interaction matrix.
+• K
++
+, K
+− ∈ R
+|𝑈 |× |𝐾 |
+: User-keyphrase matrices that reflect
+users’ keyphrase-usage preferences and dislikes in the re￾views. k
++
+𝑢
+are the keywords mentioned by the user 𝑢, and k
+−
+𝑢
+are all the others. Similarly, K
+I
+is the item-keyphrase matrix.
+• c
++
+𝑢
+𝑡
+, c
+−
+𝑢
+𝑡 ∈ R
+|𝐾 |
+: A one-hot vector whose only positive value
+indicates the index of the keyphrase to be critiqued positively
+and negatively by the user 𝑢 at a given step 𝑡.
+• z𝑢, z
+𝑐
++
+𝑢
+𝑡 , z𝑐
+−
+𝑢
+𝑡 ∈ R
+|𝐻 |
+: The latent representation of the user 𝑢,
+the positive critique c
++
+𝑢
+𝑡
+, and the negative critique c
+−
+𝑢
+𝑡
+.
+Model Overview. An important feature of M&Ms-VAE [2] is learn￾ing the joint distribution 𝑝(r𝑢, k
++
+𝑢
+) under partial observations: we
+aim to recommend and generate keyphrase explanation jointly and
+independently from each observed variable (i.e., modality). Thanks
+to the multimodal assumption, r𝑢 and k
++
+𝑢
+are conditionally indepen￾dent given the common latent variable z𝑢; an unobserved variable
+can be safely ignored when evaluating the marginal likelihood As
+Fig. 1 (left) shows, we write the joint log-likelihood as follows:
+log 𝑝(r𝑢, k
++
+𝑢
+) ≥ E𝑞Φ (z𝑢 |r𝑢,k
++
+𝑢)
+
+log 𝑝Θ𝑟
+(r𝑢 |z𝑢) + log 𝑝Θ𝑘+
+(k
++
+𝑢
+|z𝑢)
+
+− 𝛽 DKL 
+𝑞Φ(z𝑢 |r𝑢, k
++
+𝑢
+) || 𝑝(z𝑢)
+
+, (1)
+where the prior 𝑝(z𝑢) is a normal distribution and 𝛽 is a hyperpa￾rameter that controls the strength of the regularization relative.
+Currently, learning 𝑞Φ(z𝑢 |r𝑢, k
++
+𝑢
+) requires r𝑢 and k
++
+𝑢
+to be fully
+observed. [2] remedied this problem by using a mixture of experts
+(MoE): 𝑞Φ(z𝑢 |r𝑢, k
++
+𝑢
+) = 𝜁
+
+𝑞Φ𝑟
+(z𝑢 |r𝑢), 𝑞Φ𝑘+
+(z𝑢 |k
++
+𝑢
+)
+
+. The MoE 𝜁 (·)
+takes the average of the experts when r𝑢 and k
++
+𝑢
+are both observed
+or the unimodal expert when only one modality is observed.
+Finally, the proposed training scheme mimics weakly supervised
+learning to train the individual inference networks 𝑞Φ𝑟
+and 𝑞Φ𝑘+
+:
+L𝑀&𝑀𝑠 (R, K
++
+) =
+∑︁
+𝑢
+𝐸𝐿𝐵𝑂(r𝑢, k
++
+𝑢
+) +𝐸𝐿𝐵𝑂(r𝑢) +𝐸𝐿𝐵𝑂(k
++
+𝑢
+) (2)
+arXiv:2204.02162v1 [cs.IR] 5 Apr 2022
+
+--- PAGE ---
+
+arXiv, 2022, USA Diego Antognini and Boi Faltings
+Algorithm 1 Creation of Synthetic Critiquing Datasets
+1: function Create_Critiqing_Dataset(𝐾, R
+val
+, K
+I
+, Kˆ U)
+2: Synthetic datasets 𝐷
++ ← {}, 𝐷− ← {}
+3: for each user 𝑢 and target item 𝑖, where r
+val
+𝑢,𝑖 = 1 do
+4: Randomly sample a critique c
+− ∈ 𝐾\k
+𝐼
+𝑖
+// Neg. critique
+5: Compute the (un-)affected item sets 𝐼
+−
+c
+− and 𝐼
++
+c
+− by c
+−
+6: Update 𝐷
+− ← 𝐷
+− ∪ {(𝑢,𝑖, c
+−, 𝐼+
+c
+−, 𝐼−
+c
+− )}
+7: Randomly sample a critique c
++ ∈ k
+𝐼
+𝑖
+\
+ˆk
++
+𝑢
+// Pos. critique
+8: Compute the (un-)affected item sets 𝐼
++
+c
++ and 𝐼
+−
+c
++ by c
++
+9: Update 𝐷
++ ← 𝐷
++ ∪ {(𝑢,𝑖, c
++
+, 𝐼+
+c
++, 𝐼−
+c
++ )}
+10: return Synthetic datasets 𝐷
+− and 𝐷
++
+2.1 Negative Keyphrase-based Critiquing
+Given the predicted explanation ˆk
++
+𝑢
+and the recommendation rˆ𝑢,
+the user 𝑢 can accept or refine the recommendation. In negative cri￾tiquing, the user iteratively provides a keyphrase to critique c
+−
+𝑢
+𝑡
+(i.e.,
+disagreement) and obtains a new recommendation rˆ
+𝑡
+𝑢 until he is sat￾isfied. The critique representation z𝑐
+−
+𝑢
+𝑡 is encoded via 𝑞Φ𝑘+
+(z𝑢 |k
++
+𝑢
+).
+To blend the user representation z𝑢 with the 𝑡
+th critique represen￾tation z𝑐
+−
+𝑢
+𝑡 , [2] introduced a blending function that treats each cri￾tique as independent and uses gated recurrent units [5]: 𝜉(z𝑢, z𝑐
+−
+𝑢
+𝑡 )
+= GRU( [z𝑢; z𝑐
+−
+𝑢
+𝑡 ]), where ; denotes the concatenation operation.
+The blending module 𝜉(·) is optimized in a self-supervised fashion.
+First, a synthetic dataset 𝐷
+− is created following Alg. 1 (Lines 1-6
+and Line 10). For each negative critique c
+− inconsistent with the
+target item, we compute the item set 𝐼
++
+c
+− (symmetrically 𝐼
+−
+c
+− ), which
+contains (symmetrically does not contain) the critique. Second, a
+max-margin ranking-based objective encourages 𝜉(·) to learn how
+to re-rank the items according to the critique c
+−:
+L
+𝑛𝑒𝑔
+𝑀&𝑀𝑠 (Rˆ
+0
+, Rˆ
+1
+, 𝑢, c
+−
+, 𝐼+
+c
+−, 𝐼−
+c
+− ) =
+∑︁
+𝑖
++ ∈𝐼
++
+c−
+max{0, ℎ − (rˆ
+0
+𝑢,𝑖+ − rˆ
+1
+𝑢,𝑖+ )}
++
+∑︁
+𝑖
+− ∈𝐼
+−
+c−
+max{0, ℎ − (rˆ
+1
+𝑢,𝑖− − rˆ
+0
+𝑢,𝑖− )}. (3)
+3 ENABLING POSITIVE CRITIQUING
+A drawback of M&Ms-VAE and other models ([9–11, 15]) is that
+users can express a disagreement but cannot highlight a feature. To
+enable positive critiquing, we propose three incremental solutions.
+1 Extending the blending module. A suboptimal way to enable
+positive critiquing is to adjust only the blending module and the
+self-supervised task. The advantage of this approach is that there is
+no need to retrain the generative and inference networks: the rec￾ommendation and explanation performance remain the same. The
+representation z
+𝑐
++
+𝑢
+𝑡 of the positive critique c
++
+𝑢
+𝑡
+is computed iden￾tically to z𝑐
+−
+𝑢
+𝑡 , using the inference model 𝑞Φ𝑘+
+(z𝑢 |k
++
+𝑢
+). Then, we
+decompose the blending module into 𝜉
++
+(z𝑢, z
+𝑐
++
+𝑢
+𝑡 ) = GRU( [e
++
+; z𝑢;
+z
+𝑐
++
+𝑢
+𝑡 ]) and 𝜉
+−(z𝑢, z𝑐
+−
+𝑢
+𝑡 ) = GRU( [e
+−; z𝑢; z𝑐
+−
+𝑢
+𝑡 ]).𝜉
++
+(·) and 𝜉
+−(·) share
+the same weights. Both e
++
+and e
+− are trainable parameters that
+condition the gated mechanism to compute a representation that
+reflects an explicit agreement with c
++
+𝑢
+𝑡
+and a disagreement with c
+−
+𝑢
+𝑡
+.
+To include positive critiquing examples, we create a second
+synthetic dataset 𝐷
++
+(see Alg. 1). Echoing the approach used in
+Section 2.1, we sample a critique c
++
+that is not part of the pre￾dicted keyphrase explanation ˆk
++
+𝑢
+but is consistent with the target
+item’s features and compute the item sets 𝐼
++
+c
++ and 𝐼
+−
+c
++ .
+L
+𝑝𝑜𝑠,𝑛𝑒𝑔
+𝑀&𝑀𝑠 (·) = L
+𝑛𝑒𝑔
+𝑀&𝑀𝑠 (·) + ∑︁
+𝑖
++ ∈𝐼
++
+c
++
+max{0, ℎ − (rˆ
+1
+𝑢,𝑖+ − rˆ
+0
+𝑢,𝑖+ )}
++
+∑︁
+𝑖
+− ∈𝐼
+−
+c
++
+max{0, ℎ − (rˆ
+0
+𝑢,𝑖− − rˆ
+1
+𝑢,𝑖− )}. (4)
+2 Introducing a third modality. Above, we used the same model
+𝑞Φ𝑘+
+(·) to infer z
+𝑐
++
+𝑢
+𝑡 and z𝑐
+−
+𝑢
+𝑡 . However, neither c
++
+and c
+− em￾bed the same meaning, whereas 𝑞Φ𝑘+
+(·) considers at training only
+users’ keyphrase-usage preferences. Therefore, we introduce a new
+modality k
+−
+𝑢
+that represents users’ keyphrase-usage dislikes: the
+keyphrases that are not part of the user’s profile. As Fig. 1 (M&Ms￾VAE3
+) shows, we update Eq. 1 as follows:
+log 𝑝(r𝑢, k
++
+𝑢
+, k
+−
+𝑢
+) ≥ E𝑞Φ (z𝑢 |r𝑢,k
++
+𝑢,k
+−
+𝑢)
+
+log 𝑝Θ𝑟
+(r𝑢 |z𝑢) + log 𝑝Θ𝑘+
+(k
++
+𝑢
+|z𝑢)
++ log 𝑝Θ𝑘− (k
+−
+𝑢
+|z𝑢)
+
+− 𝛽 DKL 
+𝑞Φ(z𝑢 |r𝑢, k
++
+𝑢
+, k
+−
+𝑢
+) || 𝑝(z𝑢)
+
+. (5)
+We augment the mixture of experts with the extra unimodal poste￾rior: 𝑞Φ(z𝑢 |r𝑢, k
++
+𝑢
+, k
+−
+𝑢
+) = 𝜁
+
+𝑞Φ𝑟
+(z𝑢 |r𝑢), 𝑞Φ𝑘+
+(z𝑢 |k
++
+𝑢
+), 𝑞Φ𝑘− (z𝑢 |k
+−
+𝑢
+)
+
+.
+We also update the training strategy as L𝑀&𝑀𝑠3 (R, K
++
+, K
+−): ∑︁
+𝑢
+𝐸𝐿𝐵𝑂(r𝑢, k
++
+𝑢
+, k
+−
+𝑢
+) + 𝐸𝐿𝐵𝑂(r𝑢) + 𝐸𝐿𝐵𝑂(k
++
+𝑢
+) + 𝐸𝐿𝐵𝑂(k
+−
+𝑢
+). (6)
+Finally, we compute the critique representations z
+𝑐
++
+𝑢
+𝑡 and z𝑐
+−
+𝑢
+𝑡 using
+𝑞Φ𝑘+
+(z𝑢 |k
++
+𝑢
+) and 𝑞Φ𝑘− (z𝑢 |k
+−
+𝑢
+). However, the joint likelihood now
+includes the generative model 𝑝Θ𝑘− (k
+−
+𝑢
+|z𝑢), which leads to two
+problems: (1) it is unclear what value ˆk
+−
+𝑢 offers the user in addition
+to the explanation ˆk
++
+𝑢
+and the recommendation rˆ𝑢, and (2) ˆk
+−
+𝑢
+is
+redundant, because it is equivalent to𝐾\
+ˆk
++
+𝑢
+. It might affect the latent
+space and the recommendation and explanation performance.
+3 Removing 𝑝Θ𝑘− (k
+−
+𝑢
+|z𝑢). Because we aim to develop a genera￾tive model of the form 𝑝Θ(r𝑢, k
++
+𝑢
+, z𝑢), and thanks to the multimodal
+factorization, we can rewrite Eq. 5 by safely removing 𝑝Θ𝑘− (k
+−
+𝑢
+|z𝑢):
+log 𝑝(r𝑢, k
++
+𝑢
+) ≥ E𝑞Φ (z𝑢 |r𝑢,k
++
+𝑢,k
+−
+𝑢)
+
+log 𝑝Θ(r𝑢, |z𝑢) + log 𝑝Θ𝑘+
+(k
++
+𝑢
+|z𝑢)
+
+− 𝛽 DKL 
+𝑞Φ(z𝑢 |r𝑢, k
++
+𝑢
+, k
+−
+𝑢
+) || 𝑝(z𝑢)
+
+. (7)
+To summarize, we model both keyphrase-usage preferences and
+dislikes of users, while predicting only the keyphrase explanation
+alongside the recommended items, as Fig. 1 (M&Ms-VAE+
+) shows.
+The inference networks are identical to those of M&Ms-VAE3
+and
+similar to the generative networks of M&Ms-VAE. A crucial ques￾tion remains: how do we train 𝑞Φ𝑘− (z𝑢 |k
+−
+𝑢
+)? Once again, we take
+advantage of the multimodal modeling and incorporate the partial￾paired observations (r𝑢, k
+−
+𝑢
+) and (k
++
+𝑢
+, k
+−
+𝑢
+) into the training scheme:
+L𝑀&𝑀𝑠+ (R, K
++
+, K
+−
+) =
+∑︁
+𝑢∈𝑈
+𝐸𝐿𝐵𝑂(r𝑢, k
++
+𝑢
+, k
+−
+𝑢
+) (8)
++ 𝐸𝐿𝐵𝑂(r𝑢) + 𝐸𝐿𝐵𝑂(k
++
+) + 𝐸𝐿𝐵𝑂(r𝑢, k
+−
+𝑢
+) + 𝐸𝐿𝐵𝑂(k
++
+, k
+−
+𝑢
+).
+4 EXPERIMENTS
+4.1 Datasets
+We run experiments on two real-world datasets: Yelp [17] and
+HotelRec [1]. Each contains over 100k reviews with five-star ratings.
+As in [2, 9, 11], we extract the positive keyphrases from user reviews
+for the explanations. We consider keyphrases negative when they
+are not mentioned by users in their reviews. Each dataset contains
+
+--- PAGE ---
+
+Positive & Negative Critiquing for VAE-based Recommenders arXiv, 2022, USA
+z
+r k
++
+Φ𝑘 Φ + 𝑟
+Θ𝑘 Θ𝑟 +
+M&Ms-VAE 𝑢 ∈ {1 . . .𝑈 }
+z
+r k
++ k
+−
+Φ𝑘
++
+Φ𝑘
+−
+Φ𝑟
+Θ𝑘 Θ𝑟 +
+Θ𝑘
+−
+M&Ms-VAE3 𝑢 ∈ {1 . . .𝑈 }
+z
+r k
++ k
+−
+Φ𝑘
++
+Φ𝑘
+−
+Φ𝑟
+Θ𝑘 Θ𝑟 +
+M&Ms-VAE+ 𝑢 ∈ {1 . . .𝑈 }
+Figure 1: Probabilistic-graphical-model views of M&Ms-VAE [2] (left), M&Ms-VAE3
+(middle), and M&Ms-VAE+
+(right). In all
+models, both the implicit feedback r𝑢 and the keyphrase-usage preferences k
++
+𝑢 are generated from user𝑢’s latent representation
+z𝑢. Regarding the keyphrase-usage dislikes k
+−
+𝑢
+, M&Ms-VAE3
+considers k
+−
+𝑢 a third modality whereas M&Ms-VAE+
+treats it only
+as an input variable. Solid lines denote the generative model, whereas dashed lines denote the variational approximation.
+Table 1: Descriptive statistics of the datasets.
+Dataset #Users #Items #Interactions Sparsity #Keyphrases
+Yelp 9,801 4,706 140,496 99.70% 234
+Hotel 7,044 4,874 143,612 99.58% 141
+complete observations and is split into 60% 20%/20% for the train,
+dev, and test sets. We binarize the ratings with the thresholds𝑡 > 4.5
+and 𝑡 > 3.5 for restaurants and hotels, respectively.
+4.2 Experimental Settings
+We treat the prior and the likelihood as normal and multinomial
+distributions. Each inference and generative network is composed
+of a two-layer neural network with a tanh activation function. We
+use dropout [14] and the Adam optimizer [8] with a learning rate
+of 5 · 10−5
+. We anneal linearly the regularization parameter 𝛽 of the
+KL terms. We tune each model on the NDCG on the validation set
+with a random search and a maximum of 50 trials. For critiquing,
+we tune the M&Ms-VAE-based models on the synthetic datasets.
+4.3 RQ 1: Recommendation and Explanation
+Performance Comparison
+4.3.1 Baselines. We compare M&Ms-VAE+ with the state-of-the￾art M&Ms-VAE model, M&Ms-VAE3
+(see Section 3), and the follow￾ing baselines.PLRec [13] is a linear recommender that solves the
+scalability problem; it projects the user preferences into smaller
+space prior to a linear regression. PureSVD [6] builds a similarity
+matrix through SVD decomposition of the implicit rating matrix.
+CE-VAE [11] is a major improvement of the neural collaborative
+filtering model [7] with an explanation and a critiquing module1
+.
+4.3.2 Top-N Recommendation Performance. We report the follow￾ing five metrics: R-Precision and NDCG; MAP, Precision, and Recall
+at 10. We present the main results in Table 2 (left columns).
+Interestingly, M&Ms-VAE3
+and M&Ms-VAE+ perform similarly
+to M&Ms-VAE, and the three models obtain the best results. This
+validates that their modifications do not affect recommendation per￾formance (M&Ms-VAE+
+even performs slightly better, particularly
+on the Hotel dataset). On both datasets, M&Ms-VAE-based models
+significantly outperform CE-VAE by an average factor of 1.7. These
+results indicate that the multimodal modeling of M&Ms-VAE-based
+1We remove the prior model CE-VNCF [15] because it consistently underperformed.
+models and their training strategies are more robust than those of
+CE-VAE, which learns a bidirectional mapping between the latent
+space and the keyphrases, which perturbs the training process.
+4.3.3 Top-K Keyphrase-explanation Performance. We evaluate the
+models in terms of keyphrase-explanation performance. PLRec and
+PureSVD do not contain an explanation module. In Table 2 (right
+columns), we report NDCG, MAP, Precision, and Recall at 10.
+Overall, M&Ms-VAE and M&Ms-VAE+ obtain the best results.
+Nevertheless, M&Ms-VAE3 underperforms compared to (respec￾tively outperforms) CE-VAE on the Hotel (respectively Yelp) dataset.
+It highlights the trade-off between recommendation and explana￾tion that results from the additional training objective or modality.
+4.4 RQ 2: Multi-step Negative and Positive
+Critiquing Performance Comparison
+4.4.1 Baselines. We use CE-VAE, which learns an inverse map￾ping between a critique and the latent space. During critiquing,
+it averages the user embedding with the critique embedding. We
+also employ uniform average critiquing (UAC) [10], in which the
+user and critique embeddings are averaged. Finally, we include
+LLC-Score [10] and LLC-Rank [9], which extend PLRec [13] to
+co-embed keyphrases into the user embedding. Then, they com￾pute a weighted average between the user’s and each critique’s em￾bedding. Weights are optimized via linear programming; LLC-Score
+uses a margin-based objective, and LLC-Rank uses a ranking-based
+one. All models were designed for negative critique. For positive
+critiquing scenarios, we adapt their inner workings accordingly.
+4.4.2 User Simulation. Following prior work [2, 9, 10], we run a
+user simulation to assess the models in a multi-step conversational
+recommendation scenario. We limit the critiquing iterations to a
+maximum of 10 turns. The conversations stop if the target item
+appears within the top-N recommendations on that iteration. The
+simulation includes all users and follows Alg. 1, with the following
+differences: (1) we consider only target items from the test set, and
+(2) on Line 7, ˆk
++
+𝑢
+is replaced by k
++
+𝑢
+to guarantee the same sequence
+of critiques and thus a fair comparison. We assess positive and
+negative critiquing performance in two separate simulations.
+For the critique selection, we assume the user selects a keyphrase
+to critique according to two strategies: (1) Pop: the most popular
+keyphrase and (2) Diff: the keyphrase that deviates the most from
+the target item keywords. We compare the top recommended items’
+
+--- PAGE ---
+
+arXiv, 2022, USA Diego Antognini and Boi Faltings
+Table 2: Recommendation and keyphrase-explanation results. Bold and underline denote the best and second-best results.
+Top-N Recommendation Top-K Keyphrase Explanation
+Model R-Precision NDCG MAP@10 Prec.@10 Rec.@10 NDCG@10 MAP@10 Prec.@10 Rec.@10
+Yelp
+PLRec 0.0191 0.0703 0.0189 0.0166 0.0513 - - - -
+PureSVD 0.0253 0.0825 0.0249 0.0206 0.0597 - - - -
+CE-VAE 0.0136 0.0533 0.0132 0.0119 0.0367 0.2763 0.6356 0.5876 0.1819
+M&Ms-VAE 0.0264 0.0909 0.0261 0.0223 0.0682 0.2787 0.6428 0.5935 0.1834
+M&Ms-VAE3
+0.0263 0.0904 0.0259 0.0220 0.0685 0.2786 0.6405 0.5919 0.1839
+M&Ms-VAE+
+(Ours) 0.0270 0.0905 0.0256 0.0216 0.0671 0.2797 0.6413 0.5931 0.1842
+Hotel
+PLRec 0.0242 0.0664 0.0234 0.0190 0.0466 - - - -
+PureSVD 0.0179 0.0541 0.0173 0.0145 0.0357 - - - -
+CE-VAE 0.0147 0.0538 0.0146 0.0137 0.0334 0.3521 0.9113 0.8629 0.2105
+M&Ms-VAE 0.0272 0.0804 0.0265 0.0227 0.0555 0.3595 0.9393 0.8776 0.2131
+M&Ms-VAE3
+0.0262 0.0779 0.0261 0.0217 0.0529 0.3396 0.8668 0.8506 0.2075
+M&Ms-VAE+
+(Ours) 0.0279 0.0797 0.0266 0.0228 0.0561 0.3591 0.9361 0.8776 0.2133
+0.1
+0.3
+0.5
+0.7
+0.9
+Yelp Dataset
+Success Rate
+↑
+Pop Keyphrase Critiquing Selection Diff Keyphrase Critiquing Selection
+N=1 N=5 N=10 N=20
+0.1
+0.3
+0.5
+0.7
+0.9
+Hotel Dataset
+Success Rate
+↑
+N=1 N=5 N=10 N=20
+2
+4
+6
+8
+10
+Session Length
+↓
+2
+4
+6
+8
+10
+Session Length
+↓
+UAC CE-VAE LLC-Score LLC-Rank M&Ms-VAE M&Ms-VAE
+3 M&Ms-VAE
++ (Ours)
+Success Rate Session Length
+0.1
+0.3
+0.5
+0.7
+0.9
+Yelp Dataset
+Success Rate
+↑
+Pop Keyphrase Critiquing Selection Diff Keyphrase Critiquing Selection
+N=1 N=5 N=10 N=20
+0.1
+0.3
+0.5
+0.7
+0.9
+Hotel Dataset
+Success Rate
+↑
+N=1 N=5 N=10 N=20
+2
+4
+6
+8
+10
+Session Length
+↓
+2
+4
+6
+8
+10
+Session Length
+↓
+(a) Positive critiquing.
+0.1
+0.3
+0.5
+0.7
+0.9
+Success Rate
+↑
+Pop Keyphrase Critiquing Selection Diff Keyphrase Critiquing Selection
+N=1 N=5 N=10 N=20
+0.1
+0.3
+0.5
+0.7
+0.9
+Success Rate
+↑
+N=1 N=5 N=10 N=20
+2
+4
+6
+8
+10
+Session Length
+↓
+2
+4
+6
+8
+10
+Session Length
+↓
+(b) Negative critiquing.
+Figure 2: Multi-step critiquing performance after 10 turns of conversation. We simulate (a) positive and (b) negative critiquing.
+We report the average success rate (left y-axis) and session length (right y-axis) at different Top-N with 95% confidence interval.
+keyphrase frequency to the target item’s keyphrases and select the
+keyphrase with the largest frequency differential.
+4.4.3 Multi-Step Critiquing Performance. We assess the models
+with the average success rate and session length at different Top-N.
+For each user and target item, we sample 299 unseen items, as [2].
+Fig. 2a shows the results for positive critiquing. Impressively,
+M&Ms-VAE+
+significantly outperforms all methods on both metrics
+and datasets. It confirms that positive critiques are effectively em￾bedded. On the Yelp dataset, M&Ms-VAE3
+and M&Ms-VAE obtain
+success rates similar to those of the baselines but the worst session
+lengths. However, UAC and LLCs clearly underperform on the Ho￾tel dataset. These results validate our intuition that representing
+negative and positive critiques via the same encoder is suboptimal.
+Regarding the depiction of negative critiquing in Fig. 2b, there is
+a large margin between M&Ms-VAE-based models and baselines.
+Remarkably, the new positive critiquing terms in the loss function
+of Eq. 4 dramatically improve the success rate of M&Ms-VAE+
+and
+M&Ms-VAE3
+compared to M&Ms-VAE. Also, M&Ms-VAE+ obtains
+session lengths significantly shorter than those of M&Ms-VAE3
+.
+These observations highlight the importance of inferring the rep￾resentations of positive and negative critiques differently. Adding
+users’ keyphrase-usage dislikes k
+−
+𝑢
+as a third modality hinders the
+positive critiquing performance compared to M&Ms-VAE due to the
+generative model 𝑝Θ𝑘− ,that perturbs its training. Finally, M&Ms￾VAE+
+remedies this problem and produces the best results overall.
+5 CONCLUSION
+We present M&Ms-VAE+
+, an extension of M&Ms-VAE that enables
+positive and negative multi-step critiquing. The novelty relies on
+modeling users’ keyphrase-usage dislikes as a third modality while
+dropping its generative model, an approach made possible by the
+multimodal factorization. This enables the model to learn powerful
+positive and negative critique representation. The key results show
+
+--- PAGE ---
+
+Positive & Negative Critiquing for VAE-based Recommenders arXiv, 2022, USA
+that M&Ms-VAE+ matches or exceeds M&Ms-VAE in recommenda￾tion and explanation and is the first model to obtain substantially
+better positive and negative multi-step critiquing performance.
+REFERENCES
+[1] Diego Antognini and Boi Faltings. 2020. HotelRec: a Novel Very Large-Scale
+Hotel Recommendation Dataset. In Proceedings of the 12th Language Resources
+and Evaluation Conference. European Language Resources Association, Marseille,
+France, 4917–4923. https://aclanthology.org/2020.lrec-1.605
+[2] Diego Antognini and Boi Faltings. 2021. Fast Multi-Step Critiquing for VAE-Based
+Recommender Systems. In Fifteenth ACM Conference on Recommender Systems
+(Amsterdam, Netherlands) (RecSys ’21). Association for Computing Machinery,
+New York, NY, USA, 209–219. https://doi.org/10.1145/3460231.3474249
+[3] Diego Antognini, Claudiu Musat, and Boi Faltings. 2021. Interacting with
+Explanations through Critiquing. In Proceedings of the Thirtieth International
+Joint Conference on Artificial Intelligence, IJCAI-21, Zhi-Hua Zhou (Ed.). Inter￾national Joint Conferences on Artificial Intelligence Organization, 515–521.
+https://doi.org/10.24963/ijcai.2021/72 Main Track.
+[4] Li Chen and Pearl Pu. 2012. Critiquing-based recommenders: survey and
+emerging trends. User Modeling and User-Adapted Interaction 22, 1-2 (04 2012).
+https://doi.org/10.1007/s11257-011-9108-6
+[5] Junyoung Chung, Caglar Gulcehre, KyungHyun Cho, and Yoshua Bengio. 2014.
+Empirical Evaluation of Gated Recurrent Neural Networks on Sequence Modeling.
+arXiv preprint arXiv:1412.3555 (2014). http://arxiv.org/abs/1412.3555
+[6] Paolo Cremonesi, Yehuda Koren, and Roberto Turrin. 2010. Performance of
+Recommender Algorithms on Top-n Recommendation Tasks. In Proceedings of
+the Fourth ACM Conference on Recommender Systems (Barcelona, Spain) (RecSys
+’10). Association for Computing Machinery, New York, NY, USA, 39–46. https:
+//doi.org/10.1145/1864708.1864721
+[7] Xiangnan He, Lizi Liao, Hanwang Zhang, Liqiang Nie, Xia Hu, and Tat-Seng
+Chua. 2017. Neural Collaborative Filtering. In Proceedings of the 26th International
+Conference on World Wide Web (Perth, Australia) (WWW ’17). International World
+Wide Web Conferences Steering Committee, Republic and Canton of Geneva,
+CHE, 173–182. https://doi.org/10.1145/3038912.3052569
+[8] Diederik P. Kingma and Jimmy Ba. 2015. Adam: A Method for Stochastic Opti￾mization. In 3rd International Conference on Learning Representations, ICLR 2015.
+http://arxiv.org/abs/1412.6980
+[9] Hanze Li, Scott Sanner, Kai Luo, and Ga Wu. 2020. A Ranking Optimization
+Approach to Latent Linear Critiquing for Conversational Recommender Systems.
+In Fourteenth ACM Conference on Recommender Systems (Virtual Event, Brazil)
+(RecSys ’20). Association for Computing Machinery, New York, NY, USA, 13–22.
+https://doi.org/10.1145/3383313.3412240
+[10] Kai Luo, Scott Sanner, Ga Wu, Hanze Li, and Hojin Yang. 2020. Latent Linear
+Critiquing for Conversational Recommender Systems. In Proceedings of The
+Web Conference 2020 (Taipei, Taiwan) (WWW ’20). Association for Computing
+Machinery, New York, NY, USA, 2535–2541.
+[11] Kai Luo, Hojin Yang, Ga Wu, and Scott Sanner. 2020. Deep Critiquing for VAE￾Based Recommender Systems. In Proceedings of the 43rd International ACM SIGIR
+Conference on Research and Development in Information Retrieval (Virtual Event,
+China) (SIGIR ’20). Association for Computing Machinery, New York, NY, USA,
+1269–1278. https://doi.org/10.1145/3397271.3401091
+[12] Diana Andreea Petrescu, Diego Antognini, and Boi Faltings. 2021. Multi-Step
+Critiquing User Interface for Recommender Systems. In Fifteenth ACM Conference
+on Recommender Systems (Amsterdam, Netherlands) (RecSys ’21). Association for
+Computing Machinery, New York, NY, USA, 760–763. https://doi.org/10.1145/
+3460231.3478886
+[13] Suvash Sedhain, Hung Bui, Jaya Kawale, Nikos Vlassis, Branislav Kveton,
+Aditya Krishna Menon, Trung Bui, and Scott Sanner. 2016. Practical linear models
+for large-scale one-class collaborative filtering. In Proceedings of the Twenty-Fifth
+International Joint Conference on Artificial Intelligence. 3854–3860.
+[14] Nitish Srivastava, Geoffrey Hinton, Alex Krizhevsky, Ilya Sutskever, and Ruslan
+Salakhutdinov. 2014. Dropout: a simple way to prevent neural networks from
+overfitting. The journal of machine learning research 15, 1 (2014), 1929–1958.
+[15] Ga Wu, Kai Luo, Scott Sanner, and Harold Soh. 2019. Deep Language-Based
+Critiquing for Recommender Systems. In Proceedings of the 13th ACM Conference
+on Recommender Systems (Copenhagen, Denmark) (RecSys ’19). Association for
+Computing Machinery, New York, NY, USA, 137–145. https://doi.org/10.1145/
+3298689.3347009
+[16] Hojin Yang, Tianshu Shen, and Scott Sanner. 2021. Bayesian Critiquing with
+Keyphrase Activation Vectors for VAE-based Recommender Systems. In Proceed￾ings of the 44th International ACM SIGIR Conference on Research and Development
+in Information Retrieval (SIGIR-21). Online.
+[17] Yelp. 2016. Yelp Open Dataset 2016 - https://www.yelp.com/dataset. https:
+//www.yelp.com/dataset

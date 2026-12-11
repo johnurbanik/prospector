@@ -67,7 +67,10 @@ cargo run -p prospector-cli -- demo --target agent
 
 - **[Engineering & Product Plan (`docs/PLAN.md`)](./docs/PLAN.md)**
 - **[System Architecture (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)**
+- **[Visual Interaction & Active Elicitation (`docs/ELICITATION_DESIGN.md`)](./docs/ELICITATION_DESIGN.md)**
+- **[Hierarchical Personal Memory ("The Brain") (`docs/MEMORY_BRAIN.md`)](./docs/MEMORY_BRAIN.md)**
 - **[Domain Playbooks (`docs/DOMAIN_PLAYBOOKS.md`)](./docs/DOMAIN_PLAYBOOKS.md)**
+- **[Agent & Contributor Guide (`AGENTS.md`)](./AGENTS.md)**
 - **[ADR-0001: Visual UI Stack & Ephemeral Tunnels (`docs/adr/0001-visual-ui-stack.md`)](./docs/adr/0001-visual-ui-stack.md)**
 - **[ADR-0002: Unified Rust Solver Core & Subscription-First LLMs (`docs/adr/0002-neurosymbolic-backend-ecosystem.md`)](./docs/adr/0002-neurosymbolic-backend-ecosystem.md)**
 - **[Literature Synthesis (`research/LITERATURE_SYNTHESIS.md`)](./research/LITERATURE_SYNTHESIS.md)** & **[140-Paper Corpus Index (`research/CORPUS_INDEX.md`)](./research/CORPUS_INDEX.md)**

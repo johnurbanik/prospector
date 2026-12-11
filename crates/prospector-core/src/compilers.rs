@@ -176,9 +176,14 @@ pub fn compile_human_report(graph: &ProspectGraph) -> String {
         lines.push(String::new());
         lines.push("## Morphological Solution Space (Feasibility-First CCA)".to_string());
         lines.push(String::new());
+        let surviving_txt = if feas.count_capped {
+            "not enumerated (bounded; field too large to census)".to_string()
+        } else {
+            feas.surviving_count.to_string()
+        };
         lines.push(format!(
             "- **Surviving Feasible Configurations:** {} / {}",
-            feas.surviving_count, feas.total_formal_configurations
+            surviving_txt, feas.total_formal_configurations
         ));
     }
 

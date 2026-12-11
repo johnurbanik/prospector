@@ -260,6 +260,7 @@ fn simonian_graph_dual_compilers_and_domain_packs() {
                     warrant: "Passivation dip buffered by hybrid capacitor.".into(),
                     rebutters: vec![],
                     undercutters: vec!["Verify capacitor leakage at +60C summer peak.".into()],
+                    supports: vec![],
                 }],
                 resource_draws: BTreeMap::from([(
                     "bom_usd".into(),
@@ -289,6 +290,7 @@ fn simonian_graph_dual_compilers_and_domain_packs() {
             unresolved_tension: None,
         }],
         morphology: None,
+        morphology_commitments: Default::default(),
         temporal_links: vec![],
         scenarios: vec![ScenarioTest {
             id: "sc_cold_tx".into(),
