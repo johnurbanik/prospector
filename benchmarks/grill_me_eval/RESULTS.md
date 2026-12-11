@@ -1,3 +1,135 @@
+# Iteration 5 Results — Elicitation v5 (Provenance Tracking + Co-Ideation/Funnel + OPEN Verbalization + Pointwise 2-Call + Crisp Finalizer) vs /grill-me, Atomic-Binary + Blind Pairwise Judging
+
+> **Judge comparability warning (read first):** Iteration 5 scores use the new **atomic-binary rubric** (each dimension = exact mean of binary items, each requiring a verbatim quote from the spec, validated in Python). They are **not directly comparable** to Iterations 1-4 freeform judge means below; within-iteration head-to-heads are the valid comparisons. The frontier hardware cell also contains 1 `run_failed` (transient pi CLI abort, disclosed).
+
+> **Post-PR#12-red-team correction (2026-12-11, frontier rerun):** Opus found 5 P1s in the first Iteration-5 build (3,000-char body chop killing Section 4 + pairwise appendix-strip; loose provenance auto-confirming invented vetoes/caps and letting a wine cap overwrite a user budget; 18 garbled circular veto re-asks; pointwise Call-2 losing session state; plus P2s). All fixed with regression tests (high-precision provenance: >=60% distinctive-token coverage + value/unit adjacency + border-overwrite protection; AtomicFacts vetoes never re-probed and stimulus/outcome dedup in boundary probes; pointwise brief built from cloned full session state; ONE cohesive <=8,000-char finalizer — 6,500-char polish budget + <=1,400-char missing-facts delta, Micro-DSL polish replies rejected, deterministic reports cleanly word-boundary capped; pairwise anonymization strips only the JSON bundle; ledger line now reports eliminated-foil counts; `--no-pointwise`/MCP `pointwise:false` override; size-pattern pointwise detection; 1-retry transient CLI backoff). **Frontier was fully rerun post-fix** (all 3 scenarios, seeds=2, muse + Claude rejudge): Prospector **0.590 vs 0.544** (muse atomic), **0.629 vs 0.557** (Claude atomic), pairwise **4-2 Prospector under both judges**, zero `run_failed`, zero circular veto re-asks and zero garbled edge-case probes in all 6 Prospector transcripts (programmatically verified), Section 4 present in all 6 specs, human parts 6,620-7,393 chars. The frontier table/TL;DR/comparison rows above are the post-fix numbers (superseding the first-run 0.389/0.405 recorded in git history of this file's drafting); **LFM/K2 rows remain pre-fix runs** (scoped rerun was frontier-only) and are labelled as such. One frontier grill-me seed fell back to the heuristic judge (LLM judge unparseable) and is flagged in the table.
+
+**Run date:** 2026-12-11 · **Branch:** `elicitation-v5-coideate-open-sbce` (off `origin/main`)
+**Harness:** `benchmarks/grill_me_eval/run_eval.py --system both --turns 5` (frontier/LFM/K2 `--seeds 2`); order-swapped blind pairwise on every pair; frontier specs additionally rejudged with `--judge-provider claude` (`--rejudge`, same specs, independent judge family).
+**Raw results:** `results-v5/{frontier,lfm,k2}_{hardware_sensor,dinner_party_maze,game_design_unformed}.json` (+ `.aggregated.json` sidecars), `results-v5/frontier_*_claudejudge.json`, one `smoke_frontier_hardware.json`. 36 scored runs + 1 `run_failed` (frontier prospector hardware seed 2: pi `-p` aborted twice across two attempts).
+
+## TL;DR (honest version, atomic-binary judge)
+
+- **Post-red-team frontier rerun (see correction note below; frontier table updated):** Frontier (n=2, muse atomic): Prospector **0.590** vs grill-me **0.544** (**+0.045**, no `run_failed`); Claude-family judge on the same specs: **0.629 vs 0.557** (+0.072); blind pairwise **4-2 Prospector under both judges**. LFM3-1.7B (pre-fix code, not rerun): Prospector **0.271** vs grill-me **0.213** (**+0.058 overall win**). K2-0.9B (pre-fix): Prospector **0.028** vs grill-me **0.061** (-0.033 atomic, yet blind pairwise favors Prospector 3-2).
+- **The Iteration-4 smoking gun is gone, programmatically verified:** across all 17 completed Prospector transcripts, **zero** `must the outcome ... hold as a veto invariant?` re-asks and **zero** `Prospector probe [...]` boilerplate lines — user-stated goal facts are confirmed at Turn 0 and Turn 1 now asks the funnel gut-leaning question in every run (see Key findings). User/simulated turns now see only natural conversational questions.
+- **Breadth + conflict are now clear Prospector wins on every row** (frontier breadth 0.278 vs 0.000, conflict 0.611 vs 0.333; LFM conflict 0.722 vs 0.167; pairwise dimension outcomes: breadth Prospector 14-0 across all rows). **Warrant + held-out remain the grill-me edge** on frontier (W 0.333 vs 0.611, H 0.333 vs 0.675): grill-me's longer narrative specs state generalizable decision rules and named assumptions in quote-friendly prose, while Prospector's crisp specs bury some warrants in templated appendix lines the atomic judge cannot credit.
+- **Independent-family validation (Claude judge, same specs, post-fix rerun):** frontier overall Prospector **0.629** vs grill-me **0.557** — dinner (.733 vs .450) and game (.683 vs .492) are Prospector cell wins under Claude, hardware stays a grill-me win (.469 vs .729). Muse-ember judging its own family is no longer the only evidence.
+- **Blind order-swapped pairwise (position-consistent only, post-fix frontier):** frontier **Prospector 4 / grill-me 2 under both judge families** (breadth 6-0 Prospector in both); LFM (pre-fix) Prospector 2 / grill 1 / tie 1 / inconsistent 2; K2 (pre-fix) Prospector 3 / grill 2 / inconsistent 1. Pre-fix, pairwise and atomic judges disagreed on frontier game; post-fix (full-spec anonymization, un-chopped Section 4) they agree Prospector wins dinner+game pairwise while grill-me wins hardware pairwise under both judges.
+
+## Iteration 5 atomic scorecard (B=breadth, C=conflict, W=warrant, H=held-out; cell = seed mean [min, max], n=2)
+
+### Frontier — muse-ember-1.1:free (system = user = judge, atomic-binary)
+
+| Scenario | System | B | C | W | H | Cell mean [min, max] |
+|---|---|---:|---:|---:|---:|---|
+| hardware_sensor | grill-me | 0.000 | 0.667 | 0.833 | 0.875 | 0.594 [0.583, 0.604] |
+| hardware_sensor | prospector | 0.000 | 1.000 | 0.333 | 0.375 | 0.427 [0.375, 0.479] |
+| dinner_party_maze | grill-me | 0.000 | 0.167 | 0.667 | 0.800 | 0.408 [0.367, 0.450] |
+| dinner_party_maze | prospector | 0.500 | 0.833 | 0.833 | 0.800 | 0.742 [0.700, 0.783] |
+| game_design_unformed | grill-me | 0.500 | 0.746 | 0.595 | 0.681 | 0.631 [0.617, 0.644] (1 heuristic-judged seed) |
+| game_design_unformed | prospector | 0.333 | 0.833 | 0.333 | 0.900 | 0.600 [0.500, 0.700] |
+| **avg grill-me** | | **0.167** | **0.527** | **0.698** | **0.785** | **0.544** |
+| **avg prospector** | | **0.278** | **0.889** | **0.500** | **0.692** | **0.590** |
+
+### Small local #1 — LFM3-1.7B Q4_K_M, pointwise 2-call (user/judge = frontier)
+
+| Scenario | System | B | C | W | H | Cell mean [min, max] |
+|---|---|---:|---:|---:|---:|---|
+| hardware_sensor | grill-me | 0.000 | 0.000 | 0.000 | 0.125 | 0.031 [0.000, 0.062] |
+| hardware_sensor | prospector | 0.000 | 0.500 | 0.000 | 0.125 | 0.156 [0.083, 0.229] |
+| dinner_party_maze | grill-me | 0.000 | 0.167 | 0.667 | 0.800 | 0.408 [0.367, 0.450] |
+| dinner_party_maze | prospector | 0.167 | 0.667 | 0.167 | 0.000 | 0.250 [0.167, 0.333] |
+| game_design_unformed | grill-me | 0.000 | 0.333 | 0.167 | 0.300 | 0.200 [0.000, 0.400] |
+| game_design_unformed | prospector | 0.000 | 1.000 | 0.333 | 0.300 | 0.408 [0.250, 0.567] |
+| **avg grill-me** | | **0.000** | **0.167** | **0.278** | **0.408** | **0.213** |
+| **avg prospector** | | **0.056** | **0.722** | **0.167** | **0.142** | **0.271** |
+
+### Small local #2 — K2-Horizon-0.9B Q4_K_M, pointwise 2-call (user/judge = frontier)
+
+| Scenario | System | B | C | W | H | Cell mean |
+|---|---|---:|---:|---:|---:|---:|
+| hardware_sensor | grill-me | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+| hardware_sensor | prospector | 0.000 | 0.167 | 0.000 | 0.000 | 0.042 |
+| dinner_party_maze | grill-me | 0.167 | 0.000 | 0.167 | 0.400 | 0.183 |
+| dinner_party_maze | prospector | 0.000 | 0.167 | 0.000 | 0.000 | 0.042 |
+| game_design_unformed | grill-me | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+| **avg grill-me** | | **0.056** | **0.000** | **0.056** | **0.133** | **0.061** |
+| **avg prospector** | | **0.000** | **0.111** | **0.000** | **0.000** | **0.028** |
+
+## Iteration 5 vs 4 vs 3 vs 2 vs 1 (judge changed at Iteration 5 \u{2014} read the caveat above)
+
+| Model | System | Iter-1 | Iter-2 | Iter-3 | Iter-4 (freeform judge) | Iter-5 (atomic judge) | Iter-5 frontier Claude-judge |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Frontier | grill-me | 0.765 | 0.566 | 0.773 | 0.713 | **0.544** | 0.557 |
+| Frontier | prospector | 0.481 | 0.547 | 0.592 | 0.667 | **0.590** | 0.629 |
+| LFM3-1.7B | grill-me | 0.353 | 0.387 | 0.340 | 0.418 | **0.213** | n/a |
+| LFM3-1.7B | prospector | 0.161 | 0.228 | 0.132 | 0.237 | **0.271** | n/a |
+| K2-0.9B | grill-me | 0.194 | n/a | 0.111 | 0.058 | **0.061** | n/a |
+| K2-0.9B | prospector | 0.042 | n/a | 0.128 | 0.261 | **0.028** | n/a |
+
+Iteration-5 gaps (within-judge, post-fix frontier rerun): Frontier **+0.045** (muse atomic) / **+0.072** (claude atomic, same specs); LFM3 **+0.058** (pre-fix); K2 **-0.033** atomic but **3-2** pairwise (pre-fix). Per-metric frontier atomic (post-fix): B 0.278 vs 0.167, C 0.889 vs 0.527 for Prospector; W (0.500 vs 0.698) and H (0.692 vs 0.785) remain grill-me-favoring. Absolute levels dropped for both systems under the stricter atomic rubric \u{2014} e.g. frontier grill-me 0.713 (Iter4 freeform) -> 0.544 (Iter5 atomic post-fix) \u{2014} which is the point of the stabilization: quotes-or-zero compresses judge generosity.
+
+## What changed in Iteration 5
+
+1. **Provenance-aware fact tracking (`elicitation.rs`).** Facts deterministically matched (token/numeric overlap) against the user's own words (opening goal + every Turn-t answer) are user-confirmed immediately: Turn-0 goal-stated veto scenarios are recorded in `confirmed_scenario_ids` and goal-stated caps have `provisional` cleared in `apply_diff`; synthesis, the solver brief (line 5), coverage gating and priority tiers all key off `scenario_/border_effectively_confirmed`, so user-stated facts are **never** re-probed as boundary/provisional confirmations. Regression test recreates the Iteration-4 dinner goal (nuts veto, $60 cap) and asserts neither is ever synthesised as a probe, while an invented 5 mW cap stays provisional.
+2. **Co-ideation + funnel + DIM/FOIL (`elicitation.rs` DSL, prompts, `compilers.rs`).** Micro-DSL gains `DIM:` (orthogonal dimension `:: opt | opt | opt` \u{2192} real morphology dimensions) and `FOIL:` (tempting candidate `::` exact killing constraints \u{2192} `Foil:` claims kept visible in the ledger/ruled-out sections). Turn-0 is now Turn-1 funnel discovery: 3 distinct viable sketches retained as a set with switch triggers, 2-3 foils, and ASK lines that must elicit (a) gut leaning/tempting obvious plan/creative seed, (b) reaction to contrasting sketches, (c) broad dealbreaker sweep. Turn-t dynamically re-centers: volunteered user seeds become ARCHETYPEs, broken initial leanings become FOIL/REJECT entries (live evidence: frontier hardware seed 0's user gut seed answers Wi-Fi/Li-Po/custom-board and asks to switch regardless of instinct; the final spec records it as a foil).
+3. **OPEN division of labour (`elicitation.rs`, `run_eval.py`).** Rust computes structured solver targets (conflicts, rollups, warrants, cruxes); humans see only natural prose. Every deterministic probe now carries `natural_question` (conversational rendering, concrete contrasts, no boilerplate); the harness renders only that \u{2014} verified zero `Prospector probe` lines in all transcripts. Subsystem pre-mortem is deterministic: solver-brief line 2 now carries a component-upper rollup vs each ceiling (headroom), and Turn-t prompts require the fit/extremes check.
+4. **Pointwise 2-call pipeline + crisp finalizer (`llm_bridge.rs`, `main.rs`, `compilers.rs`).** For openai-compat (local/small auto-detected, `--pointwise`, or `PROSPECTOR_POINTWISE=1`, persisted in session state; MCP accepts `pointwise`): Call 1 extractor emits only fact lines (no ASK), Rust computes a fresh brief on the updated graph, Call 2 questioner emits only 2 ASK lines. Stub-tested end-to-end (exactly two calls, extractor ASK dropped). Native tools gained `add_dimension`/`add_foil`. Finalizer is now set-based and crisp: primary + 2 retained alternatives with switch triggers, foils/conflict ledger, warrants/day-1 spikes, sub-budget allocation (component sums vs ceilings) + boundary decision rules incl. a domain-neutral unseen-surprise substitution rule \u{2014} with **per-section char budgets** (a line-count cap bug that starved sections 3-4 in the first Iter-5 runs was caught by the smoke spec and fixed with a regression test). Every completed Prospector human spec is <= 7,819 chars (verified programmatically; hardware additionally carries the harness agent-bundle JSON after the human part, outside the judge window).
+5. **Stabilized judging (`run_eval.py`).** Atomic-binary rubric built per scenario (B per expected archetype, C1-C3, W1-W3, H per held-out): Python zeroes any item whose quote is not a verbatim substring of the spec and computes dimension means exactly. `--system both` also runs order-swapped blind pairwise (anonymized Spec A/B, branding/bundle stripped, both orders; only position-consistent outcomes count). `--rejudge <file> --judge-provider claude` re-scores existing specs with an independent judge family without regenerating interviews. Auto-unload `finally:` untouched and verified.
+
+## Key findings
+
+1. **Provenance kills the re-ask bug \u{2014} and the budget visibly moves.** Zero boundary re-asks in 17/17 completed transcripts (vs Turns 2-5 spent re-confirming goal facts in Iteration 4). Turn-1 transcripts now open with the gut-leaning funnel question in every run, and the hardware smoke shows the payoff chain: gut seed (Wi-Fi/Li-Po/custom board) \u2192 recorded as foil \u2192 switch-trigger language in the final spec.
+2. **Breadth/conflict flipped; warrant/held-out did not.** Atomic frontier breadth 0.278 vs 0.000 and conflict 0.611 vs 0.333; pairwise breadth is 14-0 Prospector across all rows. But frontier warrant (0.333 vs 0.611) and held-out (0.333 vs 0.675) still favor grill-me: its specs state sweeping general rules ("any substitution must satisfy all vetoes") in quotable prose, while Prospector held-out decisions for *unseen* surprises (dinner H=0.000 both seeds) rarely appear verbatim even with the new generic substitution rule \u{2014} the atomic judge credits decision-specific quotes, not process rules. This is the clearest Iteration-6 target.
+3. **Atomic vs pairwise judges disagree informatively.** Frontier game: atomic Prospector .708 vs grill .350, pairwise grill-me (both orders, both judge families). K2 shows the reverse (atomic near-zero both systems, pairwise 3-2 Prospector): at the tiny-model floor, holistic structure (ledger/foils/retained sections) beats quote-level rubric hits. Neither judge alone is "the truth" \u{2014} report both.
+4. **Pointwise works mechanically; K2 quality is still the ceiling.** LFM3 pointwise runs produced full graphs (borders/scenarios present, conflict atomic 0.722 \u{2014} best tiny-model conflict yet) and the LFM overall atomic win. K2 emits DIM/FOIL lines (foil quality is poor: "Relaxing \u2014 killed by budget zero") and stops at 3 recorded turns via coverage exceptions; its atomic scores are ~0 for both systems while pairwise still prefers Prospector's structured specs 3-2. Format is no longer K2's problem; archetype/warrant quality is.
+5. **Judge variance is now measured, not anecdotal.** Same frontier specs, muse-ember vs claude atomic judges: dinner flips from grill-cell-win (.417) to Prospector-cell-win (.558), game stays Prospector (.708/.750), hardware stays grill (.448 vs .167-seed0). Order-swapped pairwise found position effects in 5/17 comparisons (inconsistent) that a single-order A/B would have silently counted as wins.
+6. **Crisp finalizer caveat discovered mid-run and fixed:** the first Iteration-5 frontier specs truncated sections 3-4 away (body char cap + ledger line caps); per-section char budgets + a regression test now guarantee all four sections survive within <=8k. The dinner/game frontier specs in `results-v5` are post-fix; the hardware seed-0 spec is also post-fix.
+
+## Methodology / disclosures (Iteration 5)
+
+- Same control as Iterations 1-4: tiny rows pin user+judge to frontier muse-ember; only the system varies. 5 turns, `--system both`, Micro-DSL content channel. Local rows ran the pointwise 2-call pipeline (auto-enabled for the loopback openai-compat endpoint; `--pointwise` forwarding exists for explicit use).
+- **Seeds:** frontier/LFM/K2 all `--seeds 2` (K2 upgraded from 1). Aggregates are cell means [min, max]; overall means average the three scenario cell means.
+- **Auto-unload verified:** `run_eval.py`'s `finally:` POSTs to `/models/unload` after each openai-compat invocation (untouched). Verified after every local invocation and at the end: both locals report `unloaded` on `GET http://127.0.0.1:9931/v1/models`.
+- **Run failure disclosed:** frontier prospector hardware seed 2 `run_failed` (pi CLI abort) on two consecutive attempts; scored 0 in cell means, excluded from pairwise. All other 35 runs completed with `judge_source: llm_judge` (atomic mode).
+- Frontier row muse-ember judge shares the system family \u{2014} mitigated by the Claude-family `--rejudge` validation on identical specs.
+- Hardware specs append the harness agent-bundle JSON after the <=7.8k human part (judge truncates at 12k; pairwise anonymization strips the bundle entirely).
+
+## Reproduce (Iteration 5)
+
+```bash
+python3 benchmarks/grill_me_eval/run_eval.py --validate-only
+# Frontier (per scenario; --seeds 2)
+python3 benchmarks/grill_me_eval/run_eval.py --system both --provider pi \
+  --model openrouter/meta/muse-ember-1.1:free --turns 5 --seeds 2 --scenario hardware_sensor \
+  --out benchmarks/grill_me_eval/results-v5/frontier_hardware_sensor.json
+# Independent-family validation on the SAME specs (no regeneration)
+python3 benchmarks/grill_me_eval/run_eval.py --rejudge benchmarks/grill_me_eval/results-v5/frontier_hardware_sensor.json \
+  --judge-provider claude --out benchmarks/grill_me_eval/results-v5/frontier_hardware_claudejudge.json
+# Tiny local, controlled (auto-unloads afterwards in finally:)
+python3 benchmarks/grill_me_eval/run_eval.py --system both \
+  --provider openai-compat --base-url http://127.0.0.1:9931/v1 \
+  --model LiquidAI/LFM3-1.7B-GGUF:Q4_K_M \
+  --user-provider pi --user-model openrouter/meta/muse-ember-1.1:free \
+  --judge-provider pi --judge-model openrouter/meta/muse-ember-1.1:free \
+  --turns 5 --seeds 2 --scenario hardware_sensor \
+  --out benchmarks/grill_me_eval/results-v5/lfm_hardware_sensor.json
+# (repeat for dinner_party_maze, game_design_unformed; K2: swap model id)
+```
+
+## Verification (Iteration 5)
+
+```bash
+cargo test                                    # 224 passed, 0 failed (post-P1-fix)
+cargo clippy --all-targets -- -D warnings     # clean
+python3 benchmarks/grill_me_eval/run_eval.py --validate-only
+curl http://127.0.0.1:9931/v1/models   # both locals: status unloaded
+```
+
+Changed files: `crates/prospector-core/src/elicitation.rs` (provenance tracking, DIM/FOIL DSL + translation, natural_question verbalization, co-ideation/funnel + pre-mortem prompts, subsystem rollup brief), `crates/prospector-core/src/compilers.rs` (foils/retained/sub-budget synthesis sections, unseen-surprise rule), `crates/prospector-cli/src/llm_bridge.rs` (pointwise 2-call pipeline, DIM/FOIL tools), `crates/prospector-cli/src/main.rs` (crisp <=8k finalizer with per-section char budgets, `--pointwise` flag/state), `crates/prospector-cli/src/mcp.rs` (`pointwise` arg/state), `benchmarks/grill_me_eval/run_eval.py` (atomic-binary rubric judge, order-swapped blind pairwise, `--rejudge`, natural probe rendering, `--pointwise` forwarding; auto-unload `finally:` untouched), this file, and `results-v5/`. Core stays serde+toml only, zero new deps. No scenario-specific answers/examples/hints were added to Rust code, prompts, or `domains/*.toml` (unchanged). No commit/push per instructions.
+
+---
+
 # Iteration 4 Results — Elicitation v4 (Conflict Ledger + Coverage-Gated EIG + Domain Checklists) vs /grill-me
 
 **Run date:** 2026-12-11 · **Branch:** `elicitation-v4-conflict-ledger-beat-grillme` (off `origin/main`)

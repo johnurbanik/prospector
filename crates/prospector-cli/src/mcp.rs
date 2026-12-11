@@ -263,12 +263,13 @@ impl McpServer {
             brain_entries = entries;
         }
 
-        let provider = make_mcp_provider(args, None, false).map_err(|e| (-32602, e))?;
+        let provider = make_mcp_provider(args, None, false, false).map_err(|e| (-32602, e))?;
         let model = provider.model.clone();
         let prompt = build_turn0_prompt_with_priors(&goal, &canonical, pack.as_ref(), &brain_entries);
         let seed_graph = seed_session_graph(pack.as_ref(), &canonical, &goal);
+        let seed_state = prospector_core::elicitation::ElicitationSessionState::new(seed_graph.clone(), goal.clone());
         let diff = provider
-            .complete_atomic_or_diff(&prompt, &seed_graph)
+            .complete_atomic_or_diff_with_state(&prompt, &seed_graph, Some(&seed_state))
             .map_err(|e| (-32603, format!("LLM bridge failed: {e}")))?;
         let mut state = init_session(goal, pack, diff).map_err(|e| (-32603, e))?;
         if brain_requested {
@@ -283,6 +284,7 @@ impl McpServer {
         state.model = model;
         state.base_url = provider.base_url();
         state.tool_calling = provider.tool_calling;
+        state.pointwise = provider.pointwise;
 
         let session_id = format!("sess-{}", self.next_session_id);
         self.next_session_id += 1;
@@ -310,7 +312,7 @@ impl McpServer {
         // The session was removed from the store by `take_session`; every
         // fallible step below must put it back on error, or a single bad
         // provider/bundle/LLM call would silently destroy the session.
-        let provider = match make_mcp_provider(args, fallback.as_deref(), state.tool_calling) {
+        let provider = match make_mcp_provider(args, fallback.as_deref(), state.tool_calling, state.pointwise) {
             Ok(p) => p,
             Err(e) => {
                 self.sessions.insert(session_id, state);
@@ -329,7 +331,7 @@ impl McpServer {
             state.probe_bundle_size = n;
         }
         let prompt = build_turn_prompt(&state, &answer);
-        let diff = match provider.complete_atomic_or_diff(&prompt, &state.graph) {
+        let diff = match provider.complete_atomic_or_diff_with_state(&prompt, &state.graph, Some(&state)) {
             Ok(d) => d,
             Err(e) => {
                 self.sessions.insert(session_id, state);
@@ -341,6 +343,7 @@ impl McpServer {
         state.model = model;
         state.base_url = provider.base_url().or_else(|| state.base_url.clone());
         state.tool_calling = provider.tool_calling;
+        state.pointwise = provider.pointwise;
         let payload = session_payload(session_id.clone(), &state);
         self.sessions.insert(session_id, state);
         Self::tool_ok(payload)
@@ -517,7 +520,7 @@ fn state_arg(args: &Value) -> Result<ElicitationSessionState, (i64, String)> {
     Err((-32602, "invalid or missing 'state' (expected ElicitationSessionState JSON)".to_string()))
 }
 
-fn make_mcp_provider(args: &Value, fallback_provider: Option<&str>, fallback_tool_calling: bool) -> Result<LlmProvider, String> {
+fn make_mcp_provider(args: &Value, fallback_provider: Option<&str>, fallback_tool_calling: bool, fallback_pointwise: bool) -> Result<LlmProvider, String> {
     // MCP defaults to the offline `mock` provider so a bare tools/call never
     // hangs waiting on an external subscription CLI; pass provider="pi" etc.
     // to drive a real subscription, mirroring the session CLI flags.
@@ -536,6 +539,11 @@ fn make_mcp_provider(args: &Value, fallback_provider: Option<&str>, fallback_too
         LlmProvider::new_with(&provider_raw, model, base_url, api_key)?
     };
     provider.tool_calling = provider.tool_calling || tool_calling;
+    // Explicit MCP `pointwise` (including false) overrides auto-detection.
+    provider.pointwise = match args.get("pointwise") {
+        Some(v) => v.as_bool().or_else(|| v.as_str().map(|sv| matches!(sv.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))).unwrap_or(false),
+        None => provider.pointwise || fallback_pointwise,
+    };
     Ok(provider)
 }
 

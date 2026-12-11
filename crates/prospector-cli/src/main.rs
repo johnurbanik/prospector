@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use prospector_core::brain::{BrainStore, MemoryEntry, MemoryKind, MemoryPatch, MemoryProvenance, BorderHint, default_brain_dir};
-use prospector_core::compilers::{OutputFormat, compile_agent_bundle, compile_human_report, render_output_format, synthesis_lines};
+use prospector_core::compilers::{OutputFormat, compile_agent_bundle, compile_human_report, render_output_format};
 use prospector_core::domains::{DomainPack, load_domain_packs, parse_domain_pack};
 use prospector_core::elicitation::{
     ElicitationSessionState, apply_turn, build_solver_brief, build_turn0_prompt_with_priors, build_turn_prompt,
@@ -493,10 +493,10 @@ fn save_state(path: &str, state: &ElicitationSessionState) -> Result<(), String>
 /// Build an LLM provider from CLI flags, falling back to session-stored
 /// provider/model/base_url (session step/finalize inherit init settings).
 fn make_provider(args: &[String], fallback_provider: Option<String>, fallback_model: Option<String>, fallback_base_url: Option<String>) -> Result<LlmProvider, String> {
-    make_provider_tool(args, fallback_provider, fallback_model, fallback_base_url, false)
+    make_provider_tool(args, fallback_provider, fallback_model, fallback_base_url, false, false)
 }
 
-fn make_provider_tool(args: &[String], fallback_provider: Option<String>, fallback_model: Option<String>, fallback_base_url: Option<String>, fallback_tool_calling: bool) -> Result<LlmProvider, String> {
+fn make_provider_tool(args: &[String], fallback_provider: Option<String>, fallback_model: Option<String>, fallback_base_url: Option<String>, fallback_tool_calling: bool, fallback_pointwise: bool) -> Result<LlmProvider, String> {
     let provider_raw = flag_value(args, "--provider").or(fallback_provider).unwrap_or_else(|| "pi".to_string());
     let model = flag_value(args, "--model").or(fallback_model);
     let base_url = flag_value(args, "--base-url").or(fallback_base_url);
@@ -507,7 +507,9 @@ fn make_provider_tool(args: &[String], fallback_provider: Option<String>, fallba
         LlmProvider::new_with(&provider_raw, model, base_url, api_key)?
     };
     let tool_calling = provider.tool_calling || fallback_tool_calling || args.iter().any(|a| a == "--tool-calling");
-    Ok(provider.with_tool_calling(tool_calling))
+    // --no-pointwise explicitly overrides auto-detection, env, and state.
+    let pointwise = if args.iter().any(|a| a == "--no-pointwise") { false } else { provider.pointwise || fallback_pointwise || args.iter().any(|a| a == "--pointwise") };
+    Ok(provider.with_tool_calling(tool_calling).with_pointwise(pointwise))
 }
 
 /// Parse `--bundle <n>` (orthogonal probes per turn, default 3, clamped 1..=5).
@@ -868,7 +870,7 @@ fn session_init(args: &[String]) -> ExitCode {
         Err(e) => return fail(e),
     };
     let canonical = pack.as_ref().map_or_else(|| canonical_domain(&domain_raw), |p| p.id.clone());
-    let provider = match make_provider_tool(args, None, None, None, false) { Ok(p) => p, Err(e) => return fail(e) };
+    let provider = match make_provider_tool(args, None, None, None, false, false) { Ok(p) => p, Err(e) => return fail(e) };
     let model = provider.model.clone();
     // Phase 2.2: optional ancestor-resolved Personal Brain priors.
     // `--brain-dir` without `--brain-scope` resolves scope `root`.
@@ -888,7 +890,8 @@ fn session_init(args: &[String]) -> ExitCode {
     }
     let prompt = build_turn0_prompt_with_priors(&goal, &canonical, pack.as_ref(), &brain_entries);
     let seed_graph = seed_session_graph(pack.as_ref(), &canonical, &goal);
-    let diff = match provider.complete_atomic_or_diff(&prompt, &seed_graph) { Ok(d) => d, Err(e) => return fail(e) };
+    let seed_state = prospector_core::elicitation::ElicitationSessionState::new(seed_graph.clone(), goal.clone());
+    let diff = match provider.complete_atomic_or_diff_with_state(&prompt, &seed_graph, Some(&seed_state)) { Ok(d) => d, Err(e) => return fail(e) };
     let mut state = match init_session(goal, pack, diff) { Ok(s) => s, Err(e) => return fail(e) };
     if brain_requested {
         state.seed_memory_priors(&brain_entries);
@@ -901,6 +904,7 @@ fn session_init(args: &[String]) -> ExitCode {
     state.model = model;
     state.base_url = provider.base_url();
     state.tool_calling = provider.tool_calling;
+    state.pointwise = provider.pointwise;
     if let Some(n) = bundle_size {
         state.probe_bundle_size = n;
         // Re-select the first turn bundle at the requested size.
@@ -930,16 +934,17 @@ fn session_step(args: &[String]) -> ExitCode {
         return emit_selection(&state, turn, &out_path);
     }
     let fallback_provider = if state.provider.is_empty() { None } else { Some(state.provider.clone()) };
-    let provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling) { Ok(p) => p, Err(e) => return fail(e) };
+    let provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling, state.pointwise) { Ok(p) => p, Err(e) => return fail(e) };
     let model = provider.model.clone();
     match parse_bundle_size(args) { Ok(Some(n)) => state.probe_bundle_size = n, Ok(None) => {}, Err(e) => return fail(e) }
     let prompt = build_turn_prompt(&state, &answer);
-    let diff = match provider.complete_atomic_or_diff(&prompt, &state.graph) { Ok(d) => d, Err(e) => return fail(e) };
+    let diff = match provider.complete_atomic_or_diff_with_state(&prompt, &state.graph, Some(&state)) { Ok(d) => d, Err(e) => return fail(e) };
     let _selection = apply_turn(&mut state, &answer, diff);
     state.provider = provider.kind_name().to_string();
     state.model = model;
     state.base_url = provider.base_url().or_else(|| state.base_url.clone());
     state.tool_calling = provider.tool_calling;
+    state.pointwise = provider.pointwise;
     let out_path = flag_value(args, "--out").unwrap_or_else(|| state_path.clone());
     if let Err(e) = save_state(&out_path, &state) { return fail(e); }
     let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
@@ -950,35 +955,65 @@ fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>()) }
 }
 
-/// Deterministic synthesis appendix for hybrid finalize: Conflict
-/// Ledger first (Iteration 4), then warrants/spikes, archetypes,
-/// ruled-out (incl. explicit rejections), locked decisions and gates
-/// sections from [`synthesis_lines`]. Priority ordering (not synthesis
-/// order) guarantees the ledger and warrants survive the total-char
-/// cap intact instead of being truncated mid-tail; per-section caps
-/// keep the whole hybrid inside a 12k-char judging window.
-fn capped_synthesis_appendix(graph: &ProspectGraph) -> String {
-    const PRIORITY: [&str; 6] = [
-        "### Conflict Ledger", "### Unspoken Warrants & Spikes",
-        "### Archetypes Considered", "### Ruled-Out Options & Why",
-        "### Locked Decisions & Rationale", "### Active Gates / Wait Rules",
-    ];
-    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
-    for line in synthesis_lines(graph) {
-        if line.starts_with("### ") {
-            sections.push((line.clone(), vec![line]));
-        } else if let Some((_, lines)) = sections.last_mut() {
-            lines.push(line);
+use prospector_core::compilers::clean_truncate_chars;
+
+/// True when a polish reply is raw Micro-DSL rather than a spec
+/// (PR #12 P1-4: a reply made of directive lines like `ASK:` must be
+/// rejected and fall back, never shipped as the human document).
+fn looks_like_micro_dsl(text: &str) -> bool {
+    const TAGS: [&str; 9] = ["ARCHETYPE:", "DIM:", "FOIL:", "VETO:", "CAP:", "LEAD:", "REJECT:", "WARRANT:", "ASK:"];
+    let mut directive_lines = 0usize;
+    let mut total_lines = 0usize;
+    for line in text.lines() {
+        let t = line.trim().trim_start_matches(['#', '*', '-', '`', ' ']);
+        if t.is_empty() { continue; }
+        total_lines += 1;
+        if TAGS.iter().any(|tag| t.starts_with(tag)) { directive_lines += 1; }
+    }
+    directive_lines >= 3 || (total_lines > 0 && directive_lines * 2 >= total_lines && directive_lines >= 1 && text.trim_start().starts_with("ASK:"))
+}
+
+/// Compact missing-facts delta (PR #12 P1-4): one line per foil / warrant /
+/// veto invariant that the polished body does NOT already mention
+/// (keyword-overlap check), capped cleanly at `budget` chars. This replaces
+/// the old fat appendix that chopped Section 4 off the human document.
+fn missing_facts_delta(graph: &ProspectGraph, body: &str, budget: usize) -> String {
+    let body_lower = body.to_ascii_lowercase();
+    let mentioned = |item: &str| -> bool {
+        let hits = item.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() >= 5)
+            .filter(|w| body_lower.contains(w))
+            .count();
+        hits >= 2
+    };
+    let mut items: Vec<String> = Vec::new();
+    for module in &graph.modules {
+        for arg in &module.arguments {
+            if arg.claim.starts_with("Foil:") && !mentioned(&arg.claim) {
+                items.push(format!("- Foil: {}", clean_truncate_chars(arg.claim.trim_start_matches("Foil:").trim(), 170)));
+            }
+            if !arg.warrant.trim().is_empty() && !mentioned(&arg.warrant) {
+                items.push(format!("- Warrant for '{}': {}", clean_truncate_chars(&arg.claim, 90), clean_truncate_chars(arg.warrant.trim(), 170)));
+            }
         }
     }
-    let mut out: Vec<String> = Vec::new();
-    for heading in PRIORITY {
-        let Some((_, lines)) = sections.iter().find(|(h, _)| h == heading) else { continue };
-        let cap = if heading == "### Conflict Ledger" { 48 } else if heading == "### Unspoken Warrants & Spikes" { 20 } else { 16 };
-        out.extend(lines.iter().take(cap).cloned());
-        out.push(String::new());
+    for sc in graph.scenarios.iter().filter(|s| s.is_veto_invariant) {
+        if !mentioned(&sc.stimulus) {
+            items.push(format!("- Veto: {} -> {}", clean_truncate_chars(&sc.stimulus, 110), clean_truncate_chars(&sc.expected_outcome, 110)));
+        }
     }
-    truncate_chars(&out.join("\n"), 6500)
+    clean_truncate_chars(&items.join("\n"), budget)
+}
+
+fn with_missing_delta(body: &str, graph: &ProspectGraph) -> String {
+    let delta = missing_facts_delta(graph, body, 1400);
+    let combined = if delta.trim().is_empty() {
+        body.trim().to_string()
+    } else {
+        format!("{}\n\n---\n### Missing-Facts Delta (deterministic solver)\n\n{}", body.trim(), delta.trim())
+    };
+    clean_truncate_chars(&combined, 8000)
 }
 
 /// Strip one outer markdown code fence (``` or ```lang ... ```) wrapping
@@ -999,14 +1034,12 @@ fn strip_outer_code_fence(s: &str) -> &str {
     }
 }
 
-/// Fallback when live synthesis fails/returns nothing usable: report
-/// front matter plus the capped ground-truth appendix, so the output
-/// still fits a 12k judging window instead of a 100k+ deterministic
-/// dump whose warrants/rejections sit past the truncation cut.
+/// Fallback when live synthesis fails/returns nothing usable: ONE cohesive
+/// deterministic document, cleanly capped at 8,000 chars (front report at
+/// word boundaries + missing-facts delta), never a chopped fragment.
 fn capped_fallback_report(report: &str, state: &ElicitationSessionState) -> String {
-    let front = truncate_chars(report, 4000);
-    let appendix = capped_synthesis_appendix(&state.graph);
-    format!("{}\n\n---\n## Verified Ground Truth Appendix (deterministic solver)\n\n{}\n", front.trim(), appendix.trim())
+    let front = clean_truncate_chars(report, 6500);
+    with_missing_delta(&front, &state.graph)
 }
 
 /// Full conversation transcript (goal + every recorded user answer) for
@@ -1035,37 +1068,35 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
     let requested = args.iter().any(|a| a == "--polish")
         || flag_value(args, "--provider").is_some()
         || flag_value(args, "--base-url").is_some();
-    if !requested { return report; }
+    if !requested { return clean_truncate_chars(&report, 8000); }
     let fallback_provider = if state.provider.is_empty() { None } else { Some(state.provider.clone()) };
-    let mut provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling) {
+    let mut provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling, state.pointwise) {
         Ok(p) => p,
-        Err(e) => { eprintln!("warning: finalize synthesis skipped ({e}); using deterministic report"); return report; }
+        Err(e) => { eprintln!("warning: finalize synthesis skipped ({e}); using deterministic report"); return capped_fallback_report(&report, state); }
     };
     // Prose synthesis must never come back as tool_calls: tools off here
     // even when the elicitation turns used --tool-calling.
     provider.tool_calling = false;
-    if provider.kind_name() == "mock" { return report; }
+    if provider.kind_name() == "mock" { return clean_truncate_chars(&report, 8000); }
     let diag = WorkspaceSolver::new().analyze(&state.graph);
     let brief = build_solver_brief(state, &diag);
     let transcript = session_transcript(state);
     let prompt = format!(
         "You are synthesizing the FINAL specification from a Prospector elicitation interview. Use BOTH sources below: the conversation transcript (what the human actually said \u{2014} nuance must not be lost) and the verified solver ground truth (Rust solver output \u{2014} technical truth must not be invented over).\n\nGROUND RULES:\n- Preserve EVERY locked decision, EVERY explicitly rejected candidate WITH its reason, EVERY unspoken warrant WITH its verification spike/mitigation, EVERY boundary-scenario decision, border/gate number, and WAIT rule, exactly as named \u{2014} never drop or rename them.
-- Include a prominent Conflict Ledger section naming: every active conflict with its preferred minimal relaxation (drop exactly the named items), every STNU squeeze with declared contingent window vs allowed/deadline window plus its WAIT/parallel fallback rule, every rejected or rule-eliminated candidate with the exact constraint/veto that killed it, and ALL archetypes ever surfaced (surviving and ruled-out) with why \u{2014} breadth must never collapse after locking.\n- If the transcript states a fact the report missed, include it prominently; if the report contradicts the transcript, follow the transcript and note the correction.\n- Structure: recommendation (chosen archetype and why), alternatives considered and why each was rejected, constraints/vetoes and boundary decisions (\u{201c}if X happens, do Y\u{201d}), unspoken warrants & spikes still to verify, gates/timeline, open questions. Be decisive where the interview decided; be explicit where a spike is still owed.\n- Concise: under 1200 words. Return ONLY the markdown specification, no preamble.\n\n=== CONVERSATION TRANSCRIPT ===\n{}\n\n=== SOLVER DIAGNOSTIC BRIEF (5 lines) ===\n{}\n\n=== VERIFIED SOLVER GROUND TRUTH (deterministic report) ===\n{}",
+- Include a prominent Conflict Ledger section naming: every active conflict with its preferred minimal relaxation (drop exactly the named items), every STNU squeeze with declared contingent window vs allowed/deadline window plus its WAIT/parallel fallback rule, every rejected or rule-eliminated candidate with the exact constraint/veto that killed it, and ALL archetypes ever surfaced (surviving and ruled-out) with why \u{2014} breadth must never collapse after locking.\n- If the transcript states a fact the report missed, include it prominently; if the report contradicts the transcript, follow the transcript and note the correction.\n- Structure (exactly these 4 sections, crisp set-based finalizer): (1) Primary Recommended Architecture + 2 Retained Set-Based Viable Alternatives with exact switch triggers (breadth never collapses to one point); (2) Tempting Foils & Cross-Domain Conflict Ledger (every seductive-but-broken option incl. any infeasible initial user leaning, exact coupled killing constraints, STNU WAIT/parallelisation gates, minimal relaxations); (3) Unspoken Warrants & Day-1 De-Risking Spikes (falsifiable bench/field/prototype checks before locking 1-way doors); (4) Sub-Budget / Scope Allocation & Behavioral Boundary Decision Rules (\u{201c}If <edge case> -> <exact action>\u{201d} for every veto/boundary above, plus the general rule for UNSEEN surprises: re-check any late new ingredient/participant/input against EVERY standing veto and hard ceiling, reject anything vetoed, keep the primary\u{2019}s safe variant; plus whether each sub-component fits inside the total ceiling). Be decisive where the interview decided; be explicit where a spike is still owed.\n- Concise but COMPLETE: under 900 words and under 6500 characters TOTAL. Fit ALL 4 sections cleanly inside that budget (section 2 at most ~2200 characters); Section 4 must be present and finished \u{2014} never truncated mid-sentence, never let the ledger crowd sections 3-4 out. Return ONLY the markdown specification, no preamble, no Micro-DSL directive lines.\n\n=== CONVERSATION TRANSCRIPT ===\n{}\n\n=== SOLVER DIAGNOSTIC BRIEF (5 lines) ===\n{}\n\n=== VERIFIED SOLVER GROUND TRUTH (deterministic report) ===\n{}",
         truncate_chars(&transcript, 8000),
         brief,
         truncate_chars(&report, 24000),
     );
     match provider.complete(&prompt) {
-        Ok(polished) if strip_outer_code_fence(&polished).len() >= 400 && !polished.contains("VERIFIED SOLVER GROUND TRUTH") => {
-            // Cap both halves so the whole hybrid spec fits a 12k-char
-            // judging window: synthesis first, ground-truth appendix
-            // (Conflict Ledger first, then warrants/archetypes/ruled-out/
-            // locked/gates, per-section capped) immediately after \u{2014}
-            // never a 170k appendix tail that buries the ledger,
-            // warrants, or rejections past the cut.
-            let body = truncate_chars(strip_outer_code_fence(&polished), 5000);
-            let appendix = capped_synthesis_appendix(&state.graph);
-            format!("{}\n\n---\n## Verified Ground Truth Appendix (deterministic solver)\n\n{}\n", body.trim(), appendix.trim())
+        Ok(polished) if strip_outer_code_fence(&polished).len() >= 400 && !polished.contains("VERIFIED SOLVER GROUND TRUTH") && !looks_like_micro_dsl(strip_outer_code_fence(&polished)) => {
+            // PR #12 P1-4: ONE cohesive human document <= 8,000 chars.
+            // The LLM body gets a 6,500-char budget (all 4 sections fit);
+            // a compact <=1,400-char missing-facts delta appends only
+            // foils/warrants/vetoes the body never mentioned. No fat
+            // appendix, no chopped Section 4.
+            let body = clean_truncate_chars(strip_outer_code_fence(&polished), 6500);
+            with_missing_delta(&body, &state.graph)
         }
         Ok(_) => capped_fallback_report(&report, state),
         Err(e) => { eprintln!("warning: finalize synthesis failed ({e}); using deterministic report"); capped_fallback_report(&report, state) }
@@ -1169,7 +1200,39 @@ fn emit_compiled(graph: &ProspectGraph, target: &str, format_raw: Option<String>
 
 #[cfg(test)]
 mod tests {
-    use super::strip_outer_code_fence;
+    use super::{looks_like_micro_dsl, missing_facts_delta, sample_hardware_graph, strip_outer_code_fence, with_missing_delta};
+    use prospector_core::compilers::clean_truncate_chars;
+
+    #[test]
+    fn clean_truncate_never_cuts_mid_word_p1_4() {
+        let s = "alpha beta gamma delta epsilon zeta\nsecond line here";
+        let out = clean_truncate_chars(s, 20);
+        assert!(out.chars().count() <= 21, "{out}");
+        assert!(out.ends_with('\u{2026}'), "{out}");
+        assert!(!out.contains("del") || out.contains("delta"), "mid-word cut: {out}");
+    }
+
+    #[test]
+    fn missing_facts_delta_only_for_unmentioned_facts_p1_4() {
+        let graph = sample_hardware_graph();
+        // Body mentioning nothing: warrant delta must appear, capped <=1400.
+        let delta = missing_facts_delta(&graph, "# Spec\nNothing relevant here.", 1400);
+        assert!(delta.chars().count() <= 1401, "delta too long: {}", delta.chars().count());
+        assert!(delta.contains("Warrant"), "missing warrant delta: {delta}");
+        // Body already covering the warrant: no Warrant delta lines.
+        let body = "Li-SOCl2 achieves 24-month life at -20C. Passivation dip buffered by hybrid capacitor. Verify capacitor leakage at +60C summer peak. Saft LS14500 datasheet winter";
+        let delta2 = missing_facts_delta(&graph, body, 1400);
+        assert!(!delta2.contains("Warrant for"), "mentioned warrant repeated: {delta2}");
+        // Whole document stays <= 8000 with delta appended.
+        let doc = with_missing_delta(&"x".repeat(6500), &graph);
+        assert!(doc.chars().count() <= 8001, "doc too long: {}", doc.chars().count());
+    }
+
+    #[test]
+    fn micro_dsl_polish_reply_is_rejected_p1_4() {
+        assert!(looks_like_micro_dsl("ASK: why?\nVETO: no x\nCAP: budget <= 3 USD HARD"));
+        assert!(!looks_like_micro_dsl("# Spec\n## 1. Primary\nComplete prose here."));
+    }
 
     #[test]
     fn strip_outer_code_fence_handles_fenced_and_plain_bodies() {
