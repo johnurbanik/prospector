@@ -1120,16 +1120,23 @@ fn grill_us_projection(g: &ProspectGraph) -> serde_json::Value {
         "mode": "grill-us",
         "modules": modules,
         "morphology": morphology,
+        // Locked dimension -> option is a public commitment teammates are
+        // meant to grill (and the Studio renders it in the Zwicky matrix);
+        // nogoods/option-costs stay host-side.
+        "morphology_commitments": { "locked": g.morphology_commitments.locked },
         "probe_history": probe_history,
     })
 }
 
 /// ADR-0001 strict guest projection for `--mode soka`: a close-other sees
-/// ONLY blinded mirror prompts — decision/criteria titles and ordinal
-/// ranks. No selected answers, rationales, arguments, morphology,
-/// scenarios, seams or any other host text.
+/// ONLY blinded mirror prompts — decision/criteria titles and candidates,
+/// alphabetically ordered with no host ranks. No selected answers,
+/// rationales, arguments, morphology, scenarios, seams or other host text.
 fn soka_projection(g: &ProspectGraph) -> serde_json::Value {
-    let mirror_prompts: Vec<serde_json::Value> = g
+    // Blinded ordering: prompts carry NO priority/volatility ranks (that
+    // would hand the guest the host's importance ordering) and are sorted
+    // alphabetically by title so graph order leaks nothing either.
+    let mut mirror_prompts: Vec<serde_json::Value> = g
         .modules
         .iter()
         .flat_map(|m| {
@@ -1140,13 +1147,20 @@ fn soka_projection(g: &ProspectGraph) -> serde_json::Value {
                     "module_id": m.id,
                     "module_name": m.name,
                     "status": d.status,
-                    "priority_rank": d.priority_rank,
-                    "volatility_rank": d.volatility_rank,
                     "candidates": d.candidates,
                 })
             })
         })
         .collect();
+    fn field_str<'a>(v: &'a serde_json::Value, field: &str) -> &'a str {
+        v.get(field).and_then(|x| x.as_str()).unwrap_or("")
+    }
+    mirror_prompts.sort_by(|a, b| {
+        field_str(a, "title")
+            .cmp(field_str(b, "title"))
+            .then_with(|| field_str(a, "module_name").cmp(field_str(b, "module_name")))
+            .then_with(|| field_str(a, "decision_id").cmp(field_str(b, "decision_id")))
+    });
     serde_json::json!({
         "id": g.id,
         "title": g.title,
@@ -1297,6 +1311,53 @@ mod tests {
         assert!(!ShareMode::Soka.allows_graph_mutation());
         assert!(!ShareMode::GrillUs.allows_graph_mutation());
         assert!(ShareMode::Canvas.allows_graph_mutation());
+    }
+
+    #[test]
+    fn soka_projection_is_blinded_mirror_only() {
+        let g = crate::sample_check_graph();
+        let v = soka_projection(&g);
+        assert_eq!(v["mode"], "soka");
+        let prompts = v["mirror_prompts"].as_array().expect("mirror prompts");
+        assert!(!prompts.is_empty());
+        for p in prompts {
+            // Blinded: titles/candidates only — never selected answers, and
+            // never the host's priority/volatility ranking.
+            assert!(p.get("selected").is_none(), "soka prompt leaked a selection: {p}");
+            assert!(p.get("rationale").is_none());
+            assert!(p.get("priority_rank").is_none(), "soka prompt leaked priority_rank: {p}");
+            assert!(p.get("volatility_rank").is_none(), "soka prompt leaked volatility_rank: {p}");
+            assert!(p["title"].as_str().is_some_and(|t| !t.is_empty()));
+        }
+        let titles: Vec<&str> = prompts.iter().filter_map(|p| p["title"].as_str()).collect();
+        let mut sorted = titles.clone();
+        sorted.sort_unstable();
+        assert_eq!(titles, sorted, "soka prompts must be alphabetical by title");
+        assert!(v.get("modules").is_none());
+        assert!(v.get("vision_statement").is_none());
+        assert!(v.get("morphology").is_none());
+    }
+
+    #[test]
+    fn grill_us_projection_keeps_locks_but_drops_private_text() {
+        let g = crate::sample_check_graph();
+        let v = grill_us_projection(&g);
+        assert_eq!(v["mode"], "grill-us");
+        assert_eq!(v["morphology_commitments"]["locked"]["radio"], "lora_915");
+        let text = v.to_string();
+        for private in ["rationale", "Operates reliably", "grounds", "warrant"] {
+            assert!(!text.contains(private), "grill-us projection leaked '{private}': {text}");
+        }
+    }
+
+    #[test]
+    fn studio_html_contains_guest_views_and_diagnostic_cards() {
+        // Regression guard for the Studio UX dogfood pass: the embedded UI
+        // must ship the SOKA mirror view, Grill-Us probe dock and grouped
+        // diagnostic-card rendering (not the old raw issues dump).
+        for marker in ["sokaView", "probePanel", "diag-card", "buildDiagnosticCards", "mirror-card"] {
+            assert!(STUDIO_HTML.contains(marker), "studio HTML missing '{marker}'");
+        }
     }
 
     #[test]
