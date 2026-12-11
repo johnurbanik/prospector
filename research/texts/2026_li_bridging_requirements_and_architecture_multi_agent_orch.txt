@@ -1,0 +1,2332 @@
+Bridging Requirements and Architecture: Multi-Agent
+Orchestration with External Knowledge and Hierarchical
+Memory
+RUIYIN LI, School of Computer Science, Wuhan University, China
+YIRAN ZHANG, Nanyang Technological University, Singapore
+XIYU ZHOU, School of Computer Science, Wuhan University, China
+YANGXIAO CAI, School of Computer Science, Wuhan University, China
+PENG LIANG, School of Computer Science, Wuhan University, China
+WEISONG SUN, Nanyang Technological University, Singapore
+JIFENG XUAN, School of Computer Science, Wuhan University, China
+ZHI JIN, School of Computer Science, Wuhan University, China
+YANG LIU, Nanyang Technological University, Singapore
+Software architecture design is a critical yet inherently complex and knowledge-intensive phase that requires
+balancing competing quality attributes and adapting to evolving requirements. Traditionally, this process has
+been time-consuming, labor-intensive, and heavily reliant on architects, often resulting in limited exploration
+of alternative architectural decompositions and styles, especially under the pressures of agile development.
+While Large Language Model (LLM)-based agents have shown promising performance across various software
+engineering tasks, coordinating requirements analysis, multi-view modeling, and design documentation
+still requires explicit attention to consistency and decision rationale. In addition, single-agent approaches
+often yield architectural outputs with inconsistent cross-view designs or incomplete requirements coverage,
+and existing multi-agent systems lack reasoning grounded in domain-specific architectural constraints and
+quality requirements. To address these challenges, we propose MAAD (Multi-Agent Architecture Design),
+a knowledge-driven framework that orchestrates four specialized agents (i.e., Analyst, Modeler, Designer,
+and Evaluator) to autonomously transform requirements specifications into multi-view architectural models,
+documentation, and preliminary evaluation reports. MAAD incorporates Retrieval-Augmented Generation
+(RAG) to inject recognized architectural standards and patterns into the workflow and leverages a hierarchical
+memory mechanism that captures design history for iterative refinement. We evaluate MAAD through
+This research is supported by the National Natural Science Foundation of China (NSFC) with Grant No. 92582203 and
+62402348; National Research Foundation, Prime Minister’s Office, Singapore under the Campus for Research Excellence
+and Technological Enterprise (CREATE) Programme; the National Research Foundation, Singapore, and DSO National
+Laboratories under the AI Singapore Programme (AISG Award No: AISG2-GC-2023-008). The authors would also like to
+thank the architects who participated in the interviews in this study.
+Authors’ Contact Information: Ruiyin Li, ryli_cs@whu.edu.cn, School of Computer Science, Wuhan University, Wuhan,
+China; Yiran Zhang, yiran002@e.ntu.edu.sg, Nanyang Technological University, Singapore, Singapore; Xiyu Zhou,
+xiyuzhou@whu.edu.cn, School of Computer Science, Wuhan University, Wuhan, China; Yangxiao Cai, yangxiaocai@
+whu.edu.cn, School of Computer Science, Wuhan University, Wuhan, China; Peng Liang, liangp@whu.edu.cn, School
+of Computer Science, Wuhan University, Wuhan, China; Weisong Sun, weisong.sun@ntu.edu.sg, Nanyang Technologi￾cal University, Singapore, Singapore; Jifeng Xuan, jxuan@whu.edu.cn, School of Computer Science, Wuhan University,
+Wuhan, China; Zhi Jin, zhijin@pku.edu.cn, School of Computer Science, Wuhan University, Wuhan, China; Yang Liu,
+yangliu@ntu.edu.sg, Nanyang Technological University, Singapore, Singapore.
+Permission to make digital or hard copies of all or part of this work for personal or classroom use is granted without fee
+provided that copies are not made or distributed for profit or commercial advantage and that copies bear this notice and the
+full citation on the first page. Copyrights for components of this work owned by others than the author(s) must be honored.
+Abstracting with credit is permitted. To copy otherwise, or republish, to post on servers or to redistribute to lists, requires
+prior specific permission and/or a fee. Request permissions from permissions@acm.org.
+© 2026 Copyright held by the owner/author(s). Publication rights licensed to ACM.
+ACM 1557-7392/2026/0-ART0
+https://doi.org/10.1145/nnnnnnn.nnnnnnn
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+arXiv:2606.01385v2 [cs.SE] 3 Dec 2026
+
+--- PAGE ---
+
+0:2 Li et al.
+comparative experiments against MetaGPT, using quantitative architecture-level metrics across 10 case studies,
+a comparison of configurations with and without external knowledge, a comparison of four foundational
+LLMs, and interviews with six practitioners. Results show that MAAD produces more detailed architectural
+descriptions together with dedicated evaluation reports than the selected MetaGPT outputs, with differences in
+the reported structural indicators; the effects of knowledge infusion vary across metrics and cases. Furthermore,
+the quality of the generated artifacts depends on the underlying LLM’s reasoning capacity, with GPT-5.2 and
+Qwen3.5 producing more detailed artifacts than the other compared models. Practitioners regard the outputs
+as useful initial design drafts and emphasize human validation of requirements, trade-offs, and approval. The
+replication package of MAAD is available at [31] to support reproducibility and future extensions.
+CCS Concepts: • Software and its engineering → Software development techniques; Designing soft￾ware.
+Additional Key Words and Phrases: Large Language Model, Generative AI, Multi-Agent System, Architecture
+Design
+ACM Reference Format:
+Ruiyin Li, Yiran Zhang, Xiyu Zhou, Yangxiao Cai, Peng Liang, Weisong Sun, Jifeng Xuan, Zhi Jin, and Yang
+Liu. 2026. Bridging Requirements and Architecture: Multi-Agent Orchestration with External Knowledge and
+Hierarchical Memory. ACM Trans. Softw. Eng. Methodol. 0, 0, Article 0 ( 2026), 42 pages. https://doi.org/10.
+1145/nnnnnnn.nnnnnnn
+1 Introduction
+Software architecture design lies at the heart of any successful software project, defining high￾level system structures, allocating responsibilities, and prescribing interactions that satisfy both
+functional and quality attributes [3]. In practice, architects interpret stakeholder concerns, explore
+alternatives, and justify choices under technical and organizational constraints. Architectural
+models communicate those choices, and decision rationale records why a given alternative fits the
+project; both depend on sustained communication with stakeholders and development teams, not
+on blueprints alone [24, 25].
+Large Language Models (LLMs) are increasingly being investigated for architecture modeling,
+architectural knowledge retrieval, and design-decision support [10, 13, 43]. Recent approaches
+include requirements-to-architecture mapping [18], Attribute-Driven Design with human collabo￾ration [7], and collaborative LLM agents for C4 model generation [46]. These efforts target specific
+architecture activities. Coordinating requirements analysis, multi-view architecture modeling,
+documentation, and iterative review within an explicit architecture-oriented workflow remains an
+open problem.
+Here, an LLM-based agent refers to a role-specific component that leverages an LLM, task in￾structions, and contextual artifacts to perform a designated activity. A multi-agent system (MAS)
+is an orchestration of such generative agents and their artifact exchanges, rather than a system
+based on classical multi-agent coordination algorithms. By assigning agents to specialized roles
+and enabling them to reason independently and communicate iteratively, an MAS emulates the
+collaborative process of a human development team toward a shared goal. General-purpose frame￾works such as MetaGPT organize software development through roles and standard operating
+procedures [17, 20]. Their default targets are code-centric deliverables; multi-view architecture
+modeling, decision rationale, and architecture evaluation are not primary objectives. Therefore, an
+architecture-oriented workflow is essential to support its own roles, intermediate artifacts, and
+review loop.
+Orchestrating LLM agents for architecture design raises three challenges that follow from how
+generative models produce and reuse text. First, requirements may be omitted, reinterpreted, or
+assigned inconsistent identifiers as they pass between agents and artifacts. Second, separately
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:3
+generated architecture views and documents may disagree on responsibilities, interfaces, and
+constraints even when they address the same system. Third, retrieved architectural guidance and
+accumulated design history are not automatically grounded in the current requirements; agents
+may reproduce familiar architectural patterns or detailed diagrams without establishing project￾appropriate decisions. These challenges call for explicit intermediate architectural artifacts, iterative
+evaluation feedback, and requirement-grounded architectural knowledge organization.
+To this end, we propose Multi-Agent Architecture Design (MAAD), a knowledge-driven
+framework for generating and reviewing early-stage architectural artifacts. MAAD orchestrates four
+roles: the Analyst structures requirements, the Modeler constructs multi-view models, the Designer
+synthesizes architecture documentation, and the Evaluator supplies feedback and preliminary
+evaluation reports. Retrieval-Augmented Generation (RAG) [29] supplies architectural standards
+and guidance, while working, episodic, and semantic memory organize intermediate design artifacts,
+revision history, and reusable architectural design rationale across iterations [54]. The contribution
+is this integrated architecture-oriented workflow, not RAG or role specialization alone.
+We evaluate MAAD against MetaGPT, examine external-knowledge and model configurations,
+and gather practitioner feedback on the generated drafts and review reports, showing that MAAD
+produces structured early-stage architectural artifacts that practitioners view as useful design and
+review aids. Consistent with Ivers and Ozkaya [21], we position MAAD for automated artifact gen￾eration rather than replacing stakeholder-driven validation and approval. This manuscript extends
+our preliminary vision paper [52] with an implemented framework, comparative experiments, and
+practitioner interviews. Its contributions are threefold:
+● Architecture-oriented agent workflow. Four agents cover requirements analysis, multi￾view architecture modeling, documentation synthesis, and iterative review, with explicit
+responsibilities and artifact exchanges.
+● Knowledge and memory organization. External architectural knowledge is combined
+with three memory layers that organize artifacts, feedback, and design history within the
+workflow.
+● Empirical evaluation. We compare MAAD’s generated artifacts and structural metrics
+against MetaGPT as well as across knowledge-infusion and foundational-model configura￾tions, and report practitioner feedback on how these outputs fit into human-led architecture
+work.
+Organization: Section 2 introduces related studies of our work. Section 3 elaborates on the
+design of the MAAD framework, and Section 4 defines the research questions. Section 5 presents
+the results and our findings, and Section 6 discusses the results of this study. Section 7 examines the
+threats to the validity of this study. Section 8 summarizes this study and outlines the future work.
+2 Related Work
+2.1 Software Architecture Design
+Software architecture design has evolved significantly over the past few decades, transition￾ing from experience-based heuristics to systematic, model-driven engineering practices [3]. As
+systems grew in complexity, researchers introduced Architecture Description Languages (ADLs)
+to bring formality to architectural modeling and analysis. Prominent ADLs such as AADL [14]
+allow researchers and practitioners to define system components, connectors, and configurations
+systematically [35]. Model-Driven Architecture (MDA) further emphasized the transformation of ab￾stract architectural models into platform-specific implementations through model transformations,
+bridging the gap between abstract design and executable systems [36]. Building on model-driven
+engineering (MDE), Perovich et al. [41] automate architectural design transformations from explicit
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:4 Li et al.
+feature and structural models. Thus, ADLs and MDE already provide substantial automation once
+formal source models and transformation rules are defined.
+In parallel, architectural decision modeling and quality attribute-driven evaluation approaches
+like Architecture Tradeoff Analysis Method (ATAM) [23] have provided systematic ways to align ar￾chitectural choices with business goals and non-functional requirements [3]. Specifically, Kruchten’s
+“4+1” view model organizes complementary structural, behavioral, development, and deployment
+perspectives [26], while the decision view captures architectural choices, alternatives, constraints,
+and their underlying rationale [25]. Kruchten [24] further emphasizes that architects do more
+than produce blueprints, dedicating substantial effort to communicating with stakeholders and
+development teams. Following this perspective, MAAD pairs “4+1” multi-view models with explicit
+rationale documentation, and treats its ATAM-inspired evaluation report as preliminary analysis
+material rather than a substitute for stakeholder-driven ATAM workshops [23].
+2.2 Large Language Models for Software Architecture Design
+Large Language Models (LLMs) have received significant attention across software develop￾ment [30], and recent reviews [13, 43] show growing adoption across architectural tasks such as
+architectural pattern detection and decision support. At the same time, empirical evidence indicates
+that off-the-shelf LLMs remain prone to hallucinations and incomplete architectural knowledge,
+calling for verified knowledge sources and structured evaluation frameworks [13, 44].
+Most existing approaches target individual architecture activities along the design pipeline. For
+requirements and visual modeling, prior studies examine LLM-assisted requirements drafting [40],
+early requirements-to-architecture mapping [12], and UML diagram generation and assessment [38,
+49]. While conversational LLMs (e.g., ChatGPT) paired with notations such as PlantUML and
+Mermaid simplify standalone diagram rendering, they neither enforce cross-view consistency
+nor tie models to design rationale. For architectural decision-making, Dhar et al. [10] found that
+zero-shot LLM generation of architecture decision records still falls short of human reasoning. More
+structured methods address this gap by coupling LLMs with explicit decision frameworks: ARLO [18]
+maps requirements to a configurable choice matrix solved via integer linear programming, and
+Cervantes et al. [7] embed LLMs into Attribute-Driven Design (ADD) with human guidance. Recent
+preprints also explore LLM support specifically for quality attributes: Capilla et al. [6] evaluate
+LLM-assisted analysis of ATAM quality-attribute scenarios (identifying risks, sensitivity points,
+and trade-offs), while QUARE [8] uses quality-specialized LLM agents with dialectical negotiation
+to balance competing quality attributes during requirements engineering. Yet these methods focus
+on specific artifacts rather than coordinating requirements, multi-view models, documentation,
+and review end to end.
+LLM-based multi-agent systems (MAS) offer a natural mechanism for coordinating such multi￾step SE activities [5, 17]. However, general-purpose frameworks such as MetaGPT [20] target
+code-centric deliverables, and role-simulation libraries such as TinyTroupe [37] lack architecture￾specific artifact contracts. In concurrent work, Szczepanik and Chudziak [46] apply collaborative
+LLM agents to generate and check C4 views, focusing primarily on structural diagrams. Extending
+our preliminary vision [52], MAAD instead coordinates requirements structuring, “4+1” multi￾view architecture modeling, rationale documentation, and iterative evaluation through external
+architectural knowledge and hierarchical memory, aligning with recent calls to ground GenAI
+support in concrete architecting workflows [21].
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:5
+2.3 Conclusive Summary
+Table 1 summarizes the representative studies, their scope and gaps, and comparisons with
+our work. The table is organized into four columns: Theme, Previous Studies, Scope and Gap, and
+Comparison.
+Overall, prior studies on architecture design and LLM-based SE can be broadly grouped into three
+themes. First, traditional software architecture research focuses on modeling methodologies, MDE
+transformations, and evaluation frameworks, which automate structured model transformations but
+require upfront formalization or substantial manual effort when starting from unstructured natural￾language requirements. Second, recent LLM-based approaches have demonstrated promising
+capabilities in specific architectural tasks (e.g., requirement drafting, UML diagramming with
+PlantUML/Mermaid, and ADR generation), yet lack an integrated workflow that connects multi￾view architecture modeling, documentation, and iterative review. Third, although multi-agent
+systems and role-definition libraries support task decomposition and collaboration, existing MAS
+frameworks are either code-centric or focused on specific structural views (e.g., C4 models), without
+combining “4+1” modeling, rationale documentation, external architectural knowledge, and iterative
+quality-attribute review.
+To bridge this workflow gap, we propose MAAD, a knowledge-driven multi-agent framework for
+generating and reviewing early-stage architectural artifacts. By orchestrating specialized agents,
+integrating retrieval-augmented domain knowledge, and enabling iterative evaluation with hi￾erarchical memory, MAAD connects requirements analysis, multi-view architecture modeling,
+documentation, and review within an explicit architecture-oriented workflow.
+3 MAAD Framework
+In this section, we present the MAAD framework in three parts. First, we provide an overview
+of the MAAD framework in Section 3.1. Second, we describe the design details of the constituent
+agents of MAAD in Section 3.2. Third, we introduce the hierarchical memory mechanism for the
+MAAD framework in Section 3.3.
+3.1 Overview
+The MAAD framework implements a knowledge-driven, iterative, multi-agent pipeline that
+autonomously transforms a Software Requirements Specification (SRS) into a candidate architecture
+description (see Figure 1). MAAD comprises four specialized agents—Analyst, Modeler, Designer,
+and Evaluator—each equipped with perception, reasoning, memory, and action capabilities. These
+agents interact through a shared artifact pool, draw on external knowledge infusion, and remain
+model-agnostic so that the pipeline can run on either proprietary or open-sourced foundation
+LLMs (evaluated in Section 4.2.4). Although Section 3.2 details the agents in workflow order, we
+highlight the Evaluator upfront because it acts as a cross-stage quality gate throughout the pipeline:
+it iteratively assesses intermediate requirements, models, and documentation for requirement
+alignment and internal consistency, and finally produces system-level preliminary evaluation
+reports.
+Rather than an arbitrary split, the four roles mirror core activities in established architecture
+workflows [2, 3, 52], mapping each major intermediate deliverable to a dedicated agent (see Table 2).
+Specifically, the Analyst structures raw requirements; the Modeler performs architectural abstraction,
+selecting patterns and tactics to construct multi-view UML models; and the Designer translates those
+high-level views into developer- and operations-facing documentation, including interface contracts,
+data schemas, deployment specifications, and decision rationale. Separating the Modeler from the
+Designer—instead of tasking one agent with generating diagrams, full technical documentation, and
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:6 Li et al.
+Table 1. Comparison of Previous Studies and Our Work
+Theme Previous Studies Scope and Gap Comparison
+Software Ar￾chitecture De￾sign
+Systematic design,
+modeling, and evalua￾tion, including ADLs
+such as AADL [14, 35],
+model-driven ap￾proaches [36, 41],
+“4+1” and decision
+views [25, 26], and
+ATAM [23].
+ADLs and MDE automate
+transformations over
+formal models, but require
+upfront formalization and
+intensive expert effort to
+bridge natural-language
+requirements, rationale,
+and evaluation.
+Unlike MDE solutions
+that transform explicit
+source models, MAAD
+automates early-stage
+artifact generation and
+review directly from
+natural-language require￾ments while preserving
+multi-view and decision
+principles.
+LLMs for Soft￾ware Engineer￾ing and Archi￾tecture
+LLMs for SE [30], require￾ments drafting [40], UML
+modeling [38, 49] with
+notations (PlantUML, Mer￾maid), knowledge/ADR
+tasks [10, 44], decision￾guided design (ARLO [18],
+ADD [7]), and quality￾attribute evaluation and
+negotiation [6, 8].
+Mostly task-specific or
+single-agent; conversa￾tional LLMs (e.g., Chat￾GPT) with PlantUML or
+Mermaid render stan￾dalone diagrams without
+ensuring cross-view con￾sistency, rationale, or
+structured review.
+Beyond standalone di￾agramming with con￾versational LLMs and
+notations (PlantUML/Mer￾maid) or single-task sup￾port, MAAD provides a
+unified pipeline from re￾quirements to multi-view
+architecture modeling,
+documentation, and itera￾tive evaluation.
+Multi-Agent
+Systems for
+Software Engi￾neering
+MAS frameworks (e.g.,
+MetaGPT [20], SE agent
+workflows [5, 17]), role￾simulation libraries (e.g.,
+TinyTroupe [37]), and col￾laborative C4 agents [46].
+General MAS are code￾centric, persona libraries
+lack architectural con￾tracts, and C4 agents
+focus on structural views
+without full “4+1” doc￾umentation, knowledge
+grounding, and trade-off
+review.
+Rather than generic role
+libraries (e.g., TinyTroupe)
+or code-centric pipelines
+(e.g., MetaGPT), MAAD
+couples architecture￾specific roles with RAG￾based domain knowledge,
+hierarchical memory, and
+an Evaluator agent for
+iterative review.
+self-checks simultaneously—prevents loss of focus in long contexts across ten diagram categories
+and multi-section specifications, enables targeted patch-based revisions on models versus text, and
+avoids self-validation bias by delegating quality checks to an independent Evaluator.
+As shown in Figure 1, the workflow begins when the system receives the SRS as input. (1) The
+Analyst agent analyzes the SRS to identify and extract key requirement elements, and decomposes
+the specification into structured requirements artifacts. These artifacts are subsequently assessed
+by the Evaluator agent to ensure the completeness of requirements coverage, correctness of require￾ments interpretation, and consistency among extracted requirements and domain constraints. (2)
+The Modeler agent transforms analyzed requirements into multi-view architectural models based
+on “4+1” architecture view models proposed by Kruchten [26], which is a widely used architecture
+description. The resulting artifacts are again evaluated by the Evaluator agent to verify their quality
+and alignment with the requirements artifacts. (3) The Designer agent perceives the validated
+artifacts generated by both the Analyst and Modeler agents. Using these inputs, it synthesizes the
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:7
+Table 2. Inputs, core responsibilities, and main outputs of the four MAAD agents
+Agent Primary Inputs Core Responsibility Main Outputs
+Analyst Raw SRS, semantic memory Extract requirements and
+isolate architectural drivers
+Structured FR, NFR, and ASR
+artifacts
+Modeler Validated FR/NFR/ASRs, RAG
+knowledge, memory
+Select patterns/tactics and
+construct “4+1” views
+Multi-view PlantUML di￾agrams and QA trade-off
+summary
+Designer Validated FR/NFR/ASRs,
+UML views, RAG knowledge,
+memory
+Synthesize technical/deploy￾ment specs, traceability, and
+rationale
+Draft architecture document
+(APIs, schemas, deployment,
+rationale)
+Evaluator Stage drafts (in-loop); SRS
+and all artifacts (final)
+Validate stage outputs for
+refinement and run system￾level analysis
+Stage feedback JSONs, mis￾match report, and ATAM￾inspired report
+Software Projects
+Authoritative Literature
+Architecture Design
+Expert Knowledge
+Analyst Modeler Designer
+Open-source LLMs
+Closed-source LLMs
+···
+Support
+······
+Functional requirements
+Non-Functional requirements
+Architecturally significant requirements
+Architecture documentation
+Architecture views
+Architecture specification
+Use case diagram
+Class diagram
+······
+Mismatch analysis report
+Input Output
+Output
+ATAM evaluation report
+Architecture constraints
+······
+Evaluator
+Output
+Knowledge Source Artifacts Pool
+Output
+Output
+Feedback ① Feedback ③
+Feedback ② ① ② ③
+④
+RAG
+Store Experience
+Reinforce
+Software Requirements Specification Artifacts & Reports
+Working Memory
+Working Memory
+Working Memory
+Multi-agent Workspace
+Knowledge Infusion
+Records, 
+Summaries, …
+Semantic Memory
+Episodic Memory
+Foundation Models
+Fig. 1. Overview of the MAAD Framework
+final architecture documentation. Likewise, the Evaluator agent performs quality assessment on
+the produced artifacts before they are finalized. (4) Throughout the process, the Evaluator agent
+continuously assesses artifacts at each stage and performs a final system-level evaluation, producing
+two key outputs: an ATAM-inspired preliminary evaluation report and a mismatch analysis report.
+These reports highlight architectural trade-offs and identify potential inconsistencies or deviations
+between the generated architecture artifacts and the original requirements.
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:8 Li et al.
+The process is an iterative and feedback-driven workflow. At each stage, artifacts are evaluated
+before being accepted, and feedback is used to request revisions. Completion of this loop is not
+evidence of satisfaction of runtime quality attributes. MAAD incorporates a hierarchical memory
+mechanism [54]. Each agent maintains a working memory that stores the current architecture
+design context, intermediate artifacts, and evaluation feedback required for ongoing reasoning and
+decision-making during iterative design activities. In addition, each agent maintains an episodic
+memory that records architectural design experiences generated during agent interactions. At the
+framework level, a shared semantic memory stores generalized architectural knowledge distilled
+from past knowledge sources (e.g., software projects, architecture design references, authoritative
+literature, and expert knowledge), and all agents can access and retrieve the relevant architectural
+knowledge from the shared semantic memory. This memory mechanism organizes knowledge
+for reuse and makes earlier feedback available during subsequent refinement stages. As a result,
+the collaborative multi-agent process enables the MAAD framework to synthesize a candidate
+architecture description with model-generated review feedback from the initial SRS.
+We use autonomous execution to describe the generation mode: agents perform their assigned
+tasks and exchange refinement feedback without requiring a human to author each intermediate
+artifact. This execution mode remains compatible with human oversight. Stakeholders validate the
+requirements and their priorities, and architects review the generated alternatives, rationale, and
+risks before accepting a design. Section 6.2 further explains where these responsibilities enter the
+broader architecting workflow.
+3.2 Agent Design
+3.2.1 Analyst Agent. The Analyst agent is responsible for interpreting the Software Requirements
+Specification (SRS) and producing structured requirements artifacts. Specifically, it produces three
+types of requirements artifacts: Functional Requirements (FRs), Non-Functional Requirements (NFRs),
+and Architecturally Significant Requirements (ASRs). These artifacts are stored in the shared artifact
+pool and subsequently consumed by downstream agents in the architecture design pipeline.
+The Analyst agent performs requirements analysis through a structured reasoning process guided
+by prompts and supported by external knowledge (see Section 3.2.5). It first parses the SRS to
+extract requirement statements expressed in natural language, which are then classified into FRs
+and NFRs. FRs describe the system’s functional behavior, while NFRs capture QAs and constraints,
+such as performance, reliability, security, and scalability. Importantly, architectural significance is
+an orthogonal property rather than a mutually exclusive third category alongside FRs and NFRs [3]:
+both FRs and NFRs can qualify as ASRs whenever they shape core module decomposition, impose
+cross-cutting constraints, or trigger consequential QA trade-offs (e.g., a strict latency target affecting
+caching and deployment, unlike a local UI label preference). Building on the extracted FRs and
+NFRs, the agent isolates this architecturally significant subset into a dedicated ASR artifact so that
+downstream agents explicitly prioritize key architectural drivers.
+Prompt Design. The Analyst agent uses two structured prompts to extract and refine re￾quirements from the SRS, each executed as a single unified prompt rather than separate per-rule
+sub-prompts. Prompt 1 encodes domain knowledge about requirements engineering and archi￾tectural analysis while enforcing a deterministic output structure. Beyond listing high-level ASR
+indicators, the full prompt grounds ASR identification by combining concrete requirement tem￾plates, injected reference knowledge, and semantic memory with mandatory per-ASR justification
+fields—requiring the agent to explicitly record the architectural impact (e.g., on decomposition,
+communication patterns, or technology choices), affected QAs, architectural constraints, rationale,
+and dependencies/conflicts. Prompt 2 supports iterative architecture refinements based on feedback
+from the Evaluator agent (see Section 3.2.4). To ensure consistency and machine-readability of
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:9
+generated artifacts, the prompts explicitly restrict LLMs to generate outputs that strictly conform
+to a predefined Markdown format, without additional explanations or reasoning traces. This con￾straint reduces output variability and ensures that generated artifacts can be consistently parsed
+and consumed by downstream agents. Note that the prompt boxes throughout Section 3.2 present
+condensed summaries of core task instructions and output schemas; all verbatim system prompts
+(including the Evaluator’s stage-level review prompts) are provided in our replication package [31].
+Iterative Refinement and Memory Integration: The Evaluator agent assesses the artifacts
+generated by the Analyst agent via a dedicated requirement-review prompt enforcing a multi-point
+checklist (covering ASR relevance, FR atomicity, NFR measurability, ambiguity, testability, and inter￾requirement conflicts) and returns structured JSON feedback (issues_found) specifying affected
+requirement_ids, severity levels, and concrete revision suggestions. The Analyst agent selectively
+refines the identified issues in subsequent iterations via Prompt 2: for flagged conflicts, compatible
+numeric targets are reconciled into a unified entry with the original requirement IDs recorded
+under Dependencies/Conflicts, whereas irreconcilable items are marked DEPRECATED alongside
+a reconciled replacement while all unflagged requirements remain verbatim. This feedback-driven
+refinement process improves the clarity, completeness, and architectural relevance of requirements
+artifacts, ensuring their suitability for downstream architectural modeling and architectural design.
+Prompt 1: Simplified Prompt of the Analyst Agent for Requirements Extraction
+Role: Requirements analysis expert.
+Input: Requirements Document (SRS); Domain Knowledge Reference; Past Architectural Lessons (Semantic Memory).
+Task: 1. Extract Functional Requirements (FR); 2. Extract Non-Functional Requirements (NFR); 3. Identify
+Architecturally Significant Requirements (ASR).
+Classification Rules: 1. FRs describe system behaviors and operations; 2. NFRs describe quality attributes
+and operational constraints; 3. ASRs are requirements that significantly influence architectural decisions.
+Indicators of ASRs include: strong architectural constraints; cross-cutting concerns; quality attribute
+trade-offs; high-risk or high-value requirements.
+Output: Generate three structured artifacts in Markdown format.
+Prompt 2: Simplified Prompt of the Analyst Agent for Requirements Refinement
+Role: Requirements refinement expert.
+Input: Requirements Document (SRS); Current FR/NFR/ASR Artifacts; Evaluator Feedback (JSON); Domain Knowledge
+Reference; Past Architectural Lessons (Semantic Memory).
+Task: Apply evaluator feedback to refine Functional Requirements (FR), Non-Functional Requirements (NFR),
+and Architecturally Significant Requirements (ASR).
+Refinement Rules: 1. Process each issue in Evaluator feedback sequentially; 2. Modify only the requirement
+identified by requirement_id; 3. Preserve JSON schema structure, IDs, formatting, and traceability; 4. Do not
+invent or infer missing information; 5. Split, merge, deprecate, or reword requirements only when explicitly
+instructed; 6. Preserve all unrelated content verbatim.
+Special Handling: 1. Add lineage notes when requirements are decomposed; 2. Resolve conflicts only as
+instructed; 3. Include owner/next-action tags if provided in feedback.
+Output: Generate updated FR, NFR, and ASR artifacts in the original Markdown format.
+3.2.2 Modeler Agent. The Modeler agent transforms analyzed requirements into a structured,
+multi-view architectural representation that bridges requirements and system design. Within the
+MAAD pipeline, the Modeler agent utilizes architectural knowledge through the RAG technique [29]
+(see Section 3.2.5) to construct “4+1” view models [26], including Scenario View, Logical View, Process
+View, Development View, and Physical View. These view models are generated as PlantUML diagrams,
+enabling both human interpretability and machine verifiability. Generating all five perspectives
+establishes full multi-view coverage and enables cross-view consistency checking across structural,
+behavioral, development, and deployment boundaries, while architects remain free to inspect or
+present only the subset of views relevant to specific stakeholders. Rather than replacing “4+1” with
+a standalone decision view, MAAD treats structural/behavioral views (what the architecture is)
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:10 Li et al.
+and decision rationale (why options are chosen) [25] as complementary across the Modeler and
+Designer.
+Guided by structured prompts and supported by semantic memory, the Modeler agent performs
+architecture modeling through a systematic reasoning process. First, without hardcoding domain￾specific priorities, it analyzes the project’s NFRs and ASRs to identify key QAs (e.g., performance,
+scalability) and potential trade-offs among QAs, selects appropriate architectural patterns (e.g.,
+layered, microservices), and derives architectural patterns and tactics that address specific quality
+concerns. Subsequently, the Modeler agent derives architectural elements (e.g., domain entities,
+components) and organizes them into the “4+1” views. Each view adheres to strict rules (e.g.,
+naming, traceability, and cross-view consistency), ensuring naming consistency and traceability to
+requirements. The use of PlantUML supports automated parsing, validation, and aggregation of
+diagrams into view-specific artifacts.
+Prompt Design. The Modeler agent employs structured prompts for both generation and
+refinement. Prompt 3 encodes architectural design knowledge (e.g., QA analysis, architectural
+patterns, and tactics) and enforces strict output constraints. Specifically, it requires to (1) derive
+architectural decisions from FRs, NFRs, and ASRs, (2) explicitly reason about QAs and trade-offs, and
+(3) produce exactly ten categories of standardized UML diagrams in PlantUML syntax aligned with
+the “4+1” view models (one Scenario view, three Logical views (Class, Object, State), three Process
+views (Activity, Sequence, Collaboration), two Development views (Package, Component), and one
+Physical view (Deployment)). The output format is strictly constrained to ensure compatibility with
+downstream processing. Prompt 4 enables iterative improvement based on structured feedback from
+the Evaluator agent. This prompt enforces a patch-based editing strategy, requiring modifications
+only to affected diagram fragments, thereby preserving previously validated content and preventing
+unintended inconsistencies in other parts of the architecture model.
+Prompt 3: Simplified Prompt of the Modeler Agent for Architecture Generation
+Role: Software architect.
+Input: Functional Requirements (FRs); Non-Functional Requirements (NFRs); Architecturally Significant
+Requirements (ASRs); Domain Knowledge Reference; Past Architectural Decisions (Semantic Memory).
+Task: 1. Summarize the proposed software architecture; 2. Analyze quality attributes and architectural
+trade-offs; 3. Recommend suitable architectural patterns and tactics; 4. Generate PlantUML diagrams based
+on the “4+1” architectural view model.
+Architecture Analysis: Identify key quality attributes (e.g., scalability, security, maintainability) and
+explain how they influence architectural decisions, risks, and trade-offs.
+Architecture Design: Select appropriate architectural patterns (e.g., Microservices, Layered), tactics, and
+justify them using FRs, NFRs, and ASRs.
+Diagram Generation: Generate consistent PlantUML diagrams for the 4+1 architectural views.
+Diagram Rules: Maintain consistent naming across diagrams; represent constraints and quality concerns;
+include architectural annotations, stereotypes, and deployment details where necessary.
+Output: Produce structured architectural analysis and PlantUML syntax organized by the 4+1 architectural
+views.
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:11
+Prompt 4: Simplified Prompt of the Modeler Agent for Architecture Refinement
+Role: Software architect.
+Input: Requirements Document (SRS); Existing UML Diagrams; Evaluator Feedback; Reference Knowledge; Past
+Modeling Lessons (Semantic Memory).
+Task: Revise previously generated UML diagrams according to Evaluator feedback while preserving overall
+consistency and correctness.
+Core Rules: 1. Treat the task as a patch operation rather than regeneration; 2. Only modify diagrams explicitly
+referenced in Evaluator feedback; 3. Preserve all unchanged PlantUML blocks; 4. Maintain naming, IDs, syntax
+validity, and cross-diagram consistency.
+Modification Rules: 1. Apply minimal localized edits based on the Evaluator feedback; 2. Add required 3-line
+analysis plans and compact notes only to modified diagrams; 3. Record assumptions when ambiguity exists; 4.
+Use conservative fixes for syntax/parsing issues.
+Consistency Rules: 1. Preserve original diagram ordering and formatting; 2. Ensure valid PlantUML syntax; 3.
+Keep unchanged diagrams identical to the original input; 4. Abort modifications and return original diagrams
+unchanged if unauthorized edits are detected.
+Output: Generate one Markdown file containing all UML diagrams, with only evaluator-authorized modifications
+applied.
+Iterative Refinement and Memory Integration. The Modeler agent operates iteratively in
+coordination with the Evaluator agent. Once the initial UML diagrams are generated, the Evaluator
+immediately audits syntactic validity, cross-diagram consistency, and alignment with QA/ASR
+constraints (while system-level QA scenario generation and trade-off walkthroughs are subsequently
+synthesized in Prompt 8; see Section 3.2.4). Based on Evaluator feedback (e.g., incompleteness
+or requirements misalignment), Prompt 4 incrementally refines the architecture by updating
+only the relevant parts, running autonomously without human intervention between rounds until
+passing validation or reaching a cap of three refinement iterations. Any ambiguities that cannot
+be resolved from the SRS alone are logged as explicit assumptions (A#) inside diagram notes for
+subsequent human review. This fine-grained revision mechanism reduces unintended modifications
+to previously validated architectural elements and improves traceability across iterations.
+Throughout this process, the agent maintains episodic memory that records modeling iterations,
+feedback, and revisions, and leverages semantic memory to retrieve prior architectural knowledge
+and experience. This integration of episodic and semantic memory enables continuous improvement
+in requirements alignment, diagram consistency, and architectural completeness, producing a
+cohesive architecture model that serves as a reliable foundation for subsequent design stages.
+3.2.3 Designer Agent. The Designer agent synthesizes a draft architecture document by integrating
+analyzed requirements artifacts from the Analyst agent and the multi-view architectural models
+produced by the Modeler agent. It bridges high-level architectural abstractions and implementable
+system design by producing a detailed, developer- and operations-oriented documentation, includ￾ing interface definitions, deployment configurations, data schemas, and traceability mappings, all
+stored in the shared artifact pool for subsequent validation and iteration.
+Given these inputs, the Designer agent constructs a coherent architecture description aligned
+with the “4+1” view model and incrementally refines it into detailed technical specifications, such
+as component responsibilities, technology selections, and interface contracts. This agent supports
+traceability by explicitly linking architectural elements and design decisions to corresponding
+requirements. It further specifies operational aspects such as deployment configurations, scalability
+strategies, and operational configurations. Quality attributes (e.g., security and reliability) are
+systematically incorporated based on both requirement constraints and retrieved architectural
+knowledge. The final output is a structured architecture documentation accompanied by artifacts
+intended to inform subsequent development and operations planning after review.
+Prompt Design. The Designer agent employs structured prompts for both generation and refine￾ment. Prompt 5 organizes the output into predefined sections (Sections A–L), such as executive
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:12 Li et al.
+summary, traceability, architecture overview, detailed technical design, deployment, observability,
+testing, and trade-off analysis. To ensure that the generated architecture documentation is coherent,
+usable, and explicitly linked to architectural decisions, the prompt enforces multiple constraints:
+(1) a structured traceability-and-rationale matrix (Section B) explicitly binds each FR/NFR/ASR
+identifier to the corresponding UML diagram elements (title:IDs), components, concrete deliver￾able files (e.g., openapi.yaml, internal contracts, SQL DDLs, deployment manifests), and decision
+rationale; (2) technology choices must compare multiple technology options through explicit trade￾offs and justify the selected stack against the relevant requirements (Sections D and J) [25]; (3)
+interfaces, data models, and deployment plans must be expressed as syntactically valid configura￾tions that reference consistent UML element IDs without re-generating PlantUML source; and (4)
+an end-of-document acceptance checklist verifies cross-section completeness. Whereas the Modeler
+addresses quality attributes structurally through patterns and tactics in UML views, Prompt 5
+translates those QAs and architectural choices into concrete API, schema, security, and operational
+specifications: the qualities named in Prompt 5 (e.g., scalability, reliability, security, observability)
+establish baseline operational sections, while project-specific quality attributes are governed by
+the project’s SRS and traced across Sections A, B, D, and J. The prompt also incorporates
+external knowledge (see Section 3.2.5) and prior design experience retrieved from semantic memory
+to guide architectural decisions and promote reuse of validated architectural patterns. Prompt 6
+supports iterative improvement based on feedback from the Evaluator agent. It strictly constrains
+modifications to only the artifacts identified in the Evaluator feedback and requires each change to
+be annotated with issue identifiers and rationale. This mechanism preserves previously validated
+content while enabling precise corrections.
+Iterative Refinement and Memory Mechanisms. The Designer agent operates iteratively
+in coordination with the Evaluator agent. After each iteration, the Evaluator’s documentation￾review prompt audits FR/NFR/ASR traceability, cross-section alignment, and consistency with the
+Modeler’s UML diagrams, and emits structured JSON issues. The agent then performs targeted
+revisions via Prompt 6 based on the feedback, updating only the affected sections to preserve
+previously validated architectural content across refinement iterations.
+Throughout the process, the agent maintains episodic memory to record inputs, generated artifacts,
+feedback, and revisions. It also distills reusable design insights (e.g., technology selection rationale
+and documentation practices) and stores them in semantic memory. This memory integration of
+episodic and semantic memory enables continuous improvement and knowledge reuse across tasks.
+By combining structured prompt guidance, strict output constraints, iterative refinement, and
+memory-driven knowledge reuse, the Designer agent produces internally consistent, requirement￾traceable, and deployment-specifiable architecture documentation that faithfully reflects both
+system requirements and architectural intent.
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:13
+Prompt 5: Simplified Prompt of the Designer Agent for Architectural Documentation Generation
+Role: Software design expert.
+Input: Requirements Document (SRS); UML Diagrams; Reference Knowledge; Past Architectural Decisions (Semantic
+Memory).
+Task: Design a production-ready architectural document aligned with requirements and UML diagrams, including
+detailed technical, operational, and deployment guidance for development teams.
+Core Requirements: 1. Provide architecture overview, traceability, detailed subsystem design, APIs, data
+schemas, deployment, security, observability, testing, migration, and trade-off analysis; 2. Ensure every
+FR/NFR/ASR is traceable to architecture artifacts; 3. Include technology recommendations with justification
+linked to ASR/NFR IDs; 4. Generate architecture artifacts for both software development and system operation.
+Architectural Focus: architectural patterns; deployment topology; API/interface contracts; scalability;
+reliability; security; observability; CI/CD; Kubernetes deployment; database consistency.
+Quality Rules: use concise technical language; provide syntactically valid configuration/code snippets;
+specify technology version ranges; record assumptions and conflicts explicitly.
+Output: Generate a complete architectural documentation in Markdown format.
+Prompt 6: Simplified Prompt of the Designer Agent for Architecture Refinement
+Role: Software design expert.
+Input: Requirements Document (SRS); UML Diagrams; Evaluator Feedback; Reference Knowledge; Existing
+Architecture Document; Past Architectural Lessons (Semantic Memory).
+Task: Refine the existing architecture documentation based on Evaluator feedback while preserving all
+unchanged content verbatim.
+Core Rules: 1. Modify only sections or artifacts explicitly referenced in Evaluator feedback; 2. Preserve
+document structure and unchanged text exactly; 3. Apply minimal edits necessary to resolve issues; 4. Add
+inline notes for each fix and maintain a changelog/revision log.
+Technical Fix Requirements: 1. Update or generate missing artifacts such as OpenAPI specs, internal
+contracts, SQL DDLs, Kubernetes manifests, or traceability matrices when flagged; 2. Ensure all added
+code/configuration snippets are syntactically valid; 3. Maintain consistency across APIs, deployment, data
+models, and architecture descriptions.
+Traceability and Validation: 1. Ensure all FR/NFR/ASR requirements are traceable; 2. Re-run acceptance
+criteria verification after modifications; 3. Record unresolved conflicts or assumptions in the designated
+section.
+Output: Generate a single updated Architecture Documentation in Markdown format.
+3.2.4 Evaluator Agent. The Evaluator agent functions as the quality assurance and validation
+component within the MAAD framework. It systematically assesses requirements specifications, ar￾chitectural models, and design documents to ensure requirements relevance, cross-view consistency,
+traceability completeness, and architecture-SRS alignment. By enforcing rigorous validation criteria
+and providing structured feedback, the Evaluator agent supports continuous quality improvement
+of the output artifacts across all stages. Specifically, the evaluation process is guided by rule-based
+reasoning encoded in prompts and augmented by external reference knowledge. The Evaluator
+agent performs structured checks, including requirement-to-architecture traceability, consistency,
+and validation that architectural tactics address the QAs specified in the SRS. At the architecture
+level, it further applies scenario-based analysis, risk identification, and trade-off assessment inspired
+by ATAM. It also derives quantitative indicators, such as mismatch counts and coverage metrics, to
+support metric-supported architecture quality assessment.
+The Evaluator agent operates at multiple stages in the workflow. First, it examines the require￾ments artifacts (FRs, NFRs, and ASRs) produced by the Analyst agent, checking properties such as
+clarity, atomicity, measurability, and architectural relevance. Second, it assesses the architectural
+models generated by the Modeler agent, verifying syntactic validity and semantic consistency of
+UML diagrams, and traceability to requirements. Third, it reviews the architecture documentation
+synthesized by the Designer agent, ensuring technical completeness, internal coherence, and imple￾mentability. Finally, it conducts an evaluation by comparing the synthesized architecture against
+the original SRS, producing an ATAM-inspired preliminary architecture evaluation report and a
+requirements-architecture mismatch analysis report.
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:14 Li et al.
+Prompt Design. The Evaluator agent employs task-specific prompts to standardize evaluation
+procedures and outputs. Requirement evaluation prompts enforce checklists that assess whether re￾quirements are clearly defined, testable, internally consistent, and aligned with domain constraints
+and architectural objectives. The prompts further require structured outputs containing identified
+issues, affected requirement identifiers, severity levels, and recommended revisions. Design evalua￾tion prompts incorporate validation rules for diagram parsing, cross-diagram consistency checks,
+and traceability analysis. For system-level evaluation, Prompt 7 and Prompt 8 generate a mismatch
+analysis report and an ATAM-inspired preliminary assessment, both with standardized structures
+and explicit requirement references. These prompts also produce machine-readable outputs (e.g.,
+JSON files) for downstream processing.
+Prompt 7: Simplified Prompt of the Evaluator Agent for Architecture-Requirements Mismatch Analysis
+Role: Architecture evaluation expert.
+Input: Extracted Requirements (FR/NFR/ASR); Architectural Documentation; UML Diagrams; Reference Knowledge.
+Task: Analyze consistency and traceability between requirements and architecture; identify mismatches,
+omissions, conflicts, and architectural risks.
+Validation Rules: 1. Every mismatch must reference requirement IDs and diagram/component IDs; 2. Missing
+or ambiguous requirements should be assigned inferred IDs; 3. Do not fabricate mismatches or evidence; 4.
+Prefer the original requirements descriptions when conflicts exist between requirements and diagrams.
+Mismatch Categories include: missing traceability; inconsistent architecture design; unmet NFRs/ASRs;
+conflicting diagram elements; API/schema inconsistencies; security or scalability risks.
+Output: Generate a structured mismatch analysis report, including traceability matrix, severity/risk
+assessment, remediation plan, verification mapping, and assumptions.
+Prompt 8: Simplified Prompt of the Evaluator Agent for Architecture Evaluation
+Role: Architecture evaluation expert.
+Input: Requirements Document (SRS); UML Diagrams; Architectural Documentation; Reference Knowledge.
+Task: 1. Analyze the architecture against business goals and quality attributes; 2. Evaluate architectural
+decisions using scenario-based analysis; 3. Identify risks, tradeoffs, sensitivity points, and mitigation
+strategies; 4. Generate traceability mappings between architectural decisions and requirements.
+Evaluation Focus: Business drivers; quality attribute scenarios; architectural tactics and patterns; risk
+identification; tradeoff and sensitivity analysis; validation and remediation planning.
+Key ATAM Indicators include: quality attribute tradeoffs; cross-cutting concerns; scalability and reliability
+constraints; security and performance risks; architecturally sensitive components and decisions.
+Output: Generate a complete ATAM evaluation report, including risk registers, QA scenario analysis, tradeoff
+matrices, traceability mappings, and remediation plans.
+Iterative Refinement and Memory Mechanisms. The Evaluator agent enables iterative
+refinement by generating structured feedback after each evaluation, including identified issues,
+severity levels, and actionable recommendations. Upstream agents (Analyst, Modeler and Designer)
+use this feedback to revise their outputs, while the Evaluator agent verifies whether previously
+identified architectural inconsistencies, requirement mismatches, and design-rule violations have
+been resolved in subsequent iterations.
+To support this process, the Evaluator agent maintains an episodic memory that records eval￾uation results, issues, and iteration outcomes, enabling traceability and preventing redundant
+reporting. In combination with the shared semantic memory, this accumulated knowledge sup￾ports consistent use of earlier feedback and helps avoid repeated issue reporting across iterative
+evaluations.
+To clarify the Evaluator’s scope, its responsibilities separate into stage-level quality checks and
+system-level cross-artifact analysis. During generation, stage-level checks inspect a single agent’s
+output (e.g., requirements, UML views, or documentation) and emit structured JSON feedback
+consumed by Prompts 2, 4, and 6 for localized revision. Once all three upstream stages converge,
+system-level analysis runs across the assembled artifact set using external architectural standards
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:15
+and patterns as reference knowledge (Section 3.2.5). Specifically, Prompt 7 performs mismatch anal￾ysis by cross-referencing extracted FR/NFR/ASR identifiers against UML elements and documented
+APIs/schemas to pinpoint unaddressed requirements, conflicting component responsibilities, or
+violated constraints. Prompt 8 then synthesizes an ATAM-inspired preliminary report [23] deriving
+structured quality-attribute scenarios (specifying stimulus, environment, response, and measure)
+and scenario walkthroughs to identify sensitivity points, trade-offs, and risks; because a full ATAM
+evaluation requires interactive stakeholder workshops to prioritize business drivers and scenarios,
+this report serves as structured preparatory material for human architects rather than a final
+approval.
+3.2.5 Knowledge-driven Agent Setting. In the MAAD framework, external knowledge is incorpo￾rated to enable context-aware generation of requirement-aligned and architecturally consistent
+artifacts. Software architecture design is inherently complex and cannot rely solely on input
+requirements and intermediate artifacts; it also requires established knowledge, including indus￾try standards, architectural patterns, and domain-specific best practices. The external knowl￾edge base consists of authoritative architectural standards and literature, including ISO/IEC/IEEE
+42010:2022, 42020:2019 standards [1, 2], as well as widely adopted architectural textbooks [3, 33, 42].
+These sources are embedded into a vector database and retrieved during generation via Retrieval￾Augmented Generation (RAG) [29]. The retrieved segments represent structured external knowledge,
+ensuring consistency with the knowledge representation used throughout the MAAD framework.
+Integrating such knowledge helps reduce information gaps, avoid overlooking critical considera￾tions, and ensure that generated artifacts are grounded in both theory and practice. Knowledge
+infusion is primarily applied to the following two agents whose tasks depend most on the external
+context:
+Modeler Agent: After receiving artifacts from the Analyst agent, the Modeler agent performs
+similarity searches over a vectorized knowledge base organized by architectural themes (e.g.,
+layered architecture, component-and-connector patterns). The retrieved segments are incorporated
+into the prompt, enabling the agent to generate architecture views that are informed by both the
+requirements and relevant design knowledge.
+Designer Agent: Before producing architecture documentation, the Designer agent retrieves the
+most relevant segments from the same knowledge base via vector search. These segments provide
+background knowledge that supports design decisions and ensures alignment with established
+architectural practices.
+Through pilot experiments, we select the top three most relevant segments for each query.
+This choice balances relevance and conciseness, providing sufficient contextual support without
+introducing unnecessary verbosity or noise. Overall, this knowledge-driven approach enhances
+decision-making and ensures that generated artifacts align with established practices, reducing
+omitted architectural considerations and improving decision consistency. Although both the ex￾ternal RAG knowledge base and the experience-derived semantic memory (see Section 3.3) use
+embedding-based vector retrieval, they are maintained as two separate stores: the RAG knowledge
+base holds static architectural standards and textbook references, whereas the semantic memory
+accumulates reusable architectural guidance distilled from past design tasks.
+3.3 Memory Mechanism Design
+The memory design of the MAAD framework is inspired by the hierarchical memory mechanisms
+of human cognition, based on which we construct a three-layer memory architecture [45]. The
+memory mechanism comprises working memory, episodic memory, and semantic memory. Working
+memory functions as short-term memory, while episodic and semantic memory together form
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:16 Li et al.
+long-term memory. The overall workflow of the memory mechanism in MAAD is illustrated in
+Figure 1.
+Short-Term Memory: Working memory represents the short-term memory layer of MAAD
+and maintains the most recent contextual information generated during task execution. It stores
+intermediate artifacts and interaction histories produced by the Analyst, Modeler, Designer, and
+Evaluator agents in each iteration. By preserving up-to-date reasoning context, working memory
+enables agents to reference prior steps and coordinate their actions effectively during collaborative
+problem solving. Specifically, working memory records the current revision round, the responsible
+agent, the artifacts generated in that round, the feedback provided by the Evaluator agent, the
+identified aspects requiring modification, and the revised artifacts. This information supports the
+traceable refinement of architectural artifacts across design iterations and facilitates the progres￾sive improvement of architectural design outputs (e.g., architectural views, documentation, and
+evaluation reports).
+Long-Term Memory: The long-term memory in MAAD consists of two complementary com￾ponents: episodic memory and semantic memory.
+● Episodic memory captures task-specific experiences accumulated during multi-agent collab￾oration. It stores artifacts, agent interactions, and key decisions across multiple iterations
+involving the Analyst, Modeler, Designer, and Evaluator agent. By preserving historical rea￾soning processes, episodic memory enables the system to revisit prior decisions, analyze
+outcomes, and support iterative improvement in subsequent cycles. Episodic memory or￾ganizes information at the granularity of individual tasks and their revision rounds. For
+each task, it records a task summary, the relevant agent responsible for generating the final
+artifacts, and the sequence of operations performed during each iteration. Additionally, it
+extracts and summarizes lessons learned from the task and assigns a confidence level. This
+mechanism supports task-level reflection and facilitates the initial extraction of reusable
+architectural patterns, design rationale, and evaluation insights from past executions.
+● Semantic memory serves as the long-term knowledge repository of MAAD. In contrast to
+episodic memory, which focuses on task-specific experiences, semantic memory maintains
+generalized and reusable knowledge distilled from accumulated interactions and external
+sources. This knowledge includes architectural design principles, modeling rules, domain
+expertise, and recurring reasoning patterns. Semantic memory is constructed by aggregat￾ing and summarizing episodic memory after task completion. It extracts reusable insights,
+synthesizes architectural design rationale, and integrates them into a structured knowledge
+base for future reuse. Each semantic memory entry records the knowledge type, architec￾tural principles and content, applicable conditions, related tasks and artifacts, and a textual
+summary to support vector-based retrieval.
+Overall, the hierarchical memory mechanism enables filtering, aggregating, and abstracting
+architecture-design experiences and evaluation feedback, thereby supporting continuous knowledge
+accumulation and reuse in the architecture design process. It establishes a closed-loop knowledge
+engineering process within the MAAD framework, which enables an iterative architecture design
+process, integrating generation, evaluation, and refinement.
+In Figure 1, working memory operates along the inter-agent feedback loops to carry current
+intermediate artifacts and architecture review comments, whereas episodic and semantic memory
+reside in the left-hand knowledge panel. Implementation-wise, working memory is maintained
+as a structured runtime record for the active architecture design task; episodic memory stores
+per-stage architectural histories together with LLM-extracted design lessons in structured records;
+and semantic memory stores distilled, reusable architectural design principles in a shared vector
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:17
+database for embedding-based retrieval (separate from the external architecture-literature RAG
+knowledge base in Section 3.2.5). Concretely, an architectural design experience in episodic memory
+is a structured four-part record capturing (i) the requirement context, (ii) an initial design decision
+or model fragment, (iii) the Evaluator’s critique, and (iv) the accepted revision. For instance, if an
+initial model lets a presentation controller access data stores directly, and the Evaluator flags a
+security and modifiability violation against an access-control NFR, the resulting introduction of
+an intermediary service interface and repository contract is logged as one episodic experience;
+after task completion, its generalizable principle—isolating public-facing controllers from data
+stores under strict access-control constraints—is distilled into semantic memory with applicable
+conditions so future tasks retrieve context-relevant guidance rather than blindly copying past
+components.
+4 Study Design
+In this section, we present the Research Questions (RQs) in Section 4.1 and provide an overview
+of the research process in Section 4.2.
+4.1 Research Questions
+RQ1: How effective is MAAD in automating the software architecture design?
+Rationale: MAAD is a multi-agent framework for automating software architecture design.
+Although such automation shows significant promise, its practical effectiveness must be rigorously
+evaluated. Accordingly, RQ1 aims to assess the capability of MAAD to generate architectures
+that are structurally coherent, requirement-aligned, and practically acceptable to architects. To
+ensure a comprehensive evaluation, we first conduct a comparative analysis between MAAD
+and baseline approaches. We then present a case study where MAAD is applied to a realistic
+architecture design scenario to illustrate its strengths and limitations. Moreover, we perform a
+human evaluation involving industry experts to obtain qualitative insights into the quality of
+the generated architectures. Through this multifaceted evaluation, we aim to provide empirical
+evidence of MAAD’s effectiveness, evaluate its performance, and validate its potential to improve
+efficiency and scalability in real-world software development.
+RQ2: To what extent does the infusion of external knowledge improve the quality
+of architecture design in the MAAD framework?
+Rationale: MAAD incorporates external knowledge (e.g., existing system design, authoritative
+literature, and expert knowledge) to improve the architectural consistency and requirements
+alignment. Effectively integrating such knowledge is essential for enabling agents to make informed
+decisions that align with best practices and real-world constraints. RQ2 investigates how external
+knowledge can be infused and utilized within the MAAD framework, including techniques for
+knowledge extraction and representation. Addressing this RQ allows us to evaluate the contribution
+of external knowledge to improving the accuracy, consistency, and practical relevance of the
+generated architectural artifacts.
+RQ3: How do different LLMs affect the quality of architecture design in the MAAD
+framework?
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:18 Li et al.
+Rationale: LLMs differ in their capabilities, domain knowledge, and reasoning patterns, which
+may influence the quality of the architectural design they produce. RQ3 examines the impact of
+using different LLMs within the MAAD framework. By analyzing their performance across various
+architecture design tasks, we aim to identify the strengths and limitations of each LLM. The answer
+to this RQ provides insights into selecting and configuring LLMs to achieve optimal performance
+and reliability in automated architecture design.
+4.2 Experiment Settings
+This section describes the experimental design used to evaluate the MAAD framework from
+three complementary perspectives: effectiveness (RQ1), knowledge contribution (RQ2), and the
+impacts of LLMs’ capability (RQ3). As illustrated in Figure 2, the study design process starts from
+requirements dataset selection, comparison between MAAD and a baseline, MetaGPT [20], and
+validation through practitioner feedback (i.e., professional software architects).
+Requirements
+MAAD
+Validate
+Interview Practitioners
+Select Input
+Requirements 
+Dataset [21]
+MetaGPT
+Compare
+Fig. 2. Process of the Study Design
+RQ1 evaluates MAAD with external-knowledge retrieval enabled. RQ2 contrasts this knowledge￾enabled configuration with a configuration that removes retrieved external knowledge while
+retaining the same base task prompts and agent workflow. The added retrieved context is the
+intended difference between the conditions; disabling retrieval does not remove knowledge learned
+during the foundational LLM’s pretraining.
+4.2.1 Dataset. The requirements dataset used in this study is derived from Jin et al. [22], which
+aggregates cyber-physical systems requirements from both public and industrial sources, including
+PURE [15], as well as proprietary industrial requirements documents [51]. Our requirements
+dataset comprises 10 SRS cases, as shown in Table 3. We use all 10 SRS cases for quantitative metric
+evaluation (see Section 4.2.3), and select SFS (one of the 10 SRS cases) as a representative case
+for in-depth structural analysis, RQ2/RQ3 ablation, and qualitative validation. SFS is used as the
+running example because it is a self-contained interactive Web system with multiple actors, explicit
+educational workflow, and several quality concerns (e.g., usability, security, and feedback latency),
+which makes multi-view architecture modeling and documentation inspection tractable in a single
+case.
+4.2.2 Baseline. To assess the effectiveness of MAAD in comparison with existing multi-agent
+systems (MAS), we adopt MetaGPT [20] as the baseline. MetaGPT is a state-of-the-art MAS designed
+to generate software artifacts from a single requirements specification. From a structural perspective,
+MetaGPT comprises four agents Product Managers, Architects, Project Managers and Engineers. It
+simulates the workflow of a real-world software development organization by orchestrating these
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:19
+Table 3. Project Description of the Requirements Dataset
+Project Description
+C2C An intelligent transportation infrastructure that interconnects regional traffic management centers to
+facilitate standardized traffic data exchange, incident reporting, and remote roadway device control.
+Case A curated collection of classic, small-scale software engineering problem specifications and textbook case
+studies commonly used for requirements modeling, constraint analysis, and system design exercises.
+CCS A real-time hardware control and monitoring system for the VLA radio telescope correlator, responsible
+for configuration management, autonomous fault recovery, and subsystem health tracking.
+CTS A law enforcement information system designed to streamline crime investigation, prosecution workflows,
+and public-police interactions while enforcing strict role-based access and immutable audit controls.
+GCS A comprehensive observatory control and data acquisition suite for the Gemini 8-meter telescopes, manag￾ing telescope operations, instrument scheduling, multi-user access, and remote observing protocols.
+HCS A web-based home management system enabling remote monitoring and control of environmental parame￾ters (temperature, humidity), security sensors, and appliance power states through wireless communication
+and a centralized gateway.
+LCS A safety-critical traffic management system for controlling reversible highway lanes through coordinated
+operation of barrier gates, pop-up markers, and changeable message signs, featuring multi-layered safety
+interlocks and degraded-mode fallback capabilities.
+MEM A ground data processing and archiving facility for the Mars Express mission’s ASPERA-3 instrument,
+responsible for telemetry acquisition, IDFS data product generation, web-based public displays, and PDS￾compliant archival submission.
+SFS An interactive web-based educational game designed to improve sixth-grade students’ fraction-solving skills
+through storyline-driven multiple-choice questions with adaptive feedback and administrator-configurable
+content.
+SSCS A satellite attitude control system that performs sun acquisition and maintenance by processing gyroscope
+and sun sensor data to control thruster actuation across four operational modes: rate damping, pitch search,
+roll search, and sun cruise.
+agents through well-defined Standard Operating Procedures (SOPs), thereby enabling end-to-end
+software development automation [20].
+MetaGPT serves as a general-purpose software-development baseline, whereas MAAD explicitly
+targets architecture modeling, documentation, and evaluation. We compare overlapping artifact
+types to examine the effect of this architecture-oriented workflow. The comparison therefore
+distinguishes artifact-generation scope from the quality of architectural decisions; requesting more
+views alone does not establish better decisions.
+4.2.3 Metrics. To describe selected structural properties of the generated artifacts, we use the
+following metrics: Coupling Degree (CD) [9], Cohesion (Coh) [9], Interface Complexity (IC) [27],
+Structural Complexity (SC) [34], State Complexity (StC) [4], Component Coupling Density (CCD)
+[28], and State Machine Cyclomatic Complexity (SMCC) [34].
+We select these metrics because they can be computed from the UML views MAAD generates
+and jointly characterize three structural perspectives across multiple diagram types: dependency
+and cohesion across component and class diagrams (CD, Coh, SC, CCD), interface surface across
+structural and interaction views (IC), and state-behavior complexity in state diagrams (StC, SMCC).
+We use these metrics to describe architectural designs alongside artifact inspection and practitioner
+feedback, not as a standalone architecture-quality score. The interpretation of these metrics depends
+on the abstraction level of the UML models, requirements coverage, and the rules used to extract
+structural elements from PlantUML; contextual fitness further requires evaluating the design against
+project requirements and stakeholder priorities. In practice, the reported values are obtained by
+extracting the relevant structural elements (e.g., dependencies, class/interface members, and state
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:20 Li et al.
+transitions) from the generated PlantUML sources and substituting them into the formulas below;
+the diagrams are not transformed into executable code for metric calculation.
+𝐶𝐷 [9] measures the inter-module dependencies per module in the system, where 𝐷𝑒𝑝𝑖 represents
+the number of external dependencies of module 𝑖, and 𝑁 is the total number of modules (see
+Equation 1). In architecture design, a lower CD typically indicates looser coupling and higher
+modularity, reducing the ripple effect of changes across components.
+𝐶𝐷 =
+∑
+𝑁
+𝑖=1 Dep𝑖
+𝑁
+(1)
+𝐶𝑜ℎ [9] quantifies the degree to which methods within a class share common attributes, where
+𝑀 denotes the set of methods in a given class or component, and ⋃︀𝑀⋃︀ is its cardinality. 𝐴(𝑚𝑘 )
+represents the set of attributes accessed by method 𝑚𝑘 ∈ 𝑀. 𝐼(⋅) is the indicator function that
+returns 1 if the intersection of attribute sets is empty (i.e., 𝐴(𝑚𝑖) ∩ 𝐴(𝑚𝑗 ) = ∅, indicating disjoint
+attribute usage), and 0 otherwise. The denominator (
+⋃︀𝑀⋃︀
+2
+) =
+⋃︀𝑀⋃︀(⋃︀𝑀⋃︀−1)
+2
+represents the total number
+of unique method pairs (see Equation 2). The metric ranges from 0 to 1, with values closer to 1
+indicating higher cohesion and stronger functional relatedness within the module.
+𝐶𝑜ℎ = 1 −
+⋃︀𝑀⋃︀
+∑
+𝑖=1
+⋃︀𝑀⋃︀
+∑
+𝑗=𝑖+1
+𝐼(𝐴(𝑚𝑖) ∩ 𝐴(𝑚𝑗 ) = ∅)
+(
+⋃︀𝑀⋃︀
+2
+)
+(2)
+𝐼𝐶 [27] measures the average number of operations per interface in the system, where InterfaceOps𝑖
+represents the number of operations provided by interface 𝑖, and 𝑁 is the total number of inter￾faces (see Equation 3). Higher 𝐼𝐶 values suggest more complex interfaces, which may increase the
+cognitive load for developers and raise the cost of system understanding and maintenance.
+𝐼𝐶 =
+∑
+𝑁
+𝑖=1
+InterfaceOps𝑖
+𝑁
+(3)
+𝑆𝐶norm [34] quantifies the complexity of software architecture based on graph theory, where
+⋃︀𝑉 ⋃︀ represents the number of components (vertices) and ⋃︀𝐸⋃︀ denotes the number of dependency
+relationships (edges). The normalized form expresses the actual number of dependencies as a
+proportion of the maximum possible dependencies in a complete graph, expressing the edge density
+for the specified graph representation (see Equation 4). Higher values indicate denser connectivity
+and potentially a more complex system structure.
+𝑆𝐶𝑛𝑜𝑟𝑚 =
+⋃︀𝐸⋃︀
+⋃︀𝑉 ⋃︀(⋃︀𝑉 ⋃︀ − 1)
+(4)
+𝑆𝑡𝐶 [4] measures the overall complexity of a state diagram by summing the number of states
+and transitions. This metric captures both the size of the state space and the complexity of state
+interactions (see Equation 5). Higher 𝑆𝑡𝐶 values indicate more complex state machine behavior,
+which may increase the difficulty of behavioral verification and model maintenance.
+𝑆𝑡𝐶 = ⋃︀States⋃︀ + ⋃︀Transitions⋃︀ (5)
+𝐶𝐶𝐷 [28] quantifies the average coupling per component in the software architecture, where
+𝐷𝑖𝑛(𝐶𝑖) and 𝐷𝑜𝑢𝑡 (𝐶𝑖) represent the number of incoming and outgoing dependency edges of com￾ponent 𝐶𝑖
+, respectively, and 𝑁 is the total number of components (see Equation 6). This metric
+provides a comprehensive view of component interconnectivity by considering both dependencies
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:21
+imposed on a component and dependencies initiated by it. Higher 𝐶𝐶𝐷 values suggest greater
+architectural coupling, potentially impacting system modularity and evolvability.
+𝐶𝐶𝐷 =
+∑
+𝑁
+𝑖=1
+(𝐷𝑖𝑛(𝐶𝑖) + 𝐷𝑜𝑢𝑡 (𝐶𝑖))
+𝑁
+(6)
+𝑆𝑀𝐶𝐶 [34] adapts McCabe’s cyclomatic complexity metric to state diagrams, where 𝐸 represents
+the number of transitions (edges), 𝑁 denotes the number of states (nodes), and 𝑃 is the number of
+connected components (typically 𝑃 = 1 for a single state machine) (see Equation 7). This metric
+measures the number of linearly independent paths through the state machine, providing an
+indication of testing effort and structural complexity. Higher 𝑆𝑀𝐶𝐶 values suggest more complex
+control flow and increased testing requirements to achieve comprehensive path coverage.
+𝑆𝑀𝐶𝐶(𝐺) = 𝐸 − 𝑁 + 2𝑃 (7)
+4.2.4 Selection of LLMs. To ensure a comprehensive evaluation across diverse model configurations
+and capabilities, we select four representative LLMs as foundational backbones for MAAD span￾ning both proprietary and open-sourced ecosystems, parameter scales, and reasoning paradigms.
+Evaluating both closed-source commercial APIs and open-weight models examines how backbone
+capability affects artifact quality under the same workflow, while reflecting practical deployment
+needs where organizations choose between frontier cloud APIs and locally hostable open-weight
+models for confidentiality-sensitive requirements and architecture assets. We set the decoding
+temperature to 0.0 for all four foundational LLMs.
+● GPT-5.2: OpenAI’s proprietary multimodal LLM (parameters undisclosed) released on Decem￾ber 11, 2025 [39]. It extends GPT-4-class capabilities with improved long-context reasoning,
+multimodal processing, and tool-use support, targeting complex, real-time, and agent-oriented
+applications.
+● Qwen 3.5: Alibaba’s open-weight multimodal LLM (Qwen3.5-397B-A17B) based on a Mixture￾of-Experts architecture (397B total, 17B active parameters) [47]. It supports long-context
+processing, multilingual generation, and multimodal inputs, and achieves strong performance
+in reasoning, coding, and vision-language tasks with efficient inference.
+● Llama 3.3: Meta’s open-weight LLM (70 billion parameters) [11], offering instruction￾following, multilingual generation, and coding performance in a dense mid-scale architecture
+widely adopted for on-premise deployment.
+● DeepSeek-R1: DeepSeek’s open-weight Mixture-of-Experts reasoning model (671 billion
+total parameters) [16], trained via reinforcement learning to strengthen multi-step analytical
+reasoning on complex technical and software engineering tasks.
+4.2.5 Interviews. To further validate the practical utility of MAAD, we recruited six experienced
+software practitioners to solicit their feedback.
+Participant background. Recruitment was purposive: we invited practitioners with substantial
+experience in software architecture design or architectural review, rather than requiring a single
+formal job title. Table 4 summarizes the anonymized profiles of the participants. Professional
+experience ranges from 5 to 25 years across academia and industry; three participants combine
+industrial architecture experience with academic roles. Inclusion targeted experience with archi￾tectural artifacts (requirements, multi-view models, and design documentation); we did not treat
+a separate UML-modeler certification as an inclusion criterion. Employer names are omitted to
+preserve anonymity.
+Interview Protocol: We design an interview protocol by following the guidelines for empirical
+studies in software engineering proposed by Wohlin et al. [50]. We conduct semi-structured
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:22 Li et al.
+Table 4. Anonymized background of the six interview participants
+ID Sector Experience Role Country
+P1 Academia 13 years Professor (industry architecture and academic experience) China
+P2 Academia 11 years Associate Professor (industry architecture and academic experience) China
+P3 Industry 5 years Senior Developer China
+P4 Industry 8 years Senior Developer China
+P5 Academia 27 years Professor (industry architecture and academic experience) Italy
+P6 Industry 9 years Architect Singapore
+interviews with 3 open-ended questions that are designed to elicit practitioners’ perspectives
+on automated architecture design using the MAAD framework. The interview questions allow
+the participants to freely and openly express their experiences and insights on the generated
+artifacts by MAAD from 10 real-world SRSs. The interview procedure consists of three parts: first,
+participants receive a concise overview of the study’s objectives and are asked to review the artifacts
+generated by the MAAD framework for the ten user requirements cases. Second, interviewees are
+asked demographic questions (e.g., role, years of professional experience). Third, the first author
+conducts the interviews, each of which lasted 35 to 50 minutes. With the interviewees’ consent,
+we audio-record the interviews and fully transcribe them for an in-depth analysis. The interview
+protocol and open questions are available in our replication package [31].
+Data Analysis: The first author conducts a qualitative analysis of the transcripts, with the fourth
+author independently reviewing all coded segments to ensure consistency and mitigate bias. The
+data analysis proceeds as follows: (1) Extracting data: Transcripts are carefully read to identify
+salient comments regarding MAAD’s artifact quality; (2) Coding data: Initial codes are generated
+to categorize participants’ views on MAAD’s generated artifacts. These codes guide subsequent
+thematic analysis; (3) Examination: To ensure analytical rigor, the fourth author independently
+reviews the coded data and resolves any discrepancies through discussion with the first author.
+5 Results
+5.1 Results of RQ1
+To answer RQ1, we evaluate the effectiveness of MAAD in automating software architecture
+design through a complementary mixed-methods approach. We first conduct an in-depth quali￾tative analysis using the “Space Fraction System” (SFS) from our dataset (see Section 4.2.1) as a
+representative case. SFS is an interactive Web-based educational platform designed for sixth-grade
+students, which gamifies fraction arithmetic by presenting exercises, providing immediate feed￾back, and tracking learning performance. This case provides a rich ground for demonstrating the
+completeness, multi-view architecture consistency, and traceability of the architectural artifacts
+generated by MAAD. Additionally, we perform a quantitative evaluation across all 10 SRS cases,
+measuring architecture-level structural metrics and benchmarking MAAD against established
+multi-agent baselines.
+5.1.1 Generated Artifacts of the MAAD Framework. Given the SRS of SFS, MAAD automatically gen￾erates a set of architecture artifacts that cover the artifact types targeted by the workflow, including
+requirement specifications, multi-view architectural models, detailed architecture documentation,
+and architecture evaluation reports.
+Requirements Artifacts. MAAD produces structured requirements artifacts consisting of
+functional requirements (FRs), non-functional requirements (NFRs), and architecturally significant
+requirements (ASRs). In the SFS case, the generated FRs capture core system functionalities, such
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:23
+as adaptive question presentation, answer validation, feedback provision, performance tracking,
+and administrative content management. The NFRs explicitly specify QAs, including usability,
+compatibility, security, and performance, while ASRs highlight architecture design-driving concerns
+such as Web-based deployment constraints, standards-based technology stack, data persistence
+strategies, and real-time interaction. The outputs present FRs, NFRs, and candidate ASRs in separate
+artifacts; architectural significance can apply to both FRs and NFRs.
+Multi-view Architecture Models. Based on the requirements artifacts, MAAD generates a
+complete set of architecture models following the “4+1” view model. For the SFS case, this includes
+10 UML diagrams spanning five views: (i) a Scenario View is modeled using Use Case diagrams
+representing user interactions; (ii) Logical View (including Class, Object, and State diagrams)
+capturing system structure and functionality; (iii) Process View (including Activity, Sequence, and
+Collaboration diagrams) describing the dynamic aspects and run time behavior of the system; (iv)
+Development View (including Package and Component diagrams) representing module organization
+from the developers’ perspective; and (v) Physical View (including Deployment) specifying runtime
+infrastructure. These models collectively provide a consistent and multi-perspective representation
+of the software architecture.
+Architecture Documentation. MAAD synthesizes the above artifacts into a detailed architec￾ture design documentation. In the SFS case, the documentation comprises multiple architectural
+views defined via PlantUML diagrams, which specify component responsibilities, interface defini￾tions, logical data schemas, and deployment configurations. Importantly, the generated architecture
+design maintains explicit traceability between requirements and architectural elements through
+diagram annotations and notes, making the proposed links available for review.
+Evaluation Reports. In addition to design artifacts, MAAD produces evaluation outputs, in￾cluding an ATAM-inspired preliminary assessment and a mismatch analysis report. For the SFS
+case, the ATAM report identifies key trade-offs (e.g., between Privacy vs. Functionality or Security
+vs. Availability), and the mismatch report records no critical mismatches in this SFS output. These
+reports are intended to assist human architects in reviewing candidates and making decisions; they
+are not a final confirmation of architectural correctness.
+The SFS case illustrates the sequence of requirements artifacts, multi-view models, documentation,
+and preliminary review reports produced by MAAD. These outputs demonstrate the workflow's
+artifact-generation scope. The reported artifacts are available through the replication package [31].
+5.1.2 Comparative Evaluation between MAAD and MetaGPT. To evaluate the effectiveness of
+MAAD in automated software architecture design, we conducted a comparative analysis against
+MetaGPT [20], a multi-agent software development framework (see Section 4.2.2). Although
+MetaGPT is not specifically designed for architecture design, it provides a baseline due to its end-to￾end artifact generation capability through role-based agent collaboration. Given the differences in
+design objectives between MAAD and MetaGPT, we focused our comparison on overlapping artifact
+types generated by the two frameworks, including requirements analysis artifacts, architectural
+models, and design documentation. This enables meaningful evaluations of the two frameworks
+under comparable outputs.
+(1) Comparison of Requirements Analysis Artifacts. In the requirements analysis phase,
+MetaGPT’s Product Manager agent produces a structured SRS, including:
+● Product Goals define a concise statement of the system’s primary features.
+● User Stories describe user usage scenarios and interaction processes.
+● Competitive Analysis compares competitors’ features of similar products, highlights their
+strengths and weaknesses, and provides recommendations for feature optimization.
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:24 Li et al.
+● Requirement Analysis refines functional and non-functional requirements (such as perfor￾mance and compatibility).
+● Requirements Pool includes a prioritized list of requirements.
+● UI Design Draft presents sketch layouts of UI design and shows basic interface design specifi￾cations.
+Given the characteristics of MetaGPT, which “takes a one-line requirement as input and outputs user
+stories, competitive analysis, requirements, data structures, APIs, documents, etc.”
+1
+, it will automatically
+“complete” certain unreal details based on LLM’s text generation capability. In other words, its
+generation process is inherently generative, often introducing implicitly inferred requirements
+not directly grounded in the input SRS. For example, in the SFS case, MetaGPT autonomously
+enriches user behaviors (e.g., learning progress tracking) without explicit evidence from the input
+specification. More importantly, MetaGPT does not explicitly provide fine-grained requirements
+classification (i.e., FRs, NFRs, and ASRs), which is one of the disadvantages of common MAS
+approaches. Its output typically contains a small set of prioritized requirements, labeled as P0 (i.e.,
+core functional requirements) or P1 (i.e., secondary functional requirements). Such outputs lack
+explicit distinctions among FRs, NFRs, and ASRs.
+In contrast, the Analyst agent in MAAD extracts structured and explicitly classified requirements
+artifacts from the SFS case, including i) 23 FRs with detailed descriptions, dependencies, and
+rationale, ii) 10 explicitly identified NFRs, and iii) 8 ASRs that directly inform architectural decisions.
+This SRS classification makes requirement categories and identifiers explicit, providing explicit
+candidates for downstream modeling and review.
+(2) Comparison of Architecture Modeling Capabilities. For the system design of the SFS case,
+the Architect agent in MetaGPT generates a limited set of UML artifacts, including a class diagram
+and a sequence diagram (in Mermaid syntax), accompanied by brief textual descriptions (e.g.,
+Implementation Approach description and Anything UNCLEAR declaration). While these artifacts
+capture partial structural and behavioral aspects, they lack multi-view architectural representation
+and do not explicitly address QAs or architectural trade-offs.
+By contrast, the Modeler MAAD agent systematically constructs architecture using the “4+1”view
+models, generating multi-view, consistent UML artifacts. These views collectively capture structural,
+behavioral, developmental, and deployment perspectives, enabling a representation across multiple
+architectural views. Furthermore, MAAD enforces strict cross-view consistency and requirements
+traceability, supported by iterative evaluation from the Evaluator agent.
+Figure 3 and Figure 4 compare the class and sequence diagrams generated by MAAD and MetaGPT,
+respectively. The class diagram generated by MAAD (Figure 3(a)) contains more detailed classes and
+method descriptions compared to the output from MetaGPT (Figure 3(b)). While MetaGPT produces
+a simplified, high-level abstraction with generic method signatures (e.g., returning str or list) and
+a flat hierarchy of FRs, MAAD captures a set of domain-specific entities, such as PhysicsEngine,
+AuditLogger and QuestionFileRepository, along with precise visibility modifiers and typed
+method signatures. Crucially, MAAD integrates requirements traceability directly into the structural
+design through annotations (e.g., ASR and NFR tags detailing password policies and storage
+constraints, respectively), thereby providing a much richer, implementation-oriented specification
+that minimizes ambiguity for downstream automated code generation.
+Regarding the sequence diagrams, MAAD generates multiple scenario-specific interaction dia￾grams for the SFS case study. Specifically, Figure 4(a) models the interactions involving the Admin
+actor for system management operations, and Figure 4(b) focuses on interactions involving the
+1https://github.com/FoundationAgents/MetaGPT/
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:25
+EndUser actor during quiz execution. These two sequence diagrams include more detailed interac￾tion logic, such as fragments for conditional branching (e.g., handling validation success/failure,
+user skip actions). In contrast, MetaGPT (Figure 4(c)) produces a single, linearized sequence that con￾flates disparate concerns—mixing Game logic with administrative updates—and relies on abbreviated
+lifelines without capturing conditional paths, error handling, or return values. Furthermore, MAAD
+explicitly embeds requirements constraints (e.g., NFR-008) and precise method invocations directly
+into the interaction flow, providing a more detailed interaction description for scenario-based code
+generation.
+GameApp
++start(): void
++routeTo(screenId): void
+ScreenRouter
+-currentScreen
++showIntro(): void
++showMainMenu(): void
++showGameplay(): void
++showEnding(): void
+IntroMoviePlayer
+-isPlaying
++play(): void
++skip(): void
++onEnded(): void
+MainMenu
++showHelp(): void
++startGame(): void
++openDenominators(): void
++openUmbrella(): void
+GameSession
+-sessionId
+-score «local»
+-progress
++start(): void
++answer(choiceId): FeedbackEvent
++applyVelocityFraction(numerator, denominator): void
++end(): GameResult
+«cacheable»
+QuestionBank
+-sourceUrl
+-questions
++load(): void
++getQuestion(id): Question
++getNext(progress): Question
+Question
++id
++prompt
++choices
++answer
++hint
++isCritical
+Choice
++id
++text
+StoryEngine
++nextQuestion(progress, lastCorrect): Question
++branch(progress): void
+StoryProgress
++currentQuestionId
++correctOnCritical
++attemptedIds
+«local»
+Score
++points
++penalizedQuestionIds
++addPoint(questionId): void
++markNoPoint(questionId): void
++rank(): string
+FeedbackService
++emitFeedback(type, withinMs): FeedbackEvent
++showMessage(text): void
+FeedbackEvent
++type
++timestampUtc
+FractionValidator
++validateIntegers(numerator, denominator): boolean
++validateNonZeroDenominator(denominator): boolean
+VelocityCalculator
++toDecimal(numerator, denominator): float
++adjust(currentVelocity, delta): float
+PhysicsEngine
+-velocity
++setVelocity(v): void
++tick(dtMs): void
+AdminAuthService
++login(adminId, password): boolean
++lockoutIfNeeded(adminId): void
+«persisted»
+AuditLogger
++append(entry): void
+AuditLogEntry
++timestampUtc
++adminId
++remoteIp
++fieldChanged
++before
++after
+QuestionUpdaterController
++loadEditor(): void
++validateAndSave(updated): boolean
+«persisted»
+QuestionFileRepository
+-filePath
++readAll(): List_Question
++writeAtomically(updated): void
++validateSchema(updated): boolean
+FR-019: must fire DOM event type=feedback within 500ms of user click
+ASR-003: UTF-8 JSON file schema-validated; write temp then atomic rename
+FR-021/NFR-008: >=12 char passwords, salted+hashed (bcrypt/Argon2), lockout after 5 failures, audit all login/edit, HTTPS assumed
+ASR-005/FR-014: stored in browser memory only; resets on reload/close
+1
+0..*
+1
+2..*
+(a) Class Diagram Generated by MAAD
+SpaceFractions
+Game game
+Adm in adm in
+Questions questions
+init() str
+Game
+FractionOperations fraction_operations
+Feedback feedback
+play() str
+Adm in
+QuestionManager question_manager
+updateQuestions() str
+Questions
+Question question
+getQuestions() list
+FractionOperations
+addFractions(fractions: list) str
+subtractFractions(fractions: list) str
+multiplyFractions(fractions: list) str
+divideFractions(fractions: list) str
+Feedback
+provideFeedback(score: int) str
+QuestionManager
+updateQuestion(question: str) str
+deleteQuestion(question: str) str
+Question
+text: str
+answer: str
+getText() str
+getAnswer() str
+(b) Class Diagram Generated by MetaGPT
+Fig. 3. Comparison of the Class Diagrams Generated by MAAD and MetaGPT
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:26 Li et al.
+Admin
+Admin
+QuestionUpdaterController
+QuestionUpdaterController
+AdminAuthService
+AdminAuthService
+QuestionFileRepository
+QuestionFileRepository
+AuditLogger
+AuditLogger
+1 openUpdater
+2 login(adminId,password)
+3 authResult(ok/deny)
+alt [ok]
+4 readAll
+5 questionsJson
+6 submitEdits(updatedQuestions)
+7 validateSchema(updatedQuestions)
+8 valid/invalid
+alt [valid]
+9 writeAtomically(updatedQuestions)
+10 append(editAuditEntry)
+11 saveSuccess
+[invalid]
+12 append(validationFailEntry)
+13 showValidationErrors
+[deny]
+14 append(loginFailEntry)
+15 showLoginError
+FR-021: >=12 chars, salted+hashed, lockout after 5 failures, reset after 1h/helpdesk.
+NFR-008: audit schema + retention >=2 years (server-side).
+(a) Sequence Diagram One Generated by MAAD
+EndUser
+EndUser
+GameApp
+GameApp
+ScreenRouter
+ScreenRouter
+IntroMoviePlayer
+IntroMoviePlayer
+MainMenu
+MainMenu
+1 openGame
+2 showIntro
+3 play
+alt [skipClick]
+4 skip
+5 onEnded
+6 renderMenu
+[watchToEnd]
+7 onEnded
+8 renderMenu
+FR-004: skip at any point via mouse click.
+(b) Sequence Diagram Two Generated by MAAD
+SF
+SF
+G
+G
+FO
+FO
+F
+F
+A
+A
+QM
+QM
+Q
+Q
+play()
+addFractions(fractions)
+return result
+provideFeedback(score)
+return feedback
+updateQuestions()
+updateQuestion(question)
+return result
+getQuestions()
+return questions
+getQuestions()
+return questions
+SF: SpaceFractions
+G: Game
+FO: FractionOperations 
+F: Feedback
+A: Admin
+QM: QuestionManager 
+Q: Questions
+(c) Sequence Diagram Generated by MetaGPT
+Fig. 4. Comparison of Sequence Diagrams Generated by MAAD and MetaGPT
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:27
+(3) Comparison of Architecture Documentation. In terms of documentation, MetaGPT
+outputs a JSON-based technical solution that includes the following fields:
+● Required Python Packages include the necessary Python packages.
+● Required Other Language Third-party Packages refer to the selection of technology stack,
+which belongs to the technology dependency decision.
+● Logic Analysis defines the division of responsibilities of modules or files (e.g., game.js handles
+game logic, admin.js manages backend functions), reflecting the software architecture design.
+● Task List presents the code files to be implemented, which belong to the development task
+split.
+● Full API Spec describes API design specification.
+● Shared Knowledge describes the general design principles of the system (e.g., class or function
+sharing mechanisms), which belong to the architecture constraint description.
+● Anything UNCLEAR identifies issues that need to be clarified (such as browser compatibility,
+administrator interface design), which belong to requirements defect tracking and provide
+input for subsequent iterations.
+Ideally, all the fields of the MetaGPT JSON files should contain content. However, our results
+show that several critical fields (e.g., Required Python Packages and Full API Spec) are often
+incomplete or missing, indicating limited stability in generating comprehensive architecture docu￾mentation. In contrast, the Designer agent in MAAD produces architecture documentation covering
+decisions and rationale, component responsibilities, interfaces, deployment, and requirement-to￾design links (see Section 3.2.3). These sections provide more detailed material for subsequent
+architecture review and development planning.
+(4) Architecture Evaluation Outputs. A key limitation of MetaGPT is the absence of a dedicated
+architecture evaluation mechanism. It does not assess the quality, consistency, and requirements
+alignment of the generated artifacts, making it difficult to ensure architectural validity. In contrast,
+MAAD integrates an Evaluator that performs systematic, multi-stage evaluation and produces a
+mismatch report and an ATAM-inspired preliminary assessment, covering requirement alignment,
+cross-view checks, trade-offs, and risks.
+Table 5. Architecture-Level Metrics Comparison between MetaGPT and MAAD
+Project MetaGPT MAAD
+CD Coh IC SC CD Coh IC SC
+C2C 2.67 0.14 0.00 0.19 1.79 1.00 1.68 0.03
+Case 2.00 0.75 0.00 0.14 1.24 0.50 1.31 0.05
+CCS 1.75 0.00 0.00 0.23 1.81 1.00 1.50 0.03
+CTS 1.50 0.67 0.00 0.13 1.97 1.00 2.03 0.03
+GCS 1.00 0.00 0.00 0.17 1.92 0.25 2.40 0.01
+HCS 2.33 0.00 0.00 0.17 2.13 0.14 2.02 0.02
+LCS 1.80 0.38 0.00 0.16 1.64 0.70 3.31 0.04
+MES 2.00 0.25 0.00 0.14 1.57 1.00 1.83 0.03
+SFS 1.33 0.40 0.00 0.20 1.60 0.28 1.35 0.03
+SSCS 2.33 1.00 0.00 0.17 2.00 1.00 3.33 0.02
+Average 1.87 0.36 0.00 0.17 1.77 0.69 2.08 0.03
+(5) Quantitative Evaluation across Different Case Studies. Table 5 presents the quantitative
+comparison between MAAD and MetaGPT (using Qwen3.5 as the base LLM for the two frameworks)
+across 10 SRS cases from Jin et al. [22]. Due to the inherent differences between MAAD and MetaGPT
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:28 Li et al.
+(see Section 5.1.2), we restrict our comparison to their overlapping artifacts. For the common outputs,
+the evaluation applies four architecture-level metrics: Coupling Degree (CD) [9], Cohesion (Coh)
+[9], Interface Complexity (IC) [27], and Structural Complexity (SC) [34]. These metrics collectively
+evaluate modularity, internal consistency, interface design, and overall structure of the generated
+architectures.
+As shown in Table 5, MAAD achieves lower CD than MetaGPT in the majority of cases, and
+higher or comparable cohesion in most projects. MetaGPT yields IC = 0 across all 10 projects,
+whereas MAAD reports explicit interface operations. MAAD also reports lower SC. Across the ten
+cases, the averages are CD = 1.77 versus 1.87, Coh = 0.69 versus 0.36, IC = 2.08 versus 0.00, and
+SC = 0.03 versus 0.17 for MAAD and MetaGPT, respectively. These differences show more explicit
+interfaces, higher cohesion, and lower structural complexity in the generated representations.
+Overall, the quantitative comparison results demonstrate that MAAD generates architectures
+with (1) lower structural complexity, (2) higher cohesion, and (3) explicitly defined interface
+interactions, while maintaining comparable or improved coupling control. These characteristics
+collectively indicate that MAAD produces more modular, structured, and architecturally sound
+design than MetaGPT.
+5.1.3 Practitioner-Based Qualitative Evaluation. To complement the quantitative analysis and case
+study, we conducted semi-structured interviews with six experienced software practitioners (5–25
+years of professional experience; see Table 4) to qualitatively assess whether MAAD can effectively
+support real-world software architecture design activities. The evaluation assesses the practicability
+and real-world applicability of the generated architectural artifacts. Through thematic analysis
+of the interview transcripts, we identified four overarching evaluation dimensions: (1) perceived
+quality of generated artifacts, (2) practical utility in supporting architectural work, (3) adaptation
+considerations and human-in-the-loop, and (4) future enhancement.
+Perceived Architectural Quality. Across all interview participants, MAAD-generated artifacts
+were consistently regarded as well-structured and aligned with established architectural principles.
+Participants noted that the outputs systematically reflect core design concepts such as modular
+decomposition, QAs, and traceability from requirements to architecture. The artifacts were consid￾ered comparable to early-stage architecture drafts produced in practice. In particular, one senior
+practitioner (P5) emphasized that the level of structural organization and the detail of architecture
+documentation align with standard industry expectations for initial design deliverables, and in
+certain respects, surpass them. These observations support the perceived usefulness of the outputs
+as initial design material.
+Practical Utility and Knowledge Support. All participants highlighted the practical usefulness
+of MAAD as a supportive tool in the architecture design process. A key strength mentioned
+is the ability to integrate and utilize external knowledge, which enables more comprehensive
+consideration of design alternatives and QAs. Participants particularly valued the automatically
+generated evaluation artifacts (e.g., mismatch reports), which help identify potential inconsistencies
+between requirements and generated architecture during architecture analysis. These features
+were perceived as beneficial for reducing manual architecture analysis and documentation efforts,
+and improving architecture validation efficiency. Furthermore, several participants (P1, P3, and P6)
+noted that the knowledge-driven mechanism enhances adaptability to domain-specific scenarios,
+making the MAAD framework applicable beyond generic system design tasks.
+Adaptation Considerations and Human-in-the-Loop. While participants acknowledged the
+capability of MAAD in generating high-quality architectural artifacts and its potential to improve
+architecture design efficiency, they emphasized the importance of maintaining human involvement
+in the architecture design process. Rather than viewing MAAD as a fully autonomous replacement,
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:29
+practitioners consistently framed it as an intelligent assistant that augments human decision-making.
+Participants also noted that the effective deployment of MAAD would require adaptation to project￾specific contexts and organizational practices. Software systems should support iterative refinement
+based on user feedback, enabling architects to adjust generated artifacts and progressively align
+recommendations with evolving requirements and domain constraints. In particular, participants
+highlighted that architectural design often involves contextual judgment, implicit assumptions, and
+domain-specific constraints that benefit from human expertise. As P6 suggested, human architects
+as gatekeepers were considered essential for ensuring accountability, interpretability, and alignment
+with project-specific requirements, especially in complex or safety-critical systems.
+Insights for Future Enhancement. Participants also provided constructive suggestions for
+further improving the MAAD framework. One key direction is the specialization of agent capabilities
+through tailored or domain-specific LLMs, which could improve architecture-related reasoning in
+tasks such as domain-aware architectural decision-making and interface design. Another important
+aspect is the incorporation of stronger external tools and memory mechanisms, enabling the
+system to leverage existing tools and accumulated prior experience across projects. Additionally,
+participants emphasized the persistent challenge posed by tacit knowledge: “During software
+architecture design, much tacit knowledge is hard to capture and cannot yet be leveraged, which
+remains a major obstacle in the automated design driven by knowledge”.
+Overall, the qualitative evaluation and findings indicate that MAAD is perceived as a practically
+useful assistant for supporting software architecture design. Its strengths lie in generating structured,
+principle-aligned artifacts and leveraging knowledge to enhance architecture design quality. At
+the same time, practitioners regard MAAD as a complementary tool that can be strengthened
+through integration with human expertise, highlighting opportunities for further improvement in
+domain-specific specialization, cross-project reuse of architectural knowledge, and the transparency
+and interpretability of architecture evaluation results.
+RQ1 Summary: MAAD automatically generates structured requirements artifacts, multi-view
+models, architecture documentation, and preliminary evaluation reports. Compared with the
+selected MetaGPT outputs, it provides more detailed architectural descriptions together with
+dedicated evaluation reports, with differences in the reported structural indicators. Practitioners
+regard the outputs as useful initial design deliverables and review aids. The evidence supports
+automatic artifact generation with human review and approval of architectural decisions.
+5.2 Results of RQ2
+To investigate the impact of external knowledge infusion on architecture design quality (RQ2),
+we conduct a comparative study of MAAD under two configurations: (1) with RAG, where the
+Modeler and Designer agents leverage external architectural knowledge, and (2) without RAG
+(no-RAG), where architecture generation relies solely on the input SRS and internal reasoning. As
+stated in Section 4.2, the two configurations keep the same base task prompts and agent workflow;
+the intended difference is the presence or absence of retrieved external knowledge. Following
+the study design (Section 4), we evaluate the impact of knowledge infusion from two comple￾mentary perspectives: (1) structural comparison of architectural artifacts and (2) quantitative
+comparison using architecture-level metrics.
+(1) Structural Comparison. Using the Space Fraction System (SFS) as a representative case, the
+component views generated with and without external knowledge are shown in Figures 5 and 6. The
+with-RAG view labels architectural roles and inserts an intermediate service layer. It employs UML
+stereotypes (e.g., «Controller», «Service», «Persistence», and «UI») together with interfaces
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:30 Li et al.
+«UI»
+GameWebUI
+«UI»
+AdminWebUI
+«Controller»
+GameController
+«Service»
+GameplayEngine
+«Service»
+FeedbackService
+«Service»
+PhysicsEngine
+«Service»
+QuestionLoader
+«Controller»
+AdminController
+«Service»
+AdminAuthService
+«Persistence»
+QuestionFileRepository
+«Persistence»
+AuditLogger
+IGameAPI
+IAdminAPI
+IQuestionStore
+IAudit
+IAuth
+FR-019: emit DOM feedback event within 500ms
+FR-021: bcrypt/Argon2, lockout after 5 failures, audit login/edit
+ASR-003: schema-validate JSON; atomic write (temp + rename)
+Fig. 5. The Component Diagram of SFS Generated with Reference Knowledge
+GameWebUI
+[Intro/Menu/Game]
+AdminWebUI
+[QuestionUpdater] MenuController GameController
+FeedbackEngine
+[HTML5 Audio/Anim]
+PhysicsEngine
+[Velocity] FractionValidator ScoreTracker
+[SessionOnly]
+QuestionBank
+[Cacheable]
+QuestionUpdateService
+[Validate+Persist]
+AuthService
+[AdminAuth]
+AuditLog
+[90d Retention] QuestionStore
+[ServerFile]
+IQuestionsRead IQuestionsWrite
+IAuth
+IAudit
+NFR-008/NFR-009/ASR-008:
+HTTPS-only; bcrypt; session expiry 15 min; audit login/change/reset. ASR-005/NFR-011: cache TTL <= 60s; publish version for UI display.
+uses IQuestionsRead
+uses IAuth submit
+uses IAudit uses IAudit writes reads
+Fig. 6. The Component Diagram of SFS Generated without Reference Knowledge
+such as IGameAPI and IQuestionStore. GameplayEngine mediates between GameController and
+the lower-level services FeedbackService, PhysicsEngine, and QuestionLoader. Technical con￾straints are attached to the corresponding components, enabling direct requirement-to-component
+traceability.
+In contrast, the no-RAG view uses a flatter topology and does not apply these role stereo￾types. GameController connects directly to lower-level components such as PhysicsEngine,
+FractionValidator, and ScoreTracker, so the diagram emphasizes functional dependencies. The
+same view still specifies interfaces, including IQuestionsRead, IQuestionsWrite, IAuth, and
+IAudit, and it attaches requirement annotations. Validation and scoring remain separate elements
+(FractionValidator and ScoreTracker), while QuestionUpdateService carries a combined
+validate-and-persist label.
+The distinction is the level of abstraction. The RAG version emphasizes architectural roles
+through stereotypes and the intermediate GameplayEngine, while the no-RAG version records
+direct dependencies among concrete components together with interfaces and requirement anno￾tations. These differences suggest that, in this case, retrieved architectural knowledge leads the
+agents to expose roles and layering in the component view. Without that retrieved context, the
+same prompts and workflow still produce a component view, organized around direct component
+dependencies.
+(2) Quantitative Comparison. To further quantify the impact of external knowledge infusion,
+Table 6 compares MAAD with and without RAG across seven architecture-level metrics (see
+Section 4.2.3).
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:31
+● Coupling metrics show mixed effects. Compared with MAAD without RAG,𝐶𝐷 decreases
+in 4 projects (e.g., HCS and C2C), increases in 5 others (e.g., GCS and MES), and remains
+unchanged in SFS. 𝐶𝐶𝐷 is lower in 6 of the 10 projects and higher in the other 4 (CCS, MES,
+SFS, and SSCS). Lower 𝐶𝐶𝐷 is the more frequent coupling change.
+● Cohesion decreases in most projects. Compared with MAAD without RAG,𝐶𝑜ℎ decreases
+in 8 of the 10 projects, is unchanged in CCS, and increases only in LCS. As responsibilities
+are distributed across more specialized components, connections among elements within a
+component can decrease, which lowers this cohesion score.
+● Interface complexity varies by project. 𝐼𝐶 increases in some systems (e.g., Case and LCS)
+and decreases in others (e.g., SSCS and SFS).
+● Structural complexity remains stable. 𝑆𝐶 stays within 0.01–0.03 under both configura￾tions, with only minor increases in 4 projects. External knowledge does not substantially
+change this density measure.
+● State complexity varies by project. 𝑆𝑡𝐶 and 𝑆𝑀𝐶𝐶 exhibit notable variability. 𝑆𝑡𝐶 is higher
+with RAG in GCS and MES and lower in Case and LCS. 𝑆𝑀𝐶𝐶 is higher in GCS and Case
+and lower in LCS.
+Overall, the averages show that MAAD with RAG improves average component coupling density
+(𝐶𝐶𝐷 from 2.78 to 2.54), while 𝐶𝐷 and 𝐼𝐶 barely change (from 2.16 to 2.13, and from 2.35 to 2.34).
+Cohesion is lower on average (𝐶𝑜ℎ from 0.64 to 0.50), consistent with distributing responsibilities
+across more specialized components. 𝑆𝑡𝐶 decreases (from 85.50 to 78.80) while 𝑆𝑀𝐶𝐶 increases
+(from 4.60 to 6.20). Knowledge infusion therefore yields a coupling-density gain together with a
+cohesion trade-off, rather than consistent improvements across all metrics.
+Table 6. Architecture-Level Metrics Comparison between MAAD (without RAG) and MAAD (with RAG)
+Project MAAD (without RAG) MAAD (with RAG)
+CD Coh IC SC StC CCD SMCC CD Coh IC SC StC CCD SMCC
+C2C 2.37 0.69 1.86 0.02 67 2.91 6 1.93 0.61 2.41 0.02 74 2.29 4
+Case 1.98 0.67 2.00 0.02 99 3.78 1 2.13 0.45 3.48 0.03 52 2.29 6
+CCS 2.38 0.53 2.02 0.01 105 2.17 4 2.16 0.53 1.73 0.01 88 2.36 3
+CTS 2.10 0.80 1.89 0.02 107 2.56 3 2.27 0.77 1.96 0.03 54 2.44 4
+GCS 2.42 0.76 1.73 0.02 97 3.29 8 2.63 0.56 1.97 0.02 141 2.76 16
+HCS 2.11 0.55 2.25 0.02 76 3.17 4 1.57 0.40 1.90 0.02 69 2.20 2
+LCS 1.98 0.50 2.40 0.02 89 2.29 7 2.19 0.64 3.83 0.03 50 1.78 3
+MES 1.97 0.80 2.62 0.01 84 3.00 7 2.30 0.27 2.58 0.03 114 4.00 6
+SFS 2.05 0.47 2.74 0.02 73 2.17 1 2.05 0.33 1.97 0.02 68 2.73 11
+SSCS 2.25 0.67 3.95 0.03 58 2.44 5 2.09 0.43 1.57 0.02 78 2.50 7
+Average 2.16 0.64 2.35 0.02 85.50 2.78 4.60 2.13 0.50 2.34 0.02 78.80 2.54 6.20
+RQ2 Summary: External knowledge changes the illustrated SFS component view: the with￾RAG diagram makes role stereotypes and an intermediate service layer explicit, while the
+no-RAG diagram uses a flatter controller-to-service decomposition and still specifies interfaces
+and requirement annotations. Across the ten projects, the structural metrics do not get consistent
+improvements. Component coupling density is lower in 6 of 10 cases and cohesion is lower in 8
+of 10, while interface and state-related metrics vary by project.
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:32 Li et al.
+5.3 Results of RQ3
+To answer RQ3, we extended our evaluation beyond GPT-5.2 by generating the SFS architecture
+design with three additional LLMs, i.e., Qwen3.5, DeepSeek-R1 and Llama3.3 (see Section 4.2.4).
+Likewise, to conduct structural and quantitative comparison, we equipped MAAD with Qwen
+3.5(397B), DeepSeek-R1 (671B) and Llama3.3 (70B) as foundational LLMs to generate the architecture
+using the same SRS input. Figure 7(a), Figure 7(b) and Figure 7(c) depict the class diagrams of SFS
+generated by Qwen3.5, DeepSeek-R1 and Llama3.3, respectively, which are compared against the
+GPT-5.2 baseline (Figure 3(a)).
+GameSession
+sessionId: String
+score: int
+currentQuestionId: String
+state: GameState
+startSession()
+updateScore(points: int)
+endSession()
+Question
+id: String
+prompt: String
+choices: String[]
+answerIndex: int
+rationale: String
+validateAnswer(input: int): boolean
+getRationale(): String
+QuestionStore
+filePath: String
+loadQuestions(): Question[]
+saveQuestions(q: Question[]): void
+validateSchema(q: Question): boolean
+AdminUser
+username: String
+passwordHash: String
+lastLogin: Date
+authenticate(password: String): boolean
+logAction(action: String): void
+SceneManager
+currentState: State
+transitionTo(state: State): void
+render(): void
+InputHandler
+handleClick(event: Event): void
+handleKeyPress(key: char): void
+ASR-002: File-Based
+Atomic Writes
+1
+1
+1
+0..*
+1
+0..*
+1
+1
+ASR-004: Client-Side
+LocalStorage Only
+(a) The Class Diagram of SFS Generated by Qwen3.5
+GameState
+currentQuestion: Question
+score: int
+updateScore()
+navigateTo()
+Question
+id: String
+options: List<String>
+correctAnswer: String
+hint: String
+validateAnswer()
+FractionInput
+numerator: int
+denominator: int
+convertToDecimal()
+validate()
+AdminController
+authService: AuthService
+updateQuestions()
+AuthService
+authenticate()
+generateHash()
+«immutable»
+Non-zero denominator constraint
+JSON schema v1.0
+«persisted»
+1
+1..*
+updates
+manages
+(b) The Class Diagram of SFS Generated by
+DeepSeek-R1
+Game
+id: string
+score: int
+play(): void
+viewScore(): int
+Question
+id: string
+prompt: string
+options: List<string>
+getPrompt(): string
+getOptions(): List<string>
+User
+id: string
+username: string
+playGame(game: Game): void
+viewScore(game: Game): int
+Admin
+id: string
+username: string
+updateQuestions(questions: List<Question>): void
+(c) The Class Diagram of SFS Generated by Llama3.3
+Fig. 7. Comparison of class diagrams generated by GPT-5.2, Qwen3.5, DeepSeek-R1, and Llama3.3
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:33
+Structural Comparison. The generated class diagrams reveal clear differences in architectural
+granularity, domain alignment, and subsystem decomposition across the four foundational LLMs.
+GPT-5.2 produces the most structured and domain-specific architecture, explicitly separating con￾cerns across UI routing (ScreenRouter), game logic (StoryEngine, PhysicsEngine), administra￾tive security (AdminAuthService, AuditLogger), and data persistence (QuestionFileRepository).
+It also embeds requirements traceability directly into class annotations (e.g., ASR-003, FR-021 /
+NFR-008), ensuring architectural decisions are grounded in ASRs. Qwen3.5 closely parallels this
+performance (see Figure 7(a)); it captures core interactive mechanisms (e.g., GameSession (session
+management), QuestionStore (question retrieval and storage), SceneManager (scene coordination),
+InputHandler (user input processing)) and maintains reasonable modularity, yet omits specialized
+subsystems such as physics simulation and detailed audit logging.
+In contrast, DeepSeek-R1 and Llama3.3 exhibit significant under-specification of architectural
+structure. DeepSeek-R1 generates a functional but highly abstracted architecture (see Figure 7(b)).
+While it delineates basic operational boundaries (e.g., FractionInput, GameState, Question,
+AuthService, AdminController), it lacks the intricate subsystem modeling seen in GPT-5.2 and
+Qwen3.5. Llama3.3 produces a coarse-grained class model (see Figure 7(c)). It relies on four generic
+classes (i.e., User, Admin, Game, and Question) with trivial method signatures, entirely missing
+the domain-specific logic (e.g., fraction arithmetic, physics, and scene rendering) and traceability
+annotations required for a project-specific design. Table 7 summarizes these distinctive modeled
+concerns from the illustrated class diagrams.
+Table 7. Distinctive modeled concerns in the SFS class diagrams across foundational LLMs
+Modeled concern GPT-5.2 Qwen3.5 DeepSeek-R1 Llama3.3
+UI / session routing Present (Screen￾Router)
+Present (GameSession,
+SceneManager, Input￾Handler)
+Partial (GameState) Coarse (User/Game)
+Game / domain logic
+beyond basic Q&A
+Present (StoryEngine,
+PhysicsEngine)
+Partial (session/scene;
+no physics)
+Partial (Fraction￾Input)
+Absent
+Admin authentication
+/ audit
+Present (AdminAuth￾Service, Audit￾Logger)
+Partial (AdminUser) Present (AuthService,
+AdminController)
+Partial (Admin)
+Persistence / question
+store
+Present (Question￾FileRepository)
+Present (Question￾Store)
+Not explicit Not explicit
+Requirement-ID anno￾tations
+Present Present Limited Absent
+Quantitative Comparison. Table 8 presents the architecture-level metrics across the four LLM
+configurations in MAAD and aligns with the structural differences above. GPT-5.2 and Qwen3.5
+exhibit moderate Coupling Degree (𝐶𝐷) and Component Coupling Density (𝐶𝐶𝐷), which is expected
+for a multi-component educational system with rich inter-component dependencies. Despite
+generating more components and interactions, both maintain low Structural Complexity (𝑆𝐶: 0.02
+and 0.03), indicating sparse dependency graphs rather than densely tangled ones. Conversely,
+DeepSeek-R1 and Llama3.3 report numerically lower 𝐶𝐷 and 𝐶𝐶𝐷; these lower coupling scores
+should not be read as superior modularity, because their smaller class sets reduce dependency counts
+inherently. Llama3.3’s higher Structural Complexity (𝑆𝐶=0.17) shows that its few generated elements
+remain comparatively densely interconnected. GPT-5.2 and Qwen3.5 also have higher Interface
+Complexity (𝐼𝐶: 2.34 and 2.08), reflecting more explicit interface operations in the generated models.
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:34 Li et al.
+Table 8. Overall Architecture Metrics Comparison across Foundational LLMs for the MAAD framework
+Model CD Coh IC SC StC CCD SMCC
+GPT-5.2 2.13 0.50 2.34 0.02 78.80 2.53 6.20
+Qwen3.5 1.77 0.69 2.08 0.03 65.00 2.26 5.80
+DeepSeek-R1 1.56 0.67 1.56 0.03 39.30 1.99 2.20
+Llama3.3 1.21 0.98 0.98 0.17 9.00 1.45 2.70
+Regarding behavioral modeling, State Complexity (𝑆𝑡𝐶) and State Machine Cyclomatic Com￾plexity (𝑆𝑀𝐶𝐶) capture the size and path complexity of the generated state diagrams. GPT-5.2
+leads (𝑆𝑡𝐶=78.80, 𝑆𝑀𝐶𝐶=6.20), followed by Qwen3.5 (𝑆𝑡𝐶=65.00, 𝑆𝑀𝐶𝐶=5.80). DeepSeek-R1 and
+Llama3.3 yield substantially lower values, consistent with the coarser class models in the structural
+comparison. Collectively, these metrics show that the choice of foundational LLM changes the
+structural and behavioral detail of the architectures generated within MAAD: GPT-5.2 and Qwen3.5
+produce denser interface and state specifications, whereas DeepSeek-R1 and Llama3.3 produce
+simpler structures with lower complexity scores.
+RQ3 Summary: Within the same MAAD workflow, the foundational LLM changes the detail
+and expressiveness of the generated architecture. GPT-5.2 and Qwen3.5 produce more detailed,
+requirement-linked designs, whereas DeepSeek-R1 and Llama3.3 produce coarser models. The
+choice of foundational LLM therefore determines the level of detail in the generated architecture.
+6 Discussions
+In this section, we first explain the experimental results (Section 6.1) and then outline the
+implications for subsequent practices and research (Section 6.2).
+6.1 Interpretations
+6.1.1 Interpretations on RQ1 Results. The results of RQ1 demonstrate that MAAD automates the
+generation of structured architectural artifacts—requirements lists, multi-view models, documenta￾tion, and evaluation reports—that practitioners treat as useful initial design deliverables.
+Specialization and Workflow Alignment Drive Architectural Fidelity. Unlike general￾purpose MAS frameworks (e.g., MetaGPT [20]) that simulate broad software company roles and
+primarily focus on partial artifact generation, MAAD decomposes the design process into specialized
+cognitive tasks (i.e., analysis, modeling, design, and evaluation) that mirror the workflow of human
+architects. Moreover, the effectiveness of MAAD stems less from raw generation capability and
+more from its process-oriented decomposition of architecture design into verifiable stages. This
+specialization mitigates “context dilution” [32] by allowing each agent to focus on distinct concerns
+with tailored prompts and knowledge retrieval strategies.
+Knowledge Grounding and Iterative Evaluation Mitigate Generative Risks. A key dif￾ferentiator between MAAD and the existing MAS frameworks (e.g., MetaGPT [20]) is MAAD’s
+integration of external knowledge and the Evaluator agent. The study results highlight that purely
+generative approaches (e.g., MetaGPT) are prone to hallucinating requirements and neglecting
+essential structural elements, as evidenced by the zero interface complexity (𝐼𝐶=0) across all cases.
+This result indicates a failure to model component contracts, a cornerstone of architecture de￾sign. MAAD addresses this by grounding generation in authoritative knowledge via RAG and
+enforcing structural rules through iterative evaluation. The integration of the Evaluator agent
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:35
+in the MAAD framework also points to a deeper insight: evaluation is not a post-hoc activity
+but an integral part of architecture generation. By embedding evaluation into each stage, MAAD
+effectively transforms architecture design into an iterative process in which evaluation results
+are used to revise architectural models and documentation. Furthermore, the quantitative metrics
+(lower structural complexity, higher cohesion) show that MAAD’s evaluation mechanism effec￾tively guides the system toward modular and maintainable architecture design, rather than merely
+producing syntactically valid but architecturally weak outputs.
+Human-AI Collaboration and the Knowledge Boundary. The insights from practitioner
+evaluation underscore that MAAD is best positioned as an augmented intelligent assistant rather
+than a fully autonomous replacement for human architects. MAAD excels at externalizing explicit
+knowledge, generating architecture design artifacts (e.g., architectural views, documentation, and
+evaluation reports), and performing systematic evaluations, thereby reducing manual efforts in
+artifact construction and consistency checking during architecture design activities. However,
+the identified challenge in architecture design regarding “tacit knowledge” [48] reveals a funda￾mental boundary: architectural design often involves domain-specific nuances, implicit domain
+assumptions, context-sensitive decisions, and trade-off prioritization that are difficult to capture in
+specifications or knowledge bases. While MAAD handles the automated synthesis, refinement, and
+validation of architectural artifacts, human architects remain responsible for architectural strategy,
+critical decision-making, and balancing competing QAs and business constraints, which often rely
+on tacit knowledge that current AI cannot fully represent.
+6.1.2 Interpretations on RQ2 Results. The results of RQ2 demonstrate that external knowledge
+infusion changes how MAAD decomposes and represents architectures, while introducing nuanced
+trade-offs in metric-based architectural quality.
+Knowledge Infusion Elevates Abstraction and Mitigates Implementation Bias. A primary
+observation from the structural comparison (see Section 5.2) is that retrieved architectural guidance
+steers generation away from flat, code-like couplings and toward more explicit role and layer anno￾tations. Foundation LLMs, predominantly trained on code repositories, tend to default to concrete
+functional interactions and flat component structures, as illustrated by the no-RAG configuration’s
+direct controller-to-service couplings. This result explains the observed trade-off: while abstraction
+improves modular reasoning and traceability, it can also lead to fragmentation of responsibilities,
+thereby reducing cohesion. By retrieving authoritative standards and patterns on software archi￾tecture design, RAG injects high-level architectural vocabulary (e.g., UML stereotypes, layered
+abstractions) and design constraints into the reasoning process. This guides the agents to prioritize
+separation of concerns and contract-based design, yielding designs with more explicit mediation
+layers, interface definitions, and requirement annotations in the illustrated case. The shift from
+functional dependency mapping to role-based modeling indicates that external knowledge helps
+MAAD apply architectural principles rather than only code-level heuristics. Retrieved guidance
+therefore reshapes architectural decomposition and representation; its value depends on matching
+that guidance to project requirements and QA trade-offs.
+Trade-offs Between Decomposition Granularity and Metric-Based Quality. The quan￾titative results highlight a critical tension between architectural richness and traditional metric
+optimization. The results show that RAG promotes finer-grained decomposition, distributing re￾sponsibilities across specialized components to enforce modularity. While this fragmentation may
+lower class-level cohesion metrics, it can reflect a different allocation of responsibilities rather than
+a simple loss of relatedness. Furthermore, the variability in interface and state complexity across
+projects indicates that knowledge infusion produces case-dependent structural effects rather than
+a uniform redesign. These findings underscore that traditional structural metrics, often optimized
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:36 Li et al.
+for implementation artifacts, may not fully capture the benefits of architectural abstraction, such
+as improved traceability and standard compliance.
+6.1.3 Interpretations on RQ3 Results. The comparative evaluation of foundational LLMs within
+MAAD reveals that MAAD’s efficacy is intrinsically bounded by the reasoning capacity and domain
+fidelity of the underlying LLMs.
+The Paradox of Complexity Metrics in Generative Design. A pivotal observation is the
+potential for standard architectural metrics to be misleading when applied to LLM-generated
+artifacts. The paradox of complexity metrics in generative design reveals a critical pitfall: low
+complexity does not equate to high quality when driven by under-specification. Smaller LLMs
+achieve artificially low𝐶𝐷 or𝐶𝐶𝐷 scores by omitting domain entities and state transitions, resulting
+in sparse but semantically incomplete graphs. This finding highlights an important limitation of
+relying solely on quantitative metrics: without sufficient structural completeness and traceability,
+such metrics lose their discriminative power and may reward incomplete design.
+Reasoning Capacity as a Prerequisite for Knowledge Utilization. The performance disparity
+across LLMs indicates that the efficacy of knowledge infusion is heavily contingent upon the
+foundational LLM’s reasoning capacity. While all LLMs have access to the same retrieved knowledge,
+GPT-5.2 and Qwen3.5 demonstrate a superior ability to synthesize this information with the
+specific constraints of the SRS, producing artifacts that are not only structurally complete but
+also semantically aligned with domain requirements. In contrast, lower-capability LLMs appear to
+struggle with integrating retrieved context into coherent, multi-view architecture design, often
+reverting to generic abstractions. This suggests that in architecture design using MASs, retrieval
+alone is insufficient; the agent’s ability to perform contextual reasoning, cross-view consistency
+checking and constraint satisfaction over the retrieved knowledge is the limiting factor. MAAD’s
+knowledge mechanisms amplify the capabilities of strong LLMs but cannot fully compensate for
+the reasoning deficits of weaker ones.
+6.2 Implications
+Based on the findings of our study, we outline the key implications for the future of AI-driven
+architecture design.
+Connect views to architectural decisions. Multiple views describe structures and interactions,
+while decision rationale explains why a proposed design suits its context [25]. MAAD provides
+explicit requirements, model, and documentation artifacts through which these links can be in￾spected. In practice, an architectural decision should identify the relevant requirements, alternatives,
+assumptions, expected consequences, and the reason for selecting an option. This makes traceability
+useful for evaluating a decision, beyond locating a requirement identifier.
+Integrated Evaluation Mechanisms and Traceability Matter. The results indicate that the
+main limitation of existing LLM-based or MAS approaches may not be insufficient model capability,
+but rather the absence of structured intermediate representations of architectural constraints
+and designs, together with control mechanisms for regulating the generative process. End-to-end
+generative pipelines inherently suffer from uncertainty propagation, which can be effectively
+mitigated by enforcing explicit requirements categorization and iterative validation. Incorporating
+dedicated evaluation agents with iterative feedback loops is critical for ensuring architectural
+quality. Research should advance evaluation criteria, including dynamic QA analysis and automated
+conformance checking. Moreover, MAAD demonstrates that embedding traceability links directly
+into architectural models enhances the transparency and validation of LLM-generated design
+decisions against stakeholder requirements. Therefore, it is worthwhile for researchers to further
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:37
+explore standardized mechanisms for maintaining end-to-end traceability across AI-generated
+artifacts to better support architecture design and validation processes.
+Architectural Quality is Multi-Dimensional and Requires Controlled Knowledge Inte￾gration. Our findings indicate that architectural quality extends beyond structural or syntactic
+properties, yet conventional metrics fail to fully capture the value of knowledge-driven design.
+To address this limitation, researchers and practitioners can explore more comprehensive evalu￾ation frameworks that explicitly incorporate dimensions such as traceability, explainability, and
+standards compliance, which are essential for assessing how external knowledge translates into
+architectural integrity. However, knowledge integration must be carefully regulated: unconstrained
+injection of external information can inadvertently introduce over-fragmentation, unnecessary
+complexity, or misaligned abstractions. Consequently, adaptive mechanisms are required to dynam￾ically govern the timing, scope, and granularity of knowledge application during the architecture
+design process. Moreover, the inherent trade-offs introduced by RAG-based approaches neces￾sitate human-in-the-loop oversight. Experienced architects remain indispensable for validating
+abstraction levels, mitigating over-engineering risks, and ensuring that architecture design remains
+tightly aligned with project-specific constraints and requirements. Together, these insights under￾score the need for holistic evaluation paradigms and a balanced, human-guided methodology for
+knowledge-augmented architecture design.
+LLM Selection in MAAD Critically Shapes Architectural Outcomes. Our findings reveal
+that multi-agent collaboration cannot fully compensate for the intrinsic limitations of the under￾lying foundation LLMs. Although mechanisms such as role specialization and iterative feedback
+improve structural coherence and enable incremental architecture refinement, they remain bounded
+by the semantic understanding and reasoning capacity of the base models. As a result, MAAD
+cannot recover foundational architectural principles or domain-specific knowledge that were not
+captured during initial generation. Rather than functioning as a corrective mechanism, multi-agent
+orchestration acts as a capability amplifier: it elevates the generation precision and reasoning
+depth of stronger LLMs, while exposing the deficiencies of weaker LLMs more apparently. This
+demonstrates that the base LLM’s competence might establish a performance ceiling for the entire
+MAAD pipeline, rather than a mere bottleneck that coordination strategies can easily bypass. For
+researchers, this underscores the necessity of capability-aware orchestration, including dynamic
+model routing, LLM-specific interaction protocols, and hybrid selection strategies that align agent
+roles with model strengths. For practitioners, it highlights that selecting appropriate base LLMs
+is a prerequisite to designing an effective MAS for architecture design. Without this alignment,
+increasing multi-agent orchestration is unlikely to overcome foundational design flaws and may
+instead result in fragmented or shallow architectural designs.
+Human Validation Remains Essential for Architecture Decisions. Expert interviews con￾sistently positioned MAAD as “undoubtedly useful for assisting architects, especially mismatch
+reports” while emphasizing that explainability issues persist. Practitioners appreciated MAAD’s
+ability to comprehensively recall architectural design knowledge and systematically analyze the
+architectural design process, yet emphasized the continued need for human validation of the
+generated artifacts, particularly noting that “architects often favor their own solutions over those
+generated by LLMs”. This feedback demonstrates that practitioners should position automated
+architecture design tools as assistant technologies requiring human validation rather than au￾tonomous systems replacing architects, especially in safety-critical domains where architectural
+decisions have significant consequences.
+Integrate autonomous execution with human oversight. MAAD automates artifact genera￾tion and iterative agent feedback; human involvement concerns the validation and adoption of the
+resulting design. Consistent with Ivers and Ozkaya [21], we recommend four review points for
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:38 Li et al.
+integrating MAAD into an architecting workflow. First, stakeholders confirm requirements inter￾pretations, ASRs, priorities, and unresolved ambiguities. Second, the architect reviews candidate
+decompositions and quality-attribute scenarios against business and technical constraints. Third,
+domain experts inspect the assembled documentation, traceability, and reported risks, using proto￾types or specialized analyses where necessary. Fourth, the responsible architect and stakeholders
+approve the selected decisions and residual risks.
+Three memory layers support iterative context, design history, and architectural knowl￾edge reuse. Working memory keeps the current revision context, episodic memory records each
+stage’s design history, and semantic memory stores reusable architectural guidance that later tasks
+can retrieve (Section 3.3). These roles of the three memory layers explain how evaluation feedback
+and prior architectural decisions move through the MAAD workflow.
+7 Threats to Validity
+In this section, we discuss the potential threats to the validity of our study and the measures
+adopted to mitigate them, following the guidelines of Wohlin et al. [50].
+Internal validity concerns whether observed differences between configurations can be attrib￾uted to the intended factors. In RQ2, the intended difference is the presence (with-RAG) or absence
+(no-RAG) of retrieved external knowledge under shared base prompts and agent workflow; in
+RQ3, it is the foundational LLM under the same workflow. Residual factors include model versions,
+retrieved external-knowledge contents, and possible memory carry-over across cases. To mitigate
+these threats, we keep the workflow fixed when ablating external-knowledge retrieval, set decoding
+temperature to 0.0 for all compared LLMs, and interpret differences at the configuration level under
+these controls.
+Construct validity in this study concerns whether MAAD can generate architectural artifacts
+that correctly reflect requirements, design rationale, and architectural constraints. Potential threats
+arise from inherent LLM limitations, such as hallucinations [53] and inconsistent reasoning, which
+may lead to incorrect architectural decisions or inconsistencies among generated artifacts. To
+mitigate these threats, MAAD employs a multi-agent cross-verification workflow, strict JSON/UML
+output constraints, and an integrated Evaluator agent for rule-based consistency checking. Through
+these mechanisms, the correctness and traceability of the generated architecture artifacts can
+be further improved. In addition, the structural metrics used in the evaluation describe selected
+properties of the generated architectural representations rather than overall architectural fitness for
+a project context; we therefore interpret these metrics alongside artifact inspection and practitioner
+feedback.
+External validity concerns the generalizability of MAAD across software architecture design
+scenarios. Potential threats might stem from the diversity of SRSs, the coverage of architectural
+knowledge, and the selected LLMs. Although our evaluation includes ten SRSs from different
+domains and grounds MAAD in established architecture standards (e.g., ISO/IEC/IEEE 42010),
+some domain-specific architectural practices [19] may still be underrepresented. Moreover, the
+study results may vary when different LLMs are used. To alleviate these threats, we intentionally
+selected projects from multiple domains and adopted authoritative architecture knowledge sources
+to improve the representativeness of the evaluation.
+Conclusion validity pertains to whether the evaluation results accurately reflect the effective￾ness of MAAD in supporting software architecture design. A major threat lies in the subjectivity
+of architectural quality assessment, as no single metric can fully capture architectural quality. To
+mitigate this threat, we complemented quantitative metrics with qualitative evaluations, including
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:39
+ATAM-based evaluation reports, mismatch analysis, and semi-structured interviews with experi￾enced practitioners. This combination of architectural quality evaluation methods reduces reliance
+on any single evaluation method and increases confidence in the findings.
+8 Conclusions and Future Work
+In this paper, we propose MAAD, a knowledge-driven multi-agent framework that automates
+software architecture design through collaborative requirement analysis, multi-view architecture
+modeling, architecture documentation synthesis, and systematic evaluation. MAAD comprises
+four specialized agents (i.e., Analyst, Modeler, Designer, and Evaluator agent) that collaboratively
+generate software architecture designs from given software requirements specifications.
+MAAD demonstrates that knowledge-driven multi-agent orchestration can elevate the automa￾tion of architectural artifact generation. Our findings also show the limits of that automation:
+the framework’s efficacy is constrained by the base LLM’s reasoning capacity, and knowledge
+infusion requires calibration to project context. Our empirical evaluation shows that, compared
+with the selected MetaGPT outputs, MAAD produces more detailed architectural descriptions and
+preliminary evaluation reports, with differences in the reported structural indicators. Furthermore,
+the infusion of external knowledge changes design abstraction and representation, though its
+impact on traditional structural metrics is context-dependent. Crucially, the reasoning capacity of
+the underlying LLM bounds the framework’s performance, with high-capability models (GPT-5.2,
+Qwen3.5) producing more detailed, domain-aligned architectures, whereas smaller models yield
+coarser designs. Practitioner interviews identify the generated models, documents, and evaluation
+reports as useful initial design deliverables. These findings support autonomous artifact generation
+within an architecting process in which stakeholders validate requirements and architects review
+and approve design decisions.
+Based on these insights, we envision several directions for future work. First, researchers can
+develop adaptive knowledge retrieval and routing mechanisms that dynamically calibrate the gran￾ularity and scope of retrieved architectural patterns to prevent over-fragmentation of architectural
+knowledge and preserve design coherence. Second, it is promising to explore hybrid LLM orches￾tration strategies (e.g., combining reasoning-focused and lightweight models like Jev/Kev/Laya)
+to align agent roles with model strengths, enabling fast and robust cross-domain generalization
+of architecture generation capabilities. Third, dynamic QA simulation tools (e.g., performance
+profiling, security scanning) can be integrated into the Evaluator agent to provide real-time, quan￾tifiable feedback during architecture generation. Fourth, future evaluation should measure the
+cost of architecture artifact generation and human review, including retrieval context size, token
+consumption, and human review effort. Finally, recognizing the enduring role of tacit knowledge
+and contextual judgment in software architecture design and decision-making, we aim to keep
+refining MAAD to support interactive co-design, constructing quick-validation coding agents to
+evaluate architecture design in the implementation phase, ensuring that AI-assisted architecture
+remains transparent, explainable, and aligned with project-specific constraints in safety-critical
+and enterprise environments.
+Data Availability
+The replication package is available at [31]. It provides the requirements dataset, complete agent
+prompts, and generated artifacts organized by research question, configuration, case, and agent.
+The SFS example can be inspected through the Analyst requirements, Designer documentation,
+and Evaluator reports. These links identify the publicly available outputs; implementation and
+execution details should be replicated together with the corresponding experiment configuration.
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:40 Li et al.
+Acknowledgments
+This work has been partially supported by the National Natural Science Foundation of China
+(NSFC) with Grant Nos. 92582203 and 62402348.
+References
+[1] ISO/IEC/IEEE 42010. 2022. ISO/IEC/IEEE 42010:2022 - Software, systems and enterprise - Architecture description.
+[2] ISO/IEC/IEEE 42020. 2019. ISO/IEC/IEEE 42020:2019 - Software, systems and enterprise - Architecture processes.
+[3] Len Bass, Paul Clements, and Rick Kazman. 2021. Software Architecture in Practice (4th ed.). Addison-Wesley
+Professional.
+[4] Egon Börger, Alessandra Cavarra, and Elvinia Riccobene. 2000. Modeling the dynamics of UML state machines. In
+Proceedings of the 7th International Workshop on Abstract State Machines (ASM). Springer, 223–241.
+[5] Yangxiao Cai, Ruiyin Li, Peng Liang, Mojtaba Shahin, Zengyang Li, Aldeida Aleti, and Chenxing Zhong. 2026. Designing
+LLM-based Multi-Agent Systems for Software Engineering Tasks: Quality Attributes, Design Patterns and Rationale.
+arXiv preprint arXiv:2511.08475 (2026).
+[6] Rafael Capilla, Jorge Andrés Díaz-Pace, Yamid Ramírez, Jennifer Pérez, and Vanessa Rodríguez-Horcajo. 2026. Towards
+Supporting Quality Architecture Evaluation with LLM Tools. arXiv preprint arXiv:2603.28914 (2026).
+[7] Humberto Cervantes, Rick Kazman, and Yuanfang Cai. 2026. Better Together: An LLM-assisted approach to designing
+software architectures using Attribute-Driven Design. IEEE Transactions on Software Engineering 52, 10 (2026),
+2970–2985.
+[8] Haowei Cheng, Milhan Kim, Foutse Khomh, Teeradaj Racharak, Nobukazu Yoshioka, Naoyasu Ubayashi, and Hironori
+Washizaki. 2026. QUARE: Multi-Agent Negotiation for Balancing Quality Attributes in Requirements Engineering.
+arXiv preprint arXiv:2603.11890 (2026).
+[9] Shyam R. Chidamber and Chris F. Kemerer. 1994. A metrics suite for object oriented design. IEEE Transactions on
+Software Engineering 20, 6 (1994), 476–493.
+[10] Rudra Dhar, Karthik Vaidhyanathan, and Vasudeva Varma. 2024. Can LLMs Generate Architectural Design Decisions?
+- An Exploratory Empirical study. In Proceedings of the 21st IEEE International Conference on Software Architecture
+(ICSA). IEEE, 79–89.
+[11] Abhimanyu Dubey et al. 2024. The Llama 3 Herd of Models. arXiv preprint arXiv:2407.21783 (2024).
+[12] Tobias Eisenreich, Sandro Speth, and Stefan Wagner. 2024. From Requirements to Architecture: An AI-Based Journey
+to Semi-Automatically Generate Software Architectures. In Proceedings of the 1st International Workshop on Designing
+Software (Designing). ACM, 52–55.
+[13] Matteo Esposito, Xiaozhou Li, Sergio Moreschini, Noman Ahmad, Tomas Cerny, Karthik Vaidhyanathan, Valentina
+Lenarduzzi, and Davide Taibi. 2026. Generative AI for Software Architecture. Applications, Challenges, and Future
+Directions. Journal of Systems and Software 231 (2026), 112607.
+[14] Peter H Feiler, David P Gluch, and John J Hudak. 2006. The Architecture Analysis & Design Language (AADL): An
+Introduction. Technical Report CMU/SEI-2006-TN-011.
+[15] Alessio Ferrari, Giorgio Oronzo Spagnolo, and Stefania Gnesi. 2017. Pure: A dataset of public requirements documents.
+In Proceedings of the 25th IEEE International Requirements Engineering Conference (RE). IEEE, 502–505.
+[16] Daya Guo, Dejian Yang, Haowei Zhang, Junxiao Song, Ruoyu Zhang, Runxin Xu, Qihao Zhu, Shirong Ma, Peiyi Wang,
+Xiao Bi, et al. 2025. DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning. arXiv
+preprint arXiv:2501.12948 (2025).
+[17] Junda He, Christoph Treude, and David Lo. 2025. LLM-Based Multi-Agent Systems for Software Engineering: Literature
+Review, Vision and the Road Ahead. ACM Transactions on Software Engineering and Methodology 34, 5 (2025), 1–30.
+[18] Tooraj Helmi. 2025. ARLO: A Tailorable Approach for Transforming Natural Language Software Requirements into
+Architecture using LLMs. arXiv preprint arXiv:2504.06143 (2025).
+[19] Christine Hofmeister, Philippe Kruchten, Robert L Nord, Henk Obbink, Alexander Ran, and Pierre America. 2007. A
+general model of software architecture design derived from five industrial approaches. Journal of Systems and Software
+80, 1 (2007), 106–126.
+[20] Sirui Hong, Xiawu Zheng, Jonathan Chen, Yuheng Cheng, Jinlin Wang, Ceyao Zhang, Zili Wang, Steven Ka Shing Yau,
+Zijuan Lin, and Liyang Zhou. 2024. MetaGPT: Meta Programming for A Multi-Agent Collaborative Framework. In
+Proceedings of the 12th International Conference on Learning Representations (ICLR). OpenReview.net, 1–29.
+[21] James Ivers and Ipek Ozkaya. 2025. Will Generative AI Fill the Automation Gap in Software Architecting?. In Proceedings
+of the 22nd IEEE International Conference on Software Architecture Companion (ICSA-C). IEEE, 41–45.
+[22] Dongming Jin, Shengxin Zhao, Zhi Jin, Xiaohong Chen, Chunhui Wang, Zheng Fang, and Hongbin Xiao. 2024. An
+evaluation of requirements modeling for cyber-physical systems via LLMs. arXiv preprint arXiv:2408.02450 (2024).
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+Bridging Requirements and Architecture through Multi-Agent Orchestration 0:41
+[23] Rick Kazman, Mark Klein, and Paul Clements. 2000. ATAM: Method for Architecture Evaluation. Technical Report
+CMU/SEI-2000-TR-004.
+[24] Philippe Kruchten. 2008. What do software architects really do? Journal of Systems and Software 81, 12 (2008),
+2413–2416.
+[25] Philippe Kruchten, Rafael Capilla, and Juan Carlos Dueñas. 2009. The Decision View’s Role in Software Architecture
+Practice. IEEE Software 26, 2 (2009), 36–42.
+[26] Philippe B Kruchten. 1995. The 4 + 1 view model of architecture. IEEE Software 12, 6 (1995), 42–50.
+[27] Usha Kumari and Shuchita Upadhyaya. 2011. An interface complexity measure for component-based software systems.
+International Journal of Computer Applications 36, 1 (2011), 46–52.
+[28] John Lakos. 1996. Large-Scale C++ Software Design. Addison-Wesley Professional.
+[29] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman Goyal, Heinrich Küttler,
+Mike Lewis, Wen-tau Yih, and Tim Rocktäschel. 2020. Retrieval-augmented generation for knowledge-intensive
+NLP tasks. In Proceedings of the 34th Annual Conference on Neural Information Processing Systems (NeurIPS). Curran
+Associates, 9459–9474.
+[30] Ruiyin Li, Peng Liang, Yifei Wang, Yangxiao Cai, Weisong Sun, and Zengyang Li. 2026. Unveiling the Role of ChatGPT
+in Software Development: Insights from Developer-ChatGPT Interactions on GitHub. ACM Transactions on Software
+Engineering and Methodology 35, 10 (2026), 1–30.
+[31] Ruiyin Li, Yiran Zhang, Xiyu Zhou, Yangxiao Cai, Peng Liang, Weisong Sun, Jifeng Xuan, Zhi Jin, and Yang Liu. 2026.
+Replication Package for the Paper: Bridging Requirements and Architecture: Multi-Agent Orchestration with External
+Knowledge and Hierarchical Memory. https://github.com/RuiyinL/MAAD.
+[32] Nelson F Liu, Kevin Lin, John Hewitt, Ashwin Paranjape, Michele Bevilacqua, Fabio Petroni, and Percy Liang. 2024. Lost
+in the middle: How language models use long contexts. Transactions of the Association for Computational Linguistics 12
+(2024), 157–173.
+[33] Robert C Martin. 2017. Clean Architecture: A Craftsman’s Guide to Software Structure and Design. Prentice Hall Press.
+[34] Thomas J. McCabe. 1976. A complexity measure. IEEE Transactions on Software Engineering SE-2, 4 (1976), 308–320.
+[35] Nenad Medvidovic and Richard N Taylor. 2000. A classification and comparison framework for software architecture
+description languages. IEEE Transactions on Software Engineering 26, 1 (2000), 70–93.
+[36] Stephen J Mellor, Kendall Scott, Axel Uhl, and Dirk Weise. 2004. MDA Distilled: Principles of Model-Driven Architecture.
+Addison-Wesley Professional.
+[37] Microsoft. 2026. TinyTroupe: LLM-powered multiagent persona simulation. GitHub Repository. https://github.com/
+microsoft/TinyTroupe Accessed 28 October 2026.
+[38] Jackson Nguyen, Rui En Koe, Fanyu Wang, Chetan Arora, and Alessio Ferrari. 2026. Class Model Generation from
+Requirements using Large Language Models. In Proceedings of the 8th Workshop on Modeling and Simulation of
+Software-Intensive Systems (MSSiS). ACM, 31–38.
+[39] OpenAI. 2025. Update to GPT-5 System Card: GPT-5.2. Technical Report.
+[40] Liliana Pasquale, Azzurra Ragone, Emanuele Piemontese, and Armin Amiri Darban. 2025. Exploring the Use of LLMs
+for Requirements Specification in an IT Consulting Company. In Proceedings of the 33rd IEEE International Requirements
+Engineering Conference (RE). IEEE, 389–399.
+[41] Daniel Perovich, María Cecilia Bastarrica, and Cristian Rojas. 2009. Model-Driven Approach to Software Architecture
+Design. In Proceedings of the 4th Workshop on SHAring and Reusing architectural Knowledge (SHARK). IEEE, 1–8.
+[42] Mark Richards and Neal Ford. 2020. Fundamentals of Software Architecture: An Engineering Approach. O’Reilly Media.
+[43] Larissa Schmid, Tobias Hey, Martin Armbruster, Sophie Corallo, Dominik Fuchß, Jan Keim, Haoyu Liu, and Anne
+Koziolek. 2025. Software Architecture Meets LLMs: A Systematic Literature Review. arXiv preprint arXiv:2505.16697
+(2025).
+[44] Mohamed Soliman and Jan Keim. 2025. Do Large Language Models Contain Software Architectural Knowledge? An
+Exploratory Case Study with GPT. In Proceedings of the 22nd IEEE International Conference on Software Architecture
+(ICSA). IEEE, 13–24.
+[45] Theodore R. Sumers, Shunyu Yao, Karthik Narasimhan, and Thomas L. Griffiths. 2024. Cognitive Architectures for
+Language Agents. Transactions on Machine Learning Research (2024), 1–32.
+[46] Kamil Szczepanik and Jarosław A. Chudziak. 2026. Collaborative LLM Agents for C4 Software Architecture Design
+Automation. In Proceedings of the 59th Hawaii International Conference on System Sciences (HICSS). IEEE.
+[47] Qwen Team. 2026. Qwen3.5: Towards Native Multimodal Agents. https://qwen.ai/blog?id=qwen3.5
+[48] Dan Tofan. 2010. Tacit architectural knowledge. In Proceedings of the 4th European Conference on Software Architecture
+(ECSA) Companion. ACM, 9–11.
+[49] Beian Wang, Chong Wang, Peng Liang, Bing Li, and Cheng Zeng. 2024. How LLMs Aid in UML Modeling: An
+Exploratory Study with Novice Analysts. In Proceedings of the 21st IEEE International Conference on Software Services
+Engineering (SSE). IEEE, 249–257.
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.
+
+--- PAGE ---
+
+0:42 Li et al.
+[50] Claes Wohlin, Per Runeson, Martin Höst, Magnus C Ohlsson, Björn Regnell, and Anders Wesslén. 2012. Experimentation
+in Software Engineering. Springer Science & Business Media.
+[51] Mengfei Yang, Bin Gu, Zhenhua Duan, Zhi Jin, Naijun Zhan, Yunwei Dong, Cong Tian, Ge Li, Xiaogang Dong, and
+Xiaofeng Li. 2022. Intelligent program synthesis framework and key scientific problems for embedded software.
+Chinese Space Science and Technology 42, 4 (2022), 1–7.
+[52] Yiran Zhang, Ruiyin Li, Peng Liang, Sun Weisong, and Liu Yang. 2025. Knowledge-Based Multi-Agent Framework for
+Automated Software Architecture Design. In Proceedings of the 33rd ACM International Conference on the Foundations
+of Software Engineering (FSE) IVR Track. ACM, 530–534.
+[53] Yue Zhang, Yafu Li, Leyang Cui, Deng Cai, Lemao Liu, Tingchen Fu, Xinting Huang, Enbo Zhao, Yu Zhang, and
+Yulong Chen. 2025. Siren’s song in the AI ocean: A survey on hallucination in large language models. Computational
+Linguistics 51, 4 (2025), 1373–1418.
+[54] Zeyu Zhang, Quanyu Dai, Xiaohe Bo, Chen Ma, Rui Li, Xu Chen, Jieming Zhu, Zhenhua Dong, and Ji-Rong Wen. 2025.
+A survey on the memory mechanism of large language model-based agents. ACM Transactions on Information Systems
+43, 6 (2025), 1–47.
+ACM Trans. Softw. Eng. Methodol., Vol. 0, No. 0, Article 0. Publication date: 2026.

@@ -1,0 +1,9 @@
+//! Prospector Core: Self-contained unified neuro-symbolic decision, sensemaking,
+//! and specification compiler engine.
+
+pub mod compilers;
+pub mod domains;
+pub mod epistemic;
+pub mod models;
+pub mod morphology;
+pub mod solvers;

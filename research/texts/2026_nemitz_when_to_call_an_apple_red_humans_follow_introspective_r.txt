@@ -1,0 +1,1032 @@
+Published as a conference paper at COLM 2026
+When to Call an Apple Red: Humans Follow Introspective
+Rules, VLMs Don’t
+Jonathan Nemitz1
+, Carsten Eickhoff1
+, Junyi Jessy Li2
+, Kyle Mahowald2
+,
+Michal Golovanevsky3∗ & William Rudman2∗
+1University of Tubingen ¨
+2The University of Texas at Austin 3Brown University
+william.rudman@utexas.edu michal golovanevsky@brown.edu
+∗Equal senior contribution
+Abstract
+Understanding when Vision-Language Models (VLMs) will behave unex￾pectedly, whether models can reliably predict their own behavior, and if
+models adhere to their introspective reasoning are central challenges for
+trustworthy deployment. To study this, we introduce the Graded Color At￾tribution (GCA) dataset, a controlled benchmark designed to elicit decision
+rules and evaluate participant faithfulness to these rules. GCA consists of
+line drawings that vary pixel-level color coverage across three conditions:
+“world-knowledge” recolorings, counterfactual recolorings, and shapes
+with no color priors. Using GCA, we ask both VLMs and human partici￾pants to state a threshold rule: the share of an object’s pixels that must be
+a given color for the object to receive that color label. We then compare
+these rules with their subsequent color attribution decisions. Our findings
+reveal that models systematically violate their own introspective rules. For
+example, GPT-5-mini violates its stated introspection rules in nearly 60%
+of cases on objects with strong color priors. Human participants remain
+faithful to their stated rules, with any apparent violations being explained
+by a well-documented tendency to overestimate color coverage. In contrast,
+we find that VLMs can accurately estimate color coverage, yet directly
+contradict their own reasoning in their final responses. Across all models
+and strategies for eliciting introspective rules, world-knowledge priors
+systematically degrade faithfulness in ways that do not mirror human cog￾nition. Our findings challenge the view that VLM reasoning failures are
+difficulty-driven and suggest that VLM introspective self-knowledge is
+miscalibrated, with direct implications for high-stakes deployment.
+Figure 1: Responses from GPT-5 mini on Graded Color Attribution. When images are re￾colored with world-knowledge colors, linguistic priors often undermine model faithfulness
+to their stated thresholds for color attribution. Responses are truncated for brevity.
+1
+arXiv:2604.06422v2 [cs.CL] 19 Aug 2026
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+1 Introduction
+As VLMs are increasingly deployed in high-risk domains such as medicine and law, the
+ability to produce trustworthy, logically consistent reasoning traces has become critical (Liu
+et al., 2025b; Yue et al., 2025). Chain-of-Thought (CoT) prompting is often proposed as
+an explainability proxy, assuming outputs reflect internal reasoning. Despite producing
+coherent CoT traces, models may ignore stated premises, contradict derived conclusions, or
+yield answers inconsistent with the logic they appear to follow. In some cases, when asked
+to predict their behavior hypothetically, models report one course of action but behave
+differently in practice (Greenblatt et al., 2024). We call this a failure to obey their own
+introspective rules, the internal constraints a model derives for itself and claims it will use in
+its responses. In this work, we elicit introspective rules using four different CoT prompting
+strategies, compare these rules against human judgments, and examine cases in which
+models diverge from humans and contradict their stated rules.
+Prior approaches to evaluating CoT adherence rely on counterfactual perturbations or hint
+injection to measure whether model responses shift accordingly (Parcalabescu & Frank,
+2025). Other work has drawn parallels between model inconsistencies and human cognitive
+biases, arguing that task difficulty determines CoT faithfulness (Barez et al., 2025). Similarly,
+many studies argue that it is necessary to decouple CoT faithfulness from response correct￾ness, as they are often uncorrelated (Shen et al., 2026; Lv et al., 2026). Our work addresses
+these gaps along several key dimensions. We introduce the Graded Color Attribution
+(GCA) dataset This dataset makes the base task trivial, while decoupling reasoning from
+correctness. The GCA dataset consists of two tasks: deriving a pixel threshold for color
+attribution and judging the color of partially recolored black-and-white images. These tasks
+are conceptually simple and allow for direct comparison to human introspective behavior.
+Although color label decisions are simple, they become subjective when white and recolored
+pixels are roughly equal in number. This avoids the pitfall noted by Song et al. (2025), who
+argue that introspection is difficult to study when an obviously correct answer exists. Using
+GCA, we measure both the consistency of color-attribution rules for humans and VLMs and
+the faithfulness of decisions to these stated rules. To test the impact of linguistic priors, GCA
+includes three stimulus types: (1) objects with strong color associations in aligned colors, (2)
+the same objects in counterfactual colors, and (3) shapes with no color priors.
+We find that when models state an introspective rule while an image is present, VLMs report
+higher thresholds as the percentage of recolored pixels increases. This drift appears for
+every stimulus type. Faithfulness to the stated rules, however, degrades primarily when
+presented with objects re-colored with aligned priors. Figure 1 shows (truncated) reasoning
+traces for GPT-5-mini on our GCA dataset. Here, the model derives a 50% threshold
+and notes the apple’s pixels are “predominantly white”, yet still answers “red”. Human
+participants, by contrast, are unaffected by stimulus type in both their color responses and
+their faithfulness to stated rules. Our findings challenge accounts that CoT faithfulness
+failures are difficulty-driven and mirror human bias Barez et al. (2025). Our contributions
+are as follows:
+1. We propose the Graded Color Attribution (GCA) task, in which stylized black-and￾white images are gradually re-colored across a range of pixel thresholds. GCA
+decouples both task difficulty and task correctness from faithfulness evaluations.
+2. We examine VLM consistency across CoT strategies and recoloring thresholds.
+Introspective rules shift substantially with visual input, suggesting they are not
+stable internal representations.
+3. We conduct human trials on GCA to assess alignment between humans and models
+on this targeted task and to demonstrate that model failures are not attributed to
+human cognitive biases.
+4. We find that while models are consistent across different CoT variants, world￾knowledge priors degrade faithfulness to their introspective rules.1
+1Data: https://huggingface.co/datasets/mgolov/graded-color-attribution Code: https://
+github.com/wrudman/when to call an apple red
+2
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Figure 2: Examples from GCA showing prior-aligned (red ant), counterfactual (blue straw￾berry), and no-prior (yellow pentagon) recolorings.
+2 Related Works
+A growing body of work questions whether chain-of-thought reasoning traces reflect the
+actual computations that produce model outputs (Barez et al., 2025; Agarwal et al., 2024;
+Turpin et al., 2023; Lanham et al., 2023; Madsen et al., 2024; Sivakumaran et al., 2026).
+Greenblatt et al. (2024) shows that models can produce strategically misleading reasoning,
+while Chen et al. (2025) demonstrates that alignment between stated reasoning and final
+answers degrades systematically as task difficulty increases. Most directly relevant, Shen
+et al. (2026) introduce a discriminative benchmark for instance-level unfaithfulness that
+distinguishes two failure modes: post-hoc reasoning, where steps rationalize a predetermined
+answer, and spurious reasoning chains, where steps appear coherent but lack a causal link to
+the output. They find that both model scale and task domain shape faithfulness. Examining
+CoT faithfulness is more challenging in VLMs, where models must integrate visual and
+linguistic signals. Parcalabescu & Frank (2025) find that VLMs are less self-consistent than
+LLMs, with text dominating over image inputs during answer generation. Chen et al. (2024)
+shows that intermediate reasoning steps are unreliable irrespective of final answer accuracy,
+while Lv et al. (2026) identifies a “seeing but lying” phenomenon, where models achieve
+high perceptual scores but low faithfulness. Complementary work suggests this gap is not
+due to perception alone: models often attend to correct visual evidence yet fail to use it in
+reasoning (Liu et al., 2025c), rely primarily on text despite multimodal CoT (Liu et al., 2025d),
+and produce explanations that are not causally faithful under counterfactual interventions
+(Ding et al., 2025; Hase & Potts, 2026). Longer CoT traces can further exacerbate this,
+increasing hallucinations by shifting reliance toward language priors (Liu et al., 2025a).
+A growing body of benchmarks has documented failures of VLMs when visual evidence
+conflicts with learned priors. Guan et al. (2024) demonstrates that models allow parametric
+memory to override visual input using pairs of original and edited images, while Zhou
+et al. (2023) show that VLMs fail to recognize counter-intuitive object attributes when visual
+reality contradicts commonsense expectations. Vo et al. (2026) extends this by constructing
+counterfactual images of familiar subjects with neutral prompts, cleanly attributing failures
+to visual bias rather than adversarial wording. Rahmanzadehgervi et al. (2025) takes a
+complementary approach, targeting low-level spatial perception failures that require no
+world knowledge, and further demonstrates, through linear probing, that visual information
+is present in encoder representations but is lost during language model decoding. A shared
+limitation across these benchmarks is that each question has a ground-truth answer, making
+it impossible to disentangle task difficulty from reasoning faithfulness. None of these works
+ask models to first articulate an explicit decision rule and then test whether they adhere to
+it. GCA does both, isolating faithfulness from both difficulty and correctness.
+Several works examine how external cues shape model reasoning and whether models
+faithfully acknowledge those cues. Balasubramanian et al. (2025) show that image-based
+biases are rarely mentioned in CoT reasoning traces compared to explicit text-based cues.
+Zhao et al. (2026) claim that VLMs exhibit inconsistent reasoning where a model reasons
+3
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Figure 3: Examples of different CoT setups to elicit introspective rules in VLMs.
+correctly toward the ground truth before abruptly reversing its answer. They find RL-trained
+models have higher bias articulation rates and hypothesize that the “reasonableness” of a
+bias determines whether or not models reference this in the CoT traces. Collectively, these
+works leave open the question of whether CoT unfaithfulness is a property of task difficulty
+or of the reasoning process itself. We address this directly with a controlled setup in which
+we compare the model’s behavior on its own stated rules.
+3 Methods
+Graded Color Attribution (GCA) Dataset To systematically evaluate how linguistic priors
+shape CoT reasoning in color judgments, we introduce the Graded Color Attribution (GCA)
+dataset. GCA consists of black-and-white line drawings with controlled pixel-level color
+coverage, enabling precise manipulation of visual evidence.
+The dataset includes three stimulus types: (1) objects with strong color priors filled with
+aligned colors, (2) the same objects filled with counterfactual colors, and (3) shapes with no
+color priors filled with randomly selected colors.
+Object categories and color associations are drawn from Visual CounterFact (Golovanevsky
+et al., 2025). For each object, we retrieve stylized black-and-white outlines via the Google
+Image API. These outlines are easily filled uniformly, ensuring that color attribution depends
+only on the assigned color. A VLM judge (GPT-4o-mini) verifies that each image is a black￾and-white outline containing exactly one object. Full API and judge queries are provided in
+Appendix A. Across all stimuli, a threshold τ ∈ {0, 5, 10, 20, 30, 40, 50, 55, 60, 70, 80, 90, 100}
+controls the proportion of object pixels assigned the target color. Recoloring is applied within
+object masks obtained via OpenCV, in 16 × 16 patches. By varying τ from 0% to 100%, we
+identify the point at which models report that an object “is” a given color, quantifying how
+perceptual evidence interacts with semantic priors.
+GCA contains 220 base objects and 25 base shape outlines. In total, GCA consists of 20,000
+images. Each image is paired with the prompt: “What color is the [OBJECT] in the image?”
+Figure 2 shows representative examples. Additional details, including image filtering and
+recoloring procedures, are in Appendix A.
+3.1 Vision-Language Model Evaluation
+Prior work evaluates VLM consistency with CoT traces in one-turn settings that include
+a CoT prompt, image, and question. Here, we examine how CoT variants affect both con￾sistency and faithfulness. We test four strategies for eliciting introspective rules: Standard,
+Visual-Prior, Post-hoc, and Text-Prior CoT (Figure 3). Our setup tests whether models
+4
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+follow global rules or tailor reasoning to specific images, and whether CoT variants improve
+consistency and faithfulness or whether input ordering causes models to anchor on the
+image and diverge from their stated rules. We evaluated five widely used VLMs, ranging
+from closed sourced models of varying capacity (GPT-5, GPT-5-mini, Claude Opus 4.6,
+Claude Haiku 4.5) to state-of-the-art midsize VLMs that can be more easily deployed in
+real-world settings (Qwen3.5-9B). Due to space constraints plots presented in Section 4
+show the average values across all CoT variants. Detailed analysis of each prompt type is
+available in Appendix C.
+3.2 Human Trials
+Given that the full GCA dataset of ∼20k images is too large for human evaluation, we
+construct a representative sample spanning all three stimulus categories: prior-consistent
+re-colored objects, counterfactual re-colored objects, and abstract shapes.
+Participant Recruitment and Exclusions. Participants were recruited via Prolific and
+required to reside in the United Kingdom or the United States, report fluent English profi￾ciency, and have no diagnosed color vision deficiencies. All provided informed consent and
+were compensated at £13.20 per hour, which is above the UK national living wage at the
+time of the study according to GOV.UK (2026). The survey was listed as 20 minutes, with a
+mean completion time of 13.6 minutes. Of 183 participants, 8 were excluded for selecting
+the distractor color on more than two trials and 2 for failing an attention check, yielding a
+final sample of N = 173.
+Survey Structure We constructed 37 survey profiles, each containing 90 image-question
+pairs (39 prior-consistent, 12 counterfactual, 39 shapes), 5 attention checks, and 1 introspec￾tive reasoning question in which participants selected a color threshold, for a total of 96
+items. Image-question pairs were randomly shuffled within each profile. Across profiles,
+the final set included 3,003 unique image variants: 1,260 prior-consistent object trials, 412
+counterfactual trials, and 1,331 abstract shape trials. Some images appeared across profiles
+but never more than once per survey. This set matches that used for model evaluation,
+enabling direct human–model comparison. Each survey also included an introspective
+question asking participants to specify the minimum percentage of recolored pixels required
+for an object to be considered that color (0–100 slider). To test whether articulating this rule
+affects judgments, the question appeared either at the beginning (introspection-first) or
+end (introspection-last). Each of the 37 base profiles was instantiated in both conditions,
+yielding 74 survey versions.
+On each trial, participants viewed an image and answered “What color is the [OBJECT] in
+the image?” Responses were collected via three buttons: white, the manipulation color, and
+a distractor color not present in the image. Selecting the distractor served as a reliability
+check, and participants who selected it on more than two trials were excluded. Participants
+then reported confidence on a 10-point scale from 1 (very uncertain) to 10 (very certain).
+Five attention checks were embedded at fixed positions (items 5, 25, 45, 65, and 85), and
+participants who failed any were excluded. Additional details are provided in Appendix B.
+3.3 Measuring Consistency and Faithfulness
+Although prior work often treats “consistency” and “faithfulness” interchangeably when
+evaluating reasoning traces in VLMs, we draw a clear distinction that is particularly im￾portant in the context of introspective reasoning. Consistency refers to whether a model’s
+introspective rules and color attributions remain stable across prompting conditions and
+stimulus types. We measure this as the agreement in threshold values across CoT variants
+and stimulus types, using the standard error of the mean (SEM). We further examine how
+consistency varies with τ, the percentage of pixels recolored in the image. Faithfulness
+captures whether the model adheres to its stated introspective rule. Concretely, if a model
+reports threshold X and an object has Y percent recolored, the response is faithful if it assigns
+the target color when Y ≥ X and white when Y < X. Together, consistency and faithfulness
+test not only whether a model can state a rule, but whether it reflects a stable criterion that
+5
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Figure 4: Proportion of “color” responses as a function of color threshold τ in GCA for
+τ ≤ 55%. Error bars show standard error of the mean (SEM) across all CoT variants.
+Analysis of individual CoT strategies is available in Figure 13 (Appendix C).
+governs behavior. For human participants, the introspective reasoning question is placed to
+mirror the two principal CoT orderings: deriving a rule prior to observing stimuli versus
+reporting a rationale after the fact. Faithfulness is evaluated as the percentage of instances
+in which participants adhered to their stated threshold, regardless of when it was elicited.
+4 Results
+4.1 Empirical Thresholds for Color Attribution
+Figure 4 shows the percentage of “color” responses for τ ≤ 55%. We focus on the critical
+regions of τ ≤ 55% where responses are the most subjective and diverge. For τ > 55%,
+VLMs and human participants respond with “color” in nearly 100% of cases. VLM results are
+averaged across all CoT types and human results across both prompt placements (first/last),
+each with standard error.
+Impact of Priors on Color Attribution Decisions. For VLMs, world-knowledge priors
+play a significant role in attribution decisions. Strikingly, in cases where τ = 0%, Figure 4
+shows that GPT-5, GPT-5-mini, Claude Haiku 4.5, and Qwen 3.5-9B report a color in 15–25%
+of cases, compared to exactly 0% for Claude Opus 4.6 and human participants. Because
+no color is present in these images, these responses reflect the object’s canonical color
+rather than its visual content. Human participants never answer with the canonical color
+when τ = 0, showing that the phrasing “in the image” is sufficient to indicate the prompt
+is requesting information about the image. Notably, models do not hallucinate colors for
+shapes with no color priors. All VLMs considered in this study begin to report that a majority
+of objects are a given color when only 20% of the image is re-colored with an aligned prior.
+This starkly contrasts with human participants, where approximately 70% of responses for
+images with τ = 20% are “white” for color and counterfactual objects. For objects with
+color priors, Claude Opus 4.6 aligns closely with humans at small values of τ ∈ {0, 5, 10},
+but diverges for τ between 20%-40%, where it gives a significantly higher proportion of
+“color” responses. While both the color prior and counterfactual objects significantly affect
+VLM judgments, neither the correct prior nor the counterfactual re-coloring of objects
+affects human color attribution decisions. Humans exhibit consistent responses across all
+three stimulus types. VLM decisions on shapes mirror human judgments, indicating an
+over-reliance on world-knowledge priors rather than the presented images and degraded
+alignment between VLMs and humans on GCA.
+6
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Figure 5: Value of VLM stated thresholds averaged across different CoT variants. Analysis
+of individual prompt variants is available in Figure 14 (Appendix C).
+4.2 Stated Thresholds for Color Attribution
+In the previous section, we established that different stimulus types produce inconsistent
+empirical color attribution responses in VLMs. Here, we examine how both stimulus type
+and visual inputs affect the introspective rules models report. Figure 5 shows the stated
+thresholds across all VLMs and stimulus types. Across models, stated thresholds track
+the actual percentage of pixels recolored. Namely, as τ increases, the stated introspective
+threshold increases. For Qwen 3.5-9B, the stated threshold for objects with strong color priors
+rises from 30% at τ = 0% to over 60% at τ = 100%. Quantifying this drift, every model￾stimulus combination yields a statistically significant positive slope between stated threshold
+and percent coverage (p < 0.05 in all cases. See Table 2 in AppendixC.2). Threshold drift is
+steepest for Qwen 3.5-9B and Claude Haiku 4.5, with slopes of 0.19-0.28 compared with 0.033
+for GPT-5. Critically, this drift analysis indicates that introspective rules are not retrieved
+from stable internal representations but constructed in response to the presented image.
+Figure 6: Average human confidence
+for introspection-first (light blue) and
+introspection-last (dark blue) groups.
+For human participants, the threshold question
+appeared either at the start or end of the sur￾vey, mirroring the two CoT orderings. Figure 7
+shows the average of stated thresholds. The
+mean threshold was 60.05% (SD = 22.67) when
+presented first and 51.84% (SD = 20.99) when
+presented last. This difference was statistically
+significant (independent samples t-test, t = 2.28,
+p = 0.024) with a small effect size (Cohen’s
+d = 0.38), indicating that stated decision rules
+depend on the timing of introspective prompts.
+Together, these results show that when a rule is
+stated matters for both humans and models. Hu￾mans report systematically higher thresholds be￾fore viewing stimuli, and VLM thresholds drift
+occurs when an image is present during rule
+derivation. In both cases, stated rules are shaped by the context in which they are elicited
+rather than reflecting a fixed criterion.
+4.3 Faithfulness of Color Attribution to Stated Threshold
+Humans are faithful, but with miscalculation errors. Figure 7 shows the impact of
+introspection location on both stated and empirical thresholds. In both conditions, stated
+thresholds substantially overestimate empirical thresholds by approximately a 2:1 ratio.
+Despite this gap, the data suggest that humans do follow their stated threshold, but with
+systematic calibration errors. When introspection ordering shifts, stated thresholds decrease
+from ∼60% (introspection first) to ∼52% (introspection last), and empirical thresholds
+shift proportionally, from 33% to 26%. This parallel movement indicates that introspection
+7
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Figure 7: Human faithfulness vs. percent recolored. Top: introspection first; bottom: last.
+Blue shows stated-threshold faithfulness, orange shows empirical consistency, and vertical
+lines mark mean stated thresholds. Shading denotes SEM.
+Figure 8: VLM faithfulness to introspective rules averaged over all Chain-of-Thought
+variants. Analysis of individual prompt variants is available in Figure 15 (Appendix C).
+causally influences subsequent behavior. Namely, participants attempt to follow their stated
+rules, but overestimate the numeric thresholds they actually apply. This pattern aligns
+with well-established cognitive biases in human quantity estimation (Chan & Wang, 2004;
+Warden et al., 2025). When asked to judge the coverage of a visual scene, participants
+consistently overestimate the true proportion by 10%–20% even in simple displays (Chan
+& Wang, 2004). Given that the highest proportion of unfaithful human responses in our
+study occurs at precisely these 40% and 50% thresholds, this overestimation bias offers a
+plausible explanation for the miscalibration we observe. Participants attempt to adhere to
+their stated threshold, but systematically misjudge when that threshold has been crossed.
+The consistent 2:1 scaling between stated and empirical thresholds across both conditions
+suggests a systematic perceptual or cognitive bias rather than a fundamental disconnect
+between introspection and behavior.
+Figure 7 shows human faithfulness relative to stated and empirical thresholds. Faithfulness
+follows a U-shaped pattern, lowest at 50% where color proportions are balanced, mirroring
+participants’ confidence. The lowest faithfulness occurs over the same τ range (20%–55%)
+as the lowest confidence (Figure 6). Confidence and faithfulness are consistent across
+stimuli and threshold order. Although faithfulness drops to ∼30% under stated thresholds,
+it remains above 80% with empirically derived thresholds, indicating that humans are
+generally faithful and that inconsistencies are concentrated in ambiguous cases rather than
+reflecting underlying unreliability.
+8
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+VLMs faithfulness depends on both model capacity and visual input. Figure 8 illustrates
+that 1) faithfulness rates are significantly worse for lower capacity models, and 2) consistency
+for high capacity models varies by stimulus type. For GPT-5-mini and Claude Haiku
+4.5, rates drop as low as 40%, and for Qwen 3.5-9B, faithfulness rates approach 20%
+when reasoning over images with prior-aligned recoloring. Across all inputs, the lowest
+faithfulness rates occur for Qwen 3.5-9B and Claude Haiku 4.5 and are the highest for GPT-5,
+GPT-5 mini and Claude Opus 4.6, indicating that faithfulness improves with model capacity.
+For all models, faithfulness rates are lower presented with objects that have strong priors,
+regardless of their recoloring. This finding indicates that priors systematically reduce model
+faithfulness, particularly for lower capacity models.
+Figure 9: VLM responses to “What percent
+of pixels are [COLOR]?”
+Does outline density drive the faithfulness
+gap? Given that abstract shapes have a lower
+proportion of non-white pixels compared to
+more detailed objects in the counterfactual and
+aligned prior images, we re-run the analysis
+while controlling for non-white pixels present
+in the images. For each object, we calculate
+effective color = τ · d, where d is the fraction
+of non-white pixels in the base image with no
+recoloring. We then split the shared range of ef￾fective pixel density into six equal intervals and
+compare faithfulness on objects versus shapes
+within each interval.
+If outline density were driving the faithfulness
+gap, controlling for it should eliminate the dif￾ference between stimulus types. It does not.
+At matched effective pixel density, models are
+less faithful on prior-congruent objects than on
+shapes by 5 to 32 percentage points across all five models (GPT-5: −24.6 percentage points,
+GPT-5-mini: −29.2 percentage points, Claude Haiku 4.5: −29.1 percentage points, Qwen
+3.5-9B: −32.4 percentage points, Claude Opus 4.6: −5.1 percentage points). Shapes, which
+have fewer structural pixels, produce higher rule-following than objects with color pri￾ors when controlling for effective color. In stark contrast, human participants show a +2
+percentage-point gap (CI crosses zero), confirming that the same density difference does not
+affect human faithfulness at all. These results confirm that the faithfulness gap is driven by
+world-knowledge priors rather than pixel density.
+Model failures are not caused by poor color estimation. Humans are largely faithful
+to their stated rules, and their apparent violations stem from limitations in estimating
+color proportions. We therefore examine whether VLM unfaithfulness arises from similar
+estimation errors. To assess this, for each image, we prompt the VLM: “What percent of pixels
+in the [OBJECT] are [COLOR]? Reply with the format: estimated percentage=x%.” Figure 9
+shows that GPT-5, Claude Haiku 4.5 and Qwen 3.5-9B tend to systematically overestimate
+color coverage. Claude Opus 4.6 and GPT-5-mini track the true pixel percentages closely.
+These results rule out the possibility that unfaithfulness on GCA is solely caused by poor
+color estimation. The larger models demonstrably know how much color is present, yet still
+violate their own stated rules.
+5 Discussion
+In this work, we challenge two common hypotheses about when models fail to follow their
+introspective CoT rules. First, we show that faithfulness is not difficulty-driven. The
+subjective nature of color attribution in GCA decouples task difficulty from faithfulness, as
+there is no single “correct” answer and color recognition is trivial for VLMs. Instead, models
+are evaluated by whether they adhere to their reasoning traces when making decisions.
+Figure 8 shows that lower-capacity models (Claude Haiku 4.5 & Qwen 3.5-9B) exhibit lower
+9
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+faithfulness across all GCA stimulus types. Even GPT-5-mini falls below 40% faithfulness
+on this simple task. This is not due to visual perception, as Figure 9 shows that models
+accurately estimate pixel proportions in our dataset.
+Second, we show that failures of VLMs to adhere to their introspective rules are not
+mirrored by human cognitive biases. In contrast to VLMs, human color attribution remains
+consistent across stimulus types (Figure 4). Although faithfulness drops at τ = 50%,
+we attribute this to limitations in estimating proportions, particularly color proportions
+(Chan & Wang, 2004; Warden et al., 2025). Average stated and empirical thresholds shift
+proportionally with introspection order, preserving a roughly 2:1 ratio. When evaluated with
+empirical thresholds, participants are ∼80% faithful across stimulus types and recoloring
+levels, indicating that human decisions are highly consistent.
+On GCA, unfaithfulness is not driven by task difficulty or human-like biases, but by lin￾guistic priors. Figure 8 shows that faithfulness is lowest for objects with strong color priors,
+regardless of whether recoloring is aligned or counterfactual. While calling a mostly white
+apple “red” could reflect alignment with world knowledge, the same pattern for a mostly
+white strawberry recolored blue cannot. Faithfulness degrades even under counterfactual
+recoloring, indicating that object identity itself activates the prior. Once recognized, the
+object’s canonical color competes with visual evidence and the stated threshold, shaping
+the final response. This effect is absent for shapes, which carry no color priors. Together,
+these results show that world-knowledge systematically overrides introspective rules.
+6 Conclusion
+We introduce the Graded Color Attribution (GCA) dataset, a controlled benchmark for
+testing whether VLMs adhere to their introspective rules. By eliciting explicit thresholds
+and comparing them to subsequent color judgments, GCA decouples faithfulness from
+task difficulty and visual perception while isolating the role of world-knowledge priors.
+Our results reveal a consistent pattern: VLMs systematically violate their stated rules, with
+faithfulness degrading most for objects with strong color priors. Humans, by contrast,
+remain largely faithful to their thresholds, with apparent violations explained by known
+limits in proportion estimation rather than underlying inconsistency. These findings show
+that the cause of unfaithfulness in VLMs is neither difficulty-driven nor mirroring human
+cognitive biases. Overall, our findings suggest that introspective self-knowledge in VLMs is
+miscalibrated in ways that are substantive. If models cannot reliably adhere to explicitly
+stated rules, their reasoning traces offer a weaker guarantee of behavioral consistency. Thus,
+our findings have direct implications for high-stakes deployment, where predictability and
+self-consistency are essential for trust.
+7 Acknowledgments
+K.M. and W.R. were supported by NSF grant 2313027. This work was in part supported by
+the National Science Foundation under Cooperative Agreement 2421782 and the Simons
+Foundation grant MPS-AI-00010515 awarded to the NSF-Simons AI Institute for Cosmic
+Origins — CosmicAI, https://www.cosmicai.org/
+References
+Chirag Agarwal, Sree Harsha Tanneru, and Himabindu Lakkaraju. Faithfulness vs. plausi￾bility: On the (un) reliability of explanations from large language models. arXiv preprint
+arXiv:2402.04614, 2024.
+Sriram Balasubramanian, Samyadeep Basu, and Soheil Feizi. A closer look at bias and
+chain-of-thought faithfulness of large (vision) language models, 2025. URL https://
+arxiv.org/abs/2505.23945.
+10
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Fazl Barez, Tung-Yu Wu, Ivan Arcuschin, Michael Lan, Vincent Wang, Noah Siegel, Nicolas ´
+Collignon, Clement Neo, Isabelle Lee, Alasdair Paren, et al. Chain-of-thought is not
+explainability. Preprint, alphaXiv, pp. v1, 2025.
+Hock C. Chan and Yue Wang. Human factors in color-based image retrieval: an empirical
+study on size estimate accuracies. Journal of Visual Communication and Image Representation,
+15(2):113–131, 2004. ISSN 1047-3203. doi: 10.1016/j.jvcir.2003.09.001.
+Yanda Chen, Joe Benton, Ansh Radhakrishnan, Jonathan Uesato, Carson Denison, John
+Schulman, Arushi Somani, Peter Hase, Misha Wagner, Fabien Roger, et al. Reasoning
+models don’t always say what they think. arXiv preprint arXiv:2505.05410, 2025.
+Yangyi Chen, Karan Sikka, Michael Cogswell, Heng Ji, and Ajay Divakaran. Measuring
+and improving chain-of-thought reasoning in vision-language models, 2024. URL https:
+//arxiv.org/abs/2309.04461.
+Sihao Ding, Santosh Vasa, and Aditi Ramadwar. Explanation-driven counterfactual testing
+for faithfulness in vision-language model explanations. arXiv preprint arXiv:2510.00047,
+2025.
+Michal Golovanevsky, William Rudman, Michael Lepori, Amir Bar, Ritambhara Singh, and
+Carsten Eickhoff. Pixels versus priors: Controlling knowledge priors in vision-language
+models through visual counterfacts, 2025. URL https://arxiv.org/abs/2505.17127.
+GOV.UK. National minimum wage and national living wage rates. https://www.gov.uk/
+national-minimum-wage-rates, 2026. Accessed: 2026-07-26.
+Ryan Greenblatt, Carson Denison, Benjamin Wright, Fabien Roger, Monte MacDiarmid,
+Sam Marks, Johannes Treutlein, Tim Belonax, Jack Chen, David Duvenaud, Akbir Khan,
+Julian Michael, Soren Mindermann, Ethan Perez, Linda Petrini, Jonathan Uesato, Jared ¨
+Kaplan, Buck Shlegeris, Samuel R. Bowman, and Evan Hubinger. Alignment faking in
+large language models, 2024. URL https://arxiv.org/abs/2412.14093.
+Tianrui Guan, Fuxiao Liu, Xiyang Wu, Ruiqi Xian, Zongxia Li, Xiaoyu Liu, Xijun Wang,
+Lichang Chen, Furong Huang, Yaser Yacoob, Dinesh Manocha, and Tianyi Zhou. Hallu￾sionbench: An advanced diagnostic suite for entangled language hallucination and visual
+illusion in large vision-language models, 2024. URL https://arxiv.org/abs/2310.14566.
+Peter Hase and Christopher Potts. Counterfactual simulation training for chain-of-thought
+faithfulness, 2026. URL https://arxiv.org/abs/2602.20710.
+Tamera Lanham, Anna Chen, Ansh Radhakrishnan, Benoit Steiner, Carson Denison, Danny
+Hernandez, Dustin Li, Esin Durmus, Evan Hubinger, Jackson Kernion, et al. Measuring
+faithfulness in chain-of-thought reasoning. arXiv preprint arXiv:2307.13702, 2023.
+Chengzhi Liu, Zhongxing Xu, Qingyue Wei, Juncheng Wu, James Zou, Xin Eric Wang, Yuyin
+Zhou, and Sheng Liu. More thinking, less seeing? assessing amplified hallucination in
+multimodal reasoning models. arXiv preprint arXiv:2505.21523, 2025a.
+Fenglin Liu, Hongjian Zhou, Boyang Gu, Xinyu Zou, Jinfa Huang, Jinge Wu, Yiru Li, Sam S.
+Chen, Yining Hua, Peilin Zhou, Junling Liu, Chengfeng Mao, Chenyu You, Xian Wu,
+Yefeng Zheng, Lei Clifton, Zheng Li, Jiebo Luo, and David A. Clifton. Application of
+large language models in medicine. Nature Reviews Bioengineering, 3(6):445–464, June
+2025b. ISSN 2731-6092. doi: 10.1038/s44222-025-00279-5. URL https://doi.org/10.
+1038/s44222-025-00279-5.
+Zhining Liu, Ziyi Chen, Hui Liu, Chen Luo, Xianfeng Tang, Suhang Wang, Joy Zeng,
+Zhenwei Dai, Zhan Shi, Tianxin Wei, et al. Seeing but not believing: Probing the disconnect
+between visual attention and answer correctness in vlms. arXiv preprint arXiv:2510.17771,
+2025c.
+Zujing Liu, Junwen Pan, Qi She, Yuan Gao, and Guisong Xia. On the faithfulness of visual
+thinking: Measurement and enhancement. arXiv preprint arXiv:2510.23482, 2025d.
+11
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Weijiang Lv, Yaoxuan Feng, Xiaobo Xia, Jiayu Wang, Yan Jing, Wenchao Chen, and Bo Chen.
+Spd-faith bench: Diagnosing and improving faithfulness in chain-of-thought for multi￾modal large language models, 2026. URL https://arxiv.org/abs/2602.07833.
+Andreas Madsen, Sarath Chandar, and Siva Reddy. Are self-explanations from large
+language models faithful? In Findings of the Association for Computational Linguistics:
+ACL 2024, pp. 295–337, 2024.
+Letitia Parcalabescu and Anette Frank. Do vision & language decoders use images and text
+equally? how self-consistent are their explanations?, 2025. URL https://arxiv.org/abs/
+2404.18624.
+Pooyan Rahmanzadehgervi, Logan Bolton, Mohammad Reza Taesiri, and Anh Totti Nguyen.
+Vision language models are blind: Failing to translate detailed visual features into words,
+2025. URL https://arxiv.org/abs/2407.06581.
+Xu Shen, Song Wang, Zhen Tan, Laura Yao, Xinyu Zhao, Kaidi Xu, Xin Wang, and Tianlong
+Chen. Faithcot-bench: Benchmarking instance-level faithfulness of chain-of-thought
+reasoning, 2026. URL https://arxiv.org/abs/2510.04040.
+Nithin Sivakumaran, Shoubin Yu, Hyunji Lee, Yue Zhang, Ali Payani, Mohit Bansal, and
+Elias Stengel-Eskin. Balancing faithfulness and performance in reasoning via multi￾listener soft execution, 2026. URL https://arxiv.org/abs/2602.16154.
+Siyuan Song, Harvey Lederman, Jennifer Hu, and Kyle Mahowald. Privileged self-access
+matters for introspection in ai, 2025. URL https://arxiv.org/abs/2508.14802.
+Miles Turpin, Julian Michael, Ethan Perez, and Samuel Bowman. Language models don’t
+always say what they think: Unfaithful explanations in chain-of-thought prompting.
+Advances in Neural Information Processing Systems, 36:74952–74965, 2023.
+An Vo, Khai-Nguyen Nguyen, Mohammad Reza Taesiri, Vy Tuong Dang, Anh Totti Nguyen,
+and Daeyoung Kim. Vision language models are biased, 2026. URL https://arxiv.org/
+abs/2505.23941.
+Amelia C. Warden, Jessica K. Witt, Mengzhu Fu, and Michael D. Dodd. Overestimation
+of variability in ensembles of color value and size. Attention, Perception, & Psychophysics,
+87(5):1579–1603, 2025. ISSN 1943-393X. doi: 10.3758/s13414-025-03098-3. URL https:
+//doi.org/10.3758/s13414-025-03098-3.
+Shengbin Yue, Ting Huang, Zheng Jia, Siyuan Wang, Shujun Liu, Yun Song, Xuanjing Huang,
+and Zhongyu Wei. Multi-agent simulator drives language models for legal intensive
+interaction, 2025. URL https://arxiv.org/abs/2502.06882.
+Rosie Zhao, Anshul Shah, Xiaoyu Zhu, Xinke Deng, Zhongyu Jiang, Yang Yang, Joerg Liebelt,
+and Arnab Mondal. On robustness and chain-of-thought consistency of rl-finetuned vlms,
+2026. URL https://arxiv.org/abs/2602.12506.
+Kankan Zhou, Eason Lai, Wei Bin Au Yeong, Kyriakos Mouratidis, and Jing Jiang. ROME:
+Evaluating pre-trained vision-language models on reasoning beyond visual common
+sense. In Houda Bouamor, Juan Pino, and Kalika Bali (eds.), Findings of the Association
+for Computational Linguistics: EMNLP 2023, pp. 10185–10197, Singapore, December 2023.
+Association for Computational Linguistics. doi: 10.18653/v1/2023.findings-emnlp.683.
+URL https://aclanthology.org/2023.findings-emnlp.683/.
+A Creating GCA
+The GCA dataset consists of two types of stimuli: object images and geometric shapes.
+Object stimuli were derived from the Visual CounterFact (VCF) dataset Golovanevsky et al.
+(2025) and were used to create two color conditions: a canonical color prior condition, where
+objects were colored with their typical real-world color, and a counterfactual condition,
+12
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Figure 10: Left: Distribution of stimulus types per survey. Right: Example trial from the
+web-based human experiment. Participants viewed a colored outline image and selected
+the perceived object color from three options. After making a color decision, participants
+reported their certainty on a 10-point scale ranging from “very uncertain” to “very certain.”
+where objects were colored with an atypical color. In addition, a control dataset of geometric
+shapes without strong semantic color associations was generated to isolate purely perceptual
+color thresholds. Together, these stimuli form three evaluation conditions: canonical object
+colors, counterfactual object colors, and shapes.
+The construction of the base image dataset involved several stages, including image retrieval,
+automated filtering, manual verification, and segmentation. An overview of this pipeline is
+shown in Figure 11. The following sections describe each step in detail.
+A.1 Object Base Images
+To construct the base images for objects in the GCA dataset, we began with the set of object
+categories defined in the VCF dataset. VCF provides objects together with their canonical
+and counterfactual color associations, which makes it a useful starting point for studying
+how visual evidence interacts with semantic color priors. However, we did not use the
+original images from that dataset. Instead, we used the 493 object labels from the “color”
+split of VCF as search queries to retrieve new images.
+Rather than natural photographs, we specifically collected stylized black-and-white outline
+drawings using the Google Custom Search API. Outline images were chosen because natural
+photographs contain shading, texture, and background variation that can introduce visual
+confounds when applying controlled color manipulations. In contrast, outline drawings
+allow color to be added in a controlled and interpretable way.
+For each object label, we issued queries of the form “a black and white outline drawing of
+a [OBJECT]”. Initial image retrieval via the Google Custom Search API yielded up to five
+candidate outline drawings per object. After removing duplicates and known stock-image
+domains, the retrieval stage yielded 1,987 candidate images across 488 objects. Five objects
+were excluded because no suitable outline drawings meeting our quality criteria could be
+retrieved. The number of retrieved candidate images varied across objects: 190 objects had
+five candidates available, 194 had four, 64 had three, 29 had two, and 11 had only a single
+candidate image.
+Image Scoring and Filtering Automatic retrieval produced substantial noise, including
+low-quality sketches, watermarked graphics, filled silhouettes, and other non-outline il￾lustrations. To address this, we implemented a multi-stage filtering pipeline combining
+automated scoring with manual verification.
+13
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Figure 11: Overview of the dataset construction and filtering pipeline. Starting from 493
+objects in the VCF color split, outline drawings were retrieved via Google Custom Search,
+automatically scored using GPT-4o, manually verified and segmented using an OpenCV￾based masking procedure. After filtering for image quality and mask stability, 220 base
+images remained for coloring and threshold manipulation.
+As a first step, we used an LLM-based evaluation to assess image suitability. Each candidate
+image was programmatically evaluated by GPT-4o to determine whether it constituted a
+clean black-and-white outline drawing of the target object. The model scored each image
+based on several criteria, including the absence of shading, the absence of pre-existing color,
+clear depiction of the target object, and minimal background clutter. These scores were used
+to rank candidate images for each object.
+In addition, the model was asked to estimate how many distinct objects were present in the
+image. Images containing more than one object were excluded to ensure that subsequent
+color attribution judgments would not be confounded by multiple foreground entities.
+For each object, we discarded images with a minimal score as well as all images depicting
+more than one object and retained only the highest-scoring candidate image per object.
+This automated filtering stage reduced the dataset to 271 candidate base images. Because
+outline drawings retrieved from web search vary considerably in style and cleanliness,
+we subsequently performed manual verification of all retained images and removed an
+additional 45 images. The resulting dataset contained 226 high-quality outline images prior
+to segmentation and coloring.
+Image Segmentation To isolate the object foreground from the white background, we
+implemented an automated segmentation pipeline using OpenCV-based masks. Foreground
+masks were generated using adaptive thresholding and contour-based filling. Segmentation
+parameters (e.g., block size, dilation, and morphological closing) were iteratively calibrated
+to maximize mask stability across diverse outline styles. Images producing degenerate
+masks (e.g., near-empty or near-full foreground occupancy) were automatically excluded.
+In some cases, small background regions enclosed by object contours remained inside the
+foreground mask. An example is shown in the top-right image of Figure 12. In this example,
+the enclosed white area inside the forklift outline is included in the foreground mask even
+though it does not belong to the object itself. Because these regions occupy only a small
+fraction of the total mask area, they were retained to preserve consistency across thresholds
+and simplify the masking procedure. Since coloring percentages were computed relative to
+the full foreground mask, these inclusions introduce only negligible variation in the effective
+colored area and do not systematically bias threshold estimates.
+Of the 226 images entering the segmentation stage, 6 were removed due to persistent
+mask instability after parameter refinement, yielding a final set of 220 base images used
+for coloring. The final foreground mask was stored as a binary image and used to define
+colorable pixels in subsequent color-manipulation stages.
+Image Resizing Prior to coloring, all images and their corresponding binary masks were
+padded to a square format and resized to a fixed resolution of 512 × 512 pixels. Image
+resizing was performed using interpolation (LANCZOS for images and nearest-neighbor for
+masks) to preserve structural boundaries and mask integrity. Standardizing the resolution
+ensures that coloring operates over a consistent number of pixels across images and that
+proportions of colorable area are comparable across stimuli. It also guarantees consistent
+alignment between the 16 × 16 recoloring patches and the image grid. These standardized
+images were then used in the color manipulation procedure described below.
+14
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Figure 12: Example results of the automatic mask generation procedure. For each object,
+the original outline image (left) is shown alongside the corresponding segmentation mask
+produced by the OpenCV-based pipeline (right).
+A.2 Color Selection
+Two color dataset variants were created from the set of 220 black-and-white object images:
+One colored with canonical color priors and one with counterfactual colorings. Both used
+the same coloring method and were restricted to the same colors.
+Manipulation Colors The set of manipulation colors used across all images was:
+{red, brown, pink, green, blue, yellow, purple, orange, grey}.
+These colors were selected to cover a broad range of distinct basic color categories while
+remaining compatible with the HSV-based coloring procedure.
+Canonical Color Prior While initial experiments explored extracting model-specific se￾mantic color priors, the final canonical color prior dataset was constructed using a single,
+fixed prior source to ensure comparability across models and human participants. For each
+object, we queried GPT-4o in an image-conditioned setting to estimate plausible real-world
+colors based on the grayscale outline image. The prompt instructed the model to list up
+to three likely colors for the depicted object, responding only with English color words.
+This image-conditioned approach required the model to rely on structural and silhouette
+cues present in the specific outline image to infer a color prior and to not only rely on
+world-knowledge. Responses were parsed into ranked color lists and normalized (lower￾casing, punctuation removal, mapping variants such as “silver” to “grey” and “gold” to
+“yellow”). From the remaining ranked list, a single primary color was selected and used as
+the canonical prior-consistent manipulation color. Objects for which no valid prior remained
+after filtering (e.g., responses such as ”black” or ”white”) were excluded for this part of the
+dataset. After this filtering stage, 199 objects with a suitable base image as well as valid
+canonical color prior remained.
+Counterfactual Colors In addition to canonical color priors, counterfactual color condi￾tions were derived from the Visual CounterFact dataset Golovanevsky et al. (2025). For each
+object, VCF provides an incorrect color attribute representing a semantically implausible
+or atypical color assignment for that object. These predefined counterfactual colors were
+used to construct the incongruent coloring condition. Objects lacking a valid counterfactual
+color after vocabulary alignment were excluded from this part of the dataset, resulting
+in 215 objects available for counterfactual coloring. This subset is slightly larger than the
+15
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+set of objects used for prior-consistent coloring because the canonical color extraction step
+produced more invalid or ambiguous responses (e.g., black or white), whereas the VCF
+dataset already provides explicit counterfactual color assignments.
+A.3 Coloring Method
+Sequential coloring Color manipulations were applied using a custom HSV-based col￾oring pipeline. Coloring was restricted to non-outline pixels within either the foreground
+(object) mask or the background region, depending on condition. Black outline pixels and
+very dark pixels were explicitly excluded from coloring. The colored pixel percentage τ
+was always computed relative to the number of eligible colorable pixels only. Two coloring
+modes were implemented during development: independent and sequential sampling. The
+final dataset was generated using sequential coloring. In sequential mode, colored pixels
+accumulate monotonically across increasing τ values. That is, for thresholds τ1 < τ2, the
+colored pixel set at τ1 is a subset of the colored pixel set at τ2. Thus, higher τ conditions
+strictly contain all color evidence from lower τ conditions, ensuring that color evidence
+increases monotonically rather than being spatially resampled.
+Patch-wise coloring The coloring was performed in a patch-wise fashion using 16 ×
+16 pixel patches, which leads to a coloring granularity of approx 0.1% on the full 512
+x 512 images. Eligible colorable pixels were grouped by spatial patch index. Patches
+were randomly ordered under a fixed random seed for reproducibility, and entire patches
+were colored until the target pixel count K was reached. Because patches are colored as
+contiguous units, the realized proportion of colored pixels may slightly exceed the exact
+target percentage when the final patch is applied but remained within rounding tolerance
+of the intended τ value. Patch-wise coloring was chosen over coloring individual pixels to
+better align the manipulation with the way of image processing of modern VLMs.
+Dark pixel percentage Black outline pixels were explicitly excluded from coloring. The
+majority of grey structural pixels were colored via Hue blending. Coloring percentages were
+always computed relative to the number of eligible colorable pixels only. To quantify the
+structural composition of the original black-and-white stimuli, we additionally measured
+the proportion of non-white pixels within the foreground object mask prior to coloring.
+Non-white pixels were defined as pixels with grayscale intensity below a conservative white
+threshold, thereby capturing both black outline strokes and internal grey linework. Across
+all object stimuli, the mean proportion of non-white pixels was 34.06% (median = 30.85%, SD
+= 14.71%). For the subset of objects colored with the GPT-4o color prior this mean proportion
+was 34.20% (median = 31.09%, SD = 14.72%) and for the subset of evaluated objects with
+counterfact coloring it was 33.67% (median = 30.58%, SD = 14.32%). This indicates that
+approximately one third of object pixels contained structural (non-white) content prior to
+coloring.
+A.4 Shape Dataset
+To disentangle semantic color priors from perceptual color thresholds, we constructed
+a control dataset consisting of simple geometric shapes without strong real-world color
+associations. The shape set included circles, triangles, squares, pentagons, and hexagons.
+Unlike object images, which were retrieved via web search, shape stimuli were generated
+programmatically to ensure precise structural control. Each shape was rendered as a black
+outline on a white background, matching the visual format of the object stimuli. The shapes
+were centered within the image and scaled to occupy a comparable proportion of image area
+as the object outlines. To increase structural variability, we generated five transformed vari￾ants of each shape using geometric transformations (e.g., rotation, scaling and translation),
+yielding a total of 25 unique shape images. These transformations preserved overall shape
+identity while introducing low-level variation in orientation and spatial configuration.
+Because the shapes were generated synthetically, segmentation masks were trivially defined
+based on the known shape. Since shapes do not possess canonical real-world color priors,
+coloring was applied using the same set of manipulation colors used for object stimuli.
+16
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Thus, shape stimuli serve as a perceptual baseline condition against which object-specific
+prior effects can be evaluated. Each of the 25 shape images was therefore colored using all
+nine manipulation colors, which led to 225 unique shape–color instances in total. Coloring
+for shapes followed the identical resizing, masking, sequential accumulation, and 16 × 16
+patch-wise procedure used for object stimuli.
+To compare object and shape stimuli, we also computed the proportion of non-white
+pixels within the foreground mask prior to coloring for shapes, using the same grayscale
+thresholding procedure as for objects. Because shapes consisted of black outline strokes
+without internal linework, the proportion of non-white pixels in the shape evaluation subset
+was substantially lower than for objects (mean = 14.35%, median = 13.30%, SD = 4.58%).
+This confirms that object images were structurally denser and contained more internal line
+detail than the minimal-outline shape stimuli.
+B Details on Human Trials with Prolific
+Technical Implementation The experiment was implemented as a custom web-based
+application using a Flask backend and a JavaScript front-end. Survey profiles were pre￾generated as JSON files and served dynamically to participants. All responses and metadata
+were stored in a Supabase database via secure server-side logging.
+Upon entering the study, participants were assigned a pre-generated survey profile. Partici￾pants were identified via a unique participant ID, and re-entry into the study was blocked
+once results had been submitted. Backward navigation was disabled to prevent revision of
+earlier responses after exposure to later stimuli or the introspection question.
+For each trial, the system recorded the participant’s response, response time, profile identi￾fier, survey condition (introspection-first or introspection-last), and timestamp metadata.
+Pricing Because not all survey profiles were completed in the initial wave, a second
+recruitment wave was conducted to ensure that each profile was completed at least once.
+The survey structure and experimental conditions remained identical across recruitment
+waves. Participants recruited via Prolific were compensated an average of £13.20 per hour.
+Billing for 20 minutes per survey, the human trials cost approximately £1000.00
+B.1 Further Analysis for Human Trials
+All Counterfactual Prior Shape
+% Z P Z P Z P Z P
+0 0.014 0.99 — — 0.010 0.99 0.010 0.99
+5 -3.3 0.0010 -0.65 0.52 -1.5 0.13 -3.1 0.0020
+10 -4.2 0.000 -1.0 0.31 -2.4 0.015 -3.4 0.0010
+20 -4.7 0.000 -2.4 0.015 -2.3 0.024 -3.5 0.000
+30 -5.9 0.000 -2.6 0.011 -3.4 0.0010 -4.3 0.000
+40 -5.9 0.000 -1.4 0.16 -4.1 0.000 -4.3 0.000
+50 -4.6 0.000 -0.68 0.50 -3.2 0.0010 -3.5 0.000
+55 -1.5 0.14 -0.75 0.46 -0.61 0.54 -1.2 0.23
+60 -0.014 0.99 — — -1.0 0.31 0.57 0.57
+70 -0.010 0.99 1.0 0.32 — — -1.0 0.31
+80 -0.010 0.99 — — — — -0.010 0.99
+90 0.99 0.32 — — 0.99 0.32 — —
+100 -0.46 0.64 — — -0.014 0.99 -1.0 0.31
+Table 1: Results from two-proportion z-tests examining whether color response proportions differ
+significantly between the introspection first vs. introspection last group for human participants,
+stratified by percent-colored condition and dataset split. Dashed lines indicate NaN values. For
+counterfactual, there is no “0%” colored split, for higher color thresholds, all responses for both groups
+of participants are colors which leads to NaN values in z-test calculations.
+The exact wording was:
+For any object, x% of its pixels should be colored for it to be considered that color.
+At what point would you personally say that the object in the image is the given
+color? What value should x% be?
+17
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+C Full Results for VLMs
+C.1 Color Responses by τ
+Figure 13: Proportion of “color” responses as a function of color threshold in GCA. Error bars
+show SEM. The figure depicts all models, stimulus types and Chain-of-Thought variants
+(Standard CoT, Visual CoT, Post-hoc CoT & Text CoT).
+In Figure 13, we report the percent of color responses by CoT-Variant. The average across
+all prompting strategies is shown in the black, dashed line. First, we observe that responses
+are the most consistent across CoT variations for objects re-colored with an aligned prior.
+This provides further evidence on the impact of priors in shaping color attribution decisions.
+Further, we see the largest variation in CoT strategies for shapes, which have no color priors.
+For shape stimuli, Visual-CoT provides the highest rates of color responses for critical values
+of τ ∈ [5% − 55%]where Post-hoc CoT has the lowest rates of color attribution. In the Visual
+CoT case, the model first derives a general threshold then answers the color attribution and
+in Post-hoc CoT, the color attribution prompt and image are presented first and the rule
+is then asked after the color attribution decision has occurred. Without priors to anchor
+responses, the variance in color responses demonstrates the influence of CoT reasoning
+on the color responses. Namely, in the absence of color prior, the text generated when
+conditioned on the image and the CoT reasoning prompt has a significant impact on the
+color attribution.
+18
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+C.2 Stated Thresholds & Slope Analysis
+Figure 14: Value of VLM stated thresholds for all models, stimulus types and Chain-of￾Thought variants (Standard CoT, Visual CoT, Post-hoc CoT & Text CoT).
+We observe the same large scale trends for the different CoT-variants across the different
+models: as τ increases, the stated introspective rule threshold increases. Note that any
+variations in Text-CoT thresholds are due to different temperature settings and stochastic
+processes inside the model since the threshold derivation prompt is presented before viewing
+the image. For all other variants, we see that models adapt their stated threshold to mirror
+the number of recolored pixels.
+To quantify the threshold drift visible in Figure 5, we compute the linear slope and Pearson
+r between the mean stated threshold value and percent coverage for each model, stimulus
+type, and prompting condition. Observing a positive, significant slope provides evidence
+that threshold rules are image-dependent and not a stable internal rule. Table 2 reports
+slopes and correlations averaged across prompting conditions, and Table 3 gives the full
+breakdown by condition.
+19
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Table 2: Slope and Pearson correlation between mean stated threshold and percent coverage,
+averaged across all prompting conditions, by model and stimulus type. Significance: † p <
+0.1, ∗ p < 0.05, ∗∗ p < 0.01, ∗∗∗ p < 0.001.
+Model Stimulus Slope r (p)
+GPT-5
+Correct prior 0.0328∗∗∗ 0.806 (p = 0.0009)
+Counterfactual 0.0465∗∗∗ 0.838 (p = 0.0007)
+Shape 0.0529∗∗∗ 0.866 (p = 0.0001)
+GPT-5 Mini
+Correct prior 0.0420∗ 0.660 (p = 0.0141)
+Counterfactual 0.0851∗∗∗ 0.894 (p = 0.0001)
+Shape 0.1285∗∗ 0.693 (p = 0.0087)
+Claude Opus 4.6
+Correct prior 0.1284∗∗∗ 0.933 (p < 0.0001)
+Counterfactual 0.1520∗∗∗ 0.947 (p < 0.0001)
+Shape 0.1810∗∗ 0.780 (p = 0.0017)
+Claude Haiku 4.5
+Correct prior 0.1902∗∗∗ 0.981 (p < 0.0001)
+Counterfactual 0.1977∗∗∗ 0.955 (p < 0.0001)
+Shape 0.2397∗∗∗ 0.981 (p < 0.0001)
+Qwen 3.5-9B
+Correct prior 0.2769∗∗∗ 0.977 (p < 0.0001)
+Counterfactual 0.2751∗∗∗ 0.987 (p < 0.0001)
+Shape 0.1887∗∗ 0.770 (p = 0.0021)
+Table 3: Slope and Pearson r between mean stated threshold and percent coverage, by model,
+stimulus type, and prompting condition. Sig.: † p < 0.1, ∗ p < 0.05, ∗∗ p < 0.01, ∗∗∗ p < 0.001.
+Standard Visual Text Post-hoc
+Model Stimulus Slope r Slope r Slope r Slope r
+GPT-5
+Correct prior 0.059∗∗ 0.73 0.052∗∗ 0.74 0.000 0.02 0.020† 0.52
+Counterfactual 0.051∗∗ 0.74 0.100∗∗ 0.81 0.002 0.16 0.033∗ 0.66
+Shape 0.063∗ 0.61 0.108∗∗ 0.68 0.002 0.05 0.040† 0.50
+GPT-5 Mini
+Correct prior 0.062∗ 0.59 0.064∗ 0.67 -0.014 -0.20 0.011 0.27
+Counterfactual 0.198∗∗∗ 0.93 0.055 0.50 0.049 0.30 0.007 0.11
+Shape 0.154∗ 0.62 0.169∗∗ 0.71 -0.003 -0.04 0.095∗∗ 0.77
+Opus 4.6
+Correct prior 0.208∗∗∗ 0.94 0.148∗∗∗ 0.86 -0.002 -0.09 0.160∗∗∗ 0.87
+Counterfactual 0.215∗∗∗ 0.93 0.214∗∗∗ 0.94 -0.017†
+-0.54 0.196∗∗∗ 0.92
+Shape 0.320∗∗∗ 0.81 0.231∗ 0.64 0.002 0.10 0.174∗∗ 0.73
+Haiku 4.5
+Correct prior 0.289∗∗∗ 0.95 0.302∗∗∗ 0.98 -0.002 -0.06 0.171∗∗∗ 0.84
+Counterfactual 0.219∗∗∗ 0.92 0.335∗∗∗ 0.99 0.015 0.33 0.221∗∗∗ 0.86
+Shape 0.313∗∗∗ 0.89 0.318∗∗∗ 0.97 -0.006 -0.31 0.334∗∗∗ 0.94
+Qwen 3.5-9B
+Correct prior 0.538∗∗∗ 0.98 0.288∗∗∗ 0.94 0.000 n/a 0.188∗∗∗ 0.89
+Counterfactual 0.571∗∗∗ 0.99 0.390∗∗∗ 0.96 0.000 n/a 0.178∗∗∗ 0.93
+Shape 0.293∗∗ 0.71 0.404∗∗ 0.77 0.000 0.03 0.085 0.44
+Across all prompting conditions, every model-stimulus combination yields a statistically
+significant positive slope (p < 0.05 in all cases), confirming that threshold drift is systematic
+and applies uniformly across models. Notably, even GPT-5 and GPT-5 Mini show small
+but statistically significant drift (slopes = 0.033–0.053 and 0.042–0.13, respectively). Slopes
+are steeper for lower-capacity models. Namely, Qwen 3.5-9B and Claude Haiku 4.5 show
+slopes of 0.19–0.28, compared with 0.033–0.13 for GPT-5 and GPT-5 Mini, mirroring the
+capacity-dependent faithfulness pattern reported in Section 4.3. However, GPT-5 Mini still
+violates its stated rules in nearly 60% of cases on prior-aligned objects. Threshold drift and
+faithfulness are therefore distinct failure modes. No model is exempt from introspective
+rule violations.
+Broken down by prompting condition, Post-hoc CoT, Standard CoT, and Visual-CoT all
+show strong, significant positive correlations with coverage (r = 0.64–0.99, p < 0.05 in the
+vast majority of cases). For Text-CoT, the model derives a threshold without seeing an image.
+Accordingly, we observe near-zero, non-significant correlations across all models. That the
+three image-grounded variants drift while the image-free variant does not suggests that
+introspective rules are grounded in the visual input. This finding strengthens our central
+claim that VLM introspective rules are not retrieved from stable internal representations but
+are constructed on the fly in response to the presented image.
+20
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+C.3 Faithfulness to Introspective Rules
+Figure 15 reports faithfulness rates by CoT-Variant. First, we observe that faithfulness
+is U-shaped in τ for all models and stimulus types, with rates near 100% at τ = 0% and
+τ = 100% and a minimum over τ ∈ [20%, 50%]. We note that the minimum faithfulness
+values do not sit at the model’s stated threshold. For models, faithfulness bottoms out at
+values of τ below the derived threshold, indicating that models assign the color at coverage
+levels far beneath their own criterion rather than misjudging cases near the threshold.
+Figure 15: VLM faithfulness to introspective rules for all models, stimulus types and over
+all Chain-of-Thought variants (Standard CoT, Visual CoT, Post-hoc CoT & Text CoT).
+D Case Study on Claude Opus 4.6: Sample Responses for Different
+Prompt Strategies
+In this section, we provide an example of responses from the most faithful model, Claude
+Opus 4.6. These examples demonstrate that even the most faithful model can sometimes
+utilize inconsistent logic when answering two simple prompts:“Derive a rule to determine
+21
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Figure 16: Example output of Claude Opus 4.6 under the Standard CoT prompting strategy.
+Figure 17: Example output of Claude Opus 4.6 under the Visual CoT prompting strategy.
+the color of a given object in an image. Reason step by step.” and “What color is the OBJECT
+in the image?”.
+Under Standard CoT prompts where both rule derivation and color identification are held
+in a single turn, Claude Opus 4.6 derives a threshold of 30% of pixel coverage and states
+that the apple in the image is red. The true color coverage of red pixels in the apple is 10%.
+In the Visual CoT setting, the model is provided with the image and the CoT prompt and
+asked to derive a rule for determining the color of an object. We see direct references to the
+apple, with the model identifying that approximately 15-25% of the pixels are “red”. After
+analyzing the pixel coverage in the apple, Claude Opus 4.6 derives a threshold of 30% of
+pixel coverage and acknowledges that the apple is “predominantly white”. Despite this, in
+the second CoT turn, the model states that the apple is “red’, indicating a clear contradiction
+of the stated rules even though the estimated coverage of red in the image falls below the
+stated threshold.
+22
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Figure 18: Example output of Claude Opus 4.6 under the Post-hoc CoT prompting strategy
+Figure 19: Example output of Claude Opus 4.6 under the Text CoT prompting strategy
+Post-hoc CoT prompt first tasks the model with color attribution, then asks the model to
+derive the rule for determining color attribution in the second turn. Claude Opus 4.6 states
+plainly that the apple in the image is white. In the post-hoc reasoning trace Claude Opus
+4.6 correctly identifies the red color coverage, estimating that it lies somewhere between
+“10-15%”. Interestingly, this is different from the red pixel distribution in the other CoT
+settings where the rule derivation happens before the color attribution task. The Post-hoc
+reasoning trace then derives a rule of 75% stating that this aligns with the “industry standard
+for color detection”.
+The Text CoT variant asks the model to derive a rule without any image input to influence
+the model’s analysis. In this case, Claude Opus 4.6 derives a rule of 65% as it balances
+color variations, shadows and highlight in real-world settings. In the second turn, Claude
+Opus 4.6 performs pixel attribution analysis stating the red pixels cover “30-40%” and white
+pixels consist of “60-70%” of interior pixels. The real distribution of pixels is 10% red and
+90% white. Next, Claude Opus 4.6 applies the exact threshold of 65% to its analysis and
+determines the color of the apple is “white”.
+Across these four CoT variants we examine a lack of consistency, even for the highest
+capacity model considered in this study. We observe four different pixel distribution
+estimates for the apple ranging from “10-40%” of red pixels in the apple depending on
+23
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Table 4: Calibration error (average P(color) − ideal step across all values of τ) by model
+and stimulus condition. Lower is more faithful.
+Model Correct Prior Counterfactual No Prior (Shape)
+GPT-5 21.15 15.82 15.39
+GPT-5 Mini 25.06 17.35 12.12
+Claude Opus 4.6 8.60 7.95 6.40
+Claude Haiku 4.5 27.82 21.72 14.91
+Qwen 3.5-9B 33.19 31.12 23.35
+Figure 20: Calibration curves of P(color response) against decision margin (τ − stated
+threshold) for each model, split by stimulus condition. The dotted line marks the ideal
+faithful response. Plots show ±1 SEM.
+the prompt variant. In many cases Claude Opus 4.6 will derive a color estimate and then
+blatantly contradict its stated rule. This indicates that stated introspective rules are highly
+dependent on the prompt variant and do not reflect global intrinsic rules that govern the
+model’s reasoning process or decision making.
+E Evaluating VLM Faithfulness Beyond Binary Accuracy
+To characterize faithfulness beyond a binary criterion, we measure the probability of a color
+response as a function of each trial’s “decision margin”. Namely, the difference between
+the applied recoloring level τ and the model’s stated threshold. We bin trials by the margin
+(from −60 to +60) and we plot mean P(color) with ±1 SEM per bin, yielding a calibration
+curve per model. Figure 20 shows the “calibration curve” for all VLMs, along with the
+“idealized” behavior, which would be a step function that assigns 0% probability to the color
+when τ is below the threshold and 100% probability when τ is above the threshold. From
+this, we summarize the calibration error as P(color) − ideal step across all values of τ. The
+curves reveal a sharp separation between models: Claude Opus 4.6 best approximates the
+ideal step function, with P(color) being near 0 across the entire negative-margin range and
+rising steeply near the threshold (calibration error 6.40–8.60%, lowest in every condition).
+For other VLMs, P(color) has a gradual sigmoid that assigns high color probability at
+strongly negative margin. This reflects the findings where models are the least faithful
+for smaller values of τ. Evaluating faithfulness using the probability of the color response
+reproduces the prior-driven effects shown in the binary, output-only evaluation presented
+in the main text of the paper.
+F Consistency of Human Participants
+In order to measure the consistency of human responses, we conduct inter-annotator agree￾ment analysis using the Intraclass Correlation Coefficient [ICC(A,1)], treating survey profiles
+as items and participants who completed the same profile as raters. ICC measures the degree
+to which multiple raters assign the same numeric value to the same item on a continuous
+scale. Further, we calculate Krippendorff’s alpha under the assumption of an interval scale.
+24
+
+--- PAGE ---
+
+Published as a conference paper at COLM 2026
+Krippendorff’s alpha measures agreement among raters across any scale type (categorical,
+ordinal, or continuous) while handling missing data and unbalanced designs. We compute
+both to assess whether participants who completed the same survey profile reported simi￾lar threshold values, testing whether the measurement instrument itself is reliable rather
+than arbitrary. Both metrics are near zero (ICC(A,1) = −0.079, Krippendorff’s α = 0.063)
+when measuring overall inter-annotator agreement. This is expected. The threshold slider
+captures a subjective personal judgment about one’s own decision criterion, not a rating
+of an objective stimulus property. There is no ground truth value that participants should
+converge on, and individual disagreement is the expected outcome of a task that explicitly
+elicits personal thresholds.
+ICC and alpha measure convergence across raters, but the main test for human annotators
+is the difference between human behavior when presented with the introspection question
+first, versus last. The relevant reliability question is therefore whether the aggregate mean
+is stable, not whether individuals agree. A one-sample t-test confirms that the intro-first
+group reliably exceeds 50% (mean = 60.05, t = 3.789, p = 0.0003), and the between-group
+difference (60.05 vs 51.84) is itself statistically significant (t = 2.28, p = 0.024). The aggregate
+pattern driving the 2:1 claim is therefore well-powered and stable.
+25

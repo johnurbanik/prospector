@@ -1,0 +1,1043 @@
+Solving influence diagrams via efficient mixed-integer
+programming formulations and heuristics
+Helmi Hankimaa, Olli Herrala, Fabricio Oliveira∗
+, Jaan Tollander de Balsch
+Department of Mathematics and Systems Analysis, Aalto University, Espoo, Finland
+Abstract
+In this paper, we propose novel mixed-integer linear programming (MIP) formulations to
+model decision problems posed as influence diagrams. We also present a novel heuristic
+that can be employed to warm start the MIP solver, as well as provide heuristic solu￾tions to more computationally challenging problems. We provide computational results
+showcasing the superior performance of these improved formulations as well as the per￾formance of the proposed heuristic. Lastly, we describe a novel case study showcasing
+decision programming as an alternative framework for modelling multi-stage stochastic
+dynamic programming problems.
+Keywords: decision problems under uncertainty, influence diagrams, decision analysis,
+mixed-integer programming
+1. Introduction
+A powerful way to tackle complex real-life decision-making problems is to frame them
+as multi-stage decision problems under uncertainty. This helps one to understand the
+interactions between parts of the decision process and how uncertainty behaves from a
+rigorous, quantitative standpoint. State-of-the-art approaches for modeling and solving
+multi-stage decision problems stem from two main areas: decision analysis and stochastic
+programming. Each field has provided time-tested modeling and solution approaches
+with varying degrees of success depending on how uncertainty is modeled.
+These modeling approaches require specifying probability values and measurable con￾sequences to uncertain events such that the decisions maximizing an expected utility
+function value can be made. However, it remains extremely challenging to analytically
+model decision problems due to the particularly interdependent nature that decision prob-
+∗Corresponding author: fabricio.oliveira@aalto.fi
+arXiv:2307.13299v4 [math.OC] 29 Aug 2024
+
+--- PAGE ---
+
+lems can exhibit. Outcomes of random events change the optimal decisions and decisions
+can influence the probability distributions of random events. The task of representing
+such dependencies may be equally challenging, if not more so, than finding the best
+decisions.
+Influence diagrams [7] provide both a formal description of a decision problem and
+serve as a communication tool which requires minimal technical proficiency. Furthermore,
+they are useful in conveying structural relationships of the problem in a simple manner
+and thus crucially bridge the gap between quantitative specifications and qualitative de￾scriptions. Due to their generality, influence diagrams pervade many modeling-based
+approaches that require a formal description of relationships between uncertainty, deci￾sions and consequences.
+Figure 1 shows an influence diagram for the N-monitoring problem, where N agents
+(A1 to AN ) must decide whether to countervail an unknown load (L) based on imprecise
+readings of this load from their respective sensors (R1 to RN ). The chance of failure
+(F) is influenced by the unknown load and the eventual decision to countervail the load.
+The final utility (T) is calculated considering whether the agents intervened and if a
+failure was observed. As such, this setting represents independent agents who must make
+decisions based only on observations of the state of the world but without being able to
+completely know it or share information among themselves.
+L
+R1
+R2
+R...
+RN
+A1
+A2
+A...
+AN
+F T
+Figure 1: An influence diagram representing the N-monitoring problem [14]. Decisions are represented
+by squares, chance events by circles and consequences by diamonds
+Differently from decision trees, the nodes in an influence diagram do not need to be
+totally ordered nor do they have to depend directly on all predecessors. This freedom
+from dependence on all predecessors allows for the decisions to be made by, e.g., decision￾2
+
+--- PAGE ---
+
+makers who partially observe a common state of information (node L in Figure 1) but
+may differ in their ability to observe or are incapable of sharing information.
+Unfortunately, quantitative methods employed to obtain optimal decisions from influ￾ence diagram representations typically require that some of that generality is curbed. In￾fluence diagrams are, in essence, representations of (possibly partially observable) Markov
+decision processes [13]. Thus, if (i) a single decision-maker is assumed (implying a to￾tal ordering among decision nodes) and (ii) the no-forgetting assumption holds (implying
+that each decision node and its direct predecessors influence all successor decision nodes),
+then Markovian assumptions hold. This, in turn, enables one to solve influence diagrams
+with well-established techniques, for instance, by forming the equivalent decision tree
+that can be solved through dynamic programming; or by removing decision and chance
+nodes from the diagram one by one [4]. The different issues regarding, e.g., computational
+performance of solving influence diagrams are discussed in Bielza et al. [3].
+As one may suspect, many problems, including that illustrated in Figure 1, violate
+assumptions (i) and (ii). Indeed, there may be no memory or communication between
+deciding agents (meaning that they cannot know each other’s decisions) or constraints
+imposed across the diagram, such as budget limitations or logical conditions (e.g., stating
+that a given action can only occur if a prerequisite project has been started/completed
+in the past). All of these either violate the assumption that the previous state is “re￾membered” at a later stage or that all information influencing the decision alternatives
+is known when making said decision. These limitations create severe deficiencies in rep￾resenting real-world problems.
+Lauritzen and Nilsson [9] proposed an analytical framework to characterise these lim￾ited memory influence diagrams. Note that the notion of limited memory can also be
+used to encompass settings with multiple decision-makers, the limited or absent sharing
+of information being its defining feature (regardless of whether it is due to lack of mem￾ory or communication between decision-makers). In any case, limited-memory influence
+diagrams are essentially influence diagrams that do not satisfy assumptions (i) and (ii).
+However, the fact that they do not satisfy assumptions (i) and (ii) means that much more
+sophisticated analysis is required for designing methods that can extract optimal deci￾sions from these diagrams. These methods involve specialised structures such as junction
+trees and message-passing mechanisms.
+3
+
+--- PAGE ---
+
+Existing approaches for solving influence diagrams are deficient in many ways. First,
+solution methods are typically based on ad-hoc algorithm implementations that require
+the user to be proficient in manipulating influence diagrams. Additionally, such meth￾ods are often designed only for problems where expected utility is maximized, with no
+constraints connecting different decisions (e.g., budget/chance constraints). This limits
+their capabilities in modeling risk-averse decision making. Finally, tackling the challenges
+related to implementing computationally efficient methods (e.g., memory allocation, and
+thread-safe parallelisation) is required for larger problems. This creates a significant entry
+barrier to the wider adoption of such approaches.
+Aiming to address the aforementioned limitations, Decision programming [14] lever￾ages the capabilities of stochastic programming [5] and decision analysis to model and
+solve multi-stage decision problems using mathematical optimization techniques. In
+essence, decision programming exploits the expressiveness of influence diagrams in struc￾turing problems to develop deterministic equivalent [5] mixed-integer programming (MIP)
+formulations. In turn, commercial-grade, professionally developed, off-the-shelf software
+can be readily utilised for solving these problems in a relatively straightforward manner
+instead of relying on ad-hoc implementations. It is worth highlighting that the latter, in
+stark contrast with the former, tend to be problem-specific and provide few guarantees
+for complying with sound software engineering practices in terms of versioning, updating
+and continuous improvements.
+Concomitantly, the fact that decision programming models can be formulated as MIP
+problems gives rise to major benefits from the modeling perspective. In particular, de￾cision programming exploits the exceptional modeling expressiveness provided by MIP
+to tackle challenging decision problems originally posed in the field of decision analysis.
+Having an underpinning MIP-based approach is extremely timely, especially due to the
+recent remarkable progress in MIP technology, with some estimating that the combined
+hardware and software speed-ups amount to a factor of two trillion between the early
+1990s and mid-2010s [2]! Thus, there is convincing evidence that MIP approaches for
+decision analysis problems are practically relevant, perhaps contrary to a few decades
+ago.
+In this paper, we provide multiple contributions in terms of practical and methodolog￾ical aspects associated with decision programming. First and foremost, we present novel
+4
+
+--- PAGE ---
+
+contributions that further improve upon the original ideas in Salo et al. [14]. Specifically,
+we present a novel formulation for decision programming problems that is considerably
+more efficient from a computational standpoint. This is illustrated in the computational
+experiments we provide. Furthermore, we propose a heuristic inspired by the single policy
+update heuristic, originally proposed in Lauritzen and Nilsson [9]. This heuristic can be
+used not only to generate feasible solutions in case of more computationally challenging
+problems but also can be employed to warm start the MIP model.
+Finally, we present a comprehensive case study in which we use the decision program￾ming framework to develop an optimal decision strategy for allocating preventive care
+for coronary heart disease (CHD). The aim of this study is to evaluate the suitability
+of decision programming for performing the cost-benefit analysis originally performed by
+Hynninen et al. [8]. In Hynninen et al. [8], a set of alternative predefined testing and
+treatment strategies for CHD are optimized using dynamic programming. We show how
+the same problem can be solved precluding the need to define strategies a priori. This
+is because all of the possible strategies are within the feasible solution set of the model
+and, thus, once solved, the solution defines the optimal strategy. This showcases both
+the benefits of posing such decision problems as MIP formulations and the range of ap￾plications that can be tackled by decision programming. Moreover, it also highlights the
+importance of our methodological contributions to decision programming as enablers to
+modelling and solving more complex, realistic problems.
+This paper is structured as follows. Section 2 presents the technical details associated
+with the decision programming framework. In Section 3, we present the novel formu￾lation proposed in this paper, followed by the proposed adaptation of the single policy
+update heuristic presented in Section 4. In Section 5, we provide computational results
+showcasing the benefits of the methodological innovations proposed in this paper and in
+Section 6 we describe the case study considering optimal preventive care strategies for
+CHD. Lastly, in Section 7 we provide conclusions and discuss some potential directions
+for further research.
+2. Decision Programming
+Decision programming relies on influence diagrams, which are graphical representa￾tions of decision problems. In influence diagrams, nodes represent chance events, deci￾sions and consequences. Specifically, let G(N, A) be an acyclic graph formed by nodes in
+5
+
+--- PAGE ---
+
+N = C ∪ D ∪ V , where C is a subset of chance nodes, D a subset of decision nodes, and
+V a subset of value nodes. Value nodes represent consequences incurred from decisions
+made at nodes D and chance events observed at nodes C. Each decision and chance node
+j ∈ C ∪ D can assume a state sj
+from a discrete and finite set of states Sj
+. For a decision
+node j ∈ D, Sj represents the decision alternatives. For a chance node j ∈ C, Sj
+is the
+set of possible outcomes.
+In the diagram, arcs represent interdependency among decisions and chance events.
+Set A = {(i, j) | i, j ∈ N} contains the arcs (i, j), which represent the influence between
+nodes i and j. This influence is propagated in the diagram in the form of information.
+That is, an arc (i, j) that points to a decision node j ∈ D indicates that the decision at
+j ∈ D is made knowing the realisation (i.e., uncertainty outcome or decision made) of
+state si ∈ Si
+, with i ∈ C ∪ D. On the other hand, an arc that points to a chance node
+j ∈ C indicates that the realisation sj ∈ Sj
+is dependent (or conditional) on realisation
+si ∈ Si of node i ∈ C ∪ D.
+The information set I(j) = {i ∈ N | (i, j) ∈ A} comprises all immediate predecessors
+(or parents) of a given node j ∈ N. Despite being a less common terminology, we opt
+for the term “information set” to highlight the role of information in the modelling of
+the decision process. The decisions sj ∈ Sj made in each decision node j ∈ D depend
+on their information state sI(j) ∈ SI(j)
+, where SI(j) =
+Q
+i∈I(j) Si
+is the set of all possible
+information states for node j. Analogously, the possible realisations sj ∈ Sj
+for each
+chance node j ∈ C and their associated probabilities also depend on their information
+state sI(j) ∈ SI(j)
+.
+Let us define Xj ∈ Sj as the realised state at a chance node j ∈ C. For a decision
+node j ∈ D, let Zj
+: SI(j) → Sj be a mapping between each information state sI(j) ∈ SI(j)
+and decision sj ∈ Sj
+. That is, Zj (sI(j)) defines a local decision strategy, which represents
+the choice of some sj ∈ Sj
+in j ∈ D, given the information sI(j)
+. Such a mapping can be
+represented by an indicator function I : SI(j) × Sj → {0, 1} defined so that
+I(sI(j)
+, sj ) =
+
+
+
+1, if Zj maps sI(j) to sj
+, i.e., Zj (sI(j)) = sj
+;
+0, otherwise.
+A (global) decision strategy is the collection of local decision strategies in all decision
+nodes: Z = (Zj )j∈D, selected from the set of all possible strategies Z.
+6
+
+--- PAGE ---
+
+A path is a sequence of states s = (si)i=1,...,n, with n = |C| + |D| and
+S = {(si)i=1,...,n | si ∈ Si
+, i = 1, . . . , n} (1)
+is the set of all possible paths. We assume that the nodes C ∪ D are numbered from
+1 to n such that for each arc (i, j) ∈ A, i < j. Moreover, we say that a strategy Z is
+compatible with a path s ∈ S if Zj (sI(j)) = sj
+for all j ∈ D. We denote as S(Z) ⊆ S the
+subset of all paths that are compatible with a strategy Z.
+Using the notion of information states, the conditional probability of observing a given
+state sj
+for j ∈ C is P(Xj = sj
+| XI(j) = sI(j)). The probability associated with a path
+s ∈ S being observed given a strategy Z can then be expressed as
+P(s | Z) = Y
+j∈C
+P(Xj = sj
+| XI(j) = sI(j))
+! Y
+j∈D
+I(sI(j)
+, sj )
+!
+. (2)
+Notice that the term Q
+j∈D
+I(sI(j)
+, sj ) in equation (2) takes value one if the strategy Z is
+compatible with the path s ∈ S, being zero otherwise. Furthermore, notice that one can
+pre-calculate the probability
+p(s) = Y
+j∈C
+P(Xj = sj
+| XI(j) = sI(j))
+!
+(3)
+of a path s ∈ S being observed, in case a compatible strategy is chosen.
+At the value node v ∈ V , a real-valued utility function Uv : SI(v) → R maps the
+information state sI(v) to a utility value Uv(sI(v)). We usually assume the utility value of
+a path s to be the sum of individual value nodes’ utilities: U(s) = P
+v∈V Uv(sI(v)). The
+default objective is to choose a strategy Z ∈ Z maximising the expected utility, which
+can be expressed as
+max
+Z∈Z
+X
+s∈S
+P(s | Z)U(s). (4)
+Notice that other objective functions can also be modelled. For example, Salo et al. [14]
+discuss the use of the conditional value-at-risk.
+To formulate this into a mathematical optimisation problem, we start by representing
+the local strategies Zj using binary variables z(sj
+| sI(j)) that take value one if I(sI(j)
+, sj ) =
+1, and 0 otherwise. We then observe that using (2) and (3), the objective function (4)
+becomes
+max
+z
+X
+s∈S
+p(s)U(s)
+Y
+j∈D
+z(sj
+| sI(j)).
+7
+
+--- PAGE ---
+
+This function is nonlinear and is used only for illustrating the nature of the formulations.
+The usefulness of this construction becomes more obvious in Section 3. Salo et al. [14]
+instead replace the conditional path probability P(s | Z) in (4) with a continuous decision
+variable π(s), enforcing the correct behaviour of this variable using affine constraints.
+With these building blocks, the problem can be formulated as a mixed-integer lin￾ear programming (MILP) model, which allows for employing off-the-shelf mathematical
+programming solvers. The MILP problem presented in Salo et al. [14] can be stated as
+(5)-(10).
+max
+Z∈Z
+X
+s∈S
+π(s)U(s) (5)
+subject to X
+sj∈Sj
+z(sj
+| sI(j)) = 1, ∀j ∈ D, sI(j) ∈ SI(j)
+, (6)
+0 ≤ π(s) ≤ p(s), ∀s ∈ S, (7)
+π(s) ≤ z(sj
+| sI(j)), ∀j ∈ D, s ∈ S, (8)
+π(s) ≥ p(s) +X
+j∈D
+z(sj
+| sI(j)) − |D|, ∀s ∈ S, (9)
+z(sj
+| sI(j)) ∈ {0, 1}, ∀j ∈ D, sj ∈ Sj
+, sI(j) ∈ SI(j)
+. (10)
+Variables π(s) are nonnegative continuous variables representing the conditional path
+probability in equation (2). They take the value of the path probability p(s) in case the
+selected strategy Z is compatible with the path s ∈ S and zero otherwise. Notice that
+this compatibility is equivalent to observing z(sj
+| sI(j)) = 1 for all sj ∈ S such that
+j ∈ D.
+The objective function (5) defines the expected utility value, which is calculated con￾sidering only the paths that are compatible with the strategy. Constraint (6) enforces
+the one-to-one nature of the mapping I(sI(j)
+, sj ), represented by the z-variables. The
+correct behaviour of variables π(s) is guaranteed by constraints (7)-(9), which enforce
+that π(s) = p(s) if z(sj
+| sI(j)) = 1 for all sj ∈ S such that j ∈ D. The term |D| in
+(9) represents the cardinality of the set D, that is, the number of decision nodes in the
+diagram. Notice that the domain of π(s) is defined in (7).
+3. Improved formulations
+One key challenge associated with formulation (5)–(10), and, in fact, any MILP for￾mulation, is that computational performance is strongly tied to the tightness of the
+8
+
+--- PAGE ---
+
+formulation. In this context, the tightness of a MILP formulation is related to how close
+the linear relaxation solution is to the initial primal bound, e.g., the first integer feasible
+solution value obtained by the solver during the solution process or one obtained using
+primal heuristics.
+Next, we present reformulations developed to enhance the numerical performance of
+the decision programming formulation (5)–(10). For that, let us first define the subset of
+paths
+Ssj |sI(j) =
+
+s ∈ S | (sI(j)
+, sj ) ⊆ s
+	
+.
+Notice that we use the notation (sI(j)
+, sj ) to represent a portion of a path s, formed by
+the combination of the information state sI(j) (which may itself be a collection of states,
+if |I(j)| > 1) and the state sj
+. We also utilise the set operator ⊆ to indicate that the
+states (sI(j)
+, sj ) are part of the path s ∈ S. Notice that the states (sI(j)
+, sj ) do not need
+to be consecutive in the path s, although the ordering between sI(j) and sj
+is naturally
+preserved in s.
+Considering j ∈ D, the subset Ssj |sI(j)
+allows us to define the notion of locally compat￾ible paths, that is, the collection of paths s compatible with local strategies Zj
+for which
+I(sI(j)
+, sj ) = 1. The definition of the subset Ssj |sI(j)
+allows us to derive the following valid
+inequality for (5)–(10):
+X
+s∈Ssj
+|sI(j)
+π(s) ≤ z(sj
+| sI(j)), ∀j ∈ D, sj ∈ Sj
+, sI(j) ∈ SI(j)
+. (11)
+Constraint (11) states that only paths that are compatible with the selected strategy
+might be allowed to have a probability different than zero. Moreover, since it is enforced
+on all decision nodes, it means that this constraint guarantees that only the paths that are
+compatible with the strategy Z are active. Recall that we denote this set of compatible
+paths as S(Z) ⊆ S.
+As pointed out in Salo et al. [14], for expected utility maximization, constraint (9),
+which prevents variables π(s) from wrongly taking value zero, is only required when some
+of the utility values U(s), s ∈ S, are negative. Notice that this is otherwise prevented by
+the maximization of the objective function (5), naturally steering these variables to their
+upper bound values. Another way to guarantee that the variables π(s) take their correct
+9
+
+--- PAGE ---
+
+value, i.e., π(s) = p(s), if s ∈ S(Z), is to impose the constraint
+X
+s∈S
+π(s) = 1. (12)
+As it will be discussed in Section 5, replacing (8) and (9) with (11) and (12) provides
+considerable gains in terms of linear relaxation strengthening. Furthermore, we observe
+that the computational performance can be even further improved by employing a simple
+variable substitution. Recall that in the original formulation (5)-(10), variables π(s)
+represent the conditional path probability P(s | Z) = p(s)
+Q
+j∈D
+z(sj
+| sI(j)). If we let
+x(s) ∈ [0, 1], s ∈ S represent the product Q
+j∈D
+z(sj
+| sI(j)), then we can reformulate the
+problem by substituting π(s) = p(s)x(s) for all s ∈ S.
+Although x(s), s ∈ S, is continuous, it behaves as a binary variable which takes
+value one whenever the path is compatible with the strategy and zero, otherwise. This is
+analogous to the behaviour of variable π(s) ∈ [0, p(s)] in (5)–(10). We highlight that, from
+a theoretical standpoint, there is no obvious reason for performing such a substitution.
+On the other hand, we will show in the computational experiments presented in Section
+6 that it yields significant practical benefits in terms of computational performance.
+Using these x-variables, we can reformulate (11) as
+X
+s∈Ssj
+|sI(j)
+x(s) ≤ |Ssj |sI(j)
+|z(sj
+| sI(j)), ∀j ∈ D, sj ∈ Sj
+, sI(j) ∈ SI(j)
+, (13)
+a consequence of x(s) ∈ [0, 1] and the fact that z(sj
+| sI(j)) must be equal to 1 for x(s)
+to be positive for s ∈ Ssj |sI(j)
+.
+Constraint (13) can be strengthened further. We note that a path must be in the
+set of compatible paths S(Z) in order for x(s) to be positive with strategy Z. Using
+this information, we can infer a tighter upper bound for the number of paths that can
+be active (x(s) > 0) from the set of locally compatible paths. We observe that in a
+set of compatible paths S(Z), each information state sI(j) maps to exactly one decision
+alternative sj
+for each decision node j ∈ D, in accordance with constraint (6). However,
+the set of locally compatible paths for a given pair of information state and decision node
+state (sI(j)
+, sj ) of decision node j ∈ D, includes paths for all combinations (sI(k)
+, sk) of
+information states and decisions for the other decision nodes k ∈ D \ {j}. Hence, only
+a fraction of the locally compatible paths can be active. The fraction is linked to the
+number of states |Sk| of the other decision nodes k ∈ D \ {j}. The number of locally
+10
+
+--- PAGE ---
+
+compatible paths that will also be active, i.e., |Ssj |sI(j) ∩ S(Z)| can be defined as
+|Ssj |sI(j) ∩ S(Z)| =
+|Ssj |sI (j)
+|
+Πk∈D\({j}∪I(j))|Sk|
+. (14)
+Notice that the calculation of the number of active paths must take into account the fact
+that some decision nodes may be part of the information state I(j) of node j ∈ D, and,
+as such, will have their states observed (or fixed) in the set Ssj |sI (j)
+. Therefore, these
+decision nodes must be excluded from the product in the denominator in equation (14).
+Using (14), we can reformulate (13) into the strengthened form
+X
+s∈Ssj
+|sI(j)
+x(s) ≤
+|Ssj |sI (j)
+|
+Πk∈D\({j}∪I(j))|Sk|
+z(sj
+| sI(j)), ∀j ∈ D, sj ∈ Sj
+, sI(j) ∈ SI(j)
+. (15)
+One last aspect that can be taken into account is that, depending on the problem
+structure, some sequence of states s = (si)i=1,...,n forming a path may never be observed
+and can be preemptively filtered out from the set of paths S. This is the case, for example,
+in problems where earlier decisions or uncertain events dictate whether alternatives or
+uncertainties are observed. For instance, an initial decision regarding whether or not
+to build an industrial plant naturally restricts subsequent decisions regarding capacity
+expansion. Analogously, it may be that an uncertain production rate is only observed if
+one decides to build the production facility in the first place. To prevent the assembling of
+these unnecessary paths, we consider a set of forbidden paths, which, once removed, lead
+to a set S
+∗ ⊆ S of effective paths. Notice that these forbidden paths have probability zero
+by the structure of the problem, and therefore their removal does not affect the expected
+utility nor the constraints of the model. Furthermore, their removal allows for significant
+savings in terms of the scale of the model.
+One issue emerges in settings where S
+∗ ⊂ S regarding the term (14). Notice that the
+bound is based on the premise that we can infer the total number of paths by considering
+the Cartesian product of the state sets Sj
+, j ∈ N. However, as forbidden paths are
+removed, some of the x-variables corresponding to paths s ∈ Ssj |sI (j) might be removed,
+making inequality (15) loose. A simple safeguard for this is to consider
+Γ(sj
+|sI(j)) = min 
+|S
+∗
+sj |sI(j)
+|,
+|Ssj |sI (j)
+|
+Πk∈D\({j}∪I(j))|Sk|
+
+(16)
+and reformulate (15) as
+X
+s∈Ssj
+|sI(j)
+x(s) ≤ Γ(sj
+|sI(j))z(sj
+| sI(j)), ∀j ∈ D, sj ∈ Sj
+, sI(j) ∈ SI(j)
+. (17)
+11
+
+--- PAGE ---
+
+Combining the above, we can reformulate (5)–(10) as follows.
+maximize
+Z∈Z
+X
+s∈S∗
+U(s)p(s)x(s) (18)
+subject to X
+sj∈Sj
+z(sj
+| sI(j)) = 1, ∀j ∈ D, sI(j) ∈ SI(j) (19)
+X
+s∈Ssj
+|sI(j)
+x(s) ≤ Γ(sj
+|sI(j))z(sj
+| sI(j)), ∀j ∈ D, sj ∈ Sj
+, sI(j) ∈ SI(j) (20)
+X
+s∈S∗
+p(s)x(s) = 1, (21)
+0 ≤ x(s) ≤ 1, ∀s ∈ S
+∗
+(22)
+z(sj
+| sI(j)) ∈ {0, 1}, ∀j ∈ D, sj ∈ Sj
+, sI(j) ∈ SI(j)
+. (23)
+where Γ(sj
+|sI(j)) is defined as in (16). Note that this formulation preserves the (mixed￾integer) linear nature of (5)–(10).
+As discussed earlier, one of the main advantages of the decision programming formu￾lation is the ability to incorporate objectives and constraints involving arbitrary utility
+functions and probability distributions within the model. Salo et al. [14] demonstrate this
+by proposing a model that considers conditional value-at-risk as one of the utility func￾tions. The same can be achieved with our proposed formulation, by simply substituting
+p(s)x(s) in place of variables π(s).
+The path-based structure of (5)–(10) makes formulating chance and budget con￾straints straightforward. For modeling chance constraints, we can define S˜ as the set
+of “undesirable” paths, the total probability of which must not exceed ρ. The correspond￾ing chance constraint is then
+X
+s∈S˜
+x(s)p(s) ≤ ρ. (24)
+Likewise, the set S˜ could further be defined as, e.g., the set of paths with a small
+utility U(s) ≤ uthreshold. With ρ = 0, (24) can be seen as a budget constraint, stating
+that for all compatible paths s ∈ S(Z) with p(s) > 0, the utility U(s) must be at least
+uthreshold.
+4. Primal heuristic: single policy update (SPU)
+While our approach of formulating influence diagrams into mixed-integer linear models
+does allow us to use powerful off-the-shelf solvers, it is still hindered by the well-known fact
+12
+
+--- PAGE ---
+
+that solving such problems is NP-hard [15]. To make MIP solvers more efficient, primal
+heuristics are used to obtain and improve integer solutions. Obtaining good starting
+integer solutions can have a significant impact on the performance of branch-and-bound
+solvers, as it helps in pruning poor-quality solutions early.
+Decision programming is based on limited-memory influence diagrams (LIMIDs) and
+solution approaches presented in previous literature can be used to obtain solutions to
+these problems. A notable contribution of Lauritzen and Nilsson [9] is the single policy
+update (SPU) heuristic for obtaining “locally optimal” strategies in the sense that the
+corresponding solutions cannot be improved by changing only one of the local strategies
+Zj (sI(j)).
+Our proposed heuristic is loosely based on the ideas in Lauritzen and Nilsson [9], as
+described in Algorithm 1. The first step of the heuristic is to obtain a random strategy Z
+(note that this too is a heuristic, albeit a very simple one). Additionally, we initialise the
+lastImprovement variable that will be used to stop the algorithm after finding a local
+optimum. The strategy Z is then iteratively improved by examining each information
+state sI(j) ∈ SI(j)
+for each decision node j ∈ D in order, choosing the local strategy
+Z
+′
+j
+(sI(j)) maximising the expected utility. We obtain incrementally improving strategies
+by replacing the local strategy Zj (sI(j)) with Z
+′
+j
+(sI(j)) whenever the change results in an
+increase in expected utility. Finally, the pair (j, sI(j)) is stored in the lastImprovement
+variable if an improvement has been observed.
+Z ← randomstrategy();
+lastImprovement ← (undef, undef);
+while true do
+for j ∈ D, sI(j) ∈ SI(j) do
+if (j, sI(j)) = lastImprovement then
+return Z;
+else
+Z
+′
+j
+(sI(j)) ← bestLocalStrategy(Z, j, sI(j));
+Z
+′ ← modifyStrategy(Z, Z′
+j
+(sI(j)));
+if EU(Z
+′
+) > EU(Z) then
+Z ← Z
+′
+;
+lastImprovement ← (j, sI(j));
+end
+end
+end
+end
+Algorithm 1: The single policy update heuristic
+13
+
+--- PAGE ---
+
+This process of locally improving the strategy is performed repeatedly for all pairs
+(j, sI(j)) until no improvement is made during a whole iteration through the set of such
+pairs, that is, (j, sI(j)) = lastImprovement. The number of possible strategies Z is finite,
+and the algorithm thus converges in a finite number of iterations. It is also easy to see
+that at termination, there is no possible local improvement and the strategy Z is thus,
+in that sense, locally optimal. Lauritzen and Nilsson [9] show that for soluble LIMIDs,
+this heuristic results in a globally optimal solution. However, influence diagrams are not
+generally soluble. The performance of the heuristic is explored in Section 5.
+5. Computational experiments
+We present a collection of computational experiments carried out to assess the perfor￾mance of the proposed reformulation (18)-(23) against the original formulation (5)-(10)
+presented in Salo et al. [14]. In addition, we present computational results highlight￾ing the performance of the proposed SPU heuristic. The problems used for testing are
+(i) the pig farm problem originally from Lauritzen and Nilsson [9] modified to allow for
+artificially augmenting the number of time periods and generating input parameters ran￾domly; (ii) the N-monitoring problem, as proposed in Salo et al. [14], in which we also
+can artificially augment the number of decision agents and randomly generate instances.
+These two problems have a major difference in their structure: while the N-monitoring
+problem has N decisions in parallel with no communication between the decision-makers,
+the pig farm problem is a partially observed Markov decision process (POMDP) where
+decisions are made in series with limited memory of the past. This structural difference
+leads to the N-monitoring problem having a larger treewidth, which has generally been
+an issue for solving influence diagrams [10].
+The pig farm problem is presented in Figure 2, where nodes Hi represent the health
+of a pig, nodes Ti represent the result of a diagnostic test, and nodes Di correspond to
+treatment decisions. Treating a pig incurs a cost represented by the value nodes Ui
+for
+i ∈ {1, 2, 3} and in the end, the pig can be sold for a price depending on the final health
+state. This problem was chosen for the computational comparison because similar low
+treewidth structures frequently arise in contexts such as quality control [6] or testing and
+treating patients for a disease [8], discussed in Section 6 of this paper.
+All experiments are run using 16GB of memory and 8 threads on an Intel Xeon Gold
+6248 CPU and the code can be found in
+14
+
+--- PAGE ---
+
+H1
+T1
+D1
+U1
+H2
+T2
+D2
+U2
+H3
+T3
+D3
+U3
+H4 U4
+Figure 2: The influence diagram of the pig farm problem [14].
+https://github.com/gamma-opt/DecisionProgramming.jl/tree/new-formulation-experiments.
+5.1. Problem size
+First, we compare the model sizes of the two formulations presented in Sections 2 and
+3. In both formulations, the number of variables is the same. There are P
+j∈D
+|Sj
+||SI(j)
+|
+z-variables and |S| path variables, either π or x, depending on the formulation. As for
+the number of constraints, the formulation (5)-(10) has P
+j∈D
+|SI(j)
+| constraints (6), 2|S|
+bounds for π-variables, |D||S| constraints (8) and |S| constraints (9). Arranging the
+terms, the total number of constraints becomes
+(3 + |D|)|S| +
+X
+j∈D
+|SI(j)
+|. (25)
+The formulation (18)-(23) has P
+j∈D
+|SI(j)
+| constraints (19), P
+j∈D
+|Sj
+||SI(j)
+| con￾straints (20), one constraint (21) and 2|S| bounds for x-variables. Arranging the terms,
+the total number of constraints becomes
+2|S| +
+X
+j∈D
+(1 + |Sj
+|)|SI(j)
+|. (26)
+We note that |S| =
+Q
+j∈C∪D
+|Sj
+| and that especially with a large number of nodes, the
+first term becomes impractically large in both (25) and (26). The increase in the number
+of path-related constraints is exponential, while the increase in the rest of the constraints
+is often linear, as shown in the following two example problems.
+5.1.1. Pig farm
+For the pig farm example presented in Lauritzen and Nilsson [9], we observe that the
+problem consists of 3n + 1 decision and chance nodes, where n is the number of decision
+15
+
+--- PAGE ---
+
+stages, and that |Sj
+| = 2 for all nodes j ∈ C ∪ D. Note that this is slightly different
+to Lauritzen and Nilsson [9], where the length of the problem is tied to the number of
+health nodes. The length of a problem with n decision nodes would then be n + 1.
+With these observations, |S| = 23n+1 and |D| = n. Thus, the number of constraints in
+Eq. (25) becomes (3 + n)23n+1 + 2n and the corresponding number in Eq. (26) becomes
+2
+3n+2 + 6n.
+5.1.2. N-monitoring
+We can perform a similar analysis for the N-monitoring example presented in Salo et al.
+[14]. The problem consists of 2n + 2 decision and chance nodes, where n is the number
+of report-action pairs. As in the pig farm problem, |Sj
+| = 2 for all nodes j ∈ C ∪ D.
+With these observations, |S| = 22n+2 and |D| = n. Thus, the number of constraints in
+Eq. (25) becomes (3 + n)22n+2 + 2n and the corresponding number in Eq. (26) becomes
+2
+2n+3 + 6n.
+5.2. Solution times
+(a) The pig farm problem (b) The N-monitoring problem
+Figure 3: The solution times of the two example problems with different number of decision nodes using
+different formulations. Notice the logarithmic y-axis.
+Figure 3 shows the increase in average solution times over 50 instances as the number
+of decision stages increases in the two example problems. For the original formulation (5)-
+(10), Salo et al. [14] show that solution times are greatly improved by adding a probability
+cut P
+s∈S
+π(s) = 1 as a lazy constraint to the model. A lazy constraint is a constraint that
+is added to the model formulation when it is deemed violated by an incumbent feasible
+solution found in the branch-and-cut tree search, instead of adding it from the beginning
+of the solution process. This approach is thus used in the computational experiments for
+the original formulation. For (18)-(23), a similar constraint is included in the formulation
+16
+
+--- PAGE ---
+
+by default. However, we additionally analyze an instance of the the reformulated model
+(18)-(23), where constraint (21) is implemented as a lazy constraint.
+For both problems, it seems that the rate of increase in the solution times quickly
+renders the original formulation (5)-(10) computationally intractable, as seen in Fig 3.
+This was also noted by Salo et al. [14] in their computational results. The solution
+times for the improved formulation (18)-(23) using locally compatible path sets seem to
+increase at a slower rate than for the original formulation. Interestingly, the solution times
+are similar for both problems, suggesting that the treewidth does not have a significant
+impact on the computational performance, unlike for the methods discussed in Lauritzen
+and Nilsson [9] or Mauá et al. [10]. Finally, the lazy probability cut that was found to
+improve solution times in Salo et al. [14] is detrimental to computational performance in
+the new formulation (18)-(23).
+In Table 1, we present statistics on the quality of the LP relaxation. As discussed
+before, the hypothesis is that the formulation (18)-(23) is considerably tighter than (5)-
+(10). The results from the pig farm problem strongly support this, as more than half
+of the LP relaxation solutions for the novel formulation are within 25% of the optimal
+solution, while the solutions using (5)-(10) are orders of magnitude further from the
+optimal solution.
+(5)-(10) (18)-(23)
+10th percentile 15.4 1.00
+median 26.4 1.21
+90th percentile 31.1 1.81
+mean 25.0 1.34
+Table 1: Statistics of the root relaxation quality relative to the optimal solution for 50 randomly generated
+pig farm problems with 5 decision stages. The solutions are scaled so that a value of 1 corresponds to
+the optimal solution.
+Figure 4 shows the process of improving solutions in the single policy update (SPU)
+heuristic. For the 50 instances in this test set, the last solution is found within eight
+seconds, and the solution is the global optimum in all but one of the instances. Note
+that Lauritzen and Nilsson [9] showed that this version of the pig farm problem is not
+soluble, and thus the SPU heuristic is not guaranteed to find the optimal solution. We
+observe that while the single policy update heuristic is successful in finding good initial
+solutions quickly, the effect of providing the solver with these initial solutions is negligible
+(see Figure 3). Thus, our results suggest that improving the LP relaxation bound has a
+17
+
+--- PAGE ---
+
+Figure 4: The median and first and third quartiles of solutions found by the SPU heuristic in 50 randomly
+generated pig farm problems with 6 decision stages. The solutions are scaled so that a value of 1
+corresponds to the optimal solution.
+0% 100%
+do not treat test treat
+Tt Ttt
+Figure 5: Testing (Tt) and test-treatment (Ttt) thresholds.
+much greater impact on improving the solution time.
+6. Case study: optimal preventive healthcare for CHD
+One of the first frameworks for medical decision-making considering whether to treat,
+test or not treat was developed by Pauker and Kassirer [12]. This framework provides
+an analytical basis for optimal testing and treatment strategies. They developed two
+thresholds, referred to as “testing” and “test-treatment” thresholds. The thresholds are
+probability cut-offs and they divide subjects into three groups: if the risk of disease is
+below the “testing” threshold, treatment and testing should be withheld, if it is above
+the “test-treatment” threshold, treatment should be given and if the risk falls in between
+these thresholds then a diagnostic test should be performed and the treatment decision
+made based on its results. The thresholds are visualised in Figure 5.
+In this case study we use decision programming to optimise the use of traditional and
+18
+
+--- PAGE ---
+
+genetic testing to support the targeting of statin medication treatment for preventing
+coronary heart disease (CHD). This case study is replicated from Hynninen et al. [8],
+where the authors developed a testing and treatment strategy by optimising net monetary
+benefit (NMB), a cost-benefit objective consisting of the health outcomes and testing costs
+within a 10-year time horizon.
+The decision process stems from the patient’s state of health, represented by a chance
+event H describing whether the patient will or will not have a CHD event in the following
+10 years. The probability of a CHD event is assumed to be described by a prior risk
+estimate R0 based on factors such as the age and sex of the patient. The likelihood
+of a correct prognosis can be improved by carrying out tests on traditional risk factors
+(TRS), genetic risk factors (GRS) or both. Based on their prognosis, a decision is made
+on whether a patient is subjected to preventive treatment with statin medication.
+In Hynninen et al. [8], six predefined testing and treatment strategies were evaluated
+independently. In each of these strategies, the optimal allocation of tests and treatment
+according to risk estimates was obtained by solving the associated decision tree via dy￾namic programming. The six strategies considered in Hynninen et al. [8] were: (i) no tests
+and no treatment (‘No treatment’); (ii) using prior risk to allocate treatment (‘Treatment
+optimised’); (iii) performing TRS on optimised patient segment and allocating treatment
+based on updated risk estimates (‘TRS optimized’); (iv) performing GRS on optimised
+patient segment and allocating treatment based on updated risk estimates (‘GRS op￾timized’); (v) performing TRS on optimised patient segment and based on its results
+performing GRS optimally to allocate treatment (‘TRS & GRS optimized’); (vi) per￾forming GRS on optimised patient segment and based on its results performing TRS
+optimally to allocate treatment (‘GRS & TRS optimized’).
+Essentially, this comprises determining optimal “testing” and “test-treatment” thresh￾olds (cf. Figure 5) for TRS and GRS from the perspective of net monetary benefit (NMB)
+for each strategy (i-vi). Interestingly, the threshold values for GRS in Hynninen et al. [8]
+were different than the ones found in the study presented in Tikkanen et al. [16]. This
+is due to the different perspectives – pure patient welfare versus NMB – that the studies
+were conducted from. For example, the national health care guidelines for allocating
+treatment were not considered in the optimisation in Hynninen et al. [8]. This showcases
+that the two thresholds described in Pauker and Kassirer [12] are not unique for a given
+19
+
+--- PAGE ---
+
+disease and prognostic test because the perspective of the study affects the threshold
+values.
+Analogously, our decision programming model determines an optimal decision strategy
+for allocating preventive care for CHD. The data and structure of the problem are the
+same as those utilised in Hynninen et al. [8]. However, due to the flexibility of decision
+programming, the strategies (i-vi) do not need to be predefined. Instead, we can optimise
+the design of the strategy simultaneously with the threshold values, because all of these
+strategies are within the feasible solutions of the resulting optimisation model.
+The problem setting is such that the patient is assumed to have a prior risk estimate
+R0. A risk estimate is a prediction of the patient’s chance of having a CHD event in the
+next ten years. The risk estimates are grouped into risk levels, which range from 0% to
+100% with a suitable discretisation, e.g., SR0 = {0%, 1%, ..., 99%, 100%}. We note that it
+might be beneficial to consider a less trivial discretisation that is finer in the region where
+most of the probability mass is assumed to lie and coarser elsewhere. Nevertheless, we
+chose to proceed as such since it requires no information on the probability distributions.
+The first testing decision T1 is made based on the prior risk estimate. This entails deciding
+whether to perform TRS or GRS or if no testing is needed. If a test is conducted, the
+risk estimate is updated (R1) and based on the new information a second testing decision
+T2 follows. It entails deciding whether further testing should be conducted or not. The
+second testing decision is constrained so that the same test which was conducted in the
+first stage cannot be repeated. If a second test is conducted, the risk estimate is updated
+again (R2). The treatment decision TD (dictating whether the patient receives preventive
+statin medicine or not) is made based on the resulting risk estimate of this testing process.
+Note that if no tests are conducted, the treatment decision is made based on the prior
+risk estimate. Figure 6 provides an influence diagram for the decision problem.
+Node H represents the uncertainty of whether the patient has a CHD event or re￾mains healthy during the 10-year time frame. Node H has the prior risk level R0 in its
+information set because a premise of the modelling proposed in Hynninen et al. [8] is that
+the prior risk accurately describes the probability of having a CHD event, i.e.,
+P(H = CHD | R0 = α) = α.
+On the other hand, nodes R1 and R2 represent the updated risk level after the first and
+second test decisions, respectively. If a test is conducted, the risk estimate is updated
+20
+
+--- PAGE ---
+
+R0 R1 R2
+H
+T1 T2 TD
+TC
+HB
+Figure 6: Influence diagram for optimising the preventive care decision strategy for CHD.
+using the Bayes’ rule
+P(CHD | test result) = P(test result | CHD) × P(CHD)
+P(test result)
+,
+where the conditional probabilities P(test result | CHD) are from Abraham et al. [1]
+and the probability of having a CHD event, denoted by P(CHD), is the prior risk level
+R0 or the updated risk level R1, depending on whether it is the first or second test in
+question. The denominator P(test result) is calculated as a sum of the numerator and
+P(test result | no CHD) × P(no CHD), where P(no CHD) = 1 − P(CHD). As the states
+of nodes Ri
+, i ∈ {0, 1, 2}, represent risk levels, the probability of a state in these nodes is
+the probability of the given test updating the risk estimate to that level from the previous
+estimate.
+The first and second testing decisions are represented by T1 and T2, respectively. Since
+conducting the same test twice is forbidden, all paths where the same test is repeated
+in T1 and T2 are included in the set of forbidden paths (cf. Section 3). Furthermore,
+the forbidden paths include all paths where the first testing decision T1 is to not perform
+testing but then the second testing decision T2 is to perform a test. This is because the
+information yielded from performing only one test is not affected by whether the test is
+performed in the first or second stage of testing. Therefore, forbidding the paths where
+no test is performed in T1 and a test is performed in T2 reduces redundancy in the model
+without information loss. The final treatment decision is represented by node TD, where
+the options are to provide or withhold treatment. The treatment decision is made based
+on the updated risk estimate represented by node R2.
+Since the first node in the influence diagram presented in Figure 6 is the chance
+21
+
+--- PAGE ---
+
+Population
+0% - 100%
+>60% (59%)
+8-60%
+(10-59%)
+<8% (10%)
+Treatment
+TRS
+No treatment
+>21% (22%)
+16-21%
+(17-22%)
+<16% (17%)
+Treatment
+GRS
+No treatment
+≥19% (19%)
+<19% (19%)
+Treatment
+No treatment
+Figure 7: Optimal strategy obtained by our model (in parentheses, the original value from Hynninen
+et al. [8])
+node R0, any decision strategy would be conditioned on its realisation. This leads to a
+natural separability of the problem, meaning that it can be solved for individual risk levels
+0%, 1%, . . . 100%. This has the benefit of allowing the calculations to be parallelised, at
+the expense of potentially causing inconsistencies related to e.g., multiple solutions in the
+MIP problem or rounding-induced errors.
+An interesting result is that the optimal strategy found by our model is the same
+strategy that was deemed the best among strategies (i-vi) in Hynninen et al. [8]. In a way,
+this provides optimality guarantees to their results, which, in principle, they could not
+have determined without exhaustively testing all possible testing strategies. In addition,
+the optimal thresholds from our model correspond closely to those in Hynninen et al. [8].
+Figure 7 illustrates the strategy obtained by our model, indicating also the thresholds
+found in Hynninen et al. [8] for comparison. We are confident that the small differences
+in the threshold values are simply artefacts related to the way the discretisation (i.e.,
+rounding) was performed.
+Finally, we continue the computational comparison from Section 5 by solving the
+101 subproblems corresponding to the prior risk levels 0%, 1%, ..., 100% using the two
+formulations (18)-(23) and (5)-(10). The results presented in Figure 8 make it evident
+that the new formulation proposed in this paper is significantly more efficient from a
+computational standpoint. Indeed, the formulation (5)-(10) from Salo et al. [14] could
+not find the optimal solution within 2h for almost a third of the subproblems (31 of 101).
+On the other hand, nearly all subproblems (98 of 101) were solved in under 10 minutes
+using the proposed formulation (18)-(23).
+22
+
+--- PAGE ---
+
+Figure 8: The solution times for each subproblem (prior risk level) in the CHD prevention case study
+with a time limit of 7200s. Points above the dashed line correspond to subproblems where the new
+formulation is faster than the old formulation [14] and orange points correspond to subproblems where
+the time limit was reached before finding the optimal solution.
+7. Conclusions
+In this paper, we expand on the ideas originally proposed in Salo et al. [14] pro￾viding multiple methodological enhancements. These enhancements include a novel and
+more efficient formulation, valid bounds to tighten relaxations, and a heuristic which
+can be used to find feasible solutions and, consequently, to warm start the MIP solver.
+Furthermore, we conduct a novel case study based on the study originally proposed by
+Hynninen et al. [8]. Our objective is to demonstrate that the proposed models can be
+used in settings which would normally require resorting to more ad-hoc computational
+tools, lending themselves to be a general and accessible tool for practitioners. We believe
+that this will allow for a much wider range of practitioners and researchers to have access
+to mathematical optimisation-based tools for supporting decision-making. Furthermore,
+this will create novel inroads for the use of mathematical optimisation in the area of
+decision analysis at large, potentially unveiling new and promising directions for future
+developments.
+In terms of alternative further developments, we see several directions that deserve
+further investigation. First, decision programming as a modelling framework is still in
+23
+
+--- PAGE ---
+
+its infancy, and, consequently, many obstacles are still to be overcome for its widespread
+adoption. One of these obstacles is computational requirements. Decision programming
+models grow large as the number of nodes and/or states increase, and thus it would
+greatly benefit from alternative ideas that can tackle such large-scale problems. These
+can be, for example, related to alternative formulations that convert the influence diagram
+into an intermediate structure and employ ideas from Bayesian inference to yield a more
+compact MIP model (see Parmentier et al. [11]). Another direction worth exploring is
+the employment of decomposition methods, in particular, those which allow for a delayed
+generation of structural elements of the model, in our case the paths s ∈ S (see Section
+2). Another interesting avenue would be to pursue methods that can reap benefits from
+employing parallelization, given the increasing availability of high-performance computing
+clusters.
+Acknowledgements
+We are enormously grateful for the input from Juho Andelmin, whose initial im￾plementations led to the development of DecisionProgramming.jl. We are also
+grateful for the contributions of a number of graduate and undergraduate students to the
+development of the package, as well as to the welcoming and supportive JuMP community.
+We also gratefully acknowledge the financial support from the Research Council of Finland
+(decision number 332180). Finally, the computational experiments were performed using
+computer resources within the Aalto University School of Science “Science-IT” project.
+References
+[1] Gad Abraham, Aki S Havulinna, Oneil G Bhalala, Sean G Byars, Alysha M De Liv￾era, Laxman Yetukuri, Emmi Tikkanen, Markus Perola, Heribert Schunkert, Eric J
+Sijbrands, et al. Genomic prediction of coronary heart disease. European Heart
+Journal, 37(43):3267–3278, 2016.
+[2] Dimitris Bertsimas and Jack Dunn. Machine learning under a modern optimization
+lens. Dynamic Ideas LLC Charlestown, MA, 2019.
+[3] Concha Bielza, Manuel Gómez, S Rıos-Insua, and JA Fernández del Pozo. Structural,
+elicitation and computational issues faced when solving complex decision making
+24
+
+--- PAGE ---
+
+problems with influence diagrams. Computers & Operations Research, 27(7-8):725–
+740, 2000.
+[4] Concha Bielza, Manuel Gómez, and Prakash P Shenoy. A review of representation
+issues and modeling challenges with influence diagrams. Omega, 39(3):227–241, 2011.
+[5] John R Birge and Francois Louveaux. Introduction to stochastic programming.
+Springer Science & Business Media, 2011.
+[6] Barry R Cobb. Intermittent sampling for statistical process control with the number
+of defectives. Computers & Operations Research, 161:106423, 2024.
+[7] Ronald A Howard and James E Matheson. Influence diagrams. Decision Analysis,
+2(3):127–143, 2005.
+[8] Yrjänä Hynninen, Miika Linna, and Eeva Vilkkumaa. Value of genetic testing in the
+prevention of coronary heart disease events. PloS one, 14(1):e0210010, 2019.
+[9] Steffen L Lauritzen and Dennis Nilsson. Representing and solving decision problems
+with limited information. Management Science, 47(9):1235–1251, 2001.
+[10] Denis Deratani Mauá, Cassio P de Campos, and Marco Zaffalon. Solving limited
+memory influence diagrams. Journal of Artificial Intelligence Research, 44:97–140,
+2012.
+[11] Axel Parmentier, Victor Cohen, Vincent Leclère, Guillaume Obozinski, and Joseph
+Salmon. Integer programming on the junction tree polytope for influence diagrams.
+INFORMS Journal on Optimization, 2(3):209–228, 2020.
+[12] Stephen G Pauker and Jerome P Kassirer. The threshold approach to clinical decision
+making. New England Journal of Medicine, 302(20):1109–1117, 1980.
+[13] Martin L Puterman. Markov decision processes. Handbooks in operations research
+and management science, 2:331–434, 1990.
+[14] Ahti Salo, Juho Andelmin, and Fabricio Oliveira. Decision programming for mixed￾integer multi-stage optimization under uncertainty. European Journal of Operational
+Research, 299(2):550–565, 2022.
+25
+
+--- PAGE ---
+
+[15] Alexander Schrijver et al. Combinatorial optimization: polyhedra and efficiency,
+volume A. Springer, 2003.
+[16] Emmi Tikkanen, Aki S Havulinna, Aarno Palotie, Veikko Salomaa, and Samuli Ri￾patti. Genetic risk prediction and a 2-stage risk screening strategy for coronary heart
+disease. Arteriosclerosis, thrombosis, and vascular biology, 33(9):2261–2266, 2013.
+26

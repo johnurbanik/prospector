@@ -1,0 +1,1134 @@
+But It Was True When I Checked: Compiling SHOP-Style Method Preconditions
+into Partially-Ordered HTN Planning
+Harrison Oates
+The Australian National University
+harrison.oates@anu.edu.au
+Abstract
+Method preconditions specify when a method may be ap￾plied in hierarchical task network (HTN) planning, but their
+meaning differs under two established semantics. The SHOP
+planners, like the classical HTN formalism of Erol, Hendler
+and Nau, require the precondition to hold immediately be￾fore the method’s first action. HDDL, the input language of
+the International Planning Competition’s HTN track, instead
+introduces an auxiliary action to check it; under partial or￾der, unrelated actions may invalidate the precondition before
+the method starts. HDDL’s designers adopted this weaker se￾mantics because the first-action reading could not easily be
+compiled. Subsequent work has repeatedly identified its com￾pilation under partial order as an open question, with existing
+transformations limited to total order. We give a compilation
+of the first-action semantics into standard partially ordered
+HTN planning without method preconditions using only two
+additional facts, thereby resolving a longstanding question in
+the HTN planning community.
+1 Introduction
+Method preconditions restrict when a method may be
+used to decompose a task. SHOP2 (Nau et al. 2003)
+and SHOP3 (Goldman and Kuter 2019) rely on them
+heavily, and HDDL, the Hierarchical Domain Definition
+Language (Höller et al. 2020), supports them through
+:method-preconditions. HDDL defines their mean￾ing by compilation: each method receives a new primitive
+task that carries the precondition and is ordered before all
+other subtasks of the method (Höller et al. 2020). Under
+partial order, this differs from SHOP2’s semantics.
+Under total order, the two readings coincide: only the aux￾iliary tasks of nested methods can occur between a method’s
+check and its first action, and since these do not change the
+state, the precondition still holds when the first action exe￾cutes. Under partial order, however, unrelated actions may
+intervene between the check and the method’s first action, as
+the following example shows.
+Example 1 (Shipping). A robot must ship an order and,
+independently, carry out maintenance on its loading bay; the
+two tasks are unordered. Maintenance closes the bay and
+later reopens it. Shipping has a single method that loads and
+dispatches the order, with the precondition that the bay is
+open. Under the HDDL compilation, the plan check that the
+bay is open, close the bay, load, dispatch, reopen the bay is
+a solution: the precondition is checked at the start, where it
+holds, and the order is then shipped through the closed bay.
+The precondition held when it was checked, but not when
+the method’s first action executed.
+SHOP2 behaves differently. It evaluates a method’s pre￾condition when it decomposes a task, and then restricts its
+next choice to the subtasks of that method (Nau et al. 2003,
+Fig. 5). Since decomposition does not change the state, the
+next action, counting the no-ops that represent empty meth￾ods, descends from that method and executes in the state
+in which its precondition was evaluated. SHOP3 (Goldman
+and Kuter 2019) inherits this behaviour from SHOP2, and
+the original SHOP planner, which supports only totally or￾dered methods (Nau et al. 1999), evaluates each precondition
+directly before the method’s first action by construction. We
+call this the first-action semantics: a method’s precondition
+must hold directly before the first action that the method pro￾duces. For an empty method, we follow SHOP2 in evaluating
+the precondition when the task is removed. The first-action
+reading already appears in the classical formalism of Erol,
+Hendler, and Nau (1994a), where a state constraint (l, n)
+requires precondition l to hold immediately before the first
+primitive task into which the abstract task n is decomposed.
+Such constraints can therefore express method preconditions.
+The parsing-based verifier of Barták et al. (2020) uses the
+same reading.
+An open problem. Whether the first-action semantics can
+be compiled into standard HTN planning under partial order
+has remained open since HDDL was designed. Its authors
+contrast the two readings and note that a system using the
+first-action reading “needs to (natively) support this feature,
+because a compilation is not easily possible”; HDDL there￾fore adopts the compilation semantics and leaves the first￾action reading as “a feature for future extensions” (Höller
+et al. 2020, p. 9887). The rules of the IPC 2020 HTN track,
+whose input language IPC 2023 retained, accordingly give
+two different semantics: under total order the precondition
+must hold in the state in which the method’s first action ex￾ecutes, but under partial order only in some state before it
+(Behnke, Höller, and Bercher 2021). The problem has been
+raised repeatedly since. Höller et al. (2022) describe the se￾mantics of method preconditions under partial order as “a bit
+arXiv:2611.11055v1 [cs.AI] 8 Nov 2026
+
+--- PAGE ---
+
+problematic” and explain that HDDL’s definition was cho￾sen “due to practical reasons, since it is the most simple
+way for the planning systems”. Chen and Bercher (2021) ob￾serve that the HDDL reading compiles away easily, “whereas
+the second version has no obvious compilation even in the
+deterministic setting”. Yousefi and Bercher (2024) exclude
+method preconditions from their formalism, describing the
+HDDL interpretation as “semantically doubtful in a partial
+order setting (while being perfectly fine in total order)”.
+Work on plan verification evaluates the first-action read￾ing directly, but its extensions and transformations are like￾wise restricted to total order. Lin et al. (2023) extend CYK￾based verification to method preconditions under total order
+only. Ondrčková and Barták (2023) contrast decomposition
+constraints checked immediately before a task with HDDL’s
+“sometime before” conditions, and give their transformations
+between constraint types for total order only. Ondrčková, Pan￾tůčková, and Barták (2024) show that interleaving makes the
+related compilation of constrained empty methods “signifi￾cantly more difficult” under partial order and leave it open.
+Meanwhile, much of the theory and many planners for
+HTN planning are formulated without method preconditions,
+on the grounds that HDDL’s auxiliary task compiles them
+away (Alford et al. 2016; Behnke, Höller, and Biundo 2017;
+Höller et al. 2018); Behnke, Höller, and Biundo (2017) call
+this “not a real restriction”. The argument is sound under
+total order, but under partial order it silently replaces the first￾action semantics by HDDL’s. Consequently, the same HDDL
+file can denote different solution languages for a SHOP-style
+planner and a planner that follows the standard, with the latter
+accepting plans such as the one in Example 1. Results stated
+for formalisms without method preconditions therefore do
+not directly carry over to the first-action semantics.
+Any compilation of the first-action semantics must over￾come three challenges. First, a method’s first action may lie
+several decompositions below one of several unordered sub￾tasks, and which subtask produces it is only fixed by the plan.
+Second, nested methods may share that first action, so their
+preconditions must hold in the same state. Third, interleav￾ing lets a task elsewhere in the hierarchy produce an action
+between a method’s check and its first action, the obstacle
+identified by Ondrčková, Pantůčková, and Barták (2024), and
+the compilation must exclude every such intervention, how￾ever many methods the plan applies.
+We show that the first-action semantics can nevertheless
+be compiled exactly into standard partially ordered HTN
+planning without method preconditions, making it available
+to any planner for that formalism. We address the first two
+challenges by letting each method nondeterministically mark
+the subtask that will produce its first action and pass this
+obligation down the hierarchy. A global lock, represented
+by just two fresh facts, addresses the third by protecting
+the interval from each precondition check to the marked
+action. The task network’s ordering constraints ensure that
+only the chain of method applications that acquires the lock
+can release it, so the lock need not record an owner.
+Contributions. We formalise the first-action semantics,
+show that it refines HDDL’s semantics and characterises
+SHOP2’s runs (Section 3), and give an exact compilation
+(Section 4) with a bijection between solutions and a machine￾checked proof of language preservation (Section 5). The
+compilation has polynomial size and stays within the to￾tally ordered, acyclic, tail-recursive and regular fragments,
+so known plan-existence bounds carry over to the first-action
+semantics (Section 6). It also applies unchanged to lifted
+HDDL domains, so it can be run on HDDL domain files
+without grounding them first. Proof ideas are given in the
+main text and full proofs in Appendices A to C.
+2 Preliminaries
+We use the ground HTN formalism of Geier and Bercher
+(2011), with an initial task network, and extend methods
+with positive conjunctive preconditions.
+Problems and actions. A problem is a tuple P =
+(F, NC , NP , δ, M, sI , tnI ), where F is a finite set of facts,
+NC and NP are disjoint finite sets of compound and primi￾tive task names, M is a finite set of methods, sI ⊆ F is the
+initial state, and tnI is the initial task network. Each prim￾itive task name o ∈ NP denotes an action with description
+δ(o) = (pre(o), add(o), del(o)), where each component is
+a subset of F. The action is applicable in a state s ⊆ F if
+pre(o) ⊆ s, and it then leads to the state (s\del(o))∪add(o).
+We identify primitive task names with their actions.
+Task networks. A task network tn = (T, ≺, α) consists
+of a set T of task identifiers, a strict partial order ≺ on T,
+and a labelling α : T → NC ∪ NP . Identifiers distinguish
+task occurrences, allowing two tasks with the same name to
+have different positions in the network. We write Min(T, ≺)
+for the minimal tasks, those with no predecessor in T. A
+linearisation of tn is a sequence that contains every identifier
+exactly once and respects ≺.
+Methods and decomposition. A method m =
+(c, pre(m), tnm) consists of a compound task name c, its
+head, a precondition pre(m) ⊆ F, and a subtask network
+tnm = (Tm, ≺m, αm). A task t labelled c is decomposed
+with m by replacing t with a fresh copy of tnm. The in￾ternal order of tnm is retained, every predecessor of t is
+ordered before every new subtask, and every successor of t
+is ordered after every new subtask. We call each such step
+a method application. Decomposition itself ignores the state
+and pre(m); the two semantics in Section 3 determine where
+the precondition must hold.
+A complete decomposition is a finite sequence of method
+applications, starting from tnI and ending in a network
+whose tasks are all primitive. We keep track of the decom￾position forest, so every task occurrence has a unique chain
+of ancestors. The yield of a method application µ is the set
+of primitive occurrences that descend from its subtasks. We
+write pre(µ) for the precondition of the method used by µ.
+The proofs repeatedly use the following property of inher￾ited orderings. If two tasks u ≺ v occur in some network
+during the decomposition, then in the final network every
+primitive descendant of u precedes every primitive descen￾dant of v; the same holds when u or v is itself primitive.
+
+--- PAGE ---
+
+This follows by induction, because decomposition copies the
+orderings of a task to all of its subtasks.
+Solutions. A linearisation a1, . . . , aℓ of the final network
+is executable if the actions can be applied in this order start￾ing from sI . We then write s0 = sI and si for the state after
+a1, . . . , ai
+. For a problem without method preconditions, a
+solution is a complete decomposition together with an ex￾ecutable linearisation of its final network, and the solution
+language L(P) is the set of action words α(a1)· · · α(aℓ) of
+all solutions (Höller et al. 2014, 2016).
+A problem is totally ordered if its initial network and all
+method networks are totally ordered. It is acyclic if the graph
+on NC with an edge c → d whenever some method for c
+has a subtask labelled d ∈ NC contains no directed cycle. A
+subtask of a method is last if every other subtask precedes
+it. A problem is tail-recursive if some level function on NC
+gives every compound subtask of a method for c a lower
+level than c, except a last subtask, whose level may equal
+that of c (Alford, Bercher, and Aha 2015). It is regular if
+every method has at most one compound subtask, which is
+last (Erol, Hendler, and Nau 1996).
+Empty methods. Since an empty method has no first ac￾tion, we must specify where its precondition is evaluated. We
+replace every empty method by one whose only subtask is
+a fresh no-op action nop = (∅, ∅, ∅), and erase no-ops only
+when reporting solution words. This mirrors SHOP2, which
+evaluates an empty method’s precondition when it removes
+the task (Nau et al. 2003, Fig. 5), and the parsing-based
+verifiers, which place empty methods between two actions
+(Barták et al. 2020; Ondrčková and Barták 2023). This con￾vention is part of the semantics: the no-op determines the
+state of the check and can also be the first action of an an￾cestor. For example, let q hold initially, let D have a single
+method with precondition q and subtasks C ≺ r, let C have
+an empty method, and let an action k unordered with D
+delete q. The word k r is a solution because the no-op of
+C can run before k, while q still holds. Requiring q to hold
+before r, the first action that is not a no-op, would reject this
+word (Section 7). From now on, every method has at least
+one subtask, so every method application has a first action in
+any linearisation.
+The HDDL compilation. For a problem P with method
+preconditions, the HDDL compilation H(P) replaces each
+method m = (c, pre(m), tnm) with a method without pre￾condition. Its network extends tnm with one fresh task tm
+labelled by the auxiliary action pcm = (pre(m), ∅, ∅) and
+orders tm before every task of tnm (Höller et al. 2020). We
+call pcm the check of m. Decompositions of P and of H(P)
+correspond one to one: they make the same method choices,
+and every application µ in H(P) additionally contains a
+check task tµ. The HDDL semantics is
+LHDDL(P) = h(L(H(P))),
+where h erases all checks.
+3 Two Readings of Method Preconditions
+We formalise the two readings using the shipping example
+and relate them to SHOP2’s task-selection rule.
+(a) initial network (b) method mS of S
+(c) method mU of U (d) method mM of M
+sI = {p} pre = {p}
+pre = {p} pre = ∅
+S M U c
+a b
+k r
+deletes p adds p
+Figure 1: The running example. Rounded boxes are com￾pound tasks, square boxes are actions, and arrows are order￾ing constraints. S and M are unordered, and so are U and c
+in the method of S. The actions a, b, c have no preconditions
+or effects.
+3.1 A Running Example
+Figure 1 formalises the shipping scenario of Example 1.
+There is a single fact p, “the loading bay is open”, which
+is initially true. The initial network contains two unordered
+compound tasks: the shipment S and the maintenance M.
+Maintenance has a single method mM without precondition,
+which executes k, deleting p, and then r, adding p again. The
+shipment has a single method mS with precondition p and
+two unordered subtasks: a compound task U and an action
+c. The task U has a single method mU , also with precon￾dition p, whose subtasks are the actions a ≺ b. No action
+has a precondition, so every order-respecting interleaving is
+executable; only the method preconditions can exclude it as
+a solution.
+There is just one complete decomposition. Its final network
+consists of the chains a ≺ b and k ≺ r together with the
+action c, which is unordered with all of them. These five
+actions have 5!/(2! · 2!) = 30 linearisations.
+3.2 The HDDL Semantics
+In H(P), the methods mS and mU receive checks pcS and
+pcU that test p. The check pcS must precede U and c, and
+hence all of a, b, c and pcU ; the check pcU must precede
+a and b. Neither check is ordered with respect to k or r.
+Both checks can therefore be scheduled at the beginning,
+where p holds, making all 30 linearisations solutions under
+the HDDL semantics. Figure 2(i) shows one of them: the
+shipment starts with a while the bay is closed.
+3.3 The First-Action Semantics
+The first-action semantics requires each method’s precon￾dition to hold in the state directly before the method’s first
+action.
+Definition 1 (First-action semantics). Consider a com￾plete decomposition of P and an executable linearisation
+a1, . . . , aℓ of its final network. For a method application µ,
+let
+first(µ) = min{ i | ai
+is in the yield of µ }
+be the position of its first action. The pair is a first-action
+solution if pre(µ) ⊆ sfirst(µ)−1 for every method application
+
+--- PAGE ---
+
+(i)
+HDDL only
+p k ¬p a ¬p c ¬p ¬p p b r
+pcS pcU first action of mS and mU
+violated
+(ii)
+first-action
+p a p k ¬p c ¬p r p p b
+pcS pcU first action of mS and mU
+holds
+(iii)
+first-action
+p c p k ¬p r p a p p b
+pcS first of mS pcU first of mU
+holds holds
+Figure 2: Three linearisations of the example. The small
+boxes between the actions are the states, green where p holds
+and red where it does not. Diamonds are checks, drawn at
+the state in which they are evaluated. (i) is a solution under
+the HDDL semantics but not under the first-action one; (ii)
+and (iii) are solutions under both. The vacuous check of mM
+is omitted. The labels p and ¬p distinguish the states without
+colour.
+µ. The first-action language Lfirst(P) is the set of action
+words of all first-action solutions, with no-ops erased.
+In the example, the first action of mU is always a, and
+the first action of mS is whichever of a and c comes first.
+Thus a cannot execute strictly between k and r, where p is
+false, and neither can c if it precedes a. This rules out 11
+of the 30 linearisations and leaves 19. In linearisation (i) of
+Figure 2, a is the first action of both mS and mU and comes
+after k, where p is false; HDDL accepts this plan because
+both checks may run before k. In (ii), both methods start
+with a, so both preconditions must hold in the initial state. In
+(iii), mS starts with c, while mU starts with a after r; their
+preconditions are therefore evaluated in different states.
+3.4 Comparing the Two Semantics
+To compare the two semantics, we insert the checks of H(P)
+into a linearisation of P, each directly before its method’s
+first action. This placement respects the ordering constraints
+of H(P), and we use it again in Section 5.
+Lemma 1 (Check insertion). Take a complete decomposition
+of P, a linearisation a1, . . . , aℓ of its final network, and the
+corresponding decomposition of H(P). Placing each check
+tµ directly before afirst(µ)
+, with the checks placed before the
+same action ordered from ancestor to descendant, gives a
+linearisation of the final network of H(P).
+Proposition 1. Lfirst(P) ⊆ LHDDL(P). The two languages
+coincide if P is totally ordered, and the inclusion can be
+strict otherwise.
+Proof idea. For the inclusion, insert the checks as in
+Lemma 1; each check tµ is then evaluated in sfirst(µ)−1,
+which satisfies pre(µ). Under total order, every occurrence
+outside µ’s subtree is ordered before tµ or after the whole
+yield. Hence only descendant checks can occur between tµ
+and the first action of µ, and these leave the state unchanged.
+Linearisation (i) of the running example shows strictness.
+3.5 Relation to SHOP2
+SHOP2 maintains a set of tasks that it may work on next,
+initially the minimal tasks of the network (Nau et al. 2003,
+Fig. 5). When it decomposes a compound task, it evaluates
+the method’s precondition in the current state and restricts
+its next choice to the minimal subtasks of that method. When
+it executes a primitive task, or removes a task with an empty
+method, it again allows any minimal remaining task. We
+apply this rule to arbitrary partial orders and call a sequence
+of such steps that ends with an empty network a run.
+Proposition 2. For a ground problem P, the action words of
+the runs of SHOP2’s task-selection rule are exactlyLfirst(P).
+Proof idea. After a decomposition, SHOP2 continues below
+that method until it executes a primitive task, without chang￾ing the state along the way. That action is therefore the first
+action of every method on the path, and executes in the state
+in which their preconditions were evaluated. Conversely, re￾play a first-action solution and, before each ai
+, decompose
+from the top down all tasks whose method applications have
+ai as their first action. These applications lie consecutively
+on the ancestor path of ai
+, and each chosen task is minimal,
+so the resulting sequence is a run. Removing a task with an
+empty method corresponds to executing its no-op.
+Goldman’s formal semantics of SHOP2 makes the same
+choice: it treats the precondition test as atomic with the
+method’s expansion, so that the precondition cannot be clob￾bered before the method’s first action (Goldman 2009).
+4 The Compilation
+We now compile the first-action semantics into a problem
+Cpc(P) without method preconditions. As in the HDDL com￾pilation, each precondition is tested by a check action ordered
+before the method’s subtasks. To enforce the first-action se￾mantics, we also prevent unrelated actions from executing
+between this check and the method’s first action.
+4.1 Selecting the First Subtask
+The subtask that produces a method’s first action depends on
+the plan: for mS, it is U in some plans and c in others. We
+represent this choice by replacing each method with several
+variants, one for each subtask t
+∗
+that might produce the first
+action, and call the selected subtask marked. Only minimal
+subtasks need to be considered, since a subtask with a pre￾decessor u comes after the entire non-empty yield of u and
+cannot contain the first action.
+If the marked subtask is primitive, it is the method’s first
+action. If it is compound, the obligation passes to the method
+that decomposes it, whose first action must also be the first
+action of the parent method. To record this, the compiled
+problem has two copies of every compound task name c:
+
+--- PAGE ---
+
+• the normal copy c
+N , used when c carries no obligation,
+and
+• the first copy c
+F , used when the first action produced by
+c must also be the first action of an ancestor whose check
+has already been executed.
+In each variant, the marked subtask becomes d
+F if it is a
+compound task d, and o
+R if it is an action o; the superscript
+R stands for release, for reasons explained below. All other
+subtasks become normal copies.
+Following the marks downwards from a normal task gives
+a path through zero or more first copies that ends at a release
+action. We call it a marked chain. In the example, marking
+U in S
+N gives the chain mS, mU , aR, as in linearisation
+(ii). Marking c instead gives mS, cR and a separate chain
+mU , aR, as in (iii).
+4.2 Protecting the Interval before the First Action
+Marking designates the intended first action, but does not by
+itself enforce that choice. We enforce it with two fresh facts,
+free and lock, exactly one of which holds at any time.
+• The opening check at the start of a chain, in a method
+for a normal task, requires the method’s precondition and
+free, and replaces free by lock.
+• An inner check, in a method for a first copy, requires the
+precondition and lock, and changes nothing.
+• A release action o
+R requires lock in addition to the pre￾condition of o, and replaces lock by free.
+• Every other action o
+N requires free in addition to the
+precondition of o.
+We call the interval from the opening check to the release a
+lock window. Inside a window, normal actions and opening
+checks are blocked, so only inner checks and releases can
+run.
+The task network makes an explicit lock owner unneces￾sary. Every other chain is either unopened, in which case
+its opening check prevents its inner checks and release from
+running, or completed, in which case they have already run.
+Only the active chain can therefore release the lock, and two
+facts suffice regardless of the number of method applications
+(Lemma 3).
+This restriction applies only within lock windows: the
+compilation adds no ordering between the marked subtask
+and its siblings, so the remaining yield can still interleave
+with other tasks.
+4.3 Formal Construction
+Definition 2 (Cpc(P)). Let P be a problem in which every
+method has at least one subtask, and let free, lock and all task
+names introduced below be fresh. The compiled problem
+Cpc(P) has facts F
+′ = F ∪ {free, lock}, initial state s
+′
+I =
+sI ∪ {free}, and compound task names
+N
+′
+C = {c
+N , cF
+| c ∈ NC }.
+Its primitive task names are the following, where each triple
+lists precondition, add effects and delete effects. For every
+methods of S
+N
+S
+N 7→ pcN
+S
+U
+F
+c
+N
+S
+N 7→ pcN
+S
+U
+N
+c
+R
+methods of U
+N , U
+F
+, MN
+U
+N 7→ pcN
+U a
+R b
+N
+U
+F
+7→ pcF
+U a
+R b
+N
+MN 7→ k
+N r
+N
+Figure 3: Reachable methods of the compiled example. Di￾amonds are checks, dashed arrows their ordering before the
+other subtasks, and orange boxes mark the subtask that has
+to produce the first action and release the lock. The method
+of MN has no check because mM has no precondition.
+action o ∈ NP , there are a normal copy and a release copy,
+o
+N = (pre(o) ∪ {free}, add(o), del(o)),
+o
+R = (pre(o) ∪ {lock}, add(o) ∪ {free},
+del(o) ∪ {lock}),
+and for every method m ∈ M there are an opening check
+and an inner check,
+pcN
+m = (pre(m) ∪ {free}, {lock}, {free}),
+pcF
+m = (pre(m) ∪ {lock}, ∅, ∅).
+For every method m = (c, pre(m),(T, ≺, α)), every
+mode X ∈ {N, F}, and every marked task t
+∗ ∈ Min(T, ≺),
+there is a method mX,t∗ for c
+X without precondition. Its
+network (T
+′
+, ≺′
+, α′
+) adds a fresh check task tm before all
+subtasks and relabels the subtasks according to the marking:
+T
+′ = T ∪ {tm},
+≺
+′ = ≺ ∪ {(tm, t) | t ∈ T},
+α
+′
+(t) =
+
+
+
+pcX
+m t = tm,
+α(t)
+F t = t
+∗
+and α(t) ∈ NC ,
+α(t)
+R t = t
+∗
+and α(t) ∈ NP ,
+α(t)
+N t ∈ T \ {t
+∗}.
+The initial network keeps the task identifiers and order of tnI
+and replaces each label x by x
+N .
+The projection h erases all checks and maps o
+N and o
+R to
+o for every o ∈ NP , erasing the copies of nop.
+Marks select subtask occurrences; a variant whose marked
+subtask cannot supply an applicable first action has no ex￾ecutable completion. A window opens only when a check
+pcN
+m is executed, not when c
+N is decomposed. Since the
+compilation copies pre(m) to a check without inspecting its
+structure, it applies unchanged to any precondition language
+supported by the target planner’s actions, including negation,
+disjunction and quantification in HDDL.
+4.4 The Compiled Example
+Figure 3 shows the reachable methods, omitting the vacuous
+check of mM as in the optimisation of Proposition 4. The
+task S
+N has the two variants discussed above, marking U
+or c. The tasks U
+N and U
+F have one variant each, which
+
+--- PAGE ---
+
+marks a, because b is not minimal. The copies S
+F and MF
+are unreachable, since S and M occur only in the initial
+network. In total, the compiled problem has 8 methods.
+Linearisation (ii) of Figure 2 uses the variant of S
+N that
+marks U and the variant of U
+F that marks a: the check pcN
+S
+opens a window, pcF
+U
+checks p inside it, and a
+R closes it, so
+both preconditions are evaluated directly before a. Lineari￾sation (iii) uses the variant of S
+N that marks c and has two
+windows, pcN
+S
+c
+R and, after r has restored p, pcN
+U
+a
+R. Lin￾earisation (i) cannot be reproduced. If pcN
+S
+opens a window
+before k, then k
+N must wait for free to be restored by the
+release, which is the first action of mS. If the check is de￾layed until after k, it fails while p remains false. Exhaustive
+enumeration confirms that the compiled solutions project to
+exactly the 19 first-action solutions, each with a single com￾piled decomposition.
+5 Correctness
+The task network orders each marked chain (Lemma 2),
+and the lock makes each window contain exactly that chain
+(Lemma 3), giving soundness. For completeness, we con￾struct the marking and windows of any first-action solution
+(Theorem 1). Full proofs are in Appendix B.
+Throughout this section, chains, checks and actions refer
+to occurrences in a fixed complete decomposition. Decom￾positions of P and of Cpc(P) are related as follows. Every
+compiled decomposition has an underlying decomposition of
+P, obtained by erasing the check tasks and the annotations
+N, F and R. Conversely, a decomposition of P together with
+a choice of one minimal marked subtask for every method
+application determines a compiled decomposition: label the
+initial tasks N, and then label the subtasks of each applica￾tion as in Definition 2, from the top down. Both translations
+preserve task identifiers and all ordering constraints between
+them.
+Lemma 2 (Marked chains). In a complete decomposition
+of Cpc(P), each application to a task in mode N begins
+a unique marked chain. The chain passes through zero or
+more applications to tasks in mode F and ends at one action
+occurrence in mode R. If the chain’s method applications are
+µ0, . . . , µk and its release is r, then
+pcN
+µ0 ≺ pcF
+µ1 ≺ · · · ≺ pcF
+µk ≺ r (1)
+in the final network. Every check occurrence and every re￾lease occurrence belongs to exactly one marked chain.
+Proof idea. Marks form a forest of downward paths: every
+application has exactly one marked child, only marked chil￾dren are in mode F or R, and the initial tasks are in mode
+N. The ordering follows because every check precedes its
+method’s subtasks and, by inherited ordering, all of their
+descendants.
+Lemma 3 (Lock ownership). In every executable lineari￾sation of a complete decomposition of Cpc(P), each lock
+window is exactly pcN
+µ0
+, pcF
+µ1
+, . . . , pcF
+µk
+, r for one marked
+chain of Lemma 2. In particular, no window contains an
+action, check or release from outside its chain.
+Proof idea. Induction along the linearisation shows that
+at most one chain is active, meaning opened but not yet
+released, and that lock holds exactly when a chain is active.
+While no chain is active, lock is false, so only normal actions
+and opening checks can run. While a chain C is active, free
+is false, so only inner checks and releases can run. By (1),
+the inner checks and release of an unopened chain must
+wait for its opening check, while those of a completed chain
+have already run. Hence every occurrence within the window
+belongs to C.
+Theorem 1 (Soundness and completeness). For every
+ground problem P, h
+
+L(Cpc(P))
+= Lfirst(P).
+Proof idea. Soundness. Erasing checks and annotations gives
+a decomposition and linearisation of P with the same effects
+on F. For an application µ, let r be the release of its chain.
+The release descends from µ, whose check precedes every
+action in its yield. By Lemma 3, only checks occur between
+this check and r, so r is the first action of µ and pre(µ) still
+holds directly before it.
+Completeness. Mark in every application µ the subtask
+containing afirst(µ)
+, which is minimal, and insert the checks
+by Lemma 1. The applications whose first action is ai form
+a segment µ0, . . . , µk of the ancestor path of ai
+; µ0 is ap￾plied to a task in mode N, its descendants on the segment
+to tasks in mode F, and ai
+is in mode R. So the com￾piled linearisation consists of normal actions and of blocks
+pcN , pcF , . . . , pcF , aR
+i
+, each of which is executable from a
+state with free and restores it.
+Every chain releases the lock, so no goal condition on
+the lock is needed. Moreover, the correspondence preserves
+individual solutions as well as their action words.
+Corollary 1. Identify solutions by their decomposition forest
+and linearisation. Then erasing checks and annotations is
+a bijection from the solutions of Cpc(P) to the first-action
+solutions of P.
+Proof idea. The soundness argument uniquely determines
+each application’s mark as the subtask containing its first
+action, and the marks determine the modes. By Lemma 3,
+the checks form a block directly before their chain’s release,
+in chain order, so their positions are also determined.
+Machine-checked proof. We formalised Definitions 1
+and 2, Lemmas 1 to 3, Proposition 1 and Theorem 1 in
+Lean 4 with Mathlib, the development is available at https:
+//github.com/HarrisonOates/method-preconditions-lean.
+6 Size and Structure
+Proposition 3. Let km = |Min(Tm, ≺m)| be the number of
+minimal subtasks of method m. The compilation generates
+2|NC | compound task names, 2|NP | + 2|M| primitive task
+names and 2
+P
+m∈M km methods. With explicit task and
+ordering lists, its description size is
+O
+ 
+|P| +
+X
+m∈M
+km
+
+|Tm| + | ≺m |
+
+!
+. (2)
+
+--- PAGE ---
+
+It can be constructed in polynomial time, has size O(|P|
+2
+)
+in general and O(|P|) if every method is totally ordered, and
+preserves total order, acyclicity, tail recursion and regularity.
+Proof idea. Each method has two variants per minimal sub￾task, each adding one task and |Tm| ordering pairs. Since
+km ≤ |Tm|, the size is quadratic in general; under total
+order, km = 1 gives a linear bound. The added check is
+primitive and precedes every subtask, preserving total order
+and regularity and leaving a last subtask last. Giving c
+N and
+c
+F the level of c preserves tail recursion, while acyclicity
+follows because compiled dependencies project to original
+ones.
+Omitting vacuous checks. A method without a precondi￾tion needs no check of its own, but its F-variants must still
+pass on an ancestor’s first-action obligation.
+Proposition 4 (Methods without preconditions). For every
+method m with pre(m) = ∅, replace its N-variants by a
+single method for c
+N with all subtasks in mode N. In its
+F-variants, remove the check and its orderings but retain
+the marking. This preserves the equality of Theorem 1, to￾tal order, acyclicity, tail recursion and regularity, without
+increasing size.
+Proof idea. The new N-method has no marked subtask and
+hence no subtask in mode F or R, so every task in mode F
+and every release still lies on a marked path below an opening
+check, and Lemma 3 applies unchanged. For completeness,
+open each window at the first application with a non-empty
+precondition among those sharing a first action.
+Lifted domains. Since marks select subtask occurrences
+and free and lock are nullary, Definition 2 applies unchanged
+to lifted methods and commutes with grounding. Each check
+takes the method parameters occurring in its precondition,
+and with Proposition 4 the result is ordinary HDDL without
+method preconditions.
+Complexity. By Theorem 1 and Proposition 3, plan exis￾tence under the first-action semantics reduces polynomially
+to plan existence without method preconditions within the
+acyclic, tail-recursive, regular and totally ordered fragments;
+since problems without method preconditions are a special
+case, the tight bounds of Erol, Hendler, and Nau (1996) and
+Alford, Bercher, and Aha (2015) carry over. The totally or￾dered and regular cases already follow from Erol, Hendler,
+and Nau (1996), whose state constraints can express method
+preconditions, but the acyclic and tail-recursive cases are
+new.
+7 Discussion and Related Work
+Related work. Besides the SHOP family and UMCP (Erol,
+Hendler, and Nau 1994b), the first-action reading underlies
+the before-constraints of the textbook formalism (Ghallab,
+Nau, and Traverso 2004, Ch. 11) and of parsing-based ver￾ifiers (Barták, Maillard, and Cardoso 2018; Barták et al.
+2020; Ondrčková et al. 2022; Lin et al. 2023), whereas
+compilation-based verifiers follow HDDL (Behnke, Höller,
+and Biundo 2017; Höller et al. 2022). Unlike Ondrčková,
+Pantůčková, and Barták (2024), we keep empty methods as
+no-ops and remove only their preconditions, and like Höller
+et al. (2022), we use state to restrict interleavings. Con￾versely, LHDDL(P) = h(Lfirst(H(P))) because H(P) has
+no method preconditions, so the two readings are polynomi￾ally inter-compilable. Höller et al. (2020) argue that method
+preconditions usually serve as search advice that should be
+excluded from a model. Checking such advice too early can
+admit a method whose precondition no longer holds when its
+first action executes. Method preconditions also bind vari￾ables for later subtasks and constrain the start of a method.
+Extensions and open questions. SHOP2’s methods with
+several precondition–network pairs compile exactly by cre￾ating one method per pair with the earlier preconditions
+negated, since all pairs are tested in the same state. One open
+question is whether a similar compilation exists when an an￾cestor’s precondition must hold before its first action that is
+not a no-op (Section 2). Another is how to extend the lock
+to before-constraints on subsets of subtasks (Ondrčková and
+Barták 2023) and to after- and between-constraints, where
+constraints on the same method interact. We also leave open
+whether quadratic size is necessary.
+8 Conclusion
+We have shown that the first-action semantics of method
+preconditions admits a compilation into standard partially or￾dered HTN planning. This resolves a question left open since
+HDDL was introduced, and makes existing HDDL planners
+and complexity results applicable to the semantics of the
+SHOP family. Allowing HDDL domains to declare their in￾tended semantics would make this distinction explicit.
+Declaration of AI Use
+The author used Anthropic’s Claude interactively to assist in
+developing and refining proof arguments, preparing an initial
+manuscript draft, and formalising the results in Lean. The
+central compilation approach was conceived independently
+by the author, who reviewed and verified the AI-assisted work
+and takes full responsibility for the paper’s contents.
+References
+Alford, R.; Behnke, G.; Höller, D.; Bercher, P.; Biundo, S.;
+and Aha, D. W. 2016. Bound to Plan: Exploiting Classi￾cal Heuristics via Automatic Translations of Tail-Recursive
+HTN Problems. In Proceedings of the International Con￾ference on Automated Planning and Scheduling (ICAPS),
+20–28.
+Alford, R.; Bercher, P.; and Aha, D. W. 2015. Tight Bounds
+for HTN Planning. In Proceedings of the International Con￾ference on Automated Planning and Scheduling (ICAPS),
+7–15.
+Barták, R.; Maillard, A.; and Cardoso, R. C. 2018. Validation
+of Hierarchical Plans via Parsing of Attribute Grammars. In
+Proceedings of the International Conference on Automated
+Planning and Scheduling (ICAPS), 11–19.
+
+--- PAGE ---
+
+Barták, R.; Ondrčková, S.; Maillard, A.; Behnke, G.; and
+Bercher, P. 2020. A Novel Parsing-based Approach for Ver￾ification of Hierarchical Plans. In Proceedings of the IEEE
+International Conference on Tools with Artificial Intelligence
+(ICTAI), 118–125.
+Behnke, G.; Höller, D.; and Bercher, P. 2021. Proceedings
+of the 10th International Planning Competition: Planner and
+Domain Abstracts – Hierarchical Task Network (HTN) Plan￾ning Track (IPC 2020). https://ipc2020.hierarchical-task.net.
+Behnke, G.; Höller, D.; and Biundo, S. 2017. This Is a
+Solution! (... But Is It Though?) – Verifying Solutions of Hi￾erarchical Planning Problems. In Proceedings of the Inter￾national Conference on Automated Planning and Scheduling
+(ICAPS), 20–28.
+Chen, D. Z.; and Bercher, P. 2021. Fully Observable Nonde￾terministic HTN Planning – Formalisation and Complexity
+Results. In Proceedings of the International Conference on
+Automated Planning and Scheduling (ICAPS), 74–84.
+Erol, K.; Hendler, J. A.; and Nau, D. S. 1994a. Semantics
+for Hierarchical Task-Network Planning. Technical Report
+CS-TR-3239, UMIACS-TR-94-31, University of Maryland.
+Erol, K.; Hendler, J. A.; and Nau, D. S. 1994b. UMCP:
+A Sound and Complete Procedure for Hierarchical Task￾Network Planning. In Proceedings of the International Con￾ference on Artificial Intelligence Planning Systems (AIPS),
+249–254.
+Erol, K.; Hendler, J. A.; and Nau, D. S. 1996. Complex￾ity Results for HTN Planning. Annals of Mathematics and
+Artificial Intelligence, 18(1): 69–93.
+Geier, T.; and Bercher, P. 2011. On the Decidability of HTN
+Planning with Task Insertion. In Proceedings of the Inter￾national Joint Conference on Artificial Intelligence (IJCAI),
+1955–1961.
+Ghallab, M.; Nau, D. S.; and Traverso, P. 2004. Automated
+Planning: Theory and Practice. Morgan Kaufmann.
+Goldman, R. P. 2009. A Semantics for HTN Methods. In
+Proceedings of the International Conference on Automated
+Planning and Scheduling (ICAPS), 146–153.
+Goldman, R. P.; and Kuter, U. 2019. Hierarchical Task Net￾work Planning in Common Lisp: The Case of SHOP3. In
+Proceedings of the European Lisp Symposium (ELS), 73–80.
+Höller, D.; Behnke, G.; Bercher, P.; and Biundo, S. 2014.
+Language Classification of Hierarchical Planning Problems.
+In Proceedings of the European Conference on Artificial
+Intelligence (ECAI), 447–452.
+Höller, D.; Behnke, G.; Bercher, P.; and Biundo, S. 2016.
+Assessing the Expressivity of Planning Formalisms through
+the Comparison to Formal Languages. In Proceedings of
+the International Conference on Automated Planning and
+Scheduling (ICAPS), 158–165.
+Höller, D.; Behnke, G.; Bercher, P.; Biundo, S.; Fiorino, H.;
+Pellier, D.; and Alford, R. 2020. HDDL: An Extension to
+PDDL for Expressing Hierarchical Planning Problems. In
+Proceedings of the AAAI Conference on Artificial Intelli￾gence (AAAI), 9883–9891.
+Höller, D.; Bercher, P.; Behnke, G.; and Biundo, S. 2018.
+A Generic Method to Guide HTN Progression Search
+with Classical Heuristics. In Proceedings of the Interna￾tional Conference on Automated Planning and Scheduling
+(ICAPS), 114–122.
+Höller, D.; Wichlacz, J.; Bercher, P.; and Behnke, G. 2022.
+Compiling HTN Plan Verification Problems into HTN Plan￾ning Problems. In Proceedings of the International Con￾ference on Automated Planning and Scheduling (ICAPS),
+145–150.
+Lin, S.; Behnke, G.; Ondrčková, S.; Barták, R.; and Bercher,
+P. 2023. On Total-Order HTN Plan Verification with Method
+Preconditions – An Extension of the CYK Parsing Algo￾rithm. In Proceedings of the AAAI Conference on Artificial
+Intelligence (AAAI), 12041–12048.
+Nau, D.; Au, T.-C.; Ilghami, O.; Kuter, U.; Murdock, J. W.;
+Wu, D.; and Yaman, F. 2003. SHOP2: An HTN Planning
+System. Journal of Artificial Intelligence Research, 20: 379–
+404.
+Nau, D. S.; Cao, Y.; Lotem, A.; and Muñoz-Avila, H. 1999.
+SHOP: Simple Hierarchical Ordered Planner. In Proceed￾ings of the International Joint Conference on Artificial Intel￾ligence (IJCAI), 968–975.
+Ondrčková, S.; and Barták, R. 2023. On Semantics of Hier￾archical Planning Domain Models with Decomposition Con￾straints and Empty Methods. In Proceedings of the IEEE In￾ternational Conference on Tools with Artificial Intelligence
+(ICTAI), 349–353.
+Ondrčková, S.; Barták, R.; Bercher, P.; and Behnke, G. 2022.
+On Heuristics for Parsing-based Verification of Hierarchical
+Plans with a Goal Task. In Proceedings of the International
+FLAIRS Conference.
+Ondrčková, S.; Pantůčková, K.; and Barták, R. 2024. Han￾dling Empty Decomposition Methods in Hierarchical Plan￾ning. In Proceedings of the International FLAIRS Confer￾ence.
+Yousefi, M.; and Bercher, P. 2024. Laying the Foundations for
+Solving FOND HTN Problems: Grounding, Search, Heuris￾tics (and Benchmark Problems). In Proceedings of the Inter￾national Joint Conference on Artificial Intelligence (IJCAI),
+6796–6804.
+A Proofs for Section 3
+Several proofs group method applications by their first action.
+Fix a complete decomposition and a linearisation a1, . . . , aℓ
+of its final network, and let Ai be the set of applications µ
+with first(µ) = i.
+Observation. Every Ai
+is either empty or a contiguous
+segment µ0, . . . , µk of the ancestor path of ai
+, ordered from
+ancestor to descendant, whose last element µk is the parent
+of ai
+.
+Proof. Every µ ∈ Ai has ai
+in its yield, so it lies on the
+ancestor path of ai
+. If µ ∈ Ai and ν lies between µ and ai
+on this path, then the yield of ν contains ai and is contained
+in the yield of µ, so first(ν) = i. In particular, the parent of
+ai
+is in Ai whenever Ai
+is non-empty.
+
+--- PAGE ---
+
+Lemma 1 (Check insertion). Take a complete decomposi￾tion of P, a linearisation a1, . . . , aℓ of its final network, and
+the corresponding decomposition of H(P). Placing each
+check tµ directly before afirst(µ)
+, with the checks placed be￾fore the same action ordered from ancestor to descendant,
+gives a linearisation of the final network of H(P).
+Proof. By the observation, the order within each block of
+checks is well defined. Constraints between actions are those
+of the given linearisation, so we only consider constraints
+on a check tµ, where µ is applied to a task u. In H(P), tµ
+precedes the subtasks of µ, and inherits every constraint of
+u and its ancestors.
+Descendants of µ. Every action in the yield of µ is placed at
+or after afirst(µ)
+, and hence aftertµ. A descendant application
+µ
+′ has a smaller yield, so first(µ
+′
+) ≥ first(µ), and its check
+is placed in a later block or after tµ in the same block.
+Inherited constraints. Let u
+′ be u or one of its ancestors,
+and let u
+′ ≺ v. Every action below v, and every check below
+v, is placed at or directly before an action below v, while
+tµ is placed directly before an action below u
+′
+. In the given
+linearisation, every action below u
+′ precedes every action
+below v, so tµ precedes every occurrence below v. The case
+v ≺ u
+′
+is symmetric.
+Proposition 1. Lfirst(P) ⊆ LHDDL(P). The two languages
+coincide if P is totally ordered, and the inclusion can be
+strict otherwise.
+Proof. Inclusion. Place the checks of a first-action solution
+as in Lemma 1. Checks do not change the state, so each tµ is
+executed in sfirst(µ)−1, which satisfies pre(µ). This gives a
+solution of H(P) with the same action word.
+Total order. Take a solution of H(P) and an application µ
+to a task u, and let x be an occurrence between tµ and the first
+action of µ. Since P is totally ordered, every occurrence that
+is not below u is ordered with respect to u, and so precedes
+tµ or follows the whole yield of µ. Hence x is below u, and
+since it precedes the first action of µ, it is a check. Checks
+do not change the state, so pre(µ) holds directly before the
+first action of µ, and erasing the checks gives a first-action
+solution with the same word.
+Strictness. Linearisation (i) of the running example is in
+LHDDL(P) but not in Lfirst(P).
+Proposition 2 (SHOP2). For a ground problem P, the action
+words of the runs of SHOP2’s task-selection rule are exactly
+Lfirst(P).
+Proof. With the no-op normalisation, removing a task by
+an empty method is a decomposition followed by the exe￾cution of its no-op, so a run consists of decompositions and
+executions.
+From runs to first-action solutions. A run only chooses
+minimal tasks, so its actions form a linearisation of the final
+network. After decomposing a task by an application µ, the
+run stays below µ until it executes an action a. No action
+of µ’s yield was executed earlier, so a is the first action of
+µ. The state does not change in between, so pre(µ) holds
+directly before a.
+From first-action solutions to runs. For i = 1, . . . , ℓ, de￾compose the tasks of Ai from the top down and then execute
+ai
+. By the observation, each of these decompositions after
+the first chooses a subtask of the previous one, as SHOP2 re￾quires, and ai
+is a subtask of the last; if Ai
+is empty, ai follows
+an execution, after which SHOP2 may choose any minimal
+task. The topmost task of Ai
+is available, because its par￾ent application has an earlier first action and was therefore
+applied earlier. Every chosen task is minimal, since a remain￾ing predecessor would contain an action that must precede
+ai but has not been executed. Each precondition is evaluated
+in si−1, which satisfies it by Definition 1.
+B Proofs for Section 5
+Lemma 2 (Marked chains). In a complete decomposition
+of Cpc(P), each application to a task in mode N begins
+a unique marked chain. The chain passes through zero or
+more applications to tasks in mode F and ends at one action
+occurrence in mode R. If the chain’s method applications are
+µ0, . . . , µk and its release is r, then
+pcN
+µ0 ≺ pcF
+µ1 ≺ · · · ≺ pcF
+µk ≺ r (3)
+in the final network. Every check occurrence and every re￾lease occurrence belongs to exactly one marked chain.
+Proof. Every compiled method has exactly one marked sub￾task. Starting from an application to a task in mode N, follow
+marked subtasks: each compound one is in mode F, and the
+method applied to it again has one marked subtask. Since the
+decomposition is finite, the path ends at a primitive marked
+subtask, which is in mode R.
+Conversely, a task in mode F or R is the marked subtask of
+its parent application, whose task is in mode N or F. Since
+the initial tasks are in mode N, following parents upwards
+reaches an application in mode N. Hence every application
+to a task in mode F and every release lies on exactly one
+chain, and so does every check.
+Each check precedes all subtasks of its application and
+hence all of their descendants, including the next check of
+the chain and its release, which gives (1).
+Lemma 3 (Lock ownership). In every executable lineari￾sation of a complete decomposition of Cpc(P), each lock
+window is exactly pcN
+µ0
+, pcF
+µ1
+, . . . , pcF
+µk
+, r for one marked
+chain of Lemma 2. In particular, no window contains an
+action, check or release from outside its chain.
+Proof. A chain is unopened before its opening check is ex￾ecuted, active until its release is executed, and completed
+afterwards. We show by induction along the linearisation
+that at most one chain is active, and that lock holds exactly
+when some chain is active and free exactly when none is.
+This holds initially, and only opening checks and releases
+change free and lock.
+If no chain is active, lock is false, so the next occurrence
+is a normal action, which changes nothing, or an opening
+
+--- PAGE ---
+
+check, which activates its chain and swaps free for lock. If a
+chain C is active, free is false, so the next occurrence is an
+inner check or release of some chain C
+′
+. By (1), C
+′
+cannot
+be unopened, since its opening check precedes it, and cannot
+be completed, since its release follows it and occurs once.
+So C
+′ = C; an inner check changes nothing, and the release
+completes C and restores free.
+Hence the window opened by pcN
+µ0
+contains only occur￾rences of its own chain and ends at its release. By (1) and since
+every occurrence is executed, it contains all inner checks of
+the chain in chain order.
+Theorem 1 (Soundness and completeness). For every
+ground problem P, h
+
+L(Cpc(P))
+= Lfirst(P).
+Proof. Soundness. Take a solution of Cpc(P), and let
+a1, . . . , aℓ be the linearisation of the underlying decompo￾sition of P obtained by erasing checks and annotations. It
+respects the ordering constraints of P, and it is executable
+because each copy o
+N or o
+R acts on F like o and checks do
+not change F.
+Let µ be a method application and r the release of its chain,
+which lies in the yield of µ. The check of µ precedes every
+action in the yield of µ, and by Lemma 3 only checks occur
+between this check and r. So r is the first action of µ, and
+pre(µ) holds directly before r because it held at the check.
+Hence we have a first-action solution with the projected word.
+Completeness. Take a first-action solution with lineari￾sation a1, . . . , aℓ. In each application µ, mark the subtask
+below which afirst(µ)
+lies. This subtask is minimal, since
+a predecessor would contain an action that must precede
+afirst(µ)
+. The marks determine a decomposition of Cpc(P),
+whose networks have the same shape as those of H(P), so
+placing the checks as in Lemma 1 gives a linearisation of its
+final network.
+By the observation, each ai with Ai empty is in mode
+N with no checks before it, since its parent does not mark
+it. Otherwise, Ai = µ0, . . . , µk ends at the parent of ai
+,
+which marks ai
+, and each µj with j ≥ 1 is marked by µj−1.
+The task of µ0 is in mode N, since its parent, if any, is not
+in Ai and so does not mark it. So the block before ai
+is
+pcN , pcF , . . . , pcF , aR
+i
+. The linearisation therefore consists
+of single normal actions and complete windows, so the lock
+facts allow every step and free holds between them. The
+checks are executed in sfirst(µ)−1, which satisfies pre(µ),
+and the actions affect F as in the given solution, so the
+linearisation is executable and projects under h to the given
+word.
+Corollary 1. Identify solutions by their decomposition forest
+and linearisation. Then erasing checks and annotations is
+a bijection from the solutions of Cpc(P) to the first-action
+solutions of P.
+Proof. The map is well defined and onto by Theorem 1.
+For injectivity, the soundness proof shows that in a compiled
+solution the release below each application µ is its first action,
+so the marks, and hence the modes, are determined by the
+image. By Lemma 3, each check lies in its chain’s window
+in chain order, directly before the release, so the positions of
+the checks are determined as well.
+C Proofs for Section 6
+Proposition 3. Let km = |Min(Tm, ≺m)| be the number
+of minimal subtasks of method m. The compilation gen￾erates 2|NC | compound task names, 2|NP | + 2|M| prim￾itive task names and 2
+P
+m∈M km methods. With explicit
+task and ordering lists, its description size is
+P
+O(|P| +
+m∈M km(|Tm| + | ≺m |)). It can be constructed in poly￾nomial time, has size O(|P|
+2
+) in general and O(|P|) if every
+method is totally ordered, and preserves total order, acyclic￾ity, tail recursion and regularity.
+Proof. Each method has two variants per minimal subtask,
+each with |Tm|+1 tasks and | ≺m |+|Tm| ordering pairs, and
+all other components have size O(|P|). This gives the bound,
+and a construction time proportional to it. Since km ≤ |Tm|,
+the bound is quadratic, which a method with n unordered
+primitive subtasks attains; under total order km = 1, giv￾ing a linear bound. The check is primitive and precedes all
+subtasks, so total order is preserved and a last subtask stays
+last. Giving c
+N and c
+F the level of c, each compiled method
+satisfies the tail-recursion and regularity conditions of its
+original, and each compiled dependency between compound
+tasks projects to an original one, which preserves acyclic￾ity.
+Proposition 4 (Methods without preconditions). For ev￾ery method m with pre(m) = ∅, replace its N-variants by
+a single method for c
+N with all subtasks in mode N. In its
+F-variants, remove the check and its orderings but retain
+the marking. This preserves the equality of Theorem 1, to￾tal order, acyclicity, tail recursion and regularity, without
+increasing size.
+Proof. Soundness. The new N-method has no marked sub￾task, so it starts no chain and creates no task in mode F or
+R. Every task in mode F and every release therefore still lies
+on a marked path below an opening check, with the checks
+of the path ordered as in (1). The proof of Lemma 3 then
+applies unchanged, so every non-empty precondition holds
+directly before its method’s first action.
+Completeness. Let µ0, . . . , µk be the applications with
+first action a in a first-action solution. If all have empty pre￾conditions, use their N-variants. Otherwise, let µj be the
+first with a non-empty precondition; use N-variants above
+µj , open the window at its check, and pass the mark down
+through F-variants to a
+R. As in Theorem 1, the remaining
+checks and the release form an executable window. Remov￾ing checks and variants cannot increase size or affect the
+structural properties.

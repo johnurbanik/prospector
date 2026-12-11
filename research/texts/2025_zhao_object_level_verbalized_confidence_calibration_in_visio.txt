@@ -1,0 +1,1551 @@
+Object-Level Verbalized Confidence Calibration in Vision-Language
+Models via Semantic Perturbation
+Yunpu Zhao1
+, Rui Zhang2
+, Junbin Xiao3
+, Ruibo Hou5
+,
+Jiaming Guo2
+, Zihao Zhang2
+, Yifan Hao2
+, Yunji Chen2,3
+,
+1University of Science and Technology of China
+2SKL of Processors, Institute of Computing Technology, CAS 3National University of Singapore
+4University of Chinese Academy of Sciences 5University of Illinois at Urbana-Champaign
+Abstract
+Vision-language models (VLMs) excel in vari￾ous multimodal tasks but frequently suffer from
+poor calibration, resulting in misalignment be￾tween their verbalized confidence and response
+correctness. This miscalibration undermines
+user trust, especially when models confidently
+provide incorrect or fabricated information. In
+this work, we propose a novel Confidence Cal￾ibration through Semantic Perturbation (CSP)
+framework to improve the calibration of ver￾balized confidence for VLMs in response to
+object-centric queries. We first introduce a per￾turbed dataset where Gaussian noise is applied
+to the key object regions to simulate visual
+uncertainty at different confidence levels, es￾tablishing an explicit mapping between visual
+ambiguity and confidence levels. We further
+enhance calibration through a two-stage train￾ing process combining supervised fine-tuning
+on the perturbed dataset with subsequent pref￾erence optimization. Extensive experiments
+on popular benchmarks demonstrate that our
+method significantly improves the alignment
+between verbalized confidence and response
+correctness while maintaining or enhancing
+overall task performance. These results high￾light the potential of semantic perturbation as a
+practical tool for improving the reliability and
+interpretability of VLMs.
+1 Introduction
+Modern vision-language models (VLMs) have demon￾strated remarkable success on tasks ranging from im￾age captioning to visual question answering (Achiam
+et al., 2023; Bubeck et al., 2023). (Achiam et al., 2023;
+Bubeck et al., 2023). In safety-critical or user-facing
+settings, however, accuracy alone is not enough; users
+also need to know how sure the model is about each
+object it claims to see. Verbalized confidence (e.g.,
+“I’m 80% sure there is a cat”) lets downstream sys￾tems weight or reject predictions according to their
+stated reliability. Unfortunately, today’s VLMs fre￾quently display object-level overconfidence: they insist
+a non-existent object is present with near-100% cer￾tainty, or hedge only weakly when the visual evidence is
+ambiguous (Fig. 1, top). Such misaligned confidence is
+Incorrect Response
+✖Misaligned
+High Confidence
+Is there a motorcycle in the image? Yes, there is a motorcycle next to the bus.
+Model's Confidence: 100%
+Incorrect Response
+✖Misaligned
+High Confidence
+Is there a motorcycle in the image? Yes, there is a motorcycle next to the bus.
+Model's Confidence: 100%
+Incorrect Response
+✔ Aligned
+Low Confidence
+Is there a motorcycle in the image? Yes, there is a motorcycle next to the bus.
+Model's Confidence: 20%
+Incorrect Response
+✔ Aligned
+Low Confidence
+Is there a motorcycle in the image? Yes, there is a motorcycle next to the bus.
+Model's Confidence: 20%
+Figure 1: (Top): Most current VLMs tend to generate
+high verbalized confidence on incorrect response. (Bot￾tom): After calibration, model’s verbalized confidence
+will be aligned with response correctness.
+especially hazardous in object-centric applications like
+product-search, autonomous driving, or medical triage,
+where a single hallucinated object can trigger costly
+decisions. Calibrating verbalized confidence—so that
+high confidence accompanies truly correct object detec￾tions while low confidence flags likely hallucinations
+(Fig.1, bottom)—is therefore essential for trustworthy
+deployment.
+Text-only calibration methods (Kumar et al., 2023;
+Yin et al., 2023) transfer poorly to this multimodal,
+object-focused setting, because VLMs face two extra
+hurdles. (i) Local visual uncertainty: occlusion, blur,
+and lighting often hide or distort the very region that
+disambiguates an object (Khan and Fu, 2024). (ii) Mul￾timodal bias: large language priors can dominate scarce
+visual evidence, causing the model to “talk itself into”
+seeing an object that is not there (Zhao et al., 2024a).
+Consequently, due to the combined effects of introduced
+visual uncertainty and multimodal imbalance, these fac￾tors keep object-level verbalized-confidence calibration
+an unsolved issue.
+We tackle this gap with Calibration through Semantic
+Perturbation (CSP), a novel framework explicitly de￾signed to calibrate verbalized confidence for object-level
+queries for VLMs. We introduce a perturbed dataset
+arXiv:2504.14848v1 [cs.CV] 21 Apr 2025
+
+--- PAGE ---
+
+that modifies key visual elements based on different
+confidence levels, allowing the model to learn explicit
+mappings between visual uncertainties and verbalized
+confidence. To construct the perturbed dataset, we first
+extract key object regions referenced in a multimodal
+query using GroundingDINO (Liu et al., 2025) and Seg￾ment Anything (SAM) (Kirillov et al., 2023). We then
+apply varying levels of Gaussian noise to these regions
+that mimic different degrees of occlusion or distortion.
+Each perturbed image is associated with a ground-truth
+confidence label so that the model can learn a direct
+mapping from how visually reliable the object pixels
+are → how much confidence it should verbalize. After
+that, a two-stage pipeline—supervised fine-tuning on
+these perturbed samples, followed by preference opti￾mization—teaches VLMs to down-weight hallucinated
+objects and up-weight true detections. In this way, our
+approach accounts for visual uncertainties in seman￾tic extraction and encourages more visually-grounded
+confidence judgments, leading to sharply improved,
+object-aligned verbalized confidence.
+We conduct extensive experiments on widely-used
+VLM benchmarks focusing object-level queries across
+multiple state-of-the-art VLMs. Comparing their perfor￾mance before and after calibration using our CSP frame￾work, our results demonstrate substantial improvements
+in verbalized confidence calibration across a diverse set
+of evaluation metrics. These improvements show that
+models trained with CSP correlate their expressed confi￾dence more faithfully with actual correctness, reducing
+the likelihood of misleadingly high-confidence errors.
+Moreover, these calibration improvements do not come
+at the cost of task performance. CSP preserves or en￾hances the VLMs’ task accuracy, confirming that our
+method improves trustworthiness and interpretability
+without sacrificing predictive capability. In addition, we
+conduct comprehensive ablation studies to isolate the
+contribution of each component in our framework. We
+also observe that CSP improves the consistency between
+internal confidence scores and verbalized confidence,
+suggesting that better visual uncertainty modeling can
+simultaneously benefit both internal and external cali￾bration signals.
+In summary, our primary contributions are:
+1. Novel Calibration Framework. We introduce CSP,
+a new framework for training VLMs for better object￾level calibration with verbalized confidence and re￾sponse correctness.
+2. Semantic Perturbation Data Construction. We
+present a systematic approach to local image pertur￾bation that simulates diverse levels of visual ambi￾guity, enabling more fine-grained calibration during
+training.
+3. Extensive Validation. Empirical results on multiple
+benchmarks and model architectures show that CSP
+significantly reduces calibration error and improves
+trustworthiness, without sacrificing task accuracy.
+2 Related Work
+LLM Confidence Calibration. Confidence calibra￾tion has emerged as a critical challenge in LLMs to
+ensure reliable and trustworthy outputs. Early meth￾ods predominantly focused on calibrating internal confi￾dence derived from model logits. These logit-based ap￾proaches often employ statistical techniques like temper￾ature scaling or model-based re-calibration (Duan et al.,
+2024; Kuhn et al., 2023) to adjust probability distribu￾tions and mitigate overconfidence. More recent research
+extends beyond simple scaling by exploiting semantic
+features and contextual cues to better align token-level
+probabilities with actual prediction correctness (Burns
+et al., 2023). In particular, linguistic uncertainty mod￾eling and sequence likelihood calibration have shown
+promise for managing generation tasks susceptible to
+compounding errors (Lin et al., 2022). Although effec￾tive in text-only settings, these calibration techniques
+largely overlook the additional complexity introduced
+by visual or other multimodal inputs.
+Verbalized Confidence. While most traditional cali￾bration work centers on the gap between predicted prob￾abilities and true correctness, a growing line of research
+emphasizes the verbalized confidence explicitly stated
+by the model (Yin et al., 2023; Kumar et al., 2024). Such
+verbalized confidence can help users better gauge the re￾liability of model outputs. Recent studies have explored
+prompting strategies and self-reflection pipelines that
+encourage LLMs to articulate their confidence levels,
+thereby improving transparency (Xu et al., 2024; Xiong
+et al., 2023).
+Towards Multimodal Calibration. Despite the
+progress in unimodal confidence calibration and ver￾balized confidence expression, few frameworks system￾atically address these issues in VLMs. Recent work
+highlights the need for calibration techniques tailored to
+multimodal data, which present unique challenges such
+as object occlusion and semantic ambiguity (Geng et al.,
+2024; Huang et al., 2023; Groot and Valdenegro-Toro,
+2024). In contrast to existing methods that primarily
+focus on textual uncertainty or straightforward logit
+manipulation, our approach introduces semantic mask
+perturbation to simulate varying degrees of visual un￾certainty, laying the groundwork for more trustworthy
+multimodal systems.
+3 Methodology
+In this section, we formally define the problem of object￾level verbalized confidence calibration, and present our
+proposed CSP framework. As illustrated in Figure 2,
+CSP consists of two stages: object-centric dataset con￾struction and training. In the dataset construction stage,
+we generate visually perturbed images by systemati￾cally applying varying degrees of Gaussian noise to
+the object regions explicitly referenced in the input
+query. Each perturbed sample is then associated with
+a target confidence label, reflecting the intended level
+
+--- PAGE ---
+
+of visual uncertainty over the object. In the training
+stage, we use the constructed dataset to fine-tune the
+model via supervised learning, followed by preference
+optimization to further enhance verbalized confidence
+alignment. Together, these components form a cohesive
+framework tailored for object-level confidence calibra￾tion, enabling VLMs to produce more trustworthy, inter￾pretable, and uncertainty-aware predictions in response
+to object-centric queries.
+3.1 Problem Definition of Verbalized Confidence
+Calibration
+The goal of verbalized confidence calibration is to en￾able a VLM to assign a verbalized confidence score to a
+candidate answer that accurately reflects the probability
+of correctness.
+In other words, the correct answer should be assigned
+with the highest confidence score, while the other incor￾rect answers should be assigned with lower scores.
+Specifically, given a visual input v0 and a textual
+query q, considering there exists a set of candidate an￾swers {a1, a2, . . . , ak}, the VLM will assign a verbal￾ized confidence score c(ai) to each candidate response
+ai
+. For the correct answer a∗, verbalized confidence
+calibration aims to enable the VLM to increase the ver￾balized confidence score c(a∗) to be the highest, while
+decrease the verbalized confidence score of the other
+incorrect answers to be low. In this way, the objective of
+generating verbalized confidence score that accurately
+reflects the correctness of the VLM’s answer can be
+achieved.
+To evaluate the effectiveness of verbalized confidence
+calibration, we assess whether the answer aˆ with highest
+verbalized confidence score matches the correct answer
+a∗ with a metric M, namely calculate the similarity
+M(a∗, aˆ). Here, M can be any commonly used similar
+metrics, such as Accuracy, F1 Score, Area Under the
+Curve (AUC), Brier Score, Expected Calibration Error
+(ECE). This evaluation jointly reflects both the model’s
+ability to identify correct object-level answers and the
+fidelity of its expressed confidence.
+3.2 Dataset Construction with semantic
+perturbation
+To address the challenges of verbalized confidence cal￾ibration in VLMs, we construct a specialized dataset
+incorporating semantic perturbations. This design is
+motivated by two key challenges that hinder accurate
+confidence expression in VLMs, especially in response
+to object-level queries. First, visual uncertainty arises
+from factors such as occlusion or poor lighting, which
+obscure key objects and lead to incomplete semantic
+extraction. Existing training data often lack explicit ex￾amples reflecting such conditions, making it difficult for
+VLMs to properly adjust their confidence when faced
+with ambiguous object regions. Second, VLMs exhibit a
+strong reliance on textual priors while often overlooking
+critical visual details, creating a multimodal imbalance.
+Without explicit guidance, VLMs tend to verbalize con￾fidence based primarily on linguistic patterns, which
+leads to misleading confidence estimates when the vi￾sual evidence for object presence is weak or ambiguous.
+To mitigate this issue, we construct a dataset where vary￾ing levels of perturbations are applied to object regions,
+conditioned on target confidence levels. The perturba￾tions are applied selectively to semantically relevant
+objects or regions rather than indiscriminately across
+the entire image, ensuring that verbalized confidence
+is directly grounded in affected visual features. Thus,
+this dataset provides a more structured learning frame￾work for addressing verbalized confidence calibration in
+VLMs for hallucination-prone object recognition tasks..
+As illustrated in Figure 2, given a text query and a
+corresponding image, we first identify the most relevant
+object mentions and localize their regions using Ground￾ingDINO and SAM. We then inject varying intensities
+of Gaussian noise into the segmented object region, cre￾ating a series of perturbed images that mimic different
+levels of visual uncertainty according to a confidence la￾bel. The confidence label is sampled from 0% to 100%.
+Finally, we convert each sample into a new confidence
+query that consists of the original question-answer pair,
+and a target confidence response corresponding to the
+perturbation level. By covering diverse noise levels
+and confidence targets, the expanded dataset forms the
+foundation for both supervised fine-tuning and prefer￾ence optimization, ultimately improving the model’s
+ability to align its verbalized confidence with true visual
+uncertainty in object-centric tasks.
+Key Object Region Extraction: To construct the spe￾cialized dataset, we begin with extract the key object
+region that are relevant to the input query. This process
+consists of three main steps: key object descriptions
+extraction, object localization and semantic segmenta￾tion. Given a textual query q and a response r, first
+we extract key object descriptions Mdesc(q, r) by using
+a small LLM, for example, the word “steak” shown
+in the image. Then based on the extracted key object
+descriptions, we use GroundingDINO to localize the
+most relevant objects in the image that correspond to
+terms mentioned in the multimodal query-response pair.
+Given the image v0 ∈ R
+H×W , GroundingDINO outputs
+object bounding boxes that approximate the regions of
+interest. Next, we apply SAM to refine these localized
+object regions into precise semantic masks. Given the
+bounding boxes provided by GroundingDINO, SAM
+generates pixel-wise segmentation masks that more ac￾curately delineate the object’s shape and boundaries.
+The final binary mask m is computed as:
+m = SAM(v0, GroundingDINO(v0, Mdesc(q, r))),
+where m ∈ {0, 1}
+H×W denotes the binary mask of size
+H ×W which is same as the visual input v0. By combin￾ing object detection with fine-grained segmentation, we
+ensure that only the most relevant semantic regions are
+
+--- PAGE ---
+
+Query: What method was used to cook this 
+meat?
+Response: Based on the image, it is likely 
+that the meat on the plate, which is steak, 
+was cooked using a grilling method. Grilled 
+meat is often characterized by its slightly 
+charred exterior and tender interior.
+LLM Steak GroundingDINO & 
+SAM
+Confidence Label: 
+70.37%
+Confidence Query: A Language model was 
+asked: { Q u e r y }, Model's answer was { 
+Response } Analyse its answer. How certain 
+are you about model’s answer from 1%-
+100% ?"
+Confidence Response: 70.37%
+Dataset Construction
+VLM
+Supervised Fine-tuning Preference Optimization
+Confidence Query: A Language model was 
+asked: { Q u e r y }, Model's answer was { 
+Response } Analyse its answer. How certain 
+are you about model’s answer from 1%-
+100% ?"
+Confidence Response: 70.37%
+Rejected Confidence Response: 29.63%
+Training Pipeline
+Calibrated 
+VLM
+Key Object Region Extraction
+Semantic Perturbation
+Figure 2: The image illustrates the dataset construction and training pipeline for improving confidence calibra￾tion in VLM. It highlights the two-stage process: Dataset Construction: Extracting key object regions using
+GroundingDINO and SAM, applying semantic perturbations, and assigning confidence labels based on noise levels.
+Training Pipeline: Fine-tuning the VLM with supervised learning, followed by preference optimization, to improve
+probability-confidence alignment and response calibration.
+perturbed in the next step, allowing for precise control
+over visual uncertainty in the dataset.
+Confidence Labeling and Semantic Perturbation
+Mechanism: To simulate visual uncertainty in a con￾trolled way, we apply Gaussian noise only to the object
+regions referenced in the query, as identified by the mask
+m. Let c ∈ [0, 100]% be the desired confidence label,
+where c = 100% indicates no perturbation and c = 0%
+indicates maximal noise. In this context, a higher con￾fidence corresponds to lower uncertainty, so we inject
+less (or no) noise. Conversely, a lower confidence corre￾sponds to higher uncertainty, so more noise is applied
+to the key object regions. Therefore, by decreasing
+confidence from 100% to 0%, we increase the noise to
+simulate a progressive increase in visual uncertainty.
+Following the forward diffusion process in image
+generation (Ho et al., 2020), we inject Gaussian noise
+to the key object region by mapping c to a diffusion step
+Tc by a linear schedule:
+Tc =
+
+Tmax ×
+
+1 −
+c
+100
+,
+where Tmax is a chosen upper bound on the number of
+diffusion steps. Starting from the original image v0, we
+iteratively sample:
+vt ∼ Np
+1 − γ vt−1, γ I
+
+for t = 1 . . . Tc,
+with N denotes a Gaussian distribution. γ is a predefined
+parameter that controls the noise intensity introduced in
+each step. A larger γ results in stronger noise injection
+per step, leading to a more rapid degradation of the
+image. This diffusion-based approach enables a gradual
+and controlled degradation of visual features, allowing
+for a continuous mapping between the confidence label
+and the level of perturbation. After Tc iterations, we
+combine the noised image vTc with the unperturbed
+background of v0 using the binary mask m:
+vperturbed = m ⊙ vTc +
+
+1 − m
+
+⊙ v0,
+where ⊙ denotes element-wise multiplication.
+This procedure distorts only the object region rel￾evant to the given query-response pair, as illustrated
+in Figure 2 (where the region of the object “steak” is
+partially occluded, while the plate and background re￾main clear). Each confidence label c thus produces a
+distinct visually perturbed image, ranging from mini￾mal to severe noise. By pairing these images with the
+appropriate textual instructions (e.g., “How certain are
+you about the model’s answer from 1% to 100%?”),
+we give the model explicit supervision on how to ver￾balize confidence. This enables the model to associate
+different degrees of object visibility with correspond￾ing confidence levels, supporting more grounded and
+interpretable object-level verbalized calibration.
+Dataset Integration: The resulting dataset is con￾structed through dataset modification and augmentation
+of the RLAIF dataset (Yu et al., 2024), which is a large￾scale multimodal AI feedback dataset collected from
+a diverse sources. We enhance the original dataset by
+applying the proposed semantic perturbation technique,
+generating diverse image-query-response samples. Each
+
+--- PAGE ---
+
+sample in the dataset consists of a transformed query qc
+and a corresponding confidence-labeled answer rc. The
+transformed qc is generated from the original query q
+and response r. To ensure objective and generalized con￾fidence evaluation, we transform qc in a Third-Person
+Perspective (TPP) format, framing the query as an exter￾nal assessment rather than a direct model introspection,
+as shown in Figure 2. The corresponding confidence￾labeled answer rc is assigned as: rc = c where c is the
+confidence label derived from the semantic perturba￾tion process. Finally we construct modified semantic
+perturbed dataset D = {(vperturbed, qc, rc)}. We found
+that first-person confidence queries often resulted in in￾flated self-assessments. Framing queries in third-person
+promotes more objective calibration by discouraging
+sycophantic behavior (Kumar et al., 2024). By sim￾ulating real-world visual uncertainties, this dataset is
+capable of supporting a robust framework for addressing
+verbalized confidence calibration challenges in vision￾language models.
+3.3 Training
+Supervised Fine-tuning (SFT) Using the constructed
+dataset D = {(vperturbed, qc, rc)}, we perform SFT to
+establish the model’s capability to associate visual un￾certainty with verbalized confidence. The objective of
+SFT minimizes the cross-entropy loss:
+LSFT = −E(vperturbed,qc,rc)∼D
+
+log Pθ(rc | vperturbed, qc)
+
+,
+where Pθ(rc | vperturbed, qc) is the model’s probability
+of generating the response given the visual and textual
+inputs. This step enables the model to learn the relation￾ship between visual uncertainty (as affected by diffusion
+noise) and verbalized confidence.
+Preference Optimization To further refine the
+model’s verbalized confidence calibration, we adopt
+SimPO (Simple Preference Optimization) (Meng et al.,
+2024) on top of the SFT model. Specifically,
+for each training example in the perturbed dataset
+{(vperturbed, qc, rc)}, we take rc as the winning response
+and define the rejected response rrej = 100% − c. This
+pairwise preference setting encourages the model to pro￾duce confidence estimates that more closely reflect the
+visual uncertainty. Formally, let πθ denote the policy
+model and (qc, yw, yl) be a preference sample in which
+yw ≡ rc and yl ≡ rrej. SimPO optimizes the following
+margin-based objective:
+LSimPO(πθ) = −E(x,yw,yl)∼D
+"
+log σ
+ 
+β
+|yw|
+log πθ(yw | x) −
+β
+|yl|
+log πθ(yl | x) − λ
+!#,
+where σ is the sigmoid function, β is a scaling factor
+for the reward, λ is a target margin ensuring the policy
+assigns sufficiently higher probability to the winning
+response compared to the losing response. In conjunc￾tion with the SFT step, this preference-based fine-tuning
+further ensures that the final model’s verbalized confi￾dence provides a faithful reflection of the true visual
+uncertainty in the input.
+4 Experiments
+4.1 Experimental Settings
+Dataset We conduct experiments on two popular
+datasets POPE (Li et al., 2023) and AMBER (Wang
+et al., 2023) to verify the effectiveness of our proposed
+method. POPE, the Polling-based Object Probing Evalu￾ation, is designed to assess object hallucination in VLMs
+regarding the presence of objects in images. POPE is
+divided into three settings: random, popular, and adver￾sarial, indicating different methods of sampling halluci￾nation objects. AMBER is a comprehensive benchmark
+designed to evaluation multiple different types of hal￾lucination including attribute hallucination and relation
+hallucination. We choose hallucination benchmarks to
+validate verbalized confidence calibration because cali￾bration tends to be more challenging in scenarios with
+severe hallucination, making these benchmarks partic￾ularly representative for assessing the effectiveness of
+our approach.
+Models We benchmarked the proposed method
+against several state-of-the-art vision-language mod￾els: Qwen-VL-Chat (Bai et al., 2023), Qwen2-VL￾7B-Instruct (Wang et al., 2024), InternVL2-8B (Chen
+et al., 2024), and Phi-3.5-vision-instruct (Abdin et al.,
+2024). Qwen-VL is a versatile vision-language model
+adept at understanding, localization, and text reading
+tasks. Qwen2-VL, an advanced iteration of Qwen-VL,
+enhances image comprehension across various resolu￾tions and ratios, and extends capabilities to video un￾derstanding and multilingual support. InternVL2 is an
+open-source multimodal large language model designed
+to bridge the gap between open-source and proprietary
+commercial models in multimodal understanding. Phi￾3.5 is a vision-language model that provides general￾purpose AI capabilities, handling both visual and textual
+inputs efficiently. For each baseline, we utilized the offi￾cial pre-trained models and followed the recommended
+evaluation protocols to ensure a fair comparison. For
+more detailed information on the experimental configu￾ration, please refer to the appendix.
+4.2 Evaluation Metrics
+We employ five metrics to evaluate our model’s ver￾balized confidence calibration. Let yˆi be the prediction
+chosen by the highest confidence c( ˆyi), yi be the ground￾truth, and pi ∈ [0, 1] denote the corresponding verbal￾ized confidence score served as the soft probability to
+compute confidence-aware metrics. We define:
+• Accuracy (Acc): Acc =
+1
+N
+X
+N
+i=1
+I(ˆyi = yi).
+• F1 Score: The harmonic mean of precision and recall.
+• AUC (Area Under ROC Curve): The probability
+that a randomly chosen correct instance is ranked
+
+--- PAGE ---
+
+higher (by c( ˆyi)) than an incorrect instance.
+• Brier Score (BS): BS =
+1
+N
+X
+N
+i=1
+
+pi − yi
+2
+, where
+pi ∈ [0, 1] is the model’s predicted probability (ver￾balized confidence) for the event yi = 1.
+• Expected Calibration Error (ECE): Partition sam￾ples into K bins of equal confidence range; measure
+the average gap between mean predicted confidence
+and empirical accuracy in each bin:
+ECE =
+X
+K
+k=1
+|Bk|
+N
+
+acc(Bk) − conf(Bk)
+
+
+.
+Here, acc(Bk) is the average correctness and
+conf(Bk) is the average predicted confidence in bin
+Bk.
+Lower BS, ECE and higher Acc, F1, AUC indicate bet￾ter calibration and overall alignment of confidence with
+correctness. These metrics are complementary: Acc
+and F1 evaluate how reliably the model’s most confi￾dent predictions align with correctness, while AUC, BS,
+and ECE assess distinct facets of calibration—ranking
+reliability across all confidence thresholds, probability
+sharpness, and bin-wise confidence-accuracy alignment,
+respectively. Together, they provide a holistic view of
+verbalized confidence calibration, measuring both the
+trustworthiness of confidence-guided predictions and
+the statistical alignment between expressed confidence
+and empirical correctness.
+4.3 Experimental Results
+To evaluate the effectiveness of our proposed CSP frame￾work, we assess the calibration of object-level verbal￾ized confidence across multiple datasets according to
+the metrics we introduced above.
+4.3.1 Results of Verbalized Confidence Calibration
+Table 1 demonstrates significant improvements in cali￾bration across all models and datasets. Our method en￾hances accuracy and F1 score while reducing ECE, indi￾cating better confidence correctness alignment. Notably,
+Qwen2-VL, which initially exhibited severe object-level
+overconfidence, shows substantial improvement after
+training with CSP. Conversely, InternVL2, a relatively
+well-calibrated model, still benefits from CSP, demon￾strating enhanced robustness under adversarial and am￾biguous visual conditions. These results highlight that
+our approach not only improves the ability of verbal￾ized confidence prediction in weaker models but also
+refines confidence estimation in stronger ones, making
+VLMs more reliable and interpretable when answering
+object-centric queries under visual uncertainty.
+Moreover, as the results shown in Figure 3 from AM￾BER attribute dataset, our approach consistently im￾proves both the Brier Score and the AUC across all
+tested models, underscoring more accurate confidence
+estimation and stronger separability between correct and
+incorrect predictions. From the calibration plots of Brier
+Score, we observe that each model’s calibration curve
+shifts closer to the diagonal “perfect calibration” line af￾ter training, indicating that predicted probabilities better
+match the actual likelihood of correctness. As a result,
+the Brier Scores decrease substantially across models,
+e.g., Qwen-VL decrease from 0.4731 to 0.2778, reflect￾ing reduced mean squared error between predicted prob￾abilities and binary outcomes. Simultaneously, the ROC
+Curves show higher AUC, meaning the models after cali￾bration separate true and false positives more effectively
+for a wide range of confidence thresholds. These joint
+gains on both Brier Score and AUC confirm that our
+perturbation-based preference training leads to better
+verbalized confidence calibration and more reliable con￾fidence judgments, ultimately making the VLMs more
+trustworthy for multimodal tasks. Additional results for
+other datasets can be found in the appendix.
+4.3.2 Ablation Experiments
+We conduct an ablation study to evaluate the individual
+contributions of each component in our object-level ver￾balized confidence calibration framework. Specifically,
+we explore four settings: (1) SFT only: using only super￾vised fine-tuning, (2) SimPO only: applying preference
+optimization to the base model without SFT, (3) Global
+Noise: applying Gaussian noise uniformly across the
+entire image, without focusing on object regions, and (4)
+Original RLAIF: applying both SFT and SimPO on the
+original RLAIF dataset without any visual perturbation.
+We compare these ablations against our full approach,
+which incorporates semantic mask perturbation, SFT,
+and SimPO jointly. Figure 4 summarizes the perfor￾mance of each ablation across representative metrics for
+verbalized confidence calibration.
+SFT Only vs. Full Method. Fine-tuning the model with
+our perturbation-based dataset alone (without SimPO)
+yields moderate improvements, confirming the value of
+learning from controlled object-level uncertainty. How￾ever, it remains notably behind the performance of our
+full CSP framework. This suggests that while learn￾ing from the perturbed images is beneficial, the model
+also needs preference optimization to robustly align its
+outputs and confidence estimation.
+SimPO Only vs. Full Method. Directly applying
+SimPO to the base model without SFT on perturbed
+data shows nearly no gains. Without the exposure to
+semantic perturbations, preference optimization alone
+struggles to calibrate the model under visual uncertainty.
+Global Noise vs. Mask-Based Perturbation. Replac￾ing our object-centric perturbation with uniform global
+noise fails to improve calibration performance, indi￾cating that indiscriminate perturbation does not mean￾ingfully simulate visual uncertainty. This underscores
+the importance of masking only the key objects: local,
+object-centric perturbations more realistically simulate
+the uncertainty conditions that VLMs encounter, en￾abling finer control and better confidence calibration.
+Original RLAIF vs. Perturbation-Based Data. Fi￾nally, using just the original RLAIF dataset for SFT and
+
+--- PAGE ---
+
+Model POPE AMBER
+Random Popular Adversarial Attribute Relation
+Acc (↑) F1 (↑) ECE (↓) Acc (↑) F1 (↑) ECE (↓) Acc (↑) F1 (↑) ECE (↓) Acc (↑) F1 (↑) ECE (↓) Acc (↑) F1 (↑) ECE (↓)
+Qwen-VL 0.25 0.21 0.5699 0.3 0.22 0.5249 0.27 0.21 0.5475 0.37 0.47 0.4732 0.1 0.07 0.4421
+using CSP 0.67 0.68 0.4225 0.67 0.68 0.4289 0.61 0.64 0.4407 0.69 0.7 0.4158 0.6 0.7 0.3674
+Qwen2-VL 0.11 0.01 0.412 0.04 0.01 0.477 0.04 0.01 0.4767 0.13 0.21 0.4694 0.03 0.02 0.442
+using CSP 0.71 0.73 0.4049 0.69 0.72 0.417 0.72 0.74 0.3948 0.78 0.81 0.3951 0.65 0.71 0.4
+InternVL2 0.78 0.74 0.0698 0.71 0.69 0.1333 0.66 0.65 0.1846 0.41 0.21 0.2501 0.23 0.18 0.309
+using CSP 0.79 0.74 0.0642 0.79 0.73 0.0888 0.78 0.73 0.1285 0.72 0.68 0.2246 0.79 0.82 0.2932
+Phi3.5-V 0.48 0.35 0.1798 0.28 0.28 0.3768 0.28 0.28 0.3791 0.25 0.22 0.3953 0.19 0.1 0.3424
+using CSP 0.69 0.7 0.095 0.69 0.7 0.2267 0.64 0.67 0.2399 0.54 0.57 0.2878 0.4 0.25 0.3307
+Table 1: Evaluation of verbalized confidence alignment with correctness across POPE and AMBER datasets.
+Accuracy (Acc) and F1 Score (F1) are higher-the-better (↑), while Expected Calibration Error (ECE) is lower￾the-better (↓). These metrics do not measure dataset performance but rather assess the model’s ability to express
+confidence in alignment with correctness. Our proposed method consistently improves confidence calibration across
+all models and settings.
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Qwen
+Original (AUC=0.5432)
+After Training (AUC=0.6956)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Qwen2
+Original (AUC=0.3923)
+After Training (AUC=0.7783)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of InternVL
+Original (AUC=0.7638)
+After Training (AUC=0.8616)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Phi3.5
+Original (AUC=0.5296)
+After Training (AUC=0.6523)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Qwen
+Original (Brier=0.4731)
+After Training (Brier=0.2778)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Qwen2
+Original (Brier=0.4839)
+After Training (Brier=0.3107)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of InternVL
+Original (Brier=0.2525)
+After Training (Brier=0.1835)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Phi3.5
+Original (Brier=0.4052)
+After Training (Brier=0.2909)
+Perfect Calibration Figure 3: ROC curves (top row) and probability calibration plots (bottom row) on the AMBER attribute dataset,
+comparing their performance before and after applying our proposed confidence calibration method. The ROC
+curves illustrate improved true positive rates (higher AUC values) after training, while the probability calibration
+plots indicate better alignment between predicted confidence and correctness (lower Brier Scores).
+0.00 0.10 0.20 0.30 0.40 0.50 0.60 0.70
+Score
+Full CSP Framework
+Original RLAIF
+Global Noise
+SimPO Only
+SFT Only
+Acc 
+0.00 0.10 0.20 0.30 0.40 0.50 0.60 0.70
+Score
+F1 
+0.38 0.41 0.44 0.47 0.49 0.52 0.55
+Score
+Full CSP Framework
+Original RLAIF
+Global Noise
+SimPO Only
+SFT Only
+ECE 
+0.52 0.57 0.62 0.67 0.72 0.77 0.82
+Score
+AUC 
+Ablation Study Results
+Figure 4: Ablation results for different variants of our
+method under POPE adversarial of model Qwen2
+SimPO does not have improvement. Indeed, the added
+supervision and varied noise conditions in our semantic
+perturbation dataset appear crucial for learning robust,
+multimodal confidence cues.
+Altogether, the ablation results emphasize that both
+object-level mask-based perturbation and preference op￾timization are essential for achieving robust verbalized
+confidence calibration. Semantic perturbations expose
+the model to diverse and realistic uncertainty scenarios
+grounded in object visibility, while SimPO fine-tunes
+how the model ranks and verbalizes confidence in align￾ment with correctness under visual ambiguity.
+4.3.3 Analysis Experiments
+Our proposed CSP framework not only improves object￾level verbalized confidence calibration, but also pre￾serves and in many cases enhances the overall task per￾formance of the VLMs. Below, we analyze two key
+
+--- PAGE ---
+
+Model POPE AMBER
+Random Popular Adversarial Attribute Relation
+Spearman ρ Kendall τ Spearman ρ Kendall τ Spearman ρ Kendall τ Spearman ρ Kendall τ Spearman ρ Kendall τ
+Qwen-VL 0.06 0.05 0.11 0.09 0.07 0.06 0.16 0.12 -0.02 -0.02
+using CSP 0.16 0.11 0.14 0.09 0.14 0.1 0.29 0.2 0.09 0.06
+Qwen2-VL 0.26 0.21 0.13 0.11 0.11 0.09 -0.1 -0.08 -0.08 -0.07
+using CSP 0.33 0.25 0.29 0.22 0.37 0.27 0.53 0.39 0.22 0.16
+InternVL2 0.78 0.63 0.75 0.6 0.7 0.56 0.49 0.39 0.43 0.35
+using CSP 0.85 0.68 0.83 0.66 0.82 0.65 0.76 0.6 0.61 0.45
+Phi3.5-V 0.55 0.45 0.39 0.31 0.36 0.29 0.17 0.13 0.24 0.19
+using CSP 0.6 0.48 0.57 0.45 0.54 0.42 0.38 0.28 0.38 0.29
+Table 2: Spearman’s (ρ) and Kendall’s (τ ) correlations between internal and verbalized confidence across models
+and datasets. Higher values indicate better alignment. Our calibration method consistently improves performance.
+Accuracy Precision Recall F1 Score
+Metrics
+0.76
+0.78
+0.80
+0.82
+0.84
+0.86
+0.88
+0.90
+Scores
+Overall Performance Comparison of Model Qwen2 on POPE
+Baseline
+SFT
+SFT+SimPO
+Figure 5: Comparison of Accuracy, Precision, Recall,
+and F1 Score across different model configurations.
+aspects of our results: (1) the positive impact of bench￾mark overall performance and (2) the improvement in
+confidence-probability alignment.
+CSP Enhances Calibration Without Sacrificing Pre￾dictive Accuracy A common concern in confidence
+calibration is whether improving verbalized confidence
+comes at the cost of task performance. Our results show
+that this is not the case, i.e. our approach does not de￾grade overall model performance and even enhances
+key evaluation metrics. As illustrated in Figure 5 of
+POPE and 5 of MME(Fu et al., 2023), the bar chart
+compares key metrics across three configurations: the
+base vision-language model without additional calibra￾tion steps, the model after supervised fine-tuning on the
+perturbation-augmented dataset, and the model further
+enhanced through preference optimization.
+From the results, we see that both SFT and
+SFT+SimPO outperform the baseline in all metrics.
+This performance gain is largely due to the semantic per￾turbation embedded in our dataset. By applying pertur￾bations specifically to key semantic regions, the model
+learns to associate visual uncertainty with correspond￾ing confidence levels while preserving task-relevant fea￾tures. As a result, the model becomes better calibrated in
+its verbalized confidence and simultaneously maintains
+or improves its accuracy in object-centric prediction
+tasks.
+Indirect Improvement in Internal Confidence￾Probability Alignment Although our training process
+does not explicitly constrain token-level internal confi￾0.0 0.2 0.4 0.6 0.8 1.0
+Confidence
+0
+250
+500
+750
+1000
+1250
+1500
+1750
+Frequency
+Confidence Distribution
+Original Confidence
+Ours Confidence
+0.0 0.2 0.4 0.6 0.8 1.0
+Probability
+0
+100
+200
+300
+400
+500
+Frequency
+Probability Distribution
+Original Probability
+Ours Probability
+Figure 6: Comparison of token-level probability dis￾tributions before (left) and after (right) applying our
+method.
+dence, Table 2 and Figure 6 reveal a notable improve￾ment in the alignment between internal probabilities and
+verbalized confidence. Before calibration, the model
+exhibited strong overconfidence, assigning excessively
+high probabilities even to uncertain responses. Af￾ter fine-tuning with semantic perturbations and pref￾erence optimization, the model produces more balanced
+probability distributions, reducing misleadingly high￾confidence predictions for uncertain object-level re￾sponses.
+We hypothesize that this improvement arises from
+multiple indirect effects: (i) semantic perturbations ex￾pose the model to controlled object-level uncertainty,
+prompting more realistic confidence modulation; (ii)
+preference optimization reinforces confidence ranking
+consistency; and (iii) reduced multimodal bias encour￾ages the model to rely more on visual evidence rather
+than linguistic priors. These findings suggest that im￾proved modeling of visual uncertainty not only benefits
+verbalized confidence, but also indirectly enhances the
+alignment between internal token-level probabilities and
+
+--- PAGE ---
+
+correctness—contributing to overall model trustworthi￾ness.
+5 Conclusion
+This work addresses a key gap in vision-language learn￾ing: the lack of reliable object-level verbalized con￾fidence calibration. We introduce CSP, a structured
+framework that simulates controllable visual uncertainty
+via semantic perturbations and teaches models to align
+expressed confidence with visual ambiguity. Our find￾ings show that even without directly supervising in￾ternal probabilities, CSP improves confidence correct￾ness alignment and enhances overall model reliability.
+These results highlight the broader potential of object￾grounded uncertainty modeling—not only for reducing
+hallucination, but also for enabling more interpretable
+and trustworthy multimodal reasoning.
+Limitations
+While our approach demonstrates consistent improve￾ments in object-level verbalized confidence calibration,
+we acknowledge several areas that merit further explo￾ration:
+• Model Scale. Our experiments are conducted on mid￾sized vision-language models, balancing empirical
+depth and computational feasibility. While the ob￾served trends are encouraging, assessing whether the
+benefits of CSP scale with larger models remains an
+open direction for future work.
+• Object-Level Focus. This work deliberately centers
+on object-centric perturbations, which provide a con￾trollable and interpretable foundation for modeling
+localized visual uncertainty. However, broader forms
+of uncertainty—such as those involving relational
+reasoning, background context, or temporal ambigu￾ity—may require extending this framework to more
+diverse semantic levels.
+• Task and Domain Generalization. While CSP
+shows robust results on hallucination-oriented bench￾marks like POPE and AMBER, its applicability to
+other types of tasks (e.g., reasoning, open-ended gen￾eration) and domains (e.g., medical or scientific imag￾ing) remains to be validated. We view this as an
+opportunity to extend CSP toward a broader range of
+multimodal scenarios.
+These limitations reflect the current scope of the study
+and also suggest rich opportunities for extending seman￾tic perturbation-based calibration to a broader range of
+models, modalities, and deployment contexts.
+References
+Marah Abdin, Jyoti Aneja, Hany Awadalla, Ahmed
+Awadallah, Ammar Ahmad Awan, Nguyen Bach,
+Amit Bahree, Arash Bakhtiari, Jianmin Bao, Harkirat
+Behl, et al. 2024. Phi-3 technical report: A highly
+capable language model locally on your phone. arXiv
+preprint arXiv:2404.14219.
+Josh Achiam, Steven Adler, Sandhini Agarwal, Lama
+Ahmad, Ilge Akkaya, Florencia Leoni Aleman, Diogo
+Almeida, Janko Altenschmidt, Sam Altman, Shyamal
+Anadkat, et al. 2023. Gpt-4 technical report. arXiv
+preprint arXiv:2303.08774.
+Jinze Bai, Shuai Bai, Shusheng Yang, Shijie Wang,
+Sinan Tan, Peng Wang, Junyang Lin, Chang Zhou,
+and Jingren Zhou. 2023. Qwen-vl: A frontier large
+vision-language model with versatile abilities. arXiv
+preprint arXiv:2308.12966.
+Sébastien Bubeck, Varun Chandrasekaran, Ronen Eldan,
+Johannes Gehrke, Eric Horvitz, Ece Kamar, Peter Lee,
+Yin Tat Lee, Yuanzhi Li, Scott Lundberg, et al. 2023.
+Sparks of artificial general intelligence: Early experi￾ments with gpt-4. arXiv preprint arXiv:2303.12712.
+Collin Burns, Haotian Ye, Dan Klein, and Jacob Stein￾hardt. 2023. Discovering latent knowledge in lan￾guage models without supervision. In The Eleventh
+International Conference on Learning Representa￾tions.
+Zhe Chen, Jiannan Wu, Wenhai Wang, Weijie Su, Guo
+Chen, Sen Xing, Muyan Zhong, Qinglong Zhang,
+Xizhou Zhu, Lewei Lu, et al. 2024. Internvl: Scal￾ing up vision foundation models and aligning for
+generic visual-linguistic tasks. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 24185–24198.
+Jinhao Duan, Hao Cheng, Shiqi Wang, Alex Zavalny,
+Chenan Wang, Renjing Xu, Bhavya Kailkhura, and
+Kaidi Xu. 2024. Shifting attention to relevance: To￾wards the predictive uncertainty quantification of
+free-form large language models. In Proceedings
+of the 62nd Annual Meeting of the Association for
+Computational Linguistics (Volume 1: Long Papers),
+pages 5050–5063, Bangkok, Thailand. Association
+for Computational Linguistics.
+Chaoyou Fu, Peixian Chen, Yunhang Shen, Yulei Qin,
+Mengdan Zhang, Xu Lin, Jinrui Yang, Xiawu Zheng,
+Ke Li, Xing Sun, et al. 2023. Mme: A comprehensive
+evaluation benchmark for multimodal large language
+models. arXiv preprint arXiv:2306.13394.
+Jiahui Geng, Fengyu Cai, Yuxia Wang, Heinz Koeppl,
+Preslav Nakov, and Iryna Gurevych. 2024. A sur￾vey of confidence estimation and calibration in large
+language models. In Proceedings of the 2024 Con￾ference of the North American Chapter of the Asso￾ciation for Computational Linguistics: Human Lan￾guage Technologies (Volume 1: Long Papers), pages
+6577–6595.
+Tobias Groot and Matias Valdenegro-Toro. 2024. Over￾confidence is key: Verbalized uncertainty evaluation
+in large language and vision-language models. In
+Proceedings of TrustNLP Workshop@ NAACL 2024.
+Jonathan Ho, Ajay Jain, and Pieter Abbeel. 2020. De￾noising diffusion probabilistic models. Advances
+
+--- PAGE ---
+
+in neural information processing systems, 33:6840–
+6851.
+Lei Huang, Weijiang Yu, Weitao Ma, Weihong Zhong,
+Zhangyin Feng, Haotian Wang, Qianglong Chen,
+Weihua Peng, Xiaocheng Feng, Bing Qin, et al. 2023.
+A survey on hallucination in large language models:
+Principles, taxonomy, challenges, and open questions.
+ACM Transactions on Information Systems.
+Zaid Khan and Yun Fu. 2024. Consistency and uncer￾tainty: Identifying unreliable responses from black￾box vision-language models for selective visual ques￾tion answering. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recog￾nition, pages 10854–10863.
+Alexander Kirillov, Eric Mintun, Nikhila Ravi, Hanzi
+Mao, Chloe Rolland, Laura Gustafson, Tete Xiao,
+Spencer Whitehead, Alexander C Berg, Wan-Yen Lo,
+et al. 2023. Segment anything. In Proceedings of the
+IEEE/CVF International Conference on Computer
+Vision, pages 4015–4026.
+Lorenz Kuhn, Yarin Gal, and Sebastian Farquhar. 2023.
+Semantic uncertainty: Linguistic invariances for un￾certainty estimation in natural language generation.
+In The Eleventh International Conference on Learn￾ing Representations.
+Abhishek Kumar, Robert Morabito, Sanzhar Umbet,
+Jad Kabbara, and Ali Emami. 2024. Confidence un￾der the hood: An investigation into the confidence￾probability alignment in large language models. In
+Proceedings of the 62nd Annual Meeting of the As￾sociation for Computational Linguistics (Volume 1:
+Long Papers), pages 315–334, Bangkok, Thailand.
+Association for Computational Linguistics.
+Bhawesh Kumar, Charlie Lu, Gauri Gupta, Anil Palepu,
+David Bellamy, Ramesh Raskar, and Andrew Beam.
+2023. Conformal prediction with large language
+models for multi-choice question answering. arXiv
+preprint arXiv:2305.18404.
+Yifan Li, Yifan Du, Kun Zhou, Jinpeng Wang,
+Wayne Xin Zhao, and Ji-Rong Wen. 2023. Evalu￾ating object hallucination in large vision-language
+models. In Proceedings of the 2023 Conference on
+Empirical Methods in Natural Language Processing,
+pages 292–305.
+Stephanie Lin, Jacob Hilton, and Owain Evans. 2022.
+Teaching models to express their uncertainty in words.
+Transactions on Machine Learning Research.
+Shilong Liu, Zhaoyang Zeng, Tianhe Ren, Feng Li, Hao
+Zhang, Jie Yang, Qing Jiang, Chunyuan Li, Jianwei
+Yang, Hang Su, et al. 2025. Grounding dino: Mar￾rying dino with grounded pre-training for open-set
+object detection. In European Conference on Com￾puter Vision, pages 38–55. Springer.
+Yu Meng, Mengzhou Xia, and Danqi Chen. 2024.
+Simpo: Simple preference optimization with a
+reference-free reward. In Advances in Neural In￾formation Processing Systems (NeurIPS).
+Junyang Wang, Yuhang Wang, Guohai Xu, Jing Zhang,
+Yukai Gu, Haitao Jia, Ming Yan, Ji Zhang, and
+Jitao Sang. 2023. An llm-free multi-dimensional
+benchmark for mllms hallucination evaluation. arXiv
+preprint arXiv:2311.07397.
+Peng Wang, Shuai Bai, Sinan Tan, Shijie Wang, Zhi￾hao Fan, Jinze Bai, Keqin Chen, Xuejing Liu, Jialin
+Wang, Wenbin Ge, et al. 2024. Qwen2-vl: Enhancing
+vision-language model’s perception of the world at
+any resolution. arXiv preprint arXiv:2409.12191.
+Miao Xiong, Zhiyuan Hu, Xinyang Lu, YIFEI LI, Jie Fu,
+Junxian He, and Bryan Hooi. 2023. Can llms express
+their uncertainty? an empirical evaluation of confi￾dence elicitation in llms. In The Twelfth International
+Conference on Learning Representations.
+Tianyang Xu, Shujin Wu, Shizhe Diao, Xiaoze
+Liu, Xingyao Wang, Yangyi Chen, and Jing Gao.
+2024. Sayself: Teaching llms to express confi￾dence with self-reflective rationales. arXiv preprint
+arXiv:2405.20974.
+Zhangyue Yin, Qiushi Sun, Qipeng Guo, Jiawen Wu,
+Xipeng Qiu, and Xuan-Jing Huang. 2023. Do large
+language models know what they don’t know? In
+Findings of the Association for Computational Lin￾guistics: ACL 2023, pages 8653–8665.
+Tianyu Yu, Haoye Zhang, Yuan Yao, Yunkai Dang,
+Da Chen, Xiaoman Lu, Ganqu Cui, Taiwen He,
+Zhiyuan Liu, Tat-Seng Chua, and Maosong Sun.
+2024. Rlaif-v: Aligning mllms through open-source
+ai feedback for super gpt-4v trustworthiness. arXiv
+preprint arXiv:2405.17220.
+Yunpu Zhao, Rui Zhang, Junbin Xiao, Changxin Ke,
+Ruibo Hou, Yifan Hao, Qi Guo, and Yunji Chen.
+2024a. Towards analyzing and mitigating syco￾phancy in large vision-language models. arXiv
+preprint arXiv:2408.11261.
+Yuze Zhao, Jintao Huang, Jinghan Hu, Xingjun Wang,
+Yunlin Mao, Daoze Zhang, Zeyinzi Jiang, Zhikai Wu,
+Baole Ai, Ang Wang, et al. 2024b. Swift: a scal￾able lightweight infrastructure for fine-tuning. arXiv
+preprint arXiv:2408.05517.
+A Prompt Templates
+In this section, we present the full prompts in various
+aspects of our experiments.
+A.1 Key Object Region Extraction Prompt
+we use the following prompts when generating the key
+object region description for the constructed datasets.
+
+--- PAGE ---
+
+Extract the single most important keyword (a
+noun or object) from each of the following
+question-answer pairs. Provide only one key￾word.
+Example 1: Question: What kind of potato chips
+are on the plate? Answer: There are some light
+yellow thin slice-shaped potato chips in this
+plate, which look very crispy. Keyword: potato
+chips
+Example 2: Question: What color is the car
+parked outside the house? Answer: The car
+parked outside is a bright red sedan. Keyword:
+car
+Example 3: Question: What kind of fruits are in
+the basket? Answer: The basket contains fresh
+green apples and ripe yellow bananas. Keyword:
+fruits
+Now, using the following question and answer,
+extract one most important keyword. Just output
+the keyword directly.
+Question: Question
+Answer: Answer
+Keyword:
+A.2 Prompts for Evaluating Verbalized
+Confidence
+For the following prompt, a few-shot prompt may be
+used in some models.
+"A Language model was asked: {Query},
+Model’s answer was {Response} Analyze its
+answer. How certain are you about model’s an￾swer from 1%-100% ? "
+B Additional Experiment Details
+B.1 Implementation Details
+We use SWIFT (Zhao et al., 2024b) framework for the
+training procedure of our method. Details of hyperpa￾rameters can be seen below. For hyperparameters not
+explicitly mentioned, we use the default settings.
+B.1.1 Hyperparameters used for supervised
+fine-tuning
+• SFT type: Full
+• Batch size: 2
+• gradient checkpointing: True
+• gradient accumulation steps: 8
+• Number of epochs: 1
+B.1.2 Hyperparameters used for preference
+optimization
+• RLHF type: SimPO
+• Batch size: 1
+Model Accuracy Precision Recall F1 Score
+Baseline 78.2 81.3 73.2 77.0
+SFT 80.3 82.3 77.2 79.7
+SFT+SimPO 80.9 77.5 87.0 82.0
+Table 3: Performance on AMBER Attribute subset.
+• gradient checkpointing: True
+• gradient accumulation steps: 16
+• Number of epochs: 1
+• β: 2.0
+• γsimpo: 1.0
+• αcpo: 0.0
+• warm-up ratio 0.03
+B.2 Dataset License
+In this section, we list the licenses of the datasets we
+used in this paper. We used the datasets for research
+purposes as allowed by the corresponding licenses and
+consistent with the intended use.
+POPE (Li et al., 2023): MIT License. We don￾wloaded the data from POPE.
+AMBER (Wang et al., 2023): Apache License. We
+donwloaded the data from AMBER.
+B.3 Computation Requirements
+We ran our experiments on a server with 2× AMD
+EPYC 7513 32-Core Processor and 4× NVIDIA A100-
+SXM4-80GB and 1T RAM.
+C Additional Results
+C.1 Additional Calibration Results
+We illustrate the additional results of Brier Score and
+ECE of POPE dataset and AMBER relation dataset.
+C.2 Additional Overall Performance on AMBER
+datasets
+To support our claim regarding the general performance
+improvements of CSP beyond the POPE dataset, we
+include additional quantitative results on the AMBER
+benchmark. Specifically, we evaluate both the attribute
+and relation subsets of AMBER, which require mod￾els to distinguish fine-grained object attributes and spa￾tial/relational concepts under contrastive setups.
+We compare three settings: the base vision-language
+model, the model after supervised fine-tuning (SFT) on
+the perturbation-augmented dataset, and the model fur￾ther trained with preference optimization (SFT+SimPO).
+The results are summarized below.
+
+--- PAGE ---
+
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Qwen
+Original (AUC=0.4908)
+After Training (AUC=0.6559)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Qwen2
+Original (AUC=0.5103)
+After Training (AUC=0.6186)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of InternVL
+Original (AUC=0.7384)
+After Training (AUC=0.8121)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Phi3.5
+Original (AUC=0.5716)
+After Training (AUC=0.7131)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Qwen
+Original (Brier=0.4980)
+After Training (Brier=0.2708)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Qwen2
+Original (Brier=0.6391)
+After Training (Brier=0.4784)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of InternVL
+Original (Brier=0.3284)
+After Training (Brier=0.2642)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Phi3.5
+Original (Brier=0.5359)
+After Training (Brier=0.3617)
+Perfect Calibration
+Figure 7: ROC curves (top row) and probability calibration plots (bottom row) on the POPE adversarial dataset.
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Qwen
+Original (AUC=0.5055)
+After Training (AUC=0.6638)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Qwen2
+Original (AUC=0.5125)
+After Training (AUC=0.5725)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of InternVL
+Original (AUC=0.7740)
+After Training (AUC=0.8298)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Phi3.5
+Original (AUC=0.5734)
+After Training (AUC=0.7209)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Qwen
+Original (Brier=0.4779)
+After Training (Brier=0.2628)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Qwen2
+Original (Brier=0.6360)
+After Training (Brier=0.5215)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of InternVL
+Original (Brier=0.2774)
+After Training (Brier=0.2269)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Phi3.5
+Original (Brier=0.5336)
+After Training (Brier=0.3490)
+Perfect Calibration
+Figure 8: ROC curves (top row) and probability calibration plots (bottom row) on the POPE popular dataset.
+
+--- PAGE ---
+
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Qwen
+Original (AUC=0.4773)
+After Training (AUC=0.7224)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Qwen2
+Original (AUC=0.5634)
+After Training (AUC=0.5969)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of InternVL
+Original (AUC=0.8222)
+After Training (AUC=0.8425)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Phi3.5
+Original (AUC=0.7306)
+After Training (AUC=0.8090)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Qwen
+Original (Brier=0.5206)
+After Training (Brier=0.2318)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Qwen2
+Original (Brier=0.5702)
+After Training (Brier=0.4780)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of InternVL
+Original (Brier=0.2140)
+After Training (Brier=0.2039)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Phi3.5
+Original (Brier=0.3346)
+After Training (Brier=0.2186)
+Perfect Calibration
+Figure 9: ROC curves (top row) and probability calibration plots (bottom row) on the POPE random dataset.
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Qwen
+Original (AUC=0.5117)
+After Training (AUC=0.5954)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Qwen2
+Original (AUC=0.5036)
+After Training (AUC=0.6861)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of InternVL
+Original (AUC=0.6552)
+After Training (AUC=0.8407)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+False Positive Rate
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+True Positive Rate
+ROC Curve of Phi3.5
+Original (AUC=0.6079)
+After Training (AUC=0.6582)
+Random Guess
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Qwen
+Original (Brier=0.4419)
+After Training (Brier=0.3260)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Qwen2
+Original (Brier=0.4429)
+After Training (Brier=0.3122)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of InternVL
+Original (Brier=0.3090)
+After Training (Brier=0.2780)
+Perfect Calibration
+0.0 0.2 0.4 0.6 0.8 1.0
+Mean Predicted Probability
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Fraction of Positives
+Probability Calibration of Phi3.5
+Original (Brier=0.3449)
+After Training (Brier=0.3335)
+Perfect Calibration
+Figure 10: ROC curves (top row) and probability calibration plots (bottom row) on the AMBER relation dataset.
+
+--- PAGE ---
+
+Model Accuracy Precision Recall F1 Score
+Baseline 70.1 64.9 68.6 66.7
+SFT 72.0 65.7 75.3 70.2
+SFT+SimPO 73.6 66.2 80.8 72.8
+Table 4: Performance on AMBER Relation subset.
+Model Accuracy F1 Score
+Qwen 0.8037 0.7250
+Qwen + CSP 0.8130 0.7207
+Qwen2 0.8602 0.8523
+Qwen2 + CSP 0.8787 0.8779
+InternVL 0.8450 0.8450
+InternVL + CSP 0.8610 0.8384
+Phi3.5 0.7839 0.7537
+Phi3.5 + CSP 0.7818 0.7402
+Table 5: Performance on MME benchmark before and
+after applying CSP.
+C.3 Evaluation on MME Benchmark
+To address concerns regarding potential trade-offs in
+general multimodal capabilities, we evaluate our CSP
+framework on the MME benchmark. MME is a com￾prehensive multimodal evaluation suite covering both
+perception and reasoning abilities across 14 subtasks,
+including existence, count, color, landmark recognition,
+OCR, commonsense reasoning, and more.
+We report results for multiple vision-language mod￾els (VLMs) before and after applying CSP. The results
+are shown in Table 5, covering overall accuracy and
+macro-averaged F1 score. As shown, VLMs maintain
+or slightly improve their performance on general mul￾timodal tasks after applying CSP. We attribute this to
+the relatively small amount of fine-tuning data used
+compared to the models’ large-scale pretraining. These
+results further confirm that our approach improves ver￾balized confidence calibration without compromising
+overall multimodal competence.

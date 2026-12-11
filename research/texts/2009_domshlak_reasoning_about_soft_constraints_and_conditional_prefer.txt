@@ -1,0 +1,710 @@
+arXiv:0905.3766v1 [cs.AI] 22 May 2009
+Reasoning about soft constraints and conditional preferences: complexity results
+and approximation techniques∗
+C. Domshlak
+Dept. of Computer Science
+Cornell University
+Ithaca, NY, USA
+dcarmel@cs.cornell.edu
+F. Rossi and K. B. Venable
+Dept. of Mathematics
+University of Padova
+Padova, Italy
+{frossi,kvenable}@math.unipd.it
+T. Walsh
+Cork Constraint Computation Centre
+University College Cork
+Cork, Ireland
+tw@4c.ucc.ie
+Abstract
+Many real life optimization problems contain both
+hard and soft constraints, as well as qualitative con￾ditional preferences. However, there is no single
+formalism to specify all three kinds of informa￾tion. We therefore propose a framework, based
+on both CP-nets and soft constraints, that handles
+both hard and soft constraints as well as conditional
+preferences efficiently and uniformly. We study
+the complexity of testing the consistency of pref￾erence statements, and show how soft constraints
+can faithfully approximate the semantics of condi￾tional preference statements whilst improving the
+computational complexity.
+1 Introduction and Motivation
+Representing and reasoning about preferences is an area of
+increasing interest in theoretical and applied AI. In many real
+life problems, we have both hard and soft constraints, as well
+as qualitative conditional preferences. For example, in a prod￾uct configuration problem, the producer may have hard and
+soft constraints, while the user has a set of conditional prefer￾ences. Until now, there has been no single formalism which
+allows all these different kinds of information to be specified
+efficiently and reasoned with effectively. For example, soft
+constraint solvers [Bistarelli et al., 1997; Schiex et al., 1995]
+are most suited for reasoning about the hard and soft con￾straints, while CP-nets [Boutilier et al., 1999] are most suited
+for representing qualitative conditional preference state￾ments. In this paper, we exploit a connection between these
+two approaches, and define a framework based on both CP￾nets and soft constraints which can efficiently handle both
+constraints and preferences.
+∗This research was partially funded by AFOSR, grant F49620-
+01-1-0076 (Intelligent Information Systems Institute, Cornell Uni￾versity) and F49620-01-1-0361 (MURI grant on Cooperative Con￾trol of Distributed Autonomous Vehicles in Adversarial Environ￾ments), DARPA, F30602-00-2-0530 (Controlling Computational
+Cost: Structure, Phase Transitions and Randomization) and F30602-
+00-2-0558 (Configuring Wireless Transmission and Decentralized
+Data Processing for Generic Sensor Networks), the Italian MIUR
+projects NAPOLI and COVER, the ASI (Italian Space Agency)
+project ARISCOM and Science Foundation Ireland.
+Soft constraints[Bistarelli et al., 1997; Schiex et al., 1995]
+are one of the main methods for dealing with preferences in
+constraint optimization. Each assignment to the variables of a
+constraint is annotated with a level of its desirability, and the
+desirability of a complete assignment is computed by a com￾bination operator applied to the “local” preference values.
+Whilst soft constraints are very expressive, and have a power￾ful computational machinery, they are not good at modeling
+and solving the sort of conditional preference statements that
+occur in the real world. Moreover, soft constraints are based
+on quantitative measures of preference, which tends to make
+preference elicitation more difficult.
+Qualitative user preferences have been widely studied in
+decision-theoretic AI [Doyle and Thomason, 1999]. Of par￾ticular interest are CP-nets [Boutilier et al., 1999]. These
+model statements of qualitative and conditional preference
+such as “I prefer a red dress to a yellow dress”, or “If the
+car is convertible, I prefer a soft top to a hard top”. These
+are interpreted under the ceteris paribus (that is, “all else
+being equal”) assumption. Preference elicitation in such
+a framework is intuitive, independent of the problem con￾straints, and suitable for naive users. However, the Achilles
+heel of CP-nets and other sophisticated qualitative prefer￾ence models[Lang, 2002] is the complexity of reasoning with
+them [Domshlak and Brafman, 2002; Boutilier et al., 2002].
+Motivated by a product configuration applica￾tion [Sabin and Weigel, 1998], we have developed a
+framework to reason simultaneously about qualitative con￾ditional preference statements and hard and soft constraints.
+In product configuration, the producer has hard (e.g., compo￾nent compatibility) and soft (e.g., supply time) constraints,
+while the customer has preferences over the product features.
+We first investigate the complexity of reasoning about
+qualitative preference statements, addressing in particular
+preferential consistency. To tackle the complexity of pref￾erence reasoning, we then introduce two approximation
+schemes based on soft constraints.
+To the best of our knowledge, this work provides the first
+connection between the CP-nets and soft constraints machin￾ery. In addition, for product configuration problems or any
+problem with both hard and soft quantitative constraints as
+well as qualitative conditional preferences, this framework
+lets us treat the three kinds of information in a unifying en￾vironment. Finally, we compare the two approximations in
+
+--- PAGE ---
+
+terms of both expressivity and complexity.
+2 Formalisms for Describing Preferences
+2.1 Soft constraints
+There are many formalisms for describing soft constraints.
+We use the c-semi-ring formalism [Bistarelli et al., 1997],
+which is equivalent to the valued-CSP formalism when to￾tal orders are used [Bistarelli et al., 1996], as this generalizes
+many of the others. In brief, a soft constraint associates each
+instantiation of its variables with a value from a partially or￾dered set. We also supply operations for combining (×) and
+comparing (+) values. A semi-ring is a tuple hA, +, ×, 0, 1i
+such that: A is a set and 0, 1 ∈ A; + is commutative, asso￾ciative and 0 is its unit element; × is associative, distributes
+over +, 1 is its unit element and 0 is its absorbing element.
+A c-semi-ring is a semi-ring hA, +, ×, 0, 1i in which + is
+idempotent, 1 is its absorbing element and × is commutative.
+Let us consider the relation ≤ over A such that a ≤ b iff
+a + b = b. Then ≤ is a partial order, + and × are mono￾tone on ≤, 0 is its minimum and 1 its maximum, hA, ≤i is
+a complete lattice and, for all a, b ∈ A, a + b = lub(a, b).
+Moreover, if × is idempotent: + distributes over ×; hA, ≤i
+is a complete distributive lattice and × its glb. Informally, the
+relation ≤ compares semi-ring values and constraints. When
+a ≤ b, we say that b is better than a. Given a semi-ring
+S = hA, +, ×, 0, 1i, a finite set D (variable domains) and an
+ordered set of variables V , a constraint is a pair hdef , coni
+where con ⊆ V and def : D|con| → A. A constraint spec￾ifies a set of variables, and assigns to each tuple of values of
+these variables an element of the semi-ring.
+A soft constraint satisfaction problem (SCSP)
+is given by a set of soft constraints. For exam￾ple, a classical CSP is an SCSP with the c-semi￾ring SCSP = h{f alse, true}, ∨, ∧, f alse, truei, a
+fuzzy CSP [Schiex, 1992] is an SCSP with the c￾semi-ring SF CSP = h[0, 1], max, min, 0, 1i, and
+probabilistic and weighted CSPs are SCSPs with
+the c-semi-rings Sprob = h[0, 1], max, ×, 0, 1i and
+Sweight = hR, min, +, 0, +∞i, respectively. A solu￾tion to an SCSP is a complete assignment to its variables.
+The preference value associated with a solution is obtained
+by multiplying the preference values of the projections of
+the solution to each constraint. One solution is better than
+another if its preference value is higher in the partial order.
+Finding an optimal solution for an SCSP is an NP-complete
+problem. On the other hand, given two solutions, checking
+whether one is preferable is easy: we compute the semi-ring
+values of the two solutions and compare the resulting values.
+2.2 CP-nets
+Soft constraints are the main tool for representing and rea￾soning about preferences in constraint satisfaction problems.
+However, they require the choice of a semi-ring value for each
+variable assignment in each constraint. They are therefore a
+quantitative method for expressing preferences. In many ap￾plications, it is more natural for users to express preferences
+via generic qualitative (usually partial) preference relations
+'&%$ !"# A
+WW+
+WWW
+WW
+'&%$ !"# C /'&%$ !"# D
+'&%$ !"# B
+gg3
+ggg
+gg
+Figure 1: The CP-net graph for the example.
+over variable assignments. For example, it is often more in￾tuitive for the user to say “I prefer red wine to white wine”,
+rather than “Red wine has preference 0.7 and white wine has
+preference 0.4”. Of course, the former statement provides
+less information, but it does not require careful selection of
+preference values to maintain consistency. Moreover, soft
+constraints do not naturally represent conditional preferences,
+as in “If they serve meat, then I prefer red wine to white
+wine”. It is easy to see that both qualitative statements and
+conditions are essential ingredients in many applications.
+CP-nets [Boutilier et al., 1999] are a graphical model for
+compactly representing conditional and qualitative prefer￾ence relations. They exploit conditional preferential indepen￾dence by structuring a user’s preferences under the ceteris
+paribus assumption. Informally, CP-nets are sets of condi￾tional ceteris paribus (CP) preference statements. For in￾stance, the statement ”I prefer red wine to white wine if meat
+is served.” asserts that, given two meals that differ only in
+the kind of wine served and both containing meat, the meal
+with a red wine is preferable to the meal with a white wine.
+Many philosophers (see [Hansson, 2001] for an overview)
+and AI researchers [Doyle and Wellman, 1994], have argued
+that most of our preferences are of this type.
+CP-nets bear some similarity to Bayesian networks,
+as both utilize directed acyclic graphs where each node
+stands for a domain variable, and assume a set of fea￾tures F = {X1, . . . , Xn} with finite, discrete domains
+D(X1), . . . , D(Xn) (these play the same role as variables in
+soft constraints). During preference elicitation, for each fea￾ture Xi
+, the user is asked to specify a set of parent features
+P a(Xi) that can affect her preferences over the values of Xi
+.
+This information is used to create the graph of the CP-net
+in which each node Xi has P a(Xi) as its immediate prede￾cessors. Given this structural information, the user is asked
+to explicitly specify her preference over the values of Xi for
+each complete assignment on P a(Xi), and this preference
+is assumed to take the form of total [Boutilier et al., 1999] or
+partial [Boutilier et al., 2002] order over D(X). These condi￾tional preferences over the values of Xi are annotated with the
+node Xi
+in the CP-net. For example, consider a CP-net with
+the graph given in Figure 1, and with the preference state￾ments as follows: a ≻ a, b ≻ b, (a ∧ b) ∨ (a ∧ b) : c ≻ c,
+(a∧b)∨(a∧b) : c ≻ c, c : d ≻ d, c : d ≻ d. Here, statement
+a ≻ a represents the unconditional preference of the user for
+A = a over A = a, while statement c : d ≻ d represents that
+the user prefers D = d to D = d, given that C = c.
+Several types of queries can be asked about CP-nets.
+First, given a CP-net N, one might be interested in find￾ing an optimal assignment to the features of N. For
+acyclic CP-nets, such a query is answerable in linear
+time [Boutilier et al., 1999]. Second, given a CP-net N and
+a pair of complete assignments α and β, one might be inter-
+
+--- PAGE ---
+
+ested in determining whether α ≻ β, i.e. α is preferred to
+β. Unfortunately, this query is NP-hard even for acyclic CP￾nets [Domshlak and Brafman, 2002] though some tractable
+special cases do exist.
+3 Consistency and Satisfiability
+Given a set of preference statements Ω extracted from
+a user, we might be interested in testing consistency of
+the induced preference relation. In general, there is no
+single notion of preferential consistency [Hansson, 2001].
+In [Boutilier et al., 1999], a CP-net N was considered con￾sistent iff the partial ordering ≻ induced by N is asymmetric,
+i.e. there exist at least one total ordering of the outcomes con￾sistent with ≻. However, in many situations, we can ignore
+cycles in the preference relation, as long as these do not pre￾vent a rational choice, i.e. there exist an outcome that is not
+dominated by any other outcome. In what follows, we refer
+to this as satisfiability1
+. It is easy to see that satisfiability is
+strictly weaker than asymmetry, and that asymmetry implies
+satisfiability. We will consider two cases: When the set Ω of
+preference statements induces a CP-net and, more generally,
+when preferences can take any form (and may not induce a
+CP-net).
+When Ω defines an acyclic CP-net, the partial order in￾duced by Ω is asymmetric [Boutilier et al., 1999]. How￾ever, for cyclic CP-nets, asymmetry is not guaranteed. In
+the more general case, we are given a set Ω of conditional
+preference statements without any guarantee that they define
+a CP-net. Let the dependence graph of Ω be defined sim￾ilarly to the graphs of CP-nets: the nodes stand for prob￾lem features, and a directed arc goes from Xi
+to Xj iff Ω
+contains a statement expressing preference on the values of
+Xj conditioned on the value of Xi
+. For example, the set
+Ω = {a : b ≻ b, a ∧ c : b ≻ b} does not induce a CP￾net (the two conditionals are not mutually exclusive), and the
+preference relation induced by Ω is not asymmetric, despite
+the fact that the dependence graph of Ω is acyclic.
+Note that while asymmetry implies satisfiability, the re￾verse does not hold in general. For example, the set Ω above
+is not asymmetric, but it is satisfiable (the assignment acb is
+undominated). Given such a satisfiable set of statements, we
+can prompt the user with one of the undominated assignments
+without further refinement of its preference relation. Theo￾rem 1 shows that, in general, determining satisfiability of a
+set of statements is NP-complete. On the other hand, even
+for CP-nets, determining asymmetry is not known to be in
+NP [Domshlak and Brafman, 2002].
+Theorem 1 SATISFIABILITY of a set of conditional prefer￾ence statements Ω is NP-complete.
+Proof: Membership in NP is straightforward, as an assign￾ment is a polynomial-size witness that can be checked for
+1
+In preference logic [Hansson, 2001], these notions of “consis￾tency as satisfiability” and “consistency as asymmetry” correspond
+to the notions of eligibility and restrictable eligibility, respectively.
+However, we will use the former terms as they seem more intuitive.
+non-dominance in time linear in the size of Ω. To show hard￾ness, we reduce 3-SAT to our problem: Given a 3-cnf formula
+F, for each clause (x ∨ y ∨ z) ∈ F we construct the condi￾tional preference statement: x ∧ y : z ≻ z. This set of
+conditional preferences is satisfiable iff the original original
+formula F is satisfiable. 2
+While testing satisfiability is hard in general, Theorem 2
+presents a wide class of statement sets that can be tested for
+satisfiability in polynomial time.
+Theorem 2 A set of conditional preference statements Ω,
+whose dependency graph is acyclic and has bounded node
+in-degree can be tested for satisfiability in polynomial time.
+Proof: The proof is constructive, and the algorithm is as
+follows: First, for each feature X ∈ V, we construct a ta￾ble TX with an entry for each assignment π ∈ D(P a(X)),
+where each entry TX[π] contains all the values of X that are
+not dominated given Ω and π. Subsequently, we remove all
+the empty entries. For example, let A, B and C be a set
+of boolean problem features, and let Ω = {c ≻ c, a : b ≻
+b, a ∧ c : b ≻ b}. The corresponding table will be as follows:
+Feature π Values
+TA ∅ {a, a}
+TC ∅ {c}
+TB a ∧ c {b}
+a ∧ c {b, b}
+a ∧ c {b, b}
+Observe that the entry TB[a ∧ c] has been removed, since,
+given a∧c, b and b are dominated according to the statements
+a ∧ c : b > b and a : b > b, respectively. Since the in-degree
+of each node X in the dependence graph of Ω is bounded by
+a constant k (i.e. |P a(X)| ≤ k), these tables take space and
+can be constructed in time O(n2
+k
+). Given such tables for all
+the features in V, we traverse the dependence graph of Ω in
+a topological order of its nodes, and for each node X being
+processed we remove all the entries in TX that are not “sup￾ported” by (already processed) P a(X): An entry TX[π] is
+not supported by P a(X) if there exists a feature Y ∈ P a(X)
+such that the value provided by π to Y appears in no entry of
+TY . For instance, in our example, the rows corresponding to
+a ∧ c and a ∧ c will be removed, since c does not appear in
+the (already processed) table of C. Now, if the processing of
+a feature X results in TX = ∅, then Ω is not satisfiable. Oth￾erwise, any assignment to V consistent with the processed
+tables will be non-dominated with respect to Ω. 2
+Note that, for sets of preference statements with cyclic de￾pendence graphs, SATISFIABILITY remains hard even if the
+in-degree of each node is bounded by k ≥ 6, since 3-SAT re￾mains hard even if each variable participates in at most three
+clauses of the formula the proof of Theorem 1). However,
+when at most one condition is allowed in each preference
+statement, and the features are boolean, then SATISFIABIL￾ITY can be reduced to 2-SAT, and thus tested in polynomial
+time. Further study of additional tractable cases is clearly of
+both theoretical and practical interest.
+
+--- PAGE ---
+
+4 Approximating CP-nets with Soft
+Constraints
+In addition to testing consistency and determining preferen￾tially optimal outcomes, we can be interested in the pref￾erential comparison of two outcomes. Unfortunately, de￾termining dominance between a pair of outcomes with re￾spect to a set of qualitative preferential statements under
+the ceteris paribus assumption is PSPACE-complete in gen￾eral [Lang, 2002], and is NP-hard even for acyclic CP￾nets [Domshlak and Brafman, 2002]. However, given a set
+Ω of preference statements, instead of using a preference re￾lation ≻ induced by Ω, one can use an approximation ≫ of
+≻, achieving tractability while sacrificing precision to some
+degree. Clearly, different approximations ≫ of ≻ are not
+equally good, as they can be characterized by the precision
+with respect to ≻, time complexity of generating ≫, and time
+complexity of comparing outcomes with respect to ≫. In
+addition, it is vital that ≫ faithfully extends ≻ (i.e. α ≻ β
+should entail α ≫ β). We call this information preserv￾ing. Another desirable property of approximations is that of
+preserving the ceteris paribus property (we call this the cp￾condition for short).
+For acyclic CP-nets, two approximations that are informa￾tion preserving have been introduced, both comparing out￾comes in time linear in the number of features. The first
+is based on the relative position of the features in the CP￾net graph [Boutilier et al., 2002]. This approximation does
+not require any preprocessing of the CP-net. However, it
+is problematic when there are hard constraints. The sec￾ond, based on UCP-nets [Boutilier et al., 2001], can be used
+as a quantitative approximation of acyclic CP-nets. UCP￾nets resemble weighted CSPs, and thus they can be used
+in constraint optimization using the soft constraints machin￾ery. However, generating UCP-nets is exponential in the size
+of CP-net node’s Markov family2
+, and thus in the CP-net
+node out-degree. An additional related work is described
+in [McGeachie and Doyle, 2002], where a numerical value
+function is constructed using graph-theoretic techniques by
+examining the graph of the preference relation induced by a
+set of preference statements. Note that this framework is also
+computationally hard, except for some special cases.
+Here we study approximating CP-nets via soft constraints
+(SCSPs). This allows us to use the rich machinery under￾lying SCSPs to answer comparison queries in linear time.
+Moreover, this provides us a uniform framework to combine
+user preferences with both hard and soft constraints. Given
+an acyclic CP-net, we construct a corresponding SCSP in
+two steps. First, we build a constraint graph, which we call
+SC-net. Second, we compute the preferences and weights
+for the constraints in the SC-net, and this computation de￾pends on the actual semi-ring framework being used. Here
+we present and discuss two alternative semi-ring frameworks,
+based on min+ and SLO (Soft constraint Lexicographic Or￾dering) semi-rings, respectively. In both cases, our compu￾tation of preferences and weights ensures information pre￾serving and satisfies the cp-condition. We illustrate the con￾2Markov family of a node X contains X, its parents and children,
+and the parents of its children.
+VA
+B
+V
+VA , B VC VD
+a b c−>p2
+_ _
+a b c−>p2
+_
+a b c−>p1
+_ _
+a
+_
+−>p2
+_
+a b a
+a b a
+_ _
+a b a
+__ _
+_
+b a b
+_ __
+b a b
+_ _
+c d−>p2
+_
+c d−>p1
+__
+c d−>p2
+_
+a b c
+_ _
+−>p1
+a b c−>p2
+a b c−>p1 _
+__
+a b c−>p1
+b a b
+_
+a−>p1
+a b a
+b−>p1
+b−>p2
+b a b,
+c d−>p1
+w3 w4
+w2
+w1
+__ _
+a b c−>p2
+ ,
+ ,
+ ,
+Figure 2: An SC-net.
+struction of the SCSP using the example in Figure 2, which
+continues our running example from Figure 1.
+Given a CP-net N, the corresponding SC-net Nc has two
+types of nodes: First, each feature X ∈ N is represented
+in Nc by a node VX that stands for a SCSP variable with
+D(VX ) = D(X). Second, for each feature X ∈ N, such
+that |P a(X)| ≥ 2, we have a node VP a(X) ∈ Nc, with
+D(VP a(X)) = ΠY ∈P a(X)D(Y ). Edges in Nc correspond to
+hard and soft constraints, where the latter are annotated with
+weights. Each node VX corresponding to an “independent
+feature” X ∈ N has an incoming (source-less) soft constraint
+edge (e.g., see VA and VB). For each node VX corresponding
+to a ”single-parent” feature X ∈ N with P a(X) = {Y }, we
+have a soft constraint edge between X and Y (e.g., see VD).
+Finally, for each node VX such that |P a(X)| ≥ 2, we have (i)
+hard constraint edges between VP a(X) and each Y ∈ P a(X)
+to ensure consistency (e.g., the edges between VA,B and both
+VA and VB), and (ii) a soft constraint edge between VP a(X)
+and VX (e.g., the edge between VA,B and VC ).
+To assign preferences to variable assignments in each soft
+constraint, each soft constraint c (between VP a(X) and VX)
+is associated with two items: wc, a real number which can be
+interpreted as a weight (will be defined in the next section),
+and Pc = {p1, ..., p|D(VX)|}, a set of reals which can be in￾terepreted as “quantitative levels of preference”. We will see
+in the next section how to generate the preference for each
+assignment to the variables of c, depending on the chosen
+semiring. In any case, each preference will be obtained by
+combining (via multiplication over naturals) the weight of the
+constraint wc and one of the elements of Pc.
+4.1 Weighted soft constraints
+The weighted SCSP is based on the min+ semi-ring
+SW CSP = hR+, min, +, +∞, 0i. We assign preferences
+using real positive numbers (or penalties) and prefer assign￾ments with smaller total penalty (i.e. the sum of all local
+penalties). In a soft constraint c on VP a(X) and VX , there
+are |D(VX )| penalties. Without loss of generality, we as￾sume they range between 0 and |D(VX )| − 1, that is, p1 =
+0, ..., pD(VX)| = |D(VX )| − 1. In our example, since all vari￾ables are binary, there are only two penalties i.e., p1 = 0 and
+p2 = 1, in all the constraints.
+To ensure the cp-condition, similar
+to [Boutilier et al., 2001], we need to ensure that each
+variable dominates its children. We therefore set the mini-
+
+--- PAGE ---
+
+mum penalty on a variable to be greater than the sum of the
+maximum penalties of the children. In Figure 3 we show the
+pseudocode for the algorithm to compute the weights. In this
+code, w(VX ) represents the weight of the soft constraint c
+between VP a(X) and VX .
+Considering our example, let {D, C, B, A} be the reverse
+topological ordering obtained in line 2. Therefore, the first
+soft constraint to be processed is the one between VC and VD.
+Since D has no children in N, in line 5 we assign w(VD) to
+1. Next, we process the soft constraint between VA,B and
+VC : VD is the only child of VC , hence w(VC ) = w(VD) ×
+D(VD) = 1 × 2 = 2. Subsequently, since VC is the only
+child of both VA and VB, we assign w(VA) = w(VB) =
+w(VC ) × |D(VC )| = 2 × 2 = 4.
+Now, consider two outcomes o1 = abcd and o2 = a
+¯bcd.
+The total penalty of o1 is (w(VA) × p1) + (w(VB ) × p1) +
+(w(VC ) × p1) + (w(VD) × p1) = 0, since p1 = 0, while
+the total penalty of o2 is (w(VA) × p1) + (w(VB ) × p2) +
+(w(VC )×p2) + (w(VD)×p1) = (4×1) + (2×1) = 6 since
+p2 = 1. Therefore, we can conclude that o1 is better than o2
+since min(0, 6) = 0.
+We now prove that our algorithm for weight computation
+ensures the cp-condition on the resulting set of soft con￾straints, and this also implies preserving the ordering infor￾mation with respect to the original CP-net.
+Theorem 3 The SC-net based weighted SCSP Nc, generated
+from an acyclic CP-net N, is an information preserving ap￾proximation of N, i.e. for each pair of outcomes α, β we have
+α ≻ β ⇒ α >min+ β.
+Proof: Due to the CP-net semantics, it is enough to
+show that, for each variable X ∈ N, each assignment
+u on P a(X), and each pair of values x1, x2 ∈ D(X),
+if CP-net specifies that u : x1 ≻ x2, then we have
+x1uy >min+ x2uy, for all assignments y on Y = V −
+{{X} ∪ P a(X)}. By definition, x1uy >min+ x2uy iff
+P
+s∈S
+p
+′
+((x1uy)|s
+) <
+P
+s∈S
+p
+′
+((x2uy)|s
+), where S is the set
+of soft constraints of Nc and notation (x1uy)|s
+stands for
+the projection on the outcome on constraint s. The con￾straints on which x1uy differs from x2uy are: constraint
+c on VP a(X) and VX , and all the constraints ti ∈ T on
+VP a(Bi) and VBi
+such that X ∈ P a(Bi) (in what follows,
+we denote the children of X by B = {VB1
+, · · · , VBh
+}).
+Thus, we can rewrite the above inequality as p
+′
+((x1uy)|c
+) +
+P
+ti∈T
+p
+′
+((x1uy)|ti
+) < p′
+((x2uy)|c
+) + P
+ti∈T
+p
+′
+((x2uy)|ti
+) By con￾Input : Acyclic CP-net N
+1. Construct the SC-net Nc without weights.
+2. Order variables of N in a reverse topological ordering.
+3. foreach X ∈ N do
+4. if X has no successors in N then
+5. w(VX) = 1
+6. else
+7. w(VX) = P
+Y s.t. X∈P a(Y ) w(VY ) · |D(VY )|
+8. return Nc
+Figure 3: Algorithm for weight computation.
+struction of Nc we have p
+′
+(πc(x1uy)|c
+) = wc × p(x1u) <
+p
+′
+((x2uy)|c
+) = wc × p(x2u) and thus x1uy >min+ x2uy iff
+wcp(x2u) − wcp(x1u) >
+P
+ti∈T
+p
+′
+((x1uy)|ti
+) −
+P
+ti∈T
+p
+′
+((x2uy)|ti
+)
+In particular, this will hold if wc(minx,x′∈D(X)
+|p(xu)−p(x
+′u)|) >
+P
+ti∈T wti
+(maxx,x′,z,b|p(x
+′
+zb) − p(xzb)|) where z is the assign￾ment to all parents of B other than X. Observe , that the maxi￾mum in the right term is obtained when p(x
+′
+zb) = |D(B)|−1
+and p(xzb) = 0. On the other hand, minx,x′∈D(X)
+|p(x
+′u) −
+p(xu)| = 1. In other words: wc >
+P
+ti∈T wti
+(|D(Bi)| − 1)
+must hold. But this is ensured by the algorithm, setting (in
+line 7) wc =
+P
+ti∈T wti
+(|D(Bi)|. 2
+Theorem 4 (Complexity) Given an acyclic CP-net N with
+the node in-degree bounded by a constant, the construction of
+the corresponding SC-net based weighted SCSP Nc is poly￾nomial in the size of N.
+Proof: If the CP-net has n nodes then the number of vertices
+V of the derived SC-net is at most 2n. In fact, in the SC-net
+a node representing a feature appears at most once and there
+is at most one node representing its parents. If the number of
+edges of the CP-net is e, then the number of edges E in the
+SC-net (including hard and soft edges) is at most e + n, since
+each edge in the CP-net corresponds to at most one constraint,
+and each feature in the CP-net generates at most one new soft
+constraints. Topological sort can be performed in O(V + E),
+that is, O(2n + e + n) = O(e + n). Then, for each node,
+that is, O(V ) times, at most V children must be checked to
+compute the new weight value, leading to a number of checks
+which is O(V
+2
+) = O(n
+2
+). Each check involves checking a
+number of assignments which is exponential in the number
+of parents of a node. Since we assume that the number of
+parents of a node is limited by a constant, this exponential is
+still a constant. Thus the total time complexity is O(V
+2
+) (or
+O(n
+2
+) if we consider the size of the CP-net). 2
+Let us compare in more details the original preference re￾lation induced by the CP-net and this induced by its min+
+semi-ring based SC-net. The comparison is summarized in
+the following table, where ∼ denotes incomparability. Notice
+that Theorem 3 shows that ordering information is preserved
+by the approximation.
+CP-nets ⇒ min+ min+ ⇒ CP-nets
+≺ < < ≺, ∼
+≻ > > ≻, ∼
+∼ <, >, = = =, ∼
+Since the min+ approximation is a total ordering, it is a lin￾earization of the original partial ordering. In compensation,
+however, preferential comparison is now linear time.
+4.2 SLO soft constraints
+We also consider a different semi-ring to approximate CP￾nets via soft constraints. The SLO c-semi-ring is defined as
+follows: SSLO = hA, maxs, mins,MAX,0i, where A is the
+set of sequences of n integers from 0 to MAX, MAX is the se￾quence of n elements all equal to MAX, and 0 is the sequence
+of n elements all equal to 0. The additive operator, maxs
+and the multiplicative operator, mins are defined as follows:
+given s = s1 · · · sn and t = t1 · · ·tn, si = ti
+, i = 1 ≤ k
+and sk+1 6= tk+1, then maxs(s, t) = s if sk+1 ≻ tk+1
+
+--- PAGE ---
+
+else maxs(s, t) = t; on the contrary, mins(s, t) = s if
+sk+1 ≺ tk+1 else mins(s, t) = t.
+It is easy to show that SSLO is a c-semi-ring and that the
+ordering induced by maxs on A is lexicographic ordering
+[Fargier et al., 1993]. To model a CP-net as a soft constraint
+problem based on SSLO, we set MAX equal to the cardinality
+of the largest domain - 1, and n equal to the number of soft
+constraints of the SC net. All the weights of the edges are
+set to 1. Considering the binary soft constraint on P a(X) =
+{U1 . . . Uh} and X, a tuple of assignments (u1, . . . , uh, x)
+will be assigned, as preference, the sequence of n integers:
+(MAX, MAX, . . . , MAX − i + 1, . . . , MAX). In this se￾quence, each element corresponds to a soft constraint. The
+element corresponding to the constraint on P a(X) and X is
+MAX − i + 1, where i is the distance from the top of the
+total order of the value x (i.e. we have a preference state￾ment of the form u : x1 ≻ x2 ≻ . . . xi = x ≻ x|D(X)|
+).
+In the example shown in Figure 2, all the preferences will be
+lists of four integers (0 and 1), where position i corresponds
+to constraint with weight wi
+. For example, in constraint
+weighted w3, p1 = (1, 1, 1, 1) and p2 = (1, 1, 0, 1). Given
+the pair of outcomes o1 = abcd and o2 = a
+¯bcd, the global
+preference associated with o1 is (1, 1, 1, 1), since it does not
+violate any constraint, while the preference associated with
+o2 is minS{(1, 1, 1, 1),(1, 0, 1, 1),(1, 1, 0, 1),(1, 1, 1, 1)} =
+(1, 0, 1, 1). We can conclude that o1 is better than o2.
+Similar to the comparison performed for min+ semi-ring,
+the following table compares the preference relation induced
+by the SLO semiring and that induced by the CP-net.
+CP-nets ⇒ SLO SLO ⇒ CP-nets
+≺ < < ≺, ∼
+≻ > > ≻, ∼
+= = = =
+∼ <, >
+Note that the SLO model both preserves information and
+ensures the cp-condition. The proof of this is straightforward
+and is omitted due to lack of space. The SLO model, like the
+weighted model, is very useful to answer dominance queries
+as it inherits the linear complexity from its semi-ring struc￾ture. In addition, the sequences of integers show directly the
+“goodness” of an assignment, i.e. where it actually satisfies
+the preference and where it violates it.
+4.3 Comparing the two approximations
+Given an acyclic CP-net N, let Nmin+
+c
+and NSLO
+c
+stand
+for the corresponding min+ and SLO based SC-nets respec￾tively. From the results in the previous section, we can see
+that pairs of outcomes ordered by N remain ordered the same
+way by both Nmin+
+c
+and NSLO
+c
+. On the other hand, pairs
+of outcomes incomparable in N are distributed among the
+three possibilities (equal or ordered in one the two ways) in
+Nmin+
+c
+, while being strictly ordered by NSLO
+c
+. Therefore,
+the (total) preference relation induced by Nmin+
+c
+is a less bru￾tal linearization of the partial preference relation induced by
+N, compared to that induced by NSLO
+c
+. Mapping incompa￾rability onto equality might seem more reasonable than map￾ping it onto an arbitrary strict ordering, since the choice is
+still left to the user. We might conclude that the min+ model
+is to be preferred to the SLO model, as far as approximation
+is concerned. However, maximizing the minimum reward, as
+in any fuzzy framework [Schiex, 1992], has proved its useful￾ness in problem representation. The user may therefore need
+to balance the linearization of the order and the suitability of
+the representation provided.
+5 Future Work
+We plan to use our approach in a preference elicitation sys￾tem in which we guarantee the consistency of the user prefer￾ences, and guide the user to a consistent scenario. Morover,
+we also plan to exploit the use of partially ordered prefer￾ences, as allowed in soft constraints, to better approximate
+CP nets. Finally, we intend to use machine learning tech￾niques to learn conditional preferences from comparisons of
+complete assignments.
+References
+[Bistarelli et al., 1996] S. Bistarelli, H. Fargier, U. Montanari,
+F. Ros si, T. Schiex, and G. Verfaillie. Semiring-based CSPs
+and valued CSPs: Basic properties and comparison. In Over￾Constrained Systems. 1996.
+[Bistarelli et al., 1997] S. Bistarelli, U. Montanari, and F. Rossi.
+Semiring-based Constraint Solving and Optimization. Journal
+of the ACM, 44(2):201–236, 1997.
+[Boutilier et al., 1999] C. Boutilier, R. Brafman, H. Hoos, and
+D. Poole. Reasoning with Conditional Ceteris Paribus Preference
+Statements. In Proc. of UAI-99, 1999.
+[Boutilier et al., 2001] C. Boutilier, F. Bacchus, and R. I. Brafman.
+UCP-Networks: A Directed Graphical Representation of Condi￾tional Utilities. In Proc. of UAI-01, 2001.
+[Boutilier et al., 2002] C. Boutilier, R. Brafman, C. Domshlak,
+H. Hoos, and D. Poole. CP-nets: A Tool for Representing and
+Reasoning about Conditional Ceteris Paribus Preference State￾ments. submitted for publication, 2002.
+[Domshlak and Brafman, 2002] C. Domshlak and R. Brafman. CP￾nets - Reasoning and Consistency Testing. In Proc. of KR-02,
+pages 121–132, 2002.
+[Doyle and Thomason, 1999] J. Doyle and R. H. Thomason. Back￾ground to Qualitative Decision Theory. AI Magazine, 20(2):55–
+68, 1999.
+[Doyle and Wellman, 1994] J. Doyle and M. Wellman. Represent￾ing Preferences as Ceteris Paribus Comparatives. In Proc. AAAI
+Spring Symposium on Decision-Making Planning, pages 69–75,
+1994.
+[Fargier et al., 1993] H. Fargier, J. Lang, and T. Schiex. Selecting
+preferred solutions in fuzzy constraint satisfaction problems. In
+Proc. 1st European Congress on Fuzzy and Intelligent Technolo￾gies (EUFIT), 1993.
+[Hansson, 2001] S. O. Hansson. Preference Logic. In D. M. Gab￾bay and F. Guenthner, editors, Handbook of Philosophical Logic,
+volume 4, pages 319–394. Kluwer, 2001.
+[Lang, 2002] J. Lang. From Preference Representation to Combi￾natorial Vote. In Proc. of KR-02, 2002.
+[McGeachie and Doyle, 2002] M. McGeachie and J. Doyle. Effi￾cient utility functions for ceteris paribus preferences. In Proc.
+AAAI 2002, pages 279–284, 2002.
+
+--- PAGE ---
+
+[Sabin and Weigel, 1998] D. Sabin and R. Weigel. Product Config￾uration Frameworks - A Survey. IEEE Intelligent Systems and
+their Applications, 13(4):42–49, 1998.
+[Schiex et al., 1995] T. Schiex, H. Fargier, and G. Verfaille. Valued
+Constraint Satisfaction Problems: Hard and Easy Problems. In
+Proc. of IJCAI, pages 631–637, 1995.
+[Schiex, 1992] T. Schiex. Possibilistic constraint satisfaction prob￾lems, or “How to handle soft constraints?”. In Proc. of UAI, pages
+269–275, 1992.

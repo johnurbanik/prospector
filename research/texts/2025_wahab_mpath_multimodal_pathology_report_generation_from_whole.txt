@@ -1,0 +1,259 @@
+MPATH: MULTIMODAL PATHOLOGY REPORT GENERATION FROM WHOLE SLIDE
+IMAGES
+Noorul Wahab, Nasir Rajpoot
+TIA Centre, Department of Computer Science, University of Warwick, UK
+ABSTRACT
+Automated generation of diagnostic pathology reports di￾rectly from whole slide images (WSIs) is an emerging
+direction in computational pathology. Translating high￾resolution tissue patterns into clinically coherent text re￾mains difficult due to large morphological variability and
+the complex structure of pathology narratives. We intro￾duce MPath, a lightweight multimodal framework that condi￾tions a pretrained biomedical language model (BioBART) on
+WSI-derived visual embeddings through a learned visual￾prefix prompting mechanism. Instead of end-to-end vi￾sion–language pretraining, MPath leverages foundation￾model WSI features (CONCH + Titan) and injects them
+into BioBART via a compact projection module, keeping the
+language backbone frozen for stability and data efficiency.
+MPath was developed and evaluated on the REG 2025 Grand
+Challenge dataset and ranked 4th in Test Phase 2, despite lim￾ited submission opportunities. The results highlight the po￾tential of prompt-based multimodal conditioning as a scalable
+and interpretable strategy for pathology report generation.
+Index Terms— Multimodal, Report generation, Pathol￾ogy, Language Models
+1. INTRODUCTION
+Histopathology reports play a central role in cancer diagnosis,
+treatment planning, and prognostication. Generating these
+reports requires synthesising subtle morphological findings
+with domain-specific terminology, making manual prepara￾tion time-consuming and prone to inter-observer variability.
+This has motivated growing interest in automatic report gen￾eration using machine learning.
+While progress has been made in natural image captioning
+[1] and radiology report generation [2], pathology presents
+unique challenges: WSIs are gigapixel-scale, diagnostic cues
+are heterogeneous across tissue types, and pathology narra￾tives require structured, multi-part textual reasoning.
+Recent advances in computational pathology foundation
+models including patch- and slide-level representation learn￾ers such as CONCH [3] and Titan [4] have made it possible to
+extract robust feature embeddings from WSIs without large
+task-specific datasets. Parallel progress in biomedical lan￾guage modelling (BioBERT, BioGPT, BioBART) has enabled
+more domain-appropriate generative models for medical text
+[5, 6].
+However, bridging these modalities remains an open
+problem. Many prior works rely on simple concatenation or
+fragile fully fine-tuned vision–language models, which often
+suffer from poor generalisation, catastrophic forgetting, and
+hallucination when trained on limited paired datasets.
+This work proposes MPath, a modular and data-efficient
+architecture that injects WSI-derived representations into a
+pretrained biomedical language model using visual prefix
+prompting. This avoids costly full-model fine-tuning and pre￾serves the linguistic competence of the underlying LLM. Our
+contributions are:
+1. A multimodal pipeline that integrates WSI foundation￾model embeddings with BioBART through learned visual￾prefix conditioning.
+2. A lightweight architecture that freezes the language back￾bone, requiring only a small learnable prompt encoder.
+3. A competitive evaluation on REG 2025, where MPath
+ranks 4th in Test Phase 2 despite minimal tuning rounds.
+This approach demonstrates that prompt-based multimodal
+conditioning is a promising alternative to heavy vision–language
+fusion architectures and offers a tractable path toward clini￾cally meaningful pathology report generation.
+2. MATERIALS AND METHODS
+2.1. Dataset
+All experiments were conducted on the REG 2025 Grand
+Challenge [7] dataset for pathology report generation. The
+training dataset consists of 7,385 paired WSIs and corre￾sponding diagnostic reports whereas both Test Phase 1 and
+Phase 2 consist of 1000 WSIs each without diagnostic re￾ports. The WSIs were from these seven organs: breast,
+bladder, cervix, colon, lung, prostate, and stomach. Most of
+the diagnostic reports are structured such that they contain
+organ type, sample identity, and free-text diagnostic findings.
+Phase 1 and Phase 2 contribute 20% and 80% to the final
+ranking score, respectively. As the algorithms in the final
+leaderboard were ranked according to the above weighted for
+the two phases and MPath was not submitted to Phase 1 due
+arXiv:2512.11906v1 [cs.CV] 10 Dec 2025
+
+--- PAGE ---
+
+to late start therefore, we report the results on Phase 2 only.
+For parameter tuning and model selection, we performed a
+five-fold cross-validation on the training dataset. During test￾ing, the generated pathology reports were submitted to the
+REG challenge evaluation server.
+2.2. WSI Feature Extraction and Aggregation
+WSIs were analysed using the Trident pipeline [8], extract￾ing 1024-pixel tiles at 20× magnification and encoding them
+with CONCH embeddings [3]. Global slide representations
+(768-dimensional) were obtained from the Titan foundation
+model [4], which captures large-scale tissue organisation be￾yond standard CNN-derived features. Non-tissue areas were
+excluded using GrandQC segmentation.
+2.3. Model Architecture
+The proposed BioBARTPromptModel extends the pretrained
+BioBART language model by introducing a visual prompt en￾coder that maps whole-slide image (WSI) features into the
+same embedding space as the language model’s token embed￾dings (Fig. 1). Given a WSI feature vector fWSI ∈ R
+dv , the
+encoder first computes a hidden projection h = σ
+
+W1fWSI +
+b1
+
+, where W1 ∈ R
+h×dv and σ(·) is ReLU. The projected
+vector is then linearly mapped and reshaped to form Lp pre￾fix tokens via pv = reshape
+W2h + b2
+
+, where W2 ∈
+R
+(Lpd)×h
+and the result is reshaped to pv ∈ R
+Lp×d
+(with d
+the model embedding size). These visual prefix embeddings
+pv are prepended to the token embedding sequence of the tex￾tual prompt so that the decoder conditions on image-derived
+semantics. During training, we feed either a short prompt
+such as “Pathology report:” or, with probability 0.2, an empty
+prompt to encourage robustness. The combined prefix-plus￾text embeddings are then processed by BioBART in the usual
+encoder–decoder manner to produce the report.
+2.4. Training Strategy
+All models were trained using the AdamW optimizer with
+a learning rate of 1 × 10−4
+and linear warmup scheduling.
+We used a batch size of 8 and trained for up to 100 epochs
+per fold. Early stopping was applied with patience = 20
+based on validation performance. Only the parameters of the
+prompt encoder, projection layer, and auxiliary heads were
+made trainable, keeping the backbone language model frozen
+for stability.
+2.5. Evaluaiton Metric
+The REG2025 Grand Challenge uses a composite ranking
+score that evaluates a generated pathology report against the
+reference report using four complementary criteria: Seman￾tic embedding similarity, Medical keyword overlap (Jaccard
+Fig. 1. Overview of MPath. WSI embeddings from CONCH
+and Titan are fused with auxiliary organ, sample-type, and
+finding objectives, and passed to a BioBART-based decoder
+for pathology report generation.
+index), BLEU-4, ROUGE-L F1 score (longest common sub￾sequence).
+These metrics are combined into a single weighted score
+as 0.15 × (ROUGE + BLEU) + 0.4 × KEY score + 0.3 × EMB
+3. RESULTS
+Table 1 presents the ranking of the top 5 methods from Test
+Phase 2 leaderboard. Qualitative inspection of generated
+reports revealed that the model captures essential diagnos￾tic terms such as “invasive carcinoma”, ”adenocarcinoma”,
+“microcalcification”, and “chronic inflammation”. Below
+are some ground truth reports and the reports generated by
+MPath. Compared to the reference report, MPath introduced
+the additional phrase ‘Chronic granulomatous inflammation
+with foreign body reaction’, which is not supported by the
+
+--- PAGE ---
+
+Table 1. Top 5 methods from REG2025 Test Phase 2
+Method/team name Score
+IMAGINE Lab 0.8494
+ICGI 0.8472
+ICL PathReport 0.8415
+MPath 0.8282
+PathX 0.8237
+ground-truth diagnosis. This appears to be a hallucinated
+co-occurrence pattern: the model adds plausible secondary
+inflammatory findings commonly observed in similar pathol￾ogy narratives, likely driven by weak conditionality of the
+multimodal embeddings and overgeneralisation from its pre￾trained corpus. Future work should assess whether such
+WSI-driven additions correspond to genuine but unreported
+morphological cues or represent systematic hallucinations,
+and develop mechanisms to suppress unsupported findings.
+• Ground truth: Breast, core-needle biopsy; Invasive carci￾noma of no special type, grade II (Tubule formation: 3,
+Nuclear grade: 2, Mitoses: 1)
+• MPath: Breast, core-needle biopsy; Invasive carcinoma
+of no special type, grade II (Tubule formation: 3, Nuclear
+grade: 2, Mitoses: 1)
+• Ground truth: Breast, sono-guided core biopsy; 1. Inva￾sive carcinoma of no special type, grade I (Tubule forma￾tion: 2, Nuclear grade: 2, Mitoses: 1) 2. Ductal carcinoma
+in situ 3. Microcalcification
+• MPath: Breast, sono-guided core biopsy; 1. Invasive car￾cinoma of no special type, grade II (Tubule formation: 3,
+Nuclear grade: 2, Mitoses: 1) 2. Ductal carcinoma in situ
+3. Microcalcification
+• Ground truth: Urinary bladder, transurethral resection;
+Invasive urothelial carcinoma, with involvement of subep￾ithelial connective tissue Note) The specimen includes
+muscle proper.”
+• MPath: Urinary bladder, transurethral resection; Invasive
+urothelial carcinoma, with involvement of subepithelial
+connective tissue 2. Chronic granulomatous inflammation
+with foreign body reaction Note) The specimen includes
+muscle.
+• Ground truth: Prostate, biopsy; Acinar adenocarcinoma,
+Gleason’s score 6 (3+3), grade group 1, tumor volume:
+10%
+• MPath: Prostate, biopsy; Acinar adenocarcinoma, Glea￾son’s score 7 (3+4), grade group 2 (Gleason pattern 4:
+50%), tumor volume: 5%”
+• Ground truth: Lung, biopsy; Adenocarcinoma
+• MPath: Lung, biopsy;
+Metastatic adenocarcinoma, from colon primary
+4. DISCUSSION
+This study demonstrates that visual prefix prompting provides
+an effective and parameter-efficient strategy for integrating
+whole-slide image (WSI) representations into biomedical lan￾guage models. In contrast to large-scale vision–language pre￾training or architectures that rely on deep cross-modal fusion,
+prefix-based conditioning requires training only a small set of
+parameters while leaving the underlying language model un￾touched. This design retains the linguistic competence of the
+pretrained model and offers practical benefits in biomedical
+settings, where paired multimodal datasets remain limited and
+computationally costly training regimes are often infeasible.
+The resulting framework is modular, allowing different WSI
+encoders or text decoders to be substituted without modifying
+the overall architecture, and empirically stable, as freezing the
+BioBART backbone mitigates catastrophic forgetting.
+Despite these advantages, several limitations emerged.
+First, global visual features may not provide sufficiently
+fine-grained grounding to reliably constrain the decoder, oc￾casionally allowing the model to generate findings that are
+weakly supported by the underlying image. These instances
+of hallucination highlight that prefix prompting alone can￾not fully enforce pathology-specific factuality. Additionally,
+by freezing the language model, the system cannot adapt its
+textual priors to dataset-specific writing styles or institution￾specific reporting conventions, which may hinder its ability
+to produce highly tailored outputs.
+These observations suggest important avenues for future
+work. Applying decoding methods designed to maintain fac￾tual accuracy, including constrained generation, contrastive
+decoding, and hallucination-detection modules, can help
+reduce unsupported statements. Enhancing the visual repre￾sentation through hierarchical modeling that jointly captures
+patch-level and slide-level cues could provide more detailed
+clinical grounding. Complementary fine-tuning strategies,
+such as parameter-efficient adapters or LoRA modules,
+may allow the language model to align more closely with
+pathology-specific terminology without sacrificing modu￾larity. Furthermore, cross-modal alignment objectives, in￾cluding CLIP-style contrastive losses, could strengthen the
+coupling between visual and textual semantics. Extending
+the system to structured report generation, where outputs are
+explicitly decomposed into fields such as organ, sample type,
+and diagnosis, may further reduce ambiguity and improve
+clinical utility. Finally, scaling to larger and more diverse
+multimodal datasets will be essential for building robust
+and generalisable models capable of supporting real-world
+pathology workflows.
+5. CONCLUSION
+We introduced a multimodal framework that unifies visual
+and textual modalities for pathology report generation. By
+
+--- PAGE ---
+
+leveraging prompt-based conditioning, auxiliary supervision,
+and robust training strategies, the proposed system demon￾strates competitive performance on the REG 2025 Grand
+Challenge. These results underscore the promise of prompt￾driven multimodal learning for scalable and explainable med￾ical report generation.
+6. ACKNOWLEDGMENTS
+Thanks to the organisers of REG2025 for ogranising the chal￾lenge and sharing the datasets. Thanks also goes to Salinder
+Tandi for their system administrative help and to TIA Centre
+and Department of Computer Science, University of Warwick
+for providing computational resources for the experiments.
+7. REFERENCES
+[1] Oriol Vinyals, Alexander Toshev, Samy Bengio, and Du￾mitru Erhan, “Show and tell: A neural image caption
+generator,” in Proceedings of the IEEE conference on
+computer vision and pattern recognition, 2015, pp. 3156–
+3164.
+[2] Baoyu Jing, Pengtao Xie, and Eric Xing, “On the au￾tomatic generation of medical imaging reports,” in Pro￾ceedings of the 56th annual meeting of the association for
+computational linguistics (volume 1: long papers), 2018,
+pp. 2577–2586.
+[3] Ming Y Lu, Bowen Chen, Drew FK Williamson,
+Richard J Chen, Ivy Liang, Tong Ding, Guillaume
+Jaume, Igor Odintsov, Long Phi Le, Georg Gerber, et al.,
+“A visual-language foundation model for computational
+pathology,” Nature medicine, vol. 30, no. 3, pp. 863–874,
+2024.
+[4] Tong Ding, Sophia J Wagner, Andrew H Song, Richard J
+Chen, Ming Y Lu, Andrew Zhang, Anurag J Vaidya,
+Guillaume Jaume, Muhammad Shaban, Ahrong Kim,
+et al., “A multimodal whole-slide foundation model for
+pathology,” Nature medicine, pp. 1–13, 2025.
+[5] Mike Lewis, Yinhan Liu, Naman Goyal, Marjan
+Ghazvininejad, Abdelrahman Mohamed, Omer Levy,
+Veselin Stoyanov, and Luke Zettlemoyer, “Bart: Denois￾ing sequence-to-sequence pre-training for natural lan￾guage generation, translation, and comprehension,” in
+Proceedings of the 58th annual meeting of the associa￾tion for computational linguistics, 2020, pp. 7871–7880.
+[6] Jinhyuk Lee, Wonjin Yoon, Sungdong Kim, Donghyeon
+Kim, Sunkyu Kim, Chan Ho So, and Jaewoo Kang,
+“Biobert: a pre-trained biomedical language representa￾tion model for biomedical text mining,” Bioinformatics,
+vol. 36, no. 4, pp. 1234–1240, 2020.
+[7] “Reg 2025 grand challenge homepage.,” https://
+reg2025.grand-challenge.org//, 2025, Ac￾cessed: 2025-11-12.
+[8] Andrew Zhang, Guillaume Jaume, Anurag Vaidya, Tong
+Ding, and Faisal Mahmood, “Accelerating data process￾ing and benchmarking of ai models for pathology,” arXiv
+preprint arXiv:2502.06750, 2025.
