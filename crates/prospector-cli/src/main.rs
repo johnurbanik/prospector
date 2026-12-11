@@ -284,8 +284,8 @@ fn print_usage() {
            prospector demo --check [--json]           Run all solver kernels on the built-in demo\n\
            prospector compile <file.json> [--target human|agent] [--format <...>]\n\
            prospector check <file.json> [--json]      Unified feasibility / conflict / DSM / STNU check\n\
-           prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock|openai-compat> [--model <m>] [--base-url <url>] [--api-key <k>] [--bundle <n>] --out <state.json>\n\
-           prospector session step --state <state.json> --answer <text> --provider <...> [--model <m>] [--base-url <url>] [--bundle <n>]\n\
+           prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock|openai-compat> [--model <m>] [--base-url <url>] [--api-key <k>] [--bundle <n>] [--tool-calling] --out <state.json>\n\
+           prospector session step --state <state.json> --answer <text> --provider <...> [--model <m>] [--base-url <url>] [--bundle <n>] [--tool-calling]\n\
            prospector session finalize --state <state.json> --target <human|agent|both> [--format <auto|recipe|shortlist|gdd|slides|spec|decision|agent-bundle|custom:...>] [--polish --provider <...>] [--brain-dir <path> --brain-scope <scope>] (on session init)\n\
            prospector brain list [--dir <path>] [--scope <scope>] [--json]\n\
            prospector brain resolve --scope <scope> [--dir <path>] [--json]\n\
@@ -493,15 +493,21 @@ fn save_state(path: &str, state: &ElicitationSessionState) -> Result<(), String>
 /// Build an LLM provider from CLI flags, falling back to session-stored
 /// provider/model/base_url (session step/finalize inherit init settings).
 fn make_provider(args: &[String], fallback_provider: Option<String>, fallback_model: Option<String>, fallback_base_url: Option<String>) -> Result<LlmProvider, String> {
+    make_provider_tool(args, fallback_provider, fallback_model, fallback_base_url, false)
+}
+
+fn make_provider_tool(args: &[String], fallback_provider: Option<String>, fallback_model: Option<String>, fallback_base_url: Option<String>, fallback_tool_calling: bool) -> Result<LlmProvider, String> {
     let provider_raw = flag_value(args, "--provider").or(fallback_provider).unwrap_or_else(|| "pi".to_string());
     let model = flag_value(args, "--model").or(fallback_model);
     let base_url = flag_value(args, "--base-url").or(fallback_base_url);
     let api_key = flag_value(args, "--api-key");
-    if base_url.is_none() && api_key.is_none() {
-        LlmProvider::new(&provider_raw, model)
+    let provider = if base_url.is_none() && api_key.is_none() {
+        LlmProvider::new(&provider_raw, model)?
     } else {
-        LlmProvider::new_with(&provider_raw, model, base_url, api_key)
-    }
+        LlmProvider::new_with(&provider_raw, model, base_url, api_key)?
+    };
+    let tool_calling = provider.tool_calling || fallback_tool_calling || args.iter().any(|a| a == "--tool-calling");
+    Ok(provider.with_tool_calling(tool_calling))
 }
 
 /// Parse `--bundle <n>` (orthogonal probes per turn, default 3, clamped 1..=5).
@@ -862,7 +868,7 @@ fn session_init(args: &[String]) -> ExitCode {
         Err(e) => return fail(e),
     };
     let canonical = pack.as_ref().map_or_else(|| canonical_domain(&domain_raw), |p| p.id.clone());
-    let provider = match make_provider(args, None, None, None) { Ok(p) => p, Err(e) => return fail(e) };
+    let provider = match make_provider_tool(args, None, None, None, false) { Ok(p) => p, Err(e) => return fail(e) };
     let model = provider.model.clone();
     // Phase 2.2: optional ancestor-resolved Personal Brain priors.
     // `--brain-dir` without `--brain-scope` resolves scope `root`.
@@ -894,6 +900,7 @@ fn session_init(args: &[String]) -> ExitCode {
     state.provider = provider.kind_name().to_string();
     state.model = model;
     state.base_url = provider.base_url();
+    state.tool_calling = provider.tool_calling;
     if let Some(n) = bundle_size {
         state.probe_bundle_size = n;
         // Re-select the first turn bundle at the requested size.
@@ -923,7 +930,7 @@ fn session_step(args: &[String]) -> ExitCode {
         return emit_selection(&state, turn, &out_path);
     }
     let fallback_provider = if state.provider.is_empty() { None } else { Some(state.provider.clone()) };
-    let provider = match make_provider(args, fallback_provider, state.model.clone(), state.base_url.clone()) { Ok(p) => p, Err(e) => return fail(e) };
+    let provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling) { Ok(p) => p, Err(e) => return fail(e) };
     let model = provider.model.clone();
     match parse_bundle_size(args) { Ok(Some(n)) => state.probe_bundle_size = n, Ok(None) => {}, Err(e) => return fail(e) }
     let prompt = build_turn_prompt(&state, &answer);
@@ -932,6 +939,7 @@ fn session_step(args: &[String]) -> ExitCode {
     state.provider = provider.kind_name().to_string();
     state.model = model;
     state.base_url = provider.base_url().or_else(|| state.base_url.clone());
+    state.tool_calling = provider.tool_calling;
     let out_path = flag_value(args, "--out").unwrap_or_else(|| state_path.clone());
     if let Err(e) = save_state(&out_path, &state) { return fail(e); }
     let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
@@ -1025,10 +1033,13 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
         || flag_value(args, "--base-url").is_some();
     if !requested { return report; }
     let fallback_provider = if state.provider.is_empty() { None } else { Some(state.provider.clone()) };
-    let provider = match make_provider(args, fallback_provider, state.model.clone(), state.base_url.clone()) {
+    let mut provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling) {
         Ok(p) => p,
         Err(e) => { eprintln!("warning: finalize synthesis skipped ({e}); using deterministic report"); return report; }
     };
+    // Prose synthesis must never come back as tool_calls: tools off here
+    // even when the elicitation turns used --tool-calling.
+    provider.tool_calling = false;
     if provider.kind_name() == "mock" { return report; }
     let diag = WorkspaceSolver::new().analyze(&state.graph);
     let brief = build_solver_brief(state, &diag);

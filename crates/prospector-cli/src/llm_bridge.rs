@@ -157,6 +157,367 @@ impl LlmProviderKind {
 pub struct LlmProvider {
     pub kind: LlmProviderKind,
     pub model: Option<String>,
+    /// Native OpenAI `tools`/`tool_calls` enabled (`--tool-calling` or
+    /// `PROSPECTOR_TOOL_CALLING=1`). Only affects the openai-compat
+    /// transport; tool_calls in a response are handled automatically
+    /// even when this is false.
+    pub tool_calling: bool,
+}
+
+fn tool_calling_env_default() -> bool {
+    std::env::var("PROSPECTOR_TOOL_CALLING")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+/// Native OpenAI tool definitions for Elicitation v3 (openai-compat only).
+/// Seven tiny 1-2 argument tools mapping 1:1 onto Micro-DSL directives /
+/// [`AtomicFacts`] fields; sent only when `--tool-calling` is enabled.
+pub fn atomic_tool_definitions() -> serde_json::Value {
+    fn tool(name: &str, description: &str, properties: serde_json::Value, required: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                    "additionalProperties": false,
+                },
+            },
+        })
+    }
+    serde_json::json!([
+        tool("add_archetype", "Add one concrete end-to-end archetype option.", serde_json::json!({
+            "name": {"type": "string", "description": "Concrete archetype name"},
+            "description": {"type": "string", "description": "How it works and its core tradeoff"}
+        }), &["name", "description"]),
+        tool("add_veto", "Add one non-negotiable requirement or hard constraint.", serde_json::json!({
+            "text": {"type": "string", "description": "The veto in one plain sentence"}
+        }), &["text"]),
+        tool("set_cap", "Set one numeric cap. cap format: <num> <unit> HARD or SOFT.", serde_json::json!({
+            "metric": {"type": "string", "description": "Metric being capped, e.g. unit BOM or pilot deadline"},
+            "cap": {"type": "string", "description": "<num> <unit> HARD (or SOFT)"}
+        }), &["metric", "cap"]),
+        tool("reject_option", "Record one candidate ruled out and why it fails.", serde_json::json!({
+            "option": {"type": "string", "description": "Rejected candidate"},
+            "reason": {"type": "string", "description": "Why it fails"}
+        }), &["option", "reason"]),
+        tool("add_warrant", "Record one unspoken assumption behind a claim.", serde_json::json!({
+            "claim": {"type": "string", "description": "The claim relying on the assumption"},
+            "assumption": {"type": "string", "description": "What is assumed, or what could break it"}
+        }), &["claim", "assumption"]),
+        tool("add_lead_time", "Record one lead/prep window. window format: <min>..<max> <unit>.", serde_json::json!({
+            "task": {"type": "string", "description": "Task with the lead/prep window"},
+            "window": {"type": "string", "description": "<min>..<max> <unit>"}
+        }), &["task", "window"]),
+        tool("ask_user", "Ask the user one crisp high-leverage question.", serde_json::json!({
+            "question": {"type": "string", "description": "One sharp natural question"}
+        }), &["question"]),
+    ])
+}
+
+fn clean_tool_text(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn tool_arg_str(args: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| match args.get(*k) {
+        Some(serde_json::Value::String(v)) => {
+            let c = clean_tool_text(v);
+            (!c.is_empty()).then_some(c)
+        }
+        Some(serde_json::Value::Number(v)) => Some(v.to_string()),
+        _ => None,
+    })
+}
+
+fn tool_arg_f64(args: &serde_json::Value, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|k| match args.get(*k) {
+        Some(serde_json::Value::Number(v)) => v.as_f64().filter(|x| x.is_finite()),
+        Some(serde_json::Value::String(v)) => v.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
+        _ => None,
+    })
+}
+
+fn tool_arg_bool(args: &serde_json::Value, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|k| match args.get(*k) {
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(serde_json::Value::String(v)) => match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "hard" | "1" | "yes" => Some(true),
+            "false" | "soft" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn fmt_tool_number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.4}").trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Salvage one string field from truncated tool-argument JSON (a small
+/// model cut mid-arguments): scan for `"key" : "..."`, tolerating a
+/// missing closing quote at end-of-input.
+fn extract_tool_arg_string(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = raw.find(&needle)? + needle.len();
+    let rest = raw[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let mut chars = rest.chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in chars {
+        if escaped {
+            out.push(match ch { 'n' => '\n', 't' => '\t', 'r' => '\r', other => other });
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    let cleaned = clean_tool_text(&out);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn parse_tool_arguments(raw: &str) -> serde_json::Value {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        return v;
+    }
+    const KEYS: &[&str] = &[
+        "name", "description", "desc", "text", "requirement", "constraint", "veto", "metric", "cap",
+        "option", "candidate", "reason", "why", "claim", "assumption", "assumes", "task", "window",
+        "range", "question", "unit", "label", "title",
+    ];
+    let mut map = serde_json::Map::new();
+    for key in KEYS {
+        if let Some(v) = extract_tool_arg_string(raw, key) {
+            map.entry(*key).or_insert_with(|| serde_json::Value::String(v));
+        }
+    }
+    for key in ["value", "amount", "ceiling", "min", "minimum", "lower", "max", "maximum", "upper"] {
+        if let Some(v) = extract_tool_arg_string(raw, key).and_then(|s| s.parse::<f64>().ok()) {
+            map.entry(key.to_string()).or_insert_with(|| serde_json::json!(v));
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Convert one native tool call into one Micro-DSL directive line.
+/// Argument-name aliases are tolerated (small models drift); unknown
+/// tools and empty arguments yield `None`, never a panic.
+pub fn tool_call_to_micro_dsl(name: &str, args: &serde_json::Value) -> Option<String> {
+    let canonical = name
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_lowercase();
+    let line = match canonical.as_str() {
+        "add_archetype" | "archetype" => {
+            let n = tool_arg_str(args, &["name", "archetype", "title", "option", "text"]);
+            let d = tool_arg_str(args, &["description", "desc", "detail", "details", "how_it_works", "tradeoff"]);
+            match (n, d) {
+                (Some(n), Some(_d)) if n.contains("::") => n,
+                (Some(n), Some(d)) => format!("{n} :: {d}"),
+                (Some(n), None) => n,
+                (None, Some(d)) => d,
+                (None, None) => return None,
+            }
+        }
+        "add_veto" | "veto" | "add_constraint" | "constraint" => {
+            tool_arg_str(args, &["text", "requirement", "constraint", "veto", "value", "description"])?
+        }
+        "set_cap" | "cap" | "add_cap" => {
+            let metric = tool_arg_str(args, &["metric", "name", "label", "border"]);
+            let cap = tool_arg_str(args, &["cap", "text"]);
+            let unit = tool_arg_str(args, &["unit"]);
+            let hard_opt = tool_arg_bool(args, &["hard", "is_hard", "hard_limit"]);
+            let hard = hard_opt.unwrap_or(true);
+            let marker = if hard { "HARD" } else { "SOFT" };
+            let rhs = if let Some(cap) = cap {
+                if let Ok(v) = cap.parse::<f64>() {
+                    let unit = unit.clone().unwrap_or_else(|| "units".to_string());
+                    match &metric { Some(m) => format!("{m} <= {} {unit} {marker}", fmt_tool_number(v)), None => format!("{} {unit} {marker}", fmt_tool_number(v)), }
+                } else if cap.contains("<=") || metric.is_none() {
+                    cap
+                } else {
+                    format!("{} <= {cap}", metric.clone().unwrap())
+                }
+            } else if let Some(v) = tool_arg_f64(args, &["value", "amount", "ceiling", "cap_value"]) {
+                let unit = unit.clone().unwrap_or_else(|| "units".to_string());
+                match &metric {
+                    Some(m) => format!("{m} <= {} {unit} {marker}", fmt_tool_number(v)),
+                    None => format!("{} {unit} {marker}", fmt_tool_number(v)),
+                }
+            } else {
+                metric?
+            };
+            let rhs = rhs.trim().trim_start_matches("<=").trim();
+            if rhs.is_empty() { return None; }
+            // P1-4: an explicit hard argument always wins, even when the cap
+            // string already carries a unit and/or the opposite marker
+            // (`cap: "4 hours/week", hard: "soft"` ends with SOFT). With no
+            // explicit argument, append the HARD truncation sentinel when
+            // the cap string has none so the line passes P1-2 in parse_micro_dsl.
+            let mut tokens: Vec<String> = rhs.split_whitespace().map(str::to_string).collect();
+            let last_is_marker = tokens.last().is_some_and(|t| {
+                matches!(t.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | '*' | '_' | '`')).to_ascii_uppercase().as_str(), "HARD" | "SOFT")
+            });
+            match hard_opt {
+                Some(h) => {
+                    let m = if h { "HARD" } else { "SOFT" };
+                    if last_is_marker {
+                        if let Some(last) = tokens.last_mut() { *last = m.to_string(); }
+                    } else {
+                        tokens.push(m.to_string());
+                    }
+                }
+                None if !last_is_marker => tokens.push("HARD".to_string()),
+                None => {}
+            }
+            tokens.join(" ")
+        }
+        "reject_option" | "reject" | "add_rejection" => {
+            let o = tool_arg_str(args, &["option", "candidate", "name", "text"]);
+            let r = tool_arg_str(args, &["reason", "why", "description"]);
+            match (o, r) {
+                (Some(o), Some(_r)) if o.contains("::") => o,
+                (Some(o), Some(r)) => format!("{o} :: {r}"),
+                (Some(o), None) => o,
+                (None, Some(r)) => r,
+                (None, None) => return None,
+            }
+        }
+        "add_warrant" | "warrant" => {
+            let claim = tool_arg_str(args, &["claim", "text", "warrant", "name"]);
+            let assumption = tool_arg_str(args, &["assumption", "assumes", "what_could_break_it", "risk", "undercutter"]);
+            match (claim, assumption) {
+                (Some(c), Some(a)) => {
+                    if c.contains("::") {
+                        c
+                    } else {
+                        let a = a.strip_prefix("assumes ").unwrap_or(&a).to_string();
+                        format!("{c} :: assumes {a}")
+                    }
+                }
+                (Some(c), None) => c,
+                (None, Some(a)) => a,
+                (None, None) => return None,
+            }
+        }
+        "add_lead_time" | "lead_time" | "lead" | "add_lead" => {
+            let task = tool_arg_str(args, &["task", "name", "event", "text"]);
+            let window = tool_arg_str(args, &["window", "range", "duration"]);
+            match (task, window) {
+                (Some(t), Some(w)) => format!("{t} {w}"),
+                (Some(t), None) => {
+                    let min = tool_arg_f64(args, &["min", "minimum", "lower", "lower_bound"]);
+                    let max = tool_arg_f64(args, &["max", "maximum", "upper", "upper_bound"]);
+                    let unit = tool_arg_str(args, &["unit"]).unwrap_or_default();
+                    match (min, max) {
+                        (Some(lo), Some(hi)) => format!("{t} {}..{} {unit}", fmt_tool_number(lo), fmt_tool_number(hi)).trim().to_string(),
+                        _ => t,
+                    }
+                }
+                (None, Some(w)) => w,
+                (None, None) => return None,
+            }
+        }
+        "ask_user" | "ask" | "add_question" | "question" => {
+            tool_arg_str(args, &["question", "text"])?
+        }
+        _ => return None,
+    };
+    let directive = match canonical.as_str() {
+        "add_archetype" | "archetype" => "ARCHETYPE",
+        "add_veto" | "veto" | "add_constraint" | "constraint" => "VETO",
+        "set_cap" | "cap" | "add_cap" => "CAP",
+        "reject_option" | "reject" | "add_rejection" => "REJECT",
+        "add_warrant" | "warrant" => "WARRANT",
+        "add_lead_time" | "lead_time" | "lead" | "add_lead" => "LEAD",
+        _ => "ASK",
+    };
+    let line = clean_tool_text(&line);
+    if line.is_empty() { None } else { Some(format!("{directive}: {line}")) }
+}
+
+/// Extract Micro-DSL lines from every `tool_calls` entry (plus the legacy
+/// single `function_call`) in an OpenAI-compatible chat-completions
+/// response value. Returns `None` when no usable tool call is present.
+pub fn tool_calls_to_micro_dsl(value: &serde_json::Value) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut push_call = |call: &serde_json::Value| {
+        let name = call.pointer("/function/name").and_then(|v| v.as_str())
+            .or_else(|| call.get("name").and_then(|v| v.as_str()))
+            .unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        let raw_args = call.pointer("/function/arguments").or_else(|| call.get("arguments"));
+        let args = match raw_args {
+            Some(serde_json::Value::String(s)) => parse_tool_arguments(s),
+            Some(v @ serde_json::Value::Object(_)) => v.clone(),
+            Some(_) => serde_json::Value::Object(serde_json::Map::new()),
+            None => serde_json::Value::Object(serde_json::Map::new()),
+        };
+        if let Some(line) = tool_call_to_micro_dsl(name, &args)
+            && !lines.contains(&line) {
+                lines.push(line);
+            }
+    };
+    for ptr in ["/choices/0/message/tool_calls", "/choices/0/tool_calls"] {
+        if let Some(serde_json::Value::Array(calls)) = value.pointer(ptr) {
+            for call in calls {
+                push_call(call);
+            }
+        }
+    }
+    if let Some(call) = value.pointer("/choices/0/message/function_call") {
+        push_call(call);
+    }
+    if lines.is_empty() { None } else { Some(lines.join("\n")) }
+}
+
+/// True when a response carries tool_calls/function_call in any known
+/// shape (including malformed non-array shapes), used to distinguish
+/// "tool_calls present but none usable" from "no content at all".
+fn response_has_tool_calls(value: &serde_json::Value) -> bool {
+    ["/choices/0/message/tool_calls", "/choices/0/tool_calls", "/choices/0/message/function_call"]
+        .iter()
+        .any(|ptr| value.pointer(ptr).is_some())
+}
+
+/// Chat-completions request body; native tools are attached only when
+/// `use_tools` is set (opt-in `--tool-calling`).
+fn openai_compat_request_body(model: &str, prompt: &str, use_tools: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+        // Reasoning models (LFM3-1.7B) burn ~8-25k tokens in reasoning
+        // before emitting content \u{2014} an 8192 cap starved LFM3 to
+        // finish_reason=length with empty content (observed directly).
+        // 24576 bounds runaways while letting reasoning finish.
+        "max_tokens": 24576,
+    });
+    if use_tools {
+        body["tools"] = atomic_tool_definitions();
+        body["tool_choice"] = serde_json::Value::String("auto".to_string());
+    }
+    body
 }
 
 impl LlmProvider {
@@ -176,7 +537,17 @@ impl LlmProvider {
             },
             other => other,
         };
-        Ok(Self { kind, model: model.filter(|m| !m.trim().is_empty()) })
+        Ok(Self {
+            kind,
+            model: model.filter(|m| !m.trim().is_empty()),
+            tool_calling: tool_calling_env_default(),
+        })
+    }
+
+    /// Builder-style opt-in/out for native OpenAI tool calling.
+    pub fn with_tool_calling(mut self, enabled: bool) -> Self {
+        self.tool_calling = enabled;
+        self
     }
 
     pub fn kind_name(&self) -> &'static str { self.kind.as_str() }
@@ -245,25 +616,28 @@ impl LlmProvider {
     /// (cached per base_url). Lives ONLY in the CLI crate: core stays
     /// zero-network pure Rust.
     fn complete_openai_compat(&self, prompt: &str) -> Result<String, String> {
+        self.complete_openai_compat_inner(prompt, self.tool_calling)
+    }
+
+    /// Completion used by the elicitation bridge: openai-compat goes
+    /// through the tool-aware transport (tools attached only when
+    /// `--tool-calling` was given; `tool_calls` in any reply are still
+    /// converted automatically), every other provider via `complete`.
+    fn complete_for_atomic(&self, prompt: &str) -> Result<String, String> {
+        if matches!(self.kind, LlmProviderKind::OpenAiCompat { .. }) {
+            self.complete_openai_compat_inner(prompt, self.tool_calling)
+        } else {
+            self.complete(prompt)
+        }
+    }
+
+    fn complete_openai_compat_inner(&self, prompt: &str, use_tools: bool) -> Result<String, String> {
         let (base_url, api_key) = match &self.kind {
             LlmProviderKind::OpenAiCompat { base_url, api_key } => (base_url.clone(), api_key.clone()),
             _ => unreachable!("complete_openai_compat on non-compat provider"),
         };
         let model = self.resolve_openai_model(&base_url, api_key.as_deref());
-        let body = serde_json::json!({
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.2,
-            // AtomicFacts JSON content is small, but reasoning models
-            // (LFM3-1.7B) burn ~8-25k tokens in reasoning_content BEFORE
-            // emitting any content \u{2014} an 8192 cap starved LFM3 to
-            // finish_reason=length with empty content (observed directly).
-            // 24576 bounds runaways (K2-Horizon step generations once
-            // exceeded the socket read timeout uncapped against a 131k
-            // context) while letting reasoning finish. Remote frontier
-            // endpoints ignore or accept it.
-            "max_tokens": 24576,
-        }).to_string();
+        let body = openai_compat_request_body(&model, prompt, use_tools).to_string();
         let display = display_base_url(&base_url);
         let (_status, text) = http_request("POST", &base_url, "/chat/completions", api_key.as_deref(), Some(&body))?;
         let value: serde_json::Value = serde_json::from_str(&text)
@@ -275,12 +649,24 @@ impl LlmProvider {
                 _ => None,
             })
             .or_else(|| value.pointer("/choices/0/text").and_then(|t| t.as_str()).map(str::to_string))
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| format!("openai-compat at {display} returned no choices[0] content: {}", truncate(&text, 500)))?;
+            .filter(|s| !s.trim().is_empty());
+        // Native tool_calls win as structured content (converted to
+        // Micro-DSL lines); any prose/JSON content rides along after.
+        let combined = match (tool_calls_to_micro_dsl(&value), content) {
+            (Some(dsl), Some(c)) => format!("{dsl}\n{}", c.trim()),
+            (Some(dsl), None) => dsl,
+            (None, Some(c)) => c,
+            (None, None) => {
+                if response_has_tool_calls(&value) {
+                    return Err(format!("openai-compat at {display} returned tool_calls but none were usable (unknown tool or malformed arguments): {}", truncate(&text, 500)));
+                }
+                return Err(format!("openai-compat at {display} returned no choices[0] content and no tool_calls: {}", truncate(&text, 500)));
+            }
+        };
         if std::env::var_os("PROSPECTOR_DEBUG_LLM").is_some() {
-            eprintln!("[llm:openai-compat base={display} model={model}] {}", truncate(content.trim(), 6000));
+            eprintln!("[llm:openai-compat base={display} model={model}] {}", truncate(combined.trim(), 6000));
         }
-        Ok(content.trim().to_string())
+        Ok(combined.trim().to_string())
     }
 
     fn resolve_openai_model(&self, base_url: &str, api_key: Option<&str>) -> String {
@@ -300,7 +686,7 @@ impl LlmProvider {
         discovered
     }
 
-    /// Elicitation v2 bridge completion: parse AtomicFacts (the flat
+    /// Elicitation v3 bridge completion: Micro-DSL first, then AtomicFacts JSON, then legacy GraphDiff. Parse AtomicFacts (the flat
     /// 6-key schema), translate deterministically to a GraphDiff against
     /// `graph`, and return the diff. A legacy GraphDiff reply (provider
     /// ignoring the AtomicFacts prompt) is accepted as-is when non-empty.
@@ -309,7 +695,7 @@ impl LlmProvider {
     /// diff (session seeding / deterministic narrowing still apply),
     /// matching the previous GraphDiff `{}` behaviour.
     pub fn complete_atomic_or_diff(&self, prompt: &str, graph: &prospector_core::models::ProspectGraph) -> Result<prospector_core::elicitation::GraphDiff, String> {
-        use prospector_core::elicitation::{AtomicFacts, GraphDiff, facts_to_diff};
+        use prospector_core::elicitation::{AtomicFacts, GraphDiff, facts_to_diff, parse_micro_dsl};
         fn nonempty_diff(d: &GraphDiff) -> bool {
             d.title.is_some() || d.vision_statement.is_some() || !d.non_goals_add.is_empty()
                 || !d.dimensions_add.is_empty() || !d.incompatibilities_add.is_empty() || !d.nogoods_add.is_empty()
@@ -320,35 +706,45 @@ impl LlmProvider {
                 || !d.probes.is_empty() || !d.notes.is_empty()
         }
         fn attempt(raw: &str, graph: &prospector_core::models::ProspectGraph) -> Result<Option<GraphDiff>, String> {
+            // Elicitation v3 order: Micro-DSL (incl. native tool_calls
+            // already converted to Micro-DSL lines by the transport)
+            // first, then AtomicFacts JSON, then legacy GraphDiff JSON.
+            if let Some(facts) = parse_micro_dsl(raw)
+                && !facts.is_empty() { return Ok(Some(facts_to_diff(&facts, graph))); }
             if let Ok(facts) = parse_json::<AtomicFacts>(raw)
                 && !facts.is_empty() { return Ok(Some(facts_to_diff(&facts, graph))); }
             if let Ok(diff) = parse_json::<GraphDiff>(raw) {
                 if nonempty_diff(&diff) { return Ok(Some(diff)); }
                 return Ok(None);
             }
-            Err("no parseable AtomicFacts or GraphDiff JSON".to_string())
+            Err("no parseable Micro-DSL, AtomicFacts JSON, or GraphDiff JSON".to_string())
         }
-        let raw = self.complete(prompt)?;
-        match attempt(&raw, graph) {
-            Ok(Some(diff)) => Ok(diff),
-            Ok(None) => {
-                let repair = repair_prompt(prompt, "expected AtomicFacts JSON with exactly the 6 keys archetypes/constraints_or_vetoes/caps_or_borders/rejected_with_reason/unspoken_warrants/next_questions, each an array of strings", &raw);
-                let raw2 = self.complete(&repair)?;
-                match attempt(&raw2, graph) {
-                    Ok(Some(diff)) => Ok(diff),
-                    Ok(None) => Ok(GraphDiff::default()),
-                    Err(e) => Err(format!("JSON validation failed after 1 repair round: {e}")),
-                }
+        fn do_repair(
+            provider: &LlmProvider,
+            prompt: &str,
+            graph: &prospector_core::models::ProspectGraph,
+            first_err: &str,
+            bad: &str,
+        ) -> Result<GraphDiff, String> {
+            let repair = repair_atomic_prompt(prompt, first_err, bad);
+            let raw2 = provider.complete_for_atomic(&repair)
+                .map_err(|e| format!("Micro-DSL/JSON validation failed after 1 repair round: {e} (first error: {first_err})"))?;
+            match attempt(&raw2, graph) {
+                Ok(Some(diff)) => Ok(diff),
+                Ok(None) => Ok(GraphDiff::default()),
+                Err(e) => Err(format!("Micro-DSL/JSON validation failed after 1 repair round: {e} (first error: {first_err})")),
             }
-            Err(first_err) => {
-                let repair = repair_prompt(prompt, &first_err, &raw);
-                let raw2 = self.complete(&repair)?;
-                match attempt(&raw2, graph) {
-                    Ok(Some(diff)) => Ok(diff),
-                    Ok(None) => Ok(GraphDiff::default()),
-                    Err(e) => Err(format!("JSON validation failed after 1 repair round: {e} (first error: {first_err})")),
-                }
-            }
+        }
+        match self.complete_for_atomic(prompt) {
+            // Transport-level empty/unusable replies (e.g. only unknown or
+            // malformed tool_calls) take the same 1-step repair path as
+            // unparseable content, carrying the accurate error along.
+            Err(e) => do_repair(self, prompt, graph, &e, ""),
+            Ok(raw) => match attempt(&raw, graph) {
+                Ok(Some(diff)) => Ok(diff),
+                Ok(None) => do_repair(self, prompt, graph, "expected Micro-DSL lines (ARCHETYPE/VETO/CAP/LEAD/REJECT/WARRANT/ASK, DELTA ONLY) or AtomicFacts JSON", &raw),
+                Err(first_err) => do_repair(self, prompt, graph, &first_err, &raw),
+            },
         }
     }
 
@@ -1297,6 +1693,13 @@ fn normalize_value(v: &mut serde_json::Value) {
 
 /// Deterministic repair prompt: original request (truncated), the exact
 /// validation error, and the offending output (truncated).
+/// Repair prompt for the elicitation bridge (v3): ask for Micro-DSL
+/// delta lines (or native tool calls), not JSON. The generic
+/// `repair_prompt` JSON wording stays for `complete_json` callers.
+pub fn repair_atomic_prompt(original: &str, error: &str, bad_output: &str) -> String {
+    format!("REPAIR: your previous reply had no usable elicitation facts.\nVALIDATION_ERROR: {}\n\nORIGINAL_REQUEST:\n{}\n\nINVALID_REPLY:\n{}\n\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts), or native tool calls if tools are available:\nARCHETYPE: <name> :: <how it works> :: <tradeoff>\nVETO: <non-negotiable requirement>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <option> :: <why it fails>\nWARRANT: <claim> :: assumes <what could break it>\nASK: <crisp question>\nNo JSON, no prose, no markdown fences.", error, truncate(original, 9000), truncate(bad_output, 12000))
+}
+
 pub fn repair_prompt(original: &str, error: &str, bad_output: &str) -> String {
     format!("REPAIR: your previous reply was not valid JSON for the requested schema.\nVALIDATION_ERROR: {}\n\nORIGINAL_REQUEST:\n{}\n\nINVALID_REPLY:\n{}\n\nReturn ONLY one corrected JSON object matching the schema in the original request. No prose, no markdown fences.", error, truncate(original, 9000), truncate(bad_output, 12000))
 }
@@ -1587,7 +1990,7 @@ mod tests {
         assert!(facts2.rejected_with_reason[0].contains("ble_mesh"));
         // complete_atomic_or_diff happy path through the mock provider:
         // flat facts translate into an archetype dimension + hypotheses.
-        let provider = LlmProvider { kind: LlmProviderKind::Mock, model: None };
+        let provider = LlmProvider { kind: LlmProviderKind::Mock, model: None, tool_calling: false };
         let graph = prospector_core::models::ProspectGraph { id: "g".into(), title: "G".into(), domain_id: "hardware-design".into(), vision_statement: String::new(), non_goals: vec![], phase: prospector_core::models::WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![] };
         let diff = provider.complete_atomic_or_diff(t0, &graph).unwrap();
         assert!(diff.dimensions_add.iter().any(|d| d.id == "archetype" && d.options.len() == 3), "{diff:?}");
@@ -1740,7 +2143,7 @@ mod tests {
     fn provider_parse_and_command_shapes() {
         assert_eq!(LlmProviderKind::parse("PI").unwrap(), LlmProviderKind::Pi);
         assert!(LlmProviderKind::parse("gpt").is_err());
-        let pi = LlmProvider { kind: LlmProviderKind::Pi, model: Some("openrouter/meta/muse-ember-1.1:free".to_string()) };
+        let pi = LlmProvider { kind: LlmProviderKind::Pi, model: Some("openrouter/meta/muse-ember-1.1:free".to_string()), tool_calling: false };
         let (bin, args) = pi.command_for("hello").unwrap();
         assert_eq!(bin, "pi");
         assert!(args.contains(&"--no-session".to_string()) && args.contains(&"--no-tools".to_string()) && args.contains(&"--no-context-files".to_string()));
@@ -1902,4 +2305,183 @@ mod tests {
         assert!(elapsed < std::time::Duration::from_millis(2500), "waited for close: {elapsed:?}");
         handle.join().unwrap();
     }
+    /// One-shot stub server: captures the request, replies with `body`.
+    fn stub_serve_once(body: String) -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = String::from_utf8_lossy(&read_http_request(&mut stream)).into_owned();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let _ = stream.write_all(resp.as_bytes());
+            req
+        });
+        (port, handle)
+    }
+
+    fn stub_graph() -> prospector_core::models::ProspectGraph {
+        prospector_core::models::ProspectGraph { id: "g".into(), title: "G".into(), domain_id: "general".into(), vision_statement: String::new(), non_goals: vec![], phase: prospector_core::models::WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![] }
+    }
+
+    #[test]
+    fn openai_compat_micro_dsl_stub_converts_to_atomic_diff() {
+        let content = "ARCHETYPE: Alpha traybake :: oven traybake served hot :: fastest\nARCHETYPE: Beta stew :: stovetop stew reheated :: deeper flavour\nCAP: unit BOM <= 30 USD HARD\nLEAD: Custom PCBA fabrication 14..28 days\nREJECT: Wi-Fi radio :: cannot cover the orchard\nWARRANT: Hybrid cap buffers the dip :: assumes passivation stays bounded\nASK: What hard cap must not be crossed?\nCAP: budget <= 3";
+        let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":content}}]}).to_string();
+        let (port, handle) = stub_serve_once(body);
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap();
+        assert!(!provider.tool_calling);
+        let diff = provider.complete_atomic_or_diff("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS", &stub_graph()).unwrap();
+        let req = handle.join().unwrap();
+        assert!(!req.contains("\"tools\""), "tools only sent when --tool-calling: {req}");
+        let arch = diff.dimensions_add.iter().find(|d| d.id == "archetype").expect("archetype dimension from Micro-DSL");
+        assert_eq!(arch.options.len(), 2, "{arch:?}");
+        assert!(diff.borders_add.iter().any(|b| b.ceiling == 30.0 && b.unit == "USD" && b.hard_limit), "{:?}", diff.borders_add);
+        assert!(diff.temporal_links_add.iter().any(|l| l.lower == 14.0 && l.upper == 28.0), "{:?}", diff.temporal_links_add);
+        assert!(diff.arguments_add.iter().any(|a| a.argument.claim.starts_with("Rejected: Wi-Fi")), "{:?}", diff.arguments_add);
+        assert!(diff.arguments_add.iter().any(|a| a.module_id == "warrants_and_spikes"), "{:?}", diff.arguments_add);
+        assert!(diff.probes.iter().any(|pr| pr.id.starts_with("llm_atomic-")), "{:?}", diff.probes);
+    }
+
+    #[test]
+    fn openai_compat_tool_calls_stub_converts_to_atomic_diff() {
+        // Native tool_calls, tools explicitly enabled: request must carry
+        // the tool definitions and every call must land in AtomicFacts.
+        let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"c1","type":"function","function":{"name":"add_archetype","arguments":"{\"name\":\"Alpha traybake\",\"description\":\"oven traybake served hot :: fastest\"}"}},
+            {"id":"c2","type":"function","function":{"name":"set_cap","arguments":"{\"metric\":\"unit BOM\",\"cap\":\"30 USD HARD\"}"}},
+            {"id":"c3","type":"function","function":{"name":"add_lead_time","arguments":"{\"task\":\"Custom PCBA fabrication\",\"window\":\"14..28 days\"}"}},
+            {"id":"c4","type":"function","function":{"name":"reject_option","arguments":{"option":"Wi-Fi radio","reason":"cannot cover the orchard"}}},
+            {"id":"c5","type":"function","function":{"name":"add_warrant","arguments":"{\"claim\":\"Hybrid cap buffers the dip\",\"assumption\":\"passivation stays bounded\"}"}},
+            {"id":"c6","type":"function","function":{"name":"add_veto","arguments":"{\"text\":\"No peanuts anywhere\"}"}},
+            {"id":"c7","type":"function","function":{"name":"ask_user","arguments":"{\"question\":\"What hard cap must not be crossed?\"}"}}
+        ]}}]}).to_string();
+        let (port, handle) = stub_serve_once(body);
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap().with_tool_calling(true);
+        let diff = provider.complete_atomic_or_diff("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS", &stub_graph()).unwrap();
+        let req = handle.join().unwrap();
+        for needle in ["\"tools\"", "add_archetype", "set_cap", "add_lead_time", "ask_user"] {
+            assert!(req.contains(needle), "request missing {needle}: {req}");
+        }
+        let arch = diff.dimensions_add.iter().find(|d| d.id == "archetype").expect("archetype dimension from tool_calls");
+        assert_eq!(arch.options, vec!["Alpha traybake".to_string()], "{arch:?}");
+        assert!(diff.borders_add.iter().any(|b| b.ceiling == 30.0 && b.unit == "USD"), "{:?}", diff.borders_add);
+        assert!(diff.temporal_links_add.iter().any(|l| l.lower == 14.0 && l.upper == 28.0), "{:?}", diff.temporal_links_add);
+        assert!(diff.scenarios_add.iter().any(|sc| sc.stimulus.contains("peanuts")), "{:?}", diff.scenarios_add);
+        assert!(diff.arguments_add.iter().any(|a| a.argument.claim.starts_with("Rejected: Wi-Fi")), "{:?}", diff.arguments_add);
+        assert!(diff.arguments_add.iter().any(|a| a.module_id == "warrants_and_spikes" && a.argument.warrant.contains("passivation")), "{:?}", diff.arguments_add);
+        assert!(diff.probes.iter().any(|pr| pr.id.starts_with("llm_atomic-")), "{:?}", diff.probes);
+    }
+
+    #[test]
+    fn openai_compat_tool_calls_handled_automatically_without_flag() {
+        // Server returns tool_calls even though no tools were sent:
+        // conversion must still happen (automatic handling), zero panics
+        // on an unknown tool and on truncated argument JSON.
+        let body = serde_json::json!({"choices":[{"message":{"content":"","tool_calls":[
+            {"type":"function","function":{"name":"unknown_tool","arguments":"{}"}},
+            {"type":"function","function":{"name":"ask_user","arguments":"{\"question\":\"What breaks first?"}}
+        ]}}]}).to_string();
+        let (port, handle) = stub_serve_once(body);
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap();
+        assert!(!provider.tool_calling);
+        let diff = provider.complete_atomic_or_diff("prompt", &stub_graph()).unwrap();
+        let req = handle.join().unwrap();
+        assert!(!req.contains("\"tools\""), "{req}");
+        assert_eq!(diff.probes.len(), 1, "truncated ask_user salvage: {diff:?}");
+        assert!(diff.probes[0].question.contains("What breaks first"), "{:?}", diff.probes);
+        // Direct converter checks: no panics on garbage shapes.
+        assert!(tool_calls_to_micro_dsl(&serde_json::json!({"choices":[{"message":{"tool_calls":[{"function":{"name":"set_cap","arguments":{"metric":"weekly time","value":4,"unit":"hours/week","hard":false}}}]}}]})).unwrap().contains("CAP: weekly time <= 4 hours/week SOFT"));
+        assert!(tool_calls_to_micro_dsl(&serde_json::json!({"choices":[{"message":{"function_call":{"name":"functions.add_veto","arguments":"not json at all"}}}]})).is_none());
+        let defs = atomic_tool_definitions();
+        let names: Vec<&str> = defs.as_array().unwrap().iter().map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or_default()).collect();
+        assert_eq!(names, vec!["add_archetype", "add_veto", "set_cap", "reject_option", "add_warrant", "add_lead_time", "ask_user"]);
+        let no_tools = openai_compat_request_body("m", "p", false);
+        assert!(no_tools.get("tools").is_none());
+        let with_tools = openai_compat_request_body("m", "p", true);
+        assert_eq!(with_tools["tool_choice"], serde_json::json!("auto"));
+        assert_eq!(with_tools["tools"].as_array().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn set_cap_honors_explicit_hard_soft_p1() {
+        // P1-4: explicit hard wins even when the cap string carries a unit.
+        assert_eq!(
+            tool_call_to_micro_dsl("set_cap", &serde_json::json!({"metric":"weekly time","cap":"4 hours/week","hard":"soft"})),
+            Some("CAP: weekly time <= 4 hours/week SOFT".to_string()));
+        assert_eq!(
+            tool_call_to_micro_dsl("set_cap", &serde_json::json!({"metric":"weekly time","cap":"4 hours/week HARD","hard":false})),
+            Some("CAP: weekly time <= 4 hours/week SOFT".to_string()));
+        assert_eq!(
+            tool_call_to_micro_dsl("set_cap", &serde_json::json!({"metric":"unit BOM","cap":"30 USD","hard":"hard"})),
+            Some("CAP: unit BOM <= 30 USD HARD".to_string()));
+        // No explicit hard: existing marker kept; missing marker gets the HARD sentinel.
+        assert_eq!(
+            tool_call_to_micro_dsl("set_cap", &serde_json::json!({"metric":"unit BOM","cap":"30 USD SOFT"})),
+            Some("CAP: unit BOM <= 30 USD SOFT".to_string()));
+        assert_eq!(
+            tool_call_to_micro_dsl("set_cap", &serde_json::json!({"metric":"unit BOM","cap":"30 USD"})),
+            Some("CAP: unit BOM <= 30 USD HARD".to_string()));
+        // The produced line passes the P1-2 sentinel gate in parse_micro_dsl.
+        let line = tool_call_to_micro_dsl("set_cap", &serde_json::json!({"metric":"weekly time","cap":"4 hours/week","hard":"soft"})).unwrap();
+        let facts = prospector_core::elicitation::parse_micro_dsl(&line).expect("tool line parses as Micro-DSL");
+        assert_eq!(facts.caps_or_borders, vec!["weekly time <= 4 hours/week SOFT".to_string()]);
+    }
+
+    #[test]
+    fn openai_compat_unusable_tool_calls_error_is_accurate_p1() {
+        // Malformed non-array tool_calls: accurate "none were usable" error.
+        let body = serde_json::json!({"choices":[{"message":{"content":"","tool_calls":"bogus"}}]}).to_string();
+        let (port, handle) = stub_serve_once(body);
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap();
+        let err = provider.complete("hello").unwrap_err();
+        assert!(err.contains("tool_calls but none were usable"), "{err}");
+        assert!(!err.contains("no choices[0] content or tool_calls"), "{err}");
+        handle.join().unwrap();
+        // Unknown-tool-only reply: same accurate error.
+        let body2 = serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[{"type":"function","function":{"name":"nope_tool","arguments":"{}"}}]}}]}).to_string();
+        let (port2, handle2) = stub_serve_once(body2);
+        let provider2 = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port2}/v1")), None).unwrap();
+        let err2 = provider2.complete("hello").unwrap_err();
+        assert!(err2.contains("tool_calls but none were usable"), "{err2}");
+        handle2.join().unwrap();
+        // No content and no tool_calls at all: the other accurate branch.
+        let body3 = serde_json::json!({"choices":[{"message":{"content":""}}]}).to_string();
+        let (port3, handle3) = stub_serve_once(body3);
+        let provider3 = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port3}/v1")), None).unwrap();
+        let err3 = provider3.complete("hello").unwrap_err();
+        assert!(err3.contains("no choices[0] content and no tool_calls"), "{err3}");
+        handle3.join().unwrap();
+    }
+
+    #[test]
+    fn openai_compat_unusable_tool_calls_trigger_repair_p1() {
+        // P1-3: only-unknown-tool_calls first reply must enter the 1-step
+        // repair (second request carries the REPAIR prompt) and succeed.
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let first = serde_json::json!({"choices":[{"message":{"content":"","tool_calls":[{"type":"function","function":{"name":"nope_tool","arguments":"{}"}}]}}]}).to_string();
+        let second = serde_json::json!({"choices":[{"message":{"content":"ARCHETYPE: Real arch :: works :: trades\nASK: Which cap must hold?"}}]}).to_string();
+        let handle = std::thread::spawn(move || {
+            let mut seen: Vec<String> = Vec::new();
+            for body in [first, second] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = String::from_utf8_lossy(&read_http_request(&mut stream)).into_owned();
+                seen.push(req);
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            seen
+        });
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap();
+        let diff = provider.complete_atomic_or_diff("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS", &stub_graph()).unwrap();
+        let seen = handle.join().unwrap();
+        assert_eq!(seen.len(), 2, "exactly one repair round: {seen:?}");
+        assert!(seen[1].contains("REPAIR:"), "second request is the repair prompt: {}", seen[1]);
+        assert!(seen[1].contains("tool_calls but none were usable"), "accurate first error carried into repair: {}", seen[1]);
+        let arch = diff.dimensions_add.iter().find(|d| d.id == "archetype").expect("archetype from repaired reply");
+        assert_eq!(arch.options, vec!["Real arch".to_string()], "{arch:?}");
+    }
+
 }
