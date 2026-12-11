@@ -492,7 +492,7 @@ def run_prospector_cli_with_retry(binary: Path, args: list[str], attempts: int =
     raise last_error
 
 
-def provider_args(provider: str, model: str | None, base_url: str | None = None, api_key: str | None = None) -> list[str]:
+def provider_args(provider: str, model: str | None, base_url: str | None = None, api_key: str | None = None, tool_calling: bool = False) -> list[str]:
     args = ["--provider", provider]
     if model:
         args += ["--model", model]
@@ -500,6 +500,11 @@ def provider_args(provider: str, model: str | None, base_url: str | None = None,
         args += ["--base-url", base_url]
     if api_key and provider == "openai-compat":
         args += ["--api-key", api_key]
+    if tool_calling and provider == "openai-compat":
+        # Native OpenAI tools for the Prospector binary only (grill-me
+        # never sees provider_args); the binary still handles tool_calls
+        # automatically when this flag is absent.
+        args += ["--tool-calling"]
     return args
 
 
@@ -542,7 +547,7 @@ def simulate_user_answer(scenario: dict, probe_text: str, history_text: str, pro
     return call_subscription_cli(provider, prompt, model, base_url, api_key)
 
 
-def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path, base_url: str | None = None, api_key: str | None = None, user_provider: str | None = None, user_model: str | None = None, user_base_url: str | None = None, user_api_key: str | None = None) -> dict:
+def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path, base_url: str | None = None, api_key: str | None = None, user_provider: str | None = None, user_model: str | None = None, user_base_url: str | None = None, user_api_key: str | None = None, tool_calling: bool = False) -> dict:
     user_provider, user_model, user_base_url, user_api_key = _resolve_role(
         user_provider, user_model, user_base_url, user_api_key,
         fallback_provider=provider, fallback_model=model, fallback_base_url=base_url, fallback_api_key=api_key,
@@ -557,7 +562,7 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
             "session", "init",
             "--domain", scenario["domain_id"],
             "--goal", scenario["opening_prompt"],
-            *provider_args(provider, model, base_url, api_key),
+            *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling),
             "--out", state_path_str,
         ])
         init_out = extract_json_object(init_raw) or {}
@@ -584,7 +589,7 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
                     "session", "step",
                     "--state", state_path_str,
                     "--answer", answer,
-                    *provider_args(provider, model, base_url, api_key),
+                    *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling),
                 ])
             except RuntimeError as exc:
                 # Stochastic bridge failure on one turn (common for tiny
@@ -607,12 +612,12 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
             # --provider mock the binary keeps deterministic compilation.
             final_spec = run_prospector_cli(binary, [
                 "session", "finalize", "--state", state_path_str, "--target", "human", "--format", str(output_format),
-                *provider_args(provider, model, base_url, api_key),
+                *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling),
             ])
         else:
             finalize_raw = run_prospector_cli(binary, [
                 "session", "finalize", "--state", state_path_str, "--target", "both",
-                *provider_args(provider, model, base_url, api_key),
+                *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling),
             ])
             wrapper = extract_json_object(finalize_raw)
             if wrapper and "human_report" in wrapper:
@@ -821,6 +826,7 @@ def main() -> int:
     parser.add_argument("--out", default=None, help="Optional JSON output path.")
     parser.add_argument("--binary", default=None, help="Path to the prospector binary (auto-built if missing).")
     parser.add_argument("--no-judge", action="store_true", help="Skip the LLM judge; use the heuristic scorer.")
+    parser.add_argument("--tool-calling", action="store_true", help="Prospector openai-compat only: attach native OpenAI tool definitions (binary also handles tool_calls automatically without this).")
     args = parser.parse_args()
 
     scenarios = load_scenarios()
@@ -857,7 +863,7 @@ def main() -> int:
                 print(f"Running {system} on '{sid}' ({args.turns} turns via system={args.provider}/{args.model}, user={user_provider}/{user_model})...")
                 try:
                     if system == "prospector":
-                        result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
+                        result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key, tool_calling=args.tool_calling)
                     else:
                         result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
                 except Exception as exc:

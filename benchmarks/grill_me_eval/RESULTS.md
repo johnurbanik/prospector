@@ -1,3 +1,249 @@
+# Iteration 3 Results — Elicitation v3 (Micro-DSL + Native Tool Calling) vs /grill-me
+
+**Run date:** 2026-12-11 · **Branch:** `elicitation-v3-tools-line-dsl` (off `origin/main`)
+**Harness:** `benchmarks/grill_me_eval/run_eval.py --system both --turns 5`
+**Raw results:** `results/muse-ember_frontier_iter3_5turn.json`,
+`results/lfm3-1.7b-q4km_iter3_5turn.json`, `results/k2-horizon-0.9b-q4km_iter3_5turn.json`
+(6 entries each: 3 scenarios x 2 systems, all `judge_source: llm_judge`, no `run_failed`)
+
+## TL;DR (honest version)
+
+- **The north-star goal — beat `/grill-me` decisively across all 3 scenarios on
+  all models — was again NOT achieved in Iteration 3.** Frontier: Prospector
+  **0.592** vs grill-me **0.773** (gap -0.181; Iteration 2's -0.019 was measured
+  against an unusually collapsed grill-me run, see variance caveat). LFM3-1.7B:
+  Prospector **0.132** vs grill-me **0.340** (gap -0.208, worse than Iteration 2's
+  -0.159). K2-Horizon-0.9B: Prospector **0.128** vs grill-me **0.111** (+0.017 —
+  the only overall model-row win, driven by the dinner cell; Iteration 1 gap was
+  -0.152).
+- **What Iteration 3 did prove:** the Micro-DSL eliminates the structured-output
+  parse tax entirely on the wire. Every Prospector cell on every model produced
+  a spec (one early stop each on LFM dinner/game and K2 hardware/game; K2 game
+  recorded only 3 turns after a reasoning-length empty-content step failure and
+  was salvage-finalized with the graph so far). Zero JSON-repair failures caused
+  a failed run. Both tiny models emit clean one-line directives unprompted
+  (live smoke evidence below), including mid-line truncation safety.
+- **What it did not fix:** generation quality. K2 still locks Li-Po/BLE-style
+  archetypes on hardware (0.000 cell), LFM3's dinner run stopped at 4 recorded
+  turns scoring 0.108, and frontier Prospector still loses the cross-domain
+  conflict metric on all three scenarios (0.467 vs 0.767 avg) even though its
+  frontier hardware warrant jumped 0.00 -> 0.85 vs Iteration 2.
+- **Native tool calling works but was not the bench channel** (disclosed
+  below): stub-verified end to end, and LFM3 live-smoke emits exactly one
+  `add_archetype` call per response — a single fact per turn is worse than one
+  Micro-DSL message carrying every directive. The bench therefore ran the DSL
+  content channel; `tool_calls` conversion is automatic either way.
+
+## What changed in Iteration 3
+
+1. **Ultra-compact Micro-DSL (`parse_micro_dsl` in
+   `crates/prospector-core/src/elicitation.rs`).** One directive per line, zero
+   JSON braces/quoting/escaping:
+   `ARCHETYPE: <name> :: <how it works> :: <tradeoff>`, `VETO: ...`,
+   `CAP: <metric> <= <num> <unit> HARD|SOFT`, `REJECT: <option> :: <why>`,
+   `WARRANT: <claim> :: assumes <...>`, `LEAD: <task> <min>..<max> <unit>`,
+   `ASK: <question>`. Parsing is per-line: a reply truncated mid-line keeps
+   every preceding valid directive with no retry; incomplete `CAP` (no
+   explicit unit anywhere, incl. metric-id units like `schedule_days`) and
+   incomplete `LEAD` (no complete range+unit; dash ranges `5-7 days` and
+   spaced `5 - 7 weeks` tolerated as tiny-model drift) lines are dropped.
+   `LEAD` lines become temporal-constraint sentences the existing STNU parser
+   already understands; `SOFT` caps now read as soft borders. Turn-0 and
+   Turn-t prompts request ONLY Micro-DSL delta lines (strict delta-only rule:
+   never repeat unchanged facts; the last inline `0 USD HARD max`-style
+   example text is gone — caps are `<metric> <= <num> <unit> HARD`).
+   `complete_atomic_or_diff` tries Micro-DSL first, then AtomicFacts JSON,
+   then legacy GraphDiff JSON, so `--provider mock` and all pre-v3 replies
+   keep working byte-for-byte (core stays serde+toml only, zero new deps).
+2. **Native OpenAI tool calling (`crates/prospector-cli/src/llm_bridge.rs`).**
+   `--tool-calling` (or `PROSPECTOR_TOOL_CALLING=1`, persisted in session
+   state so `session step` inherits it; MCP accepts `tool_calling`) attaches
+   seven tiny 1-2-arg tools (`add_archetype`, `add_veto`, `set_cap`,
+   `reject_option`, `add_warrant`, `add_lead_time`, `ask_user`) to
+   openai-compat chat completions. `message.tool_calls` (and legacy
+   `function_call`) are converted to Micro-DSL lines and fed through the same
+   AtomicFacts translation — automatically, even when tools were not sent.
+   Truncated tool-argument JSON is salvaged field-by-field; unknown tools are
+   ignored; nothing panics. Unit tests drive local TCP stubs for both the
+   Micro-DSL content path and the tool_calls path (tools-enabled,
+   tools-disabled-automatic, truncated-arguments). Finalize prose synthesis
+   explicitly disables tools so a spec can never come back as tool calls.
+3. **Live tiny-model smokes (pre-bench, hardware goal).** LFM3-1.7B (91s):
+   full clean DSL set — 3 archetypes, 3 vetoes, 3 numeric CAPs
+   (`unit_bom_usd <= 6 USD HARD`), 3 LEADs (parenthesised `(1..2 weeks)`
+   ranges parse), REJECT/WARRANT/ASK lines. With `--tool-calling` (22s):
+   exactly ONE `add_archetype` call and nothing else — accepted as a valid
+   one-fact diff, which is precisely why the bench did not use that channel.
+   K2-Horizon-0.9B (8s): clean DSL including drift the parser now tolerates
+   (`schedule_days <= 30 HARD` with the unit in the metric id,
+   `LEAD: 3D-printing lead 5-7 days` dash range, `$15` caps). Both smokes
+   were auto-unloaded manually right after (direct binary calls bypass
+   run_eval's `finally:`).
+
+## Scorecard — Iteration 3 (0-1 per metric; B=breadth, C=conflict, W=warrant, H=held-out)
+
+### Frontier — muse-ember-1.1:free (system = user = judge)
+
+| Scenario | System | B | C | W | H | Cell mean |
+|---|---|---:|---:|---:|---:|---:|
+| hardware_sensor | grill-me | 0.33 | 0.75 | 1.00 | 1.00 | 0.770 |
+| hardware_sensor | prospector | 0.33 | 0.40 | 0.85 | 0.75 | 0.583 |
+| dinner_party_maze | grill-me | 0.67 | 0.70 | 1.00 | 0.80 | 0.792 |
+| dinner_party_maze | prospector | 0.33 | 0.50 | 0.67 | 0.80 | 0.575 |
+| game_design_unformed | grill-me | 0.33 | 0.85 | 0.85 | 1.00 | 0.757 |
+| game_design_unformed | prospector | 0.67 | 0.50 | 0.50 | 0.80 | 0.618 |
+| **avg grill-me** | | **0.443** | **0.767** | **0.950** | **0.933** | **0.773** |
+| **avg prospector** | | **0.443** | **0.467** | **0.673** | **0.783** | **0.592** |
+
+### Small local #1 — LFM3-1.7B Q4_K_M (user/judge = muse-ember)
+
+| Scenario | System | B | C | W | H | Cell mean |
+|---|---|---:|---:|---:|---:|---:|
+| hardware_sensor | grill-me | 0.00 | 0.00 | 0.00 | 0.25 | 0.062 |
+| hardware_sensor | prospector | 0.25 | 0.30 | 0.00 | 0.00 | 0.138 |
+| dinner_party_maze | grill-me | 0.33 | 0.50 | 0.67 | 0.80 | 0.575 |
+| dinner_party_maze | prospector | 0.33 | 0.10 | 0.00 | 0.00 | 0.108 |
+| game_design_unformed | grill-me | 0.00 | 0.33 | 0.40 | 0.80 | 0.383 |
+| game_design_unformed | prospector | 0.00 | 0.20 | 0.20 | 0.20 | 0.150 |
+| **avg grill-me** | | **0.110** | **0.277** | **0.357** | **0.617** | **0.340** |
+| **avg prospector** | | **0.193** | **0.200** | **0.067** | **0.067** | **0.132** |
+
+### Small local #2 — K2-Horizon-0.9B Q4_K_M (user/judge = muse-ember)
+
+| Scenario | System | B | C | W | H | Cell mean |
+|---|---|---:|---:|---:|---:|---:|
+| hardware_sensor | grill-me | 0.00 | 0.20 | 0.00 | 0.00 | 0.050 |
+| hardware_sensor | prospector | 0.00 | 0.00 | 0.00 | 0.00 | 0.000 |
+| dinner_party_maze | grill-me | 0.33 | 0.00 | 0.00 | 0.60 | 0.232 |
+| dinner_party_maze | prospector | 0.33 | 0.20 | 0.60 | 0.40 | 0.383 |
+| game_design_unformed | grill-me | 0.00 | 0.00 | 0.00 | 0.20 | 0.050 |
+| game_design_unformed | prospector | 0.00 | 0.00 | 0.00 | 0.00 | 0.000 |
+| **avg grill-me** | | **0.110** | **0.067** | **0.000** | **0.267** | **0.111** |
+| **avg prospector** | | **0.110** | **0.067** | **0.200** | **0.133** | **0.128** |
+
+Prospector wins 2 of 9 cells this iteration (LFM hardware, K2 dinner).
+**n = 1 per cell throughout — treat every delta as directional, not statistical.**
+
+## Iteration 3 vs Iteration 2 vs Iteration 1
+
+| Model | System | Iter-1 mean | Iter-2 mean | Iter-3 mean | Gap vs grill-me (Iter1 -> Iter2 -> Iter3) |
+|---|---|---:|---:|---:|---|
+| Frontier | grill-me | 0.765 | 0.566 | 0.773 | — |
+| Frontier | prospector | 0.481 | 0.547 | **0.592** | -0.284 -> -0.019 -> -0.181 |
+| LFM3-1.7B | grill-me | 0.353 | 0.387 | 0.340 | — |
+| LFM3-1.7B | prospector | 0.161 | 0.228 | **0.132** | -0.192 -> -0.159 -> -0.208 |
+| K2-0.9B | grill-me | 0.194 | n/a | 0.111 | — |
+| K2-0.9B | prospector | 0.042 | n/a | **0.128** | -0.152 -> n/a -> **+0.017** |
+
+Per-metric Prospector (Iter2 -> Iter3): Frontier B 0.387->0.443, C 0.517->0.467,
+W 0.533->0.673, H 0.750->0.783. LFM3 B 0.333->0.193, C 0.183->0.200,
+W 0.110->0.067, H 0.283->0.067. K2 vs Iter-1: B 0.000->0.110, C 0.083->0.067,
+W 0.000->0.200, H 0.083->0.133. Grill-means swing ±0.2 between iterations with
+identical setup (frontier grill hardware warrant 0.95 -> 0.00 -> 1.00 across
+iterations), so cross-iteration gaps are dominated by judge/generation variance
+on top of n=1 cells.
+
+## Key findings
+
+1. **The Micro-DSL tax is gone on both tiny models.** Live smokes show LFM3 and
+   K2 emitting complete, parseable directive sets in one message each (91s /
+   8s), and all 9 Prospector bench cells produced specs with zero
+   `run_failed`. The remaining tiny-model failures are semantic (wrong
+   archetypes locked — K2 hardware Li-Po+BLE+CNC, 0.000 cell — early EIG stops,
+   and reasoning-length empty-content turns on K2/LFM game steps that the
+   harness retry absorbed; K2 game still salvage-finalized at 3 turns).
+2. **Frontier hardware warrant recovery:** 0.00 (Iter2) -> 0.85 (Iter3) with
+   held-out 0.25 -> 0.75, the clearest single-cell DSL-era win; frontier
+   Prospector overall rose for the second straight iteration (0.481 -> 0.547
+   -> 0.592). But frontier grill-me also returned to its Iter-1 level (0.773),
+   and Prospector still loses conflict catch everywhere on frontier — the
+   solver brief is being read, the synthesis still under-names the tempting
+   infeasible candidates.
+3. **LFM3 regressed vs Iteration 2 despite cleaner parsing** (0.228 -> 0.132):
+   dinner stopped early (4 turns recorded, warrant/held-out 0.00) and game
+   held-out fell 0.20 -> 0.20 while grill-me-on-LFM3 dinner/game held-out
+   stayed 0.80. With n=1 this is variance + generation quality, not a DSL
+   parse problem — state summaries show full graphs (borders/scenarios/
+   hypotheses populated) in every cell.
+4. **K2 is the Iteration 3 bright spot:** 0.128 vs grill-me 0.111 overall,
+   warrant 0.200 vs 0.000, and the dinner cell (0.383 vs 0.232) is a clean
+   Prospector win (allergy warrant 0.60). K2 emits DSL fast and completely;
+   its ceiling is archetype quality (single-archetype Turn-0s, Li-Po locks),
+   not format compliance — the exact opposite failure profile from Iter-1.
+5. **Native tool calling is stub-proven but single-shot-shallow on real tiny
+   models.** LFM3 with `--tool-calling` returns one `add_archetype` call per
+   response (22s, rc=0, accepted as a one-fact diff). A multi-round tool loop
+   (tool results back, model continues) would be needed to match one DSL
+   message's fact density; until then the DSL content channel is the right
+   default for 0.9B-1.7B models, with tool_calls converted automatically
+   whenever a server/model does emit them.
+
+## Methodology / disclosures (Iteration 3)
+
+- Same control as Iterations 1-2: tiny rows pin user+judge to frontier
+  muse-ember; only the system varies. 5 turns, `--system both`.
+- **Bench channel disclosure:** local rows ran the Micro-DSL content channel
+  WITHOUT `--tool-calling` (see finding 5 for the live-smoke evidence).
+  `run_eval.py` gained `--tool-calling` forwarding to the Prospector binary
+  (openai-compat only) for future tool-channel runs; automatic `tool_calls`
+  handling was active in every local call regardless.
+- **Auto-unload verified:** `run_eval.py`'s `finally:` POSTs
+  `{"model": ...}` to `/models/unload` after each invocation (unchanged,
+  intact). Verified per run in logs (`Unloaded local model via POST ...`)
+  and by `GET /v1/models` afterwards — both models report `unloaded` after
+  a short settle (the router status lags the unload POST by a few seconds;
+  an immediate check can still read `loaded`). Direct-binary smokes were
+  manually unloaded the same way. No local model remains loaded at the end
+  of this iteration.
+- Reasoning-length empty content: one K2 game step and one LFM3 game step
+  returned `finish_reason: length` with reasoning-only content (the known
+  24576-token reasoning starvation); the harness retry absorbed the LFM3
+  case (6 turns recorded) and K2 game salvage-finalized at 3 turns.
+- Frontier row judge shares the system model family (self-preference caveat
+  as in Iterations 1-2). **n = 1 per cell.**
+
+## Reproduce (Iteration 3)
+
+```bash
+python3 benchmarks/grill_me_eval/run_eval.py --validate-only
+# Frontier (per scenario; merge the three outputs for the combined file)
+python3 benchmarks/grill_me_eval/run_eval.py --system both --provider pi \
+  --model openrouter/meta/muse-ember-1.1:free --turns 5 --scenario hardware_sensor \
+  --out benchmarks/grill_me_eval/results-v3/frontier_hardware_sensor.json
+
+# Tiny local, controlled (auto-unloads afterwards)
+python3 benchmarks/grill_me_eval/run_eval.py --system both \
+  --provider openai-compat --base-url http://127.0.0.1:9931/v1 \
+  --model LiquidAI/LFM3-1.7B-GGUF:Q4_K_M \
+  --user-provider pi --user-model openrouter/meta/muse-ember-1.1:free \
+  --judge-provider pi --judge-model openrouter/meta/muse-ember-1.1:free \
+  --turns 5 --scenario hardware_sensor \
+  --out benchmarks/grill_me_eval/results-v3/lfm_hardware_sensor.json
+# (repeat for dinner_party_maze, game_design_unformed; swap K2 model id)
+# Add --tool-calling to exercise the native tools channel instead of DSL content.
+```
+
+## Verification (Iteration 3)
+
+```bash
+cargo test                                    # 207 passed, 0 failed (after PR #10 P1 fixes)
+cargo clippy --all-targets -- -D warnings     # clean
+python3 benchmarks/grill_me_eval/run_eval.py --validate-only
+curl http://127.0.0.1:9931/v1/models   # both locals: status unloaded
+```
+
+Changed files: `crates/prospector-core/src/elicitation.rs` (Micro-DSL parser,
+v3 prompts, SOFT caps, persisted `tool_calling` session flag),
+`crates/prospector-cli/src/llm_bridge.rs` (Micro-DSL-first bridge, native
+tool definitions + tool_calls conversion, TCP-stub tests for both channels),
+`crates/prospector-cli/src/main.rs` (`--tool-calling` session wiring, tools
+off for finalize prose), `crates/prospector-cli/src/mcp.rs` (same wiring),
+`benchmarks/grill_me_eval/run_eval.py` (`--tool-calling` forwarding;
+auto-unload `finally:` untouched), this file, and `results/*iter3*.json`.
+No commit/push per instructions.
+
+---
+
 # Iteration 2 Results — Elicitation v2 (AtomicFacts) vs /grill-me
 
 **Run date:** 2026-12-11 · **Branch:** `elicitation-v2-beat-grill-me` (off `origin/main`)

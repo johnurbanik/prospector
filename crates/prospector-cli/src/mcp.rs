@@ -263,7 +263,7 @@ impl McpServer {
             brain_entries = entries;
         }
 
-        let provider = make_mcp_provider(args, None).map_err(|e| (-32602, e))?;
+        let provider = make_mcp_provider(args, None, false).map_err(|e| (-32602, e))?;
         let model = provider.model.clone();
         let prompt = build_turn0_prompt_with_priors(&goal, &canonical, pack.as_ref(), &brain_entries);
         let seed_graph = seed_session_graph(pack.as_ref(), &canonical, &goal);
@@ -282,6 +282,7 @@ impl McpServer {
         state.provider = provider.kind_name().to_string();
         state.model = model;
         state.base_url = provider.base_url();
+        state.tool_calling = provider.tool_calling;
 
         let session_id = format!("sess-{}", self.next_session_id);
         self.next_session_id += 1;
@@ -309,7 +310,7 @@ impl McpServer {
         // The session was removed from the store by `take_session`; every
         // fallible step below must put it back on error, or a single bad
         // provider/bundle/LLM call would silently destroy the session.
-        let provider = match make_mcp_provider(args, fallback.as_deref()) {
+        let provider = match make_mcp_provider(args, fallback.as_deref(), state.tool_calling) {
             Ok(p) => p,
             Err(e) => {
                 self.sessions.insert(session_id, state);
@@ -339,6 +340,7 @@ impl McpServer {
         state.provider = provider.kind_name().to_string();
         state.model = model;
         state.base_url = provider.base_url().or_else(|| state.base_url.clone());
+        state.tool_calling = provider.tool_calling;
         let payload = session_payload(session_id.clone(), &state);
         self.sessions.insert(session_id, state);
         Self::tool_ok(payload)
@@ -515,7 +517,7 @@ fn state_arg(args: &Value) -> Result<ElicitationSessionState, (i64, String)> {
     Err((-32602, "invalid or missing 'state' (expected ElicitationSessionState JSON)".to_string()))
 }
 
-fn make_mcp_provider(args: &Value, fallback_provider: Option<&str>) -> Result<LlmProvider, String> {
+fn make_mcp_provider(args: &Value, fallback_provider: Option<&str>, fallback_tool_calling: bool) -> Result<LlmProvider, String> {
     // MCP defaults to the offline `mock` provider so a bare tools/call never
     // hangs waiting on an external subscription CLI; pass provider="pi" etc.
     // to drive a real subscription, mirroring the session CLI flags.
@@ -525,11 +527,16 @@ fn make_mcp_provider(args: &Value, fallback_provider: Option<&str>) -> Result<Ll
     let model = str_arg(args, &["model"]);
     let base_url = str_arg(args, &["base_url", "baseUrl"]);
     let api_key = str_arg(args, &["api_key", "apiKey"]);
-    if base_url.is_none() && api_key.is_none() {
-        LlmProvider::new(&provider_raw, model)
+    let tool_calling = args.get("tool_calling").or_else(|| args.get("toolCalling"))
+        .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|sv| matches!(sv.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))))
+        .unwrap_or(fallback_tool_calling);
+    let mut provider = if base_url.is_none() && api_key.is_none() {
+        LlmProvider::new(&provider_raw, model)?
     } else {
-        LlmProvider::new_with(&provider_raw, model, base_url, api_key)
-    }
+        LlmProvider::new_with(&provider_raw, model, base_url, api_key)?
+    };
+    provider.tool_calling = provider.tool_calling || tool_calling;
+    Ok(provider)
 }
 
 fn compile_graph_result(graph: &ProspectGraph, args: &Value) -> Result<Value, (i64, String)> {

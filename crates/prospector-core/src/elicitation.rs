@@ -270,7 +270,7 @@ pub struct AtomicFacts {
     /// Hard limits / vetoes / non-negotiables, one plain sentence each.
     #[serde(default, alias = "constraints")]
     pub constraints_or_vetoes: Vec<String>,
-    /// Numeric caps with units, e.g. `"$60 USD HARD max"`, `"42 days HARD"`.
+    /// Numeric caps with units, e.g. `"<metric> <= <num> <unit> HARD"`.
     #[serde(default, alias = "caps")]
     pub caps_or_borders: Vec<String>,
     /// Candidates ruled out, `"<candidate> :: <reason it fails>"`.
@@ -303,6 +303,296 @@ impl AtomicFacts {
             + self.unspoken_warrants.len()
             + self.next_questions.len()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ultra-compact line-oriented Micro-DSL (Elicitation v3)
+// ---------------------------------------------------------------------------
+
+fn is_micro_decor(c: char) -> bool {
+    matches!(c, '#' | '*' | '_' | '`' | '>')
+}
+
+fn strip_micro_leading_decor(s: &str) -> &str {
+    s.trim_start_matches(|c: char| is_micro_decor(c) || c == '-' || c.is_whitespace())
+}
+
+/// Strip `<think>...</think>` reasoning blocks (closed, orphan-closed, or
+/// unclosed-to-EOF) so directives quoted inside reasoning can never inject
+/// hallucinated facts into the graph.
+fn strip_think_blocks(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let open = lower[i..].find("<think");
+        let close = lower[i..].find("</think");
+        match (open, close) {
+            (Some(o), Some(c)) if o < c => {
+                out.push_str(&raw[i..i + o]);
+                i += c + lower[i + c..].find('>').map(|p| p + 1).unwrap_or(8);
+            }
+            (Some(_), Some(c)) => {
+                // Stray closing tag before any opening: drop through it.
+                out.push_str(&raw[i..i + c]);
+                i += c + lower[i + c..].find('>').map(|p| p + 1).unwrap_or(8);
+            }
+            (Some(o), None) => {
+                out.push_str(&raw[i..i + o]);
+                break;
+            }
+            (None, Some(c)) => {
+                out.push_str(&raw[i..i + c]);
+                i += c + lower[i + c..].find('>').map(|p| p + 1).unwrap_or(8);
+            }
+            (None, None) => {
+                out.push_str(&raw[i..]);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Parse one Micro-DSL directive line into its canonical directive name
+/// and the cleaned value after the colon. Leading markdown decoration
+/// (`#`, `*`, `_`, backticks, bullets, numbering) and decoration around
+/// the head/colon are stripped, so `**ARCHETYPE:** x`, `**CAP**: ...`,
+/// `### VETO:` and backtick-wrapped lines all parse. Directive tags are
+/// accepted ONLY in exact UPPERCASE (`ARCHETYPE:`, `VETO:`, `CAP:`,
+/// `REJECT:`, `WARRANT:`, `LEAD:`, `ASK:`, plus aliases `CONSTRAINT:` /
+/// `QUESTION:`) so ordinary prose (`Constraint: I need to think`) can
+/// never inject facts.
+fn micro_directive(line: &str) -> Option<(&'static str, String)> {
+    let mut t = strip_micro_leading_decor(line.trim());
+    // Numbered lists (`1. ARCHETYPE: ...`) emitted by small models.
+    {
+        let digits: usize = t.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0
+            && matches!(t[digits..].chars().next(), Some('.') | Some(')'))
+        {
+            t = strip_micro_leading_decor(t[digits + 1..].trim_start());
+        }
+    }
+    let (head, rest) = t.split_once(':')?;
+    let head = head.trim().trim_matches(|c: char| is_micro_decor(c) || c.is_whitespace());
+    if head.is_empty() || head.split_whitespace().count() != 1 {
+        return None;
+    }
+    // Uppercase-only: exact match, no case folding.
+    let canonical = match head {
+        "ARCHETYPE" => "ARCHETYPE",
+        "VETO" | "CONSTRAINT" => "VETO",
+        "CAP" => "CAP",
+        "REJECT" => "REJECT",
+        "WARRANT" => "WARRANT",
+        "LEAD" => "LEAD",
+        "ASK" | "QUESTION" => "ASK",
+        _ => return None,
+    };
+    let rest = rest
+        .trim()
+        .trim_start_matches(|c: char| is_micro_decor(c) || c.is_whitespace())
+        .trim_end_matches(|c: char| is_micro_decor(c) || c.is_whitespace());
+    Some((canonical, rest.to_string()))
+}
+
+fn fmt_micro_number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.4}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn normalize_time_unit_token(token: &str) -> Option<String> {
+    let t = token
+        .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '.'))
+        .to_ascii_lowercase();
+    match t.as_str() {
+        "d" | "day" | "days" => Some("days".to_string()),
+        "wk" | "wks" | "week" | "weeks" => Some("weeks".to_string()),
+        "mo" | "month" | "months" => Some("months".to_string()),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some("hours".to_string()),
+        "min" | "mins" | "minute" | "minutes" => Some("minutes".to_string()),
+        _ => None,
+    }
+}
+
+/// Truncation sentinel for CAP lines: the last whitespace-delimited token
+/// must be exactly `HARD` or `SOFT` (whole word, punctuation-decorated
+/// forms tolerated). A reply cut mid-CAP (`unit_bom_usd <= 1`) has no
+/// sentinel and is dropped instead of becoming a bogus 1-unit HARD border.
+/// Whole-word matching keeps `hardware` from matching `hard`.
+fn cap_has_hard_soft_sentinel(text: &str) -> bool {
+    let last = text.split_whitespace().last().unwrap_or_default();
+    let word = last.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '*' | '_' | '`' | ')' | ']'));
+    word.eq_ignore_ascii_case("hard") || word.eq_ignore_ascii_case("soft")
+}
+
+/// A CAP line counts only when a number carries an explicit recognised
+/// unit (next token or attached suffix). This is the truncation guard:
+/// `CAP: budget <= 3` cut mid-line is dropped instead of becoming a
+/// bogus 3-unit border, while every preceding valid line still parses.
+fn cap_has_explicit_unit(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let tokens: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    // A metric id that itself names the unit (`schedule_days <= 30 HARD`,
+    // observed from K2-Horizon-0.9B) is explicit enough; a bare truncated
+    // `budget <= 3` still has no unit anywhere and stays dropped.
+    let metric_names_unit = tokens.iter().any(|t| {
+        t.to_ascii_lowercase()
+            .split(['_', '-'])
+            .any(|part| normalize_unit_token(part, "", &[], &lower, false).is_some() || normalize_time_unit_token(part).is_some())
+    });
+    if metric_names_unit
+        && tokens.iter().any(|t| parse_leading_number(t).is_some_and(|(v, _, _)| v.is_finite()))
+    {
+        return true;
+    }
+    for (i, token) in tokens.iter().enumerate() {
+        let Some((value, suffix, _)) = parse_leading_number(token) else { continue };
+        if !value.is_finite() {
+            continue;
+        }
+        let following: Vec<String> = tokens.iter().skip(i + 1).take(3).cloned().collect();
+        if !suffix.is_empty()
+            && normalize_unit_token(token, &suffix, &following, &lower, false).is_some()
+        {
+            return true;
+        }
+        if let Some(next) = tokens.get(i + 1)
+            && normalize_unit_token(next, "", &following, &lower, token.contains('$')).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `LEAD: <task> <min>..<max> <unit>` -> a constraint sentence the
+/// existing temporal-window parser turns into a `TemporalLink`. Lines
+/// without a complete `<min>..<max> <unit>` range (e.g. truncated
+/// mid-line) are dropped, never half-parsed.
+fn format_lead_constraint(task: &str, min: f64, max: f64, unit: &str) -> String {
+    let (lo, hi) = (min.min(max), min.max(max));
+    let range = format!("{}-{} {}", fmt_micro_number(lo), fmt_micro_number(hi), unit);
+    if task.to_ascii_lowercase().contains("lead") {
+        format!("{task} is {range}")
+    } else {
+        format!("{task} lead time is {range}")
+    }
+}
+
+fn micro_lead_to_constraint(value: &str) -> Option<String> {
+    if !value.contains("..") {
+        // Dash-range drift from tiny models (`LEAD: 3D-printing lead 5-7
+        // days`, K2-Horizon-0.9B): same complete-range requirement.
+        let tokens: Vec<&str> = value.split_whitespace().collect();
+        for i in 1..tokens.len() {
+            if tokens[i] == "-" && i + 2 < tokens.len() {
+                let lo: f64 = tokens[i - 1].trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']')).parse().ok()?;
+                let hi: f64 = tokens[i + 1].trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']')).parse().ok()?;
+                let unit = normalize_time_unit_token(tokens[i + 2])?;
+                let task = tokens[..i - 1].join(" ");
+                if task.is_empty() || lo < 0.0 || hi < 0.0 { return None; }
+                return Some(format_lead_constraint(&task, lo, hi, &unit));
+            }
+            if let Some((lo, suffix, Some(hi))) = parse_leading_number(tokens[i]) {
+                let unit_raw = if suffix.is_empty() {
+                    tokens.get(i + 1).copied().unwrap_or_default().to_string()
+                } else {
+                    suffix.clone()
+                };
+                let unit = normalize_time_unit_token(&unit_raw)?;
+                let task = tokens[..i].join(" ");
+                if task.is_empty() || lo < 0.0 || hi < 0.0 { return None; }
+                return Some(format_lead_constraint(&task, lo, hi, &unit));
+            }
+        }
+        return None;
+    }
+    let (left, right) = value.split_once("..")?;
+    let left_tokens: Vec<&str> = left.split_whitespace().collect();
+    if left_tokens.len() < 2 {
+        return None;
+    }
+    let (min, _, _) = parse_leading_number(left_tokens[left_tokens.len() - 1])?;
+    let task = left_tokens[..left_tokens.len() - 1].join(" ");
+    if task.trim().is_empty() {
+        return None;
+    }
+    let right = right.trim();
+    let (max_str, suffix) = split_leading_numeric(right);
+    if max_str.is_empty() {
+        return None;
+    }
+    let max: f64 = max_str.replace(',', "").parse().ok()?;
+    // `suffix` is everything after the max number: attached (`28days`)
+    // or the following words (`28 days`) -- either way the unit is its
+    // first whitespace-delimited token, trimmed.
+    let unit_raw = suffix.split_whitespace().next().map(str::to_string).unwrap_or_default();
+    let unit = normalize_time_unit_token(&unit_raw)?;
+    if !min.is_finite() || !max.is_finite() || min < 0.0 || max < 0.0 {
+        return None;
+    }
+    Some(format_lead_constraint(&task, min, max, &unit))
+}
+
+/// Parse the ultra-compact line-oriented Micro-DSL an LLM emits per turn
+/// (Elicitation v3) into [`AtomicFacts`]:
+///
+/// ```text
+/// ARCHETYPE: <concrete name> :: <how it works and core tradeoff>
+/// VETO: <non-negotiable requirement or hard constraint>
+/// CAP: <metric> <= <num> <unit> [HARD|SOFT]
+/// REJECT: <option> :: <why it fails>
+/// WARRANT: <claim> :: assumes <unspoken assumption / what could break it>
+/// LEAD: <task> <min>..<max> <unit>
+/// ASK: <crisp natural high-leverage question>
+/// ```
+///
+/// Zero JSON braces/quoting/escaping: each directive is one line, so a
+/// reply truncated mid-line by a 0.9B/1.7B model still yields every
+/// preceding valid directive with no retry. `<think>...</think>` blocks
+/// are stripped first and directive tags must be UPPERCASE, so prose and
+/// reasoning can never inject facts. Incomplete CAP/LEAD lines (missing
+/// unit, HARD/SOFT sentinel, or range) are dropped; other directives keep their value
+/// verbatim (cleaned) for the deterministic [`facts_to_diff`] stage.
+/// Returns `None` when no valid directive line is present, so callers
+/// fall back to AtomicFacts JSON / legacy GraphDiff JSON.
+pub fn parse_micro_dsl(raw: &str) -> Option<AtomicFacts> {
+    let cleaned = strip_think_blocks(raw);
+    let mut facts = AtomicFacts::default();
+    for line in cleaned.lines() {
+        let Some((kind, value)) = micro_directive(line) else { continue };
+        let value = clean_fact(&value);
+        if value.is_empty() {
+            continue;
+        }
+        match kind {
+            "ARCHETYPE" => facts.archetypes.push(value),
+            "VETO" => facts.constraints_or_vetoes.push(value),
+            "CAP" => {
+                if cap_has_explicit_unit(&value) && cap_has_hard_soft_sentinel(&value) {
+                    facts.caps_or_borders.push(value);
+                }
+            }
+            "REJECT" => facts.rejected_with_reason.push(value),
+            "WARRANT" => facts.unspoken_warrants.push(value),
+            "LEAD" => {
+                if let Some(constraint) = micro_lead_to_constraint(&value) {
+                    facts.constraints_or_vetoes.push(constraint);
+                }
+            }
+            "ASK" => facts.next_questions.push(value),
+            _ => {}
+        }
+    }
+    if facts.is_empty() { None } else { Some(facts) }
 }
 
 /// Deterministic cleanup of a raw LLM diff before application: trim/dedupe
@@ -502,11 +792,35 @@ fn parse_leading_number(token: &str) -> Option<(f64, String, Option<f64>)> {
         let rest = parts.next()?;
         let (b_str, suffix) = split_leading_numeric(rest);
         let b: f64 = b_str.replace(',', "").parse().ok()?;
+        if !a.is_finite() || !b.is_finite() { return None; }
         return Some((a, suffix.to_string(), Some(b)));
     }
-    let (num_str, suffix) = split_leading_numeric(t.trim_start_matches('$'));
+    let after_dollar = t.trim_start_matches('$');
+    let (num_str, suffix) = split_leading_numeric(after_dollar);
     if num_str.is_empty() { return None; }
-    let value: f64 = num_str.replace(',', "").parse().ok()?;
+    // Scientific notation (`1e3`, `1e400`): parse the full mantissa+exponent
+    // instead of misreading `1` + suffix `e400`; overflow to non-finite is
+    // rejected outright so it can never become a bogus cap value.
+    if suffix.starts_with('e') || suffix.starts_with('E') {
+        let exp_and_rest = &suffix[1..];
+        let sign_len = usize::from(exp_and_rest.starts_with(['+', '-']));
+        let digits: usize = exp_and_rest[sign_len..].chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 {
+            let exp = &exp_and_rest[..sign_len + digits];
+            let value: f64 = format!("{}e{exp}", num_str.replace(',', "")).parse().ok()?;
+            if !value.is_finite() { return None; }
+            return Some((value, exp_and_rest[sign_len + digits..].to_string(), None));
+        }
+    }
+    let mut value: f64 = num_str.replace(',', "").parse().ok()?;
+    if !value.is_finite() { return None; }
+    // k/M suffix scaling on the exact suffix only (`1.5k` -> 1500,
+    // `2M` -> 2_000_000; `kg`/`mw`/`mW` unit suffixes are unaffected).
+    value = match suffix {
+        "k" | "K" => value * 1_000.0,
+        "M" => value * 1_000_000.0,
+        _ => value,
+    };
     if !value.is_finite() { return None; }
     Some((value, suffix.to_string(), None))
 }
@@ -708,8 +1022,17 @@ fn choose_border_id(graph: &ProspectGraph, new_borders: &[ResourceBorder], unit:
 }
 
 fn is_hard_cap_text(text_lower: &str) -> bool {
+    // Iteration 3 Micro-DSL emits an explicit SOFT marker for soft caps;
+    // a soft word must read as soft (the legacy plain-cap default is hard).
+    // Whole-word matching only: `hardware` must never match `hard`.
+    let words: Vec<&str> = text_lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let hard_word = words.contains(&"hard");
+    let soft_word = words.contains(&"soft");
+    if soft_word && !hard_word {
+        return false;
+    }
     !(["roughly", "about", "around", "target", "prefer", "stretch", "flexible", "approximately", "~"].iter().any(|w| text_lower.contains(w))
-        && !text_lower.contains("hard"))
+        && !hard_word)
 }
 
 fn veto_like_text(text_lower: &str) -> bool {
@@ -1220,6 +1543,10 @@ pub struct ElicitationSessionState {
     /// OpenAI-compatible base URL when provider=openai-compat (persisted so
     /// `session step` inherits it; api keys are never persisted).
     #[serde(default)] pub base_url: Option<String>,
+    /// Native OpenAI tool calling requested (`--tool-calling`); persisted
+    /// so `session step` inherits the Turn-0 setting (default false keeps
+    /// every pre-v3 session file loadable).
+    #[serde(default)] pub tool_calling: bool,
     #[serde(default)] pub pending_probe: Option<ProbeCard>,
     /// Orthogonal probes bundled with `pending_probe` for this turn
     /// (pending probe first). Empty when nothing is pending.
@@ -1251,7 +1578,7 @@ impl ElicitationSessionState {
     pub fn new(graph: ProspectGraph, goal: impl Into<String>) -> Self {
         Self {
             graph, hypotheses: Vec::new(), turn_history: Vec::new(), diagnostics: None,
-            domain_pack: None, goal: goal.into(), provider: String::new(), model: None, base_url: None,
+            domain_pack: None, goal: goal.into(), provider: String::new(), model: None, base_url: None, tool_calling: false,
             pending_probe: None, pending_probe_bundle: Vec::new(), probe_bundle_size: DEFAULT_PROBE_BUNDLE_SIZE, candidate_probes: Vec::new(), stopped: false, confirmed_scenario_ids: Vec::new(), stop_reason: None, divergence: None, active_memory_chips: Vec::new(), ignored_memory_ids: Vec::new(), brain_scope: None,
         }
     }
@@ -1687,23 +2014,30 @@ pub fn init_session_with_memory_chips(goal: impl Into<String>, pack: Option<Doma
 // Prompt builders (deterministic, zero-network)
 // ---------------------------------------------------------------------------
 
-fn atomic_schema_hint() -> &'static str {
+fn micro_dsl_schema_hint() -> &'static str {
     // Domain-neutral placeholders ONLY: a hardcoded worked example from any
     // one domain leaks its vocabulary (parts, numbers, failure modes) into
     // unrelated runs \u{2014} observed directly when a hardware few-shot example
     // surfaced in an unrelated game-design interview (PR #9 red-team).
-    "AtomicFacts JSON keys (EXACTLY these 6, each an array of short strings, NO nested objects): archetypes[str], constraints_or_vetoes[str], caps_or_borders[str], rejected_with_reason[str], unspoken_warrants[str], next_questions[str]. Use [] for a field with nothing new. Numbers appear ONLY inside cap strings. EXAMPLE: {\"archetypes\":[\"<concrete option A> :: <how it works> :: <main tradeoff>\",\"<concrete option B> :: <how it works> :: <main tradeoff>\"],\"constraints_or_vetoes\":[\"<hard limit or veto, one sentence>\"],\"caps_or_borders\":[\"<metric> <= <num> <unit> HARD\"],\"rejected_with_reason\":[\"<candidate> :: <reason it fails>\"],\"unspoken_warrants\":[\"<assumption> ; spike: <verification>\"],\"next_questions\":[\"<sharp opening question?>\"]}"
+    // Elicitation v3: one directive per line, zero JSON braces/quoting \u{2014}
+    // roughly 5x fewer output tokens than the v2 AtomicFacts JSON blob.
+    "Micro-DSL lines (one directive per line, NOTHING else):\nARCHETYPE: <concrete option A> :: <how it works> :: <main tradeoff>\nARCHETYPE: <concrete option B> :: <how it works> :: <main tradeoff>\nVETO: <hard limit or veto, one line>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <candidate> :: <reason it fails>\nWARRANT: <claim> :: assumes <unspoken assumption or what could break it>\nASK: <sharp question?>\nOmit any line kind with nothing new. Numbers appear ONLY inside CAP and LEAD lines."
+}
+
+/// Backwards-compatible alias kept for internal callers/tests that still
+/// reference the v2 hint name; the v3 hint is Micro-DSL, not JSON.
+fn atomic_schema_hint() -> &'static str {
+    micro_dsl_schema_hint()
 }
 
 /// Compact Turn-0 Possibility Enumeration prompt, grounded in a domain pack:
 /// 3-4 concrete contrasting end-to-end archetypes upfront, key unspoken
 /// warrants and provisional caps, plus 2-3 sharp natural opening questions
-/// (hidden vetoes, budget/timeline, unspoken assumptions). Output is the
-/// flat AtomicFacts schema, not a nested GraphDiff.
+/// (hidden vetoes, budget/timeline, unspoken assumptions). Output is Micro-DSL lines (v3), not JSON.
 pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "TURN_0_POSSIBILITY_ENUMERATION");
-    let _ = writeln!(out, "You are the Prospector possibility-enumeration engine. Enumerate a possibility space BEFORE converging: propose concrete end-to-end archetypes upfront, surface unspoken warrants, and ask the sharp opening questions that reveal hidden vetoes. Do not lock decisions yet. Answer with plain short strings only \u{2014} a deterministic translator turns your facts into the solver graph.");
+    let _ = writeln!(out, "You are the Prospector possibility-enumeration engine. Enumerate a possibility space BEFORE converging: propose concrete end-to-end archetypes upfront, surface unspoken warrants, and ask the sharp opening questions that reveal hidden vetoes. Do not lock decisions yet. Reply with ONLY concise Micro-DSL delta lines (see OUTPUT FORMAT) \u{2014} a deterministic translator turns your facts into the solver graph.");
     let _ = writeln!(out, "DOMAIN_ID: {}", domain_id);
     if let Some(p) = pack {
         let _ = writeln!(out, "DOMAIN: {} — {}", p.name, one_line(&p.summary));
@@ -1729,14 +2063,15 @@ pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>
         _ => { let _ = writeln!(out, "- id=budget_usd label=Budget unit=USD hard_limit=true"); }
     }
     let _ = writeln!(out, "\nREQUIREMENTS:");
-    let _ = writeln!(out, "- archetypes (REQUIRED, 3-4 entries): each entry is ONE concrete end-to-end archetype in the form \"<short concrete name> :: <how it works, key components> :: <main tradeoff: cost/time/risk>\". The name must be a real choice a person could pick (a named dish+method, a named game loop+failure rule, a named power+radio+build path, a named study design) \u{2014} never an abstract label, a dimension name, or \"approach A\". Make the archetypes genuinely contrast on cost, timeline, environment, and failure behaviour; include at least one contrarian wildcard that breaks the obvious framing. Each archetype must also describe a concrete moment of use \u{2014} what the person actually does in the first session, job, serving or field day, what can go wrong at the worst realistic moment, and what persists afterwards; if a genre, style or category label would fit the name/description just as well, it is too abstract \u{2014} rewrite it as a concrete situation. Use the SEED_DIMENSIONS and DEFAULT_BORDERS above only as hints for what the archetypes must differ on.");
-    let _ = writeln!(out, "- constraints_or_vetoes: every hard limit, veto, non-negotiable and explicit exclusion stated in or clearly implied by the goal, one plain sentence per entry (e.g. \"No X because Y\", \"Must survive Z\"). Include operating-environment extremes and schedule/equipment limits when the goal implies them. Numbers belong here only as part of a sentence; pure numeric caps go in caps_or_borders.");
-    let _ = writeln!(out, "- caps_or_borders: numeric caps only, one per entry, ALWAYS with a number and a unit and HARD or soft, e.g. \"$60 USD HARD max total\", \"42 days HARD\", \"4 hours/week\", \"6 months\". Add a provisional cap for every DEFAULT_BORDER above when the goal lets you infer a plausible number; lead/prep/fabrication windows belong in constraints_or_vetoes as one sentence with both numbers (e.g. \"<window> is <a>-<b> <unit>\") so the solver can build the schedule.");
-    let _ = writeln!(out, "- rejected_with_reason: obvious tempting candidates that already fail a stated constraint, \"<candidate> :: <reason it fails>\" (e.g. budget bust, environment impossibility, schedule squeeze). Use [] if none is clear yet \u{2014} do not invent rejections.");
-    let _ = writeln!(out, "- unspoken_warrants (2-4 entries): hidden bridge assumptions that must hold for the archetypes to actually work, \"<assumption> ; spike: <how to verify or mitigate it>\". Name the assumption underneath values, physics, food safety, scope, or other people \u{2014} not generic risks.");
-    let _ = writeln!(out, "- next_questions (2-3 entries): sharp, natural opening questions for the human targeting (a) hidden vetoes / non-negotiables / environment extremes, (b) hard budget, timeline or equipment caps, and (c) the #1 unspoken warrant. Ask about concrete things (\u{201c}does anyone have allergies or dietary restrictions?\u{201d}, \u{201c}what temperature range must this survive?\u{201d}), never abstract labels (genre, style, \u{201c}what do you prefer?\u{201d}).");
-    let _ = writeln!(out, "- Be concise: short plain strings, no nested objects inside strings, compact JSON. Quality of archetypes/questions/warrants matters more than volume.");
-    let _ = writeln!(out, "\nOUTPUT FORMAT:\n{}\nReturn ONLY a single JSON object (AtomicFacts with exactly the 6 keys shown). No prose, no markdown fences.", atomic_schema_hint());
+    let _ = writeln!(out, "- ARCHETYPE (REQUIRED, 3-4 lines): ARCHETYPE: \"<short concrete name> :: <how it works, key components> :: <main tradeoff: cost/time/risk>\". The name must be a real choice a person could pick (a named dish+method, a named game loop+failure rule, a named power+radio+build path, a named study design) \u{2014} never an abstract label, a dimension name, or \"approach A\". Make the archetypes genuinely contrast on cost, timeline, environment, and failure behaviour; include at least one contrarian wildcard that breaks the obvious framing. Each archetype must also describe a concrete moment of use \u{2014} what the person actually does in the first session, job, serving or field day, what can go wrong at the worst realistic moment, and what persists afterwards; if a genre, style or category label would fit the name/description just as well, it is too abstract \u{2014} rewrite it as a concrete situation. Use the SEED_DIMENSIONS and DEFAULT_BORDERS above only as hints for what the archetypes must differ on.");
+    let _ = writeln!(out, "- VETO: every hard limit, veto, non-negotiable and explicit exclusion stated in or clearly implied by the goal, one plain sentence per entry (e.g. \"No X because Y\", \"Must survive Z\"). Include operating-environment extremes and schedule/equipment limits when the goal implies them. Numbers belong here only as part of a sentence; Pure numeric caps go in CAP lines.");
+    let _ = writeln!(out, "- CAP: numeric caps only, one CAP line each, ALWAYS <metric> <= <num> <unit> HARD (or SOFT). Add a provisional cap for every DEFAULT_BORDER above when the goal lets you infer a plausible number; Lead/prep/fabrication windows use LEAD lines (next bullet).");
+    let _ = writeln!(out, "- LEAD: lead/prep/fabrication windows, LEAD: <task> <min>..<max> <unit>, one line per window.");
+    let _ = writeln!(out, "- REJECT: obvious tempting candidates that already fail a stated constraint, \"<candidate> :: <reason it fails>\" (e.g. budget bust, environment impossibility, schedule squeeze). Omit REJECT lines if none is clear yet \u{2014} do not invent rejections.");
+    let _ = writeln!(out, "- WARRANT (2-4 lines): hidden bridge assumptions that must hold for the archetypes to actually work, WARRANT: <claim> :: assumes <unspoken assumption or what could break it>. Name the assumption underneath values, physics, food safety, scope, or other people \u{2014} not generic risks.");
+    let _ = writeln!(out, "- ASK (2-3 lines): sharp, natural opening questions for the human targeting (a) hidden vetoes / non-negotiables / environment extremes, (b) hard budget, timeline or equipment caps, and (c) the #1 unspoken warrant. Ask about concrete things (\u{201c}does anyone have allergies or dietary restrictions?\u{201d}, \u{201c}what temperature range must this survive?\u{201d}), never abstract labels (genre, style, \u{201c}what do you prefer?\u{201d}).");
+    let _ = writeln!(out, "- DELTA ONLY: emit each fact at most once, never repeat unchanged facts; omit a directive with nothing new. One short line per fact, no JSON.");
+    let _ = writeln!(out, "\nOUTPUT FORMAT:\n{}\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts). No JSON, no prose, no markdown fences.", atomic_schema_hint());
     out
 }
 
@@ -1773,7 +2108,7 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
     let graph = &state.graph;
     let mut out = String::new();
     let _ = writeln!(out, "TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS");
-    let _ = writeln!(out, "You are the Prospector semantic bridge. Convert the user's latest answer into flat AtomicFacts (6 string lists), grounded in the FULL conversation transcript and the 5-line Solver Diagnostic Brief below. Never invent constraints the user did not state; record deferrals as unspoken_warrants with spikes, not locks.");
+    let _ = writeln!(out, "You are the Prospector semantic bridge. Convert the user's latest answer into concise Micro-DSL delta lines, grounded in the FULL conversation transcript and the 5-line Solver Diagnostic Brief below. Never invent constraints the user did not state; record deferrals as WARRANT lines naming what could break, not locks.");
     let _ = writeln!(out, "DOMAIN_ID: {}", graph.domain_id);
     let _ = writeln!(out, "GOAL: {}", one_line(&state.goal));
     let _ = writeln!(out, "WORKSPACE: {} — {}", graph.id, one_line(&graph.title));
@@ -1869,11 +2204,11 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
     if diag.issues.is_empty() { let _ = writeln!(out, "- none"); }
     for issue in &diag.issues { let _ = writeln!(out, "- {}", truncate(issue, 300)); }
     let _ = writeln!(out, "\nINSTRUCTIONS:");
-    let _ = writeln!(out, "- Convert ONLY what the user just stated (USER_ANSWER, in light of ASKED_THIS_TURN and the transcript) into AtomicFacts \u{2014} never leave a stated fact as prose only: vetoes/non-negotiables/allergy-style prohibitions and environment extremes => constraints_or_vetoes (one sentence each, \"No X because Y\"); numeric budget/schedule/time caps the user states or confirms => caps_or_borders (number + unit + HARD, e.g. \"$60 USD HARD max\"); lead/prep/bake/build windows => constraints_or_vetoes as one sentence with both numbers (\"<window> is <a>-<b> <unit>\"); candidates the user rules out or that fail a stated constraint => rejected_with_reason (\"<candidate> :: <reason>\"); hidden assumptions the answer reveals => unspoken_warrants (\"<assumption> ; spike: <verification>\"). If the user clearly CHOSE one named archetype over another, put ONLY the chosen archetype (exact earlier name) in archetypes and each beaten alternative in rejected_with_reason as \"<alternative> :: user chose <chosen> instead\". If the answer says roughly-equal/depends/defer/not sure, do NOT force a choice and do NOT re-ask the abstract label \u{2014} instead surface concrete contrasting archetypes or boundary scenarios in next_questions (and in archetypes when a genuinely new concrete option emerges) so latent preferences surface through concrete choices.");
+    let _ = writeln!(out, "- Convert ONLY what the user just stated (USER_ANSWER, in light of ASKED_THIS_TURN and the transcript) into Micro-DSL delta lines \u{2014} never leave a stated fact as prose only: vetoes/non-negotiables/allergy-style prohibitions and environment extremes => VETO (one line each, \"No X because Y\"); numeric budget/schedule/time caps the user states or confirms => CAP (<metric> <= <num> <unit> HARD); lead/prep/bake/build windows => LEAD (<task> <min>..<max> <unit>); candidates the user rules out or that fail a stated constraint => REJECT (<candidate> :: <reason>); hidden assumptions the answer reveals => WARRANT (<claim> :: assumes <what could break it>). If the user clearly CHOSE one named archetype over another, emit ONLY the chosen archetype (exact earlier name) as an ARCHETYPE line and each beaten alternative as a REJECT line \"<alternative> :: user chose <chosen> instead\". If the answer says roughly-equal/depends/defer/not sure, do NOT force a choice and do NOT re-ask the abstract label \u{2014} instead surface concrete contrasting archetypes or boundary scenarios in ASK lines (and ARCHETYPE lines when a genuinely new concrete option emerges) so latent preferences surface through concrete choices.");
     let _ = writeln!(out, "- NEVER ask the user to confirm a budget, time, scope or equipment limit that the opening goal or transcript already states \u{2014} those are settled facts, not probes. Spend questions on hidden vetoes, solver conflicts (brief lines 1-3), warrants (line 4) and unprobed cruxes (line 5) instead.");
-    let _ = writeln!(out, "- next_questions (2-3 entries): razor-sharp natural questions grounded in BOTH the transcript and the Solver Diagnostic Brief: (a) resolve any conflict / border tail-risk / STNU squeeze from brief lines 1-3 (name the exact members, ceilings or squeezed link from the brief); (b) explicitly challenge the #1 unspoken warrant or blind spot from brief line 4 (\u{201c}what if <assumption> is false \u{2014} would you still pick X?\u{201d}); (c) confirm or probe the unprobed cruxes from brief line 5 (provisional caps, unasked veto scenarios, wide-open dimensions) with concrete contrasting archetypes or boundary cases (\u{201c}what happens if \u{2026}?\u{201d}). Reference concrete names, numbers and ceilings from the brief/transcript; never ask abstract genre/style/category labels.");
-    let _ = writeln!(out, "- Do not repeat facts already recorded in earlier turns unless the user restated or corrected them; empty lists are correct when nothing new was stated. Be concise: short plain strings, no nested objects, no numbers except inside cap/window strings.");
-    let _ = writeln!(out, "OUTPUT FORMAT:\n{}\nReturn ONLY a single JSON object (AtomicFacts with exactly the 6 keys shown). No prose, no markdown fences.", atomic_schema_hint());
+    let _ = writeln!(out, "- ASK (2-3 lines): razor-sharp natural questions grounded in BOTH the transcript and the Solver Diagnostic Brief: (a) resolve any conflict / border tail-risk / STNU squeeze from brief lines 1-3 (name the exact members, ceilings or squeezed link from the brief); (b) explicitly challenge the #1 unspoken warrant or blind spot from brief line 4 (\u{201c}what if <assumption> is false \u{2014} would you still pick X?\u{201d}); (c) confirm or probe the unprobed cruxes from brief line 5 (provisional caps, unasked veto scenarios, wide-open dimensions) with concrete contrasting archetypes or boundary cases (\u{201c}what happens if \u{2026}?\u{201d}). Reference concrete names, numbers and ceilings from the brief/transcript; never ask abstract genre/style/category labels.");
+    let _ = writeln!(out, "- DELTA ONLY: never repeat facts already recorded in earlier turns unless the user restated or corrected them; omit a directive entirely when nothing new was stated (ASK lines for the next probe are still expected). One short line per fact, no numbers except inside CAP/LEAD lines.");
+    let _ = writeln!(out, "OUTPUT FORMAT:\n{}\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts). No JSON, no prose, no markdown fences.", atomic_schema_hint());
     out
 }
 
@@ -2968,14 +3303,19 @@ mod tests {
         assert!(prompt.contains("GOAL: Design a 2-year outdoor sensor node"));
         assert!(prompt.contains("id=power_architecture") && prompt.contains("id=compute_and_rf"), "seed dims: {prompt}");
         assert!(prompt.contains("id=unit_bom_usd") && prompt.contains("id=schedule_days"), "default borders: {prompt}");
-        assert!(prompt.contains("3-4 entries"), "{prompt}");
+        assert!(prompt.contains("3-4 lines"), "{prompt}");
         assert!(prompt.contains("concrete end-to-end archetype"), "{prompt}");
         assert!(prompt.contains("contrarian wildcard"), "{prompt}");
-        assert!(prompt.contains("next_questions (2-3 entries)"), "{prompt}");
+        assert!(prompt.contains("ASK (2-3 lines)"), "{prompt}");
         assert!(prompt.contains("hidden vetoes"), "{prompt}");
-        assert!(prompt.contains("AtomicFacts JSON keys (EXACTLY these 6"), "{prompt}");
+        assert!(prompt.contains("Micro-DSL lines (one directive per line"), "{prompt}");
+        assert!(prompt.contains("ARCHETYPE: <concrete option A>"), "{prompt}");
+        assert!(prompt.contains("CAP: <metric> <= <num> <unit> HARD"), "{prompt}");
+        assert!(prompt.contains("DELTA ONLY"), "{prompt}");
         assert!(!prompt.contains("dimensions_add"), "Turn-0 prompt must not ask for nested GraphDiff: {prompt}");
-        assert!(prompt.contains("Return ONLY a single JSON object"));
+        assert!(!prompt.contains("AtomicFacts JSON keys"), "Turn-0 prompt must request Micro-DSL only, not JSON: {prompt}");
+        assert!(!prompt.contains("USD HARD max"), "v3 prompt must use '<num> <unit> HARD' with no trailing max text: {prompt}");
+        assert!(prompt.contains("Return ONLY Micro-DSL lines"));
         // Deterministic: same inputs, same prompt.
         assert_eq!(prompt, build_turn0_prompt("Design a 2-year outdoor sensor node", "hardware-design", Some(&p)));
     }
@@ -3357,13 +3697,13 @@ mod tests {
     fn prompt_contracts_require_caps_temporal_windows_and_atomicfacts_constraints() {
         let p = pack();
         let t0 = build_turn0_prompt("Design a sensor with a fabrication lead window", "hardware-design", Some(&p));
-        assert!(t0.contains("caps_or_borders"), "{t0}");
-        assert!(t0.contains("<a>-<b> <unit>"), "window placeholder: {t0}");
+        assert!(t0.contains("CAP:"), "{t0}");
+        assert!(t0.contains("<min>..<max> <unit>"), "window placeholder: {t0}");
         assert!(!t0.contains("14-28"), "hardware few-shot numbers must not leak into prompts: {t0}");
-        assert!(t0.contains("rejected_with_reason"), "{t0}");
-        assert!(t0.contains("unspoken_warrants"), "{t0}");
-        assert!(t0.contains("spike:"), "{t0}");
-        assert!(t0.contains("constraints_or_vetoes"), "{t0}");
+        assert!(t0.contains("REJECT:"), "{t0}");
+        assert!(t0.contains("WARRANT:"), "{t0}");
+        assert!(t0.contains("assumes"), "{t0}");
+        assert!(t0.contains("VETO:"), "{t0}");
         assert!(!t0.contains("dimensions_add"), "{t0}");
         let mut state = ElicitationSessionState::new(conflict_graph(), "sensor");
         state.hypotheses = vec![hyp_of("h1", "radio=lora")];
@@ -3372,8 +3712,8 @@ mod tests {
         assert!(tp.contains("SOLVER DIAGNOSTIC BRIEF (exactly 5 lines"), "{tp}");
         assert!(tp.contains("Conflicts:"), "brief line 1 in: {tp}");
         assert!(tp.contains("never leave a stated fact as prose only"), "{tp}");
-        assert!(tp.contains("caps_or_borders"), "{tp}");
-        assert!(tp.contains("rejected_with_reason"), "{tp}");
+        assert!(tp.contains("CAP (<metric> <= <num> <unit> HARD)"), "{tp}");
+        assert!(tp.contains("REJECT (<candidate>"), "{tp}");
         assert!(tp.contains("brief lines 1-3"), "{tp}");
         assert!(tp.contains("brief line 4"), "{tp}");
         assert!(tp.contains("brief line 5"), "{tp}");
@@ -3818,5 +4158,113 @@ mod tests {
         }
         assert!(t0.contains("<concrete option A>"), "{t0}");
         assert!(t0.contains("<metric> <= <num> <unit>"), "{t0}");
+        assert!(tp.contains("Return ONLY Micro-DSL lines"), "{tp}");
+        assert!(!tp.contains("USD HARD max"), "{tp}");
+    }
+
+    #[test]
+    fn micro_dsl_parses_every_directive_and_truncation_keeps_prior_lines() {
+        // A 0.9B/1.7B reply cut mid-line: the trailing CAP has no unit yet
+        // and must be dropped; every preceding valid line still parses.
+        let raw = "ARCHETYPE: Alpha traybake :: oven traybake cooked once and served hot :: fastest but no stovetop control\nVETO: No peanuts anywhere because of a severe allergy\nCAP: unit BOM <= 30 USD HARD\nCAP: weekly time <= 4 hours/week SOFT\nLEAD: Custom PCBA fabrication 14..28 days\nREJECT: Wi-Fi radio :: cannot cover the orchard on battery\nWARRANT: Hybrid cap buffers the TX dip :: assumes passivation stays bounded at -20C\nASK: What temperature range must this survive?\nCAP: budget <= 3";
+        let facts = parse_micro_dsl(raw).expect("micro-dsl facts");
+        assert_eq!(facts.archetypes.len(), 1, "{facts:?}");
+        assert!(facts.archetypes[0].starts_with("Alpha traybake ::"), "{facts:?}");
+        assert_eq!(facts.constraints_or_vetoes.len(), 2, "{facts:?}");
+        assert!(facts.constraints_or_vetoes[0].contains("peanuts"), "{facts:?}");
+        assert!(facts.constraints_or_vetoes[1].contains("14-28 days"), "LEAD becomes a temporal constraint sentence: {facts:?}");
+        assert_eq!(facts.caps_or_borders.len(), 2, "truncated CAP without unit dropped: {facts:?}");
+        assert_eq!(facts.rejected_with_reason.len(), 1, "{facts:?}");
+        assert_eq!(facts.unspoken_warrants.len(), 1, "{facts:?}");
+        assert!(facts.unspoken_warrants[0].contains("assumes passivation"), "{facts:?}");
+        assert_eq!(facts.next_questions, vec!["What temperature range must this survive?".to_string()]);
+        // Bullet/numbering decoration on UPPERCASE directives still parses.
+        let drift = parse_micro_dsl("- ARCHETYPE: Bullet option :: works :: trades\n1. ASK: Which matters more?").expect("drift micro-dsl");
+        assert_eq!(drift.archetypes.len(), 1);
+        assert_eq!(drift.next_questions.len(), 1);
+        // No directive lines -> None (caller falls back to JSON schemas).
+        assert!(parse_micro_dsl("just prose\n{\"archetypes\":[]}").is_none());
+        assert!(parse_micro_dsl("").is_none());
+        assert!(parse_micro_dsl("LEAD: task 5..").is_none(), "incomplete LEAD dropped");
+        // Tiny-model drift observed live (K2-Horizon-0.9B): metric ids
+        // naming the unit (`schedule_days <= 30 HARD`) and dash ranges
+        // (`5-7 days`, `5 - 7 weeks`) still parse.
+        let k2 = parse_micro_dsl("CAP: schedule_days <= 30 HARD\nCAP: unit_bom_usd <= $15 HARD\nLEAD: 3D-printing lead 5-7 days\nLEAD: spaced task 5 - 7 weeks").expect("k2 drift micro-dsl");
+        assert_eq!(k2.caps_or_borders.len(), 2, "{k2:?}");
+        assert_eq!(k2.constraints_or_vetoes.len(), 2, "{k2:?}");
+        assert!(k2.constraints_or_vetoes[0].contains("5-7 days"), "{k2:?}");
+        assert!(k2.constraints_or_vetoes[1].contains("5-7 weeks"), "{k2:?}");
+    }
+
+    #[test]
+    fn micro_dsl_facts_translate_to_borders_temporal_and_arguments() {
+        let raw = "ARCHETYPE: Alpha traybake :: oven traybake served hot :: fastest\nARCHETYPE: Beta stew :: stovetop stew reheated :: deeper flavour\nCAP: unit BOM <= 30 USD HARD\nCAP: weekly time <= 4 hours/week SOFT\nLEAD: Custom PCBA fabrication 14..28 days\nREJECT: Wi-Fi radio :: cannot cover the orchard on battery\nWARRANT: Hybrid cap buffers the TX dip :: assumes passivation stays bounded\nASK: What hard cap must not be crossed?";
+        let facts = parse_micro_dsl(raw).expect("micro-dsl facts");
+        let diff = facts_to_diff(&facts, &empty_graph());
+        let arch = diff.dimensions_add.iter().find(|d| d.id == "archetype").expect("archetype dimension");
+        assert_eq!(arch.options.len(), 2, "{arch:?}");
+        let bom = diff.borders_add.iter().find(|b| b.unit == "USD").expect("USD border");
+        assert_eq!(bom.ceiling, 30.0);
+        assert!(bom.hard_limit, "HARD cap stays hard: {bom:?}");
+        let weekly = diff.borders_add.iter().find(|b| b.unit == "hours/week").expect("weekly border");
+        assert_eq!(weekly.ceiling, 4.0);
+        assert!(!weekly.hard_limit, "SOFT cap must read as soft: {weekly:?}");
+        let link = diff.temporal_links_add.iter().find(|l| l.lower == 14.0 && l.upper == 28.0).expect("LEAD temporal link");
+        assert_eq!(link.kind, LinkKind::Contingent, "{link:?}");
+        assert!(diff.arguments_add.iter().any(|a| a.module_id == "rejected_options" && a.argument.claim.starts_with("Rejected: Wi-Fi")), "{:?}", diff.arguments_add);
+        assert!(diff.arguments_add.iter().any(|a| a.module_id == "warrants_and_spikes" && a.argument.warrant.contains("passivation")), "{:?}", diff.arguments_add);
+        assert!(diff.probes.iter().any(|p| p.id.starts_with("llm_atomic-")), "{:?}", diff.probes);
+    }
+
+    #[test]
+    fn micro_dsl_p1_markdown_decoration_and_think_block_stripping() {
+        // P1-1: markdown decoration around the directive head / colon.
+        let decorated = parse_micro_dsl("**ARCHETYPE:** Bold arch :: works :: trades\n**CAP**: unit BOM <= 30 USD HARD\n### VETO: No peanuts anywhere\n`ASK: Which cap must hold?`").expect("decorated micro-dsl");
+        assert_eq!(decorated.archetypes, vec!["Bold arch :: works :: trades".to_string()], "{decorated:?}");
+        assert_eq!(decorated.caps_or_borders, vec!["unit BOM <= 30 USD HARD".to_string()], "{decorated:?}");
+        assert_eq!(decorated.constraints_or_vetoes.len(), 1, "{decorated:?}");
+        assert_eq!(decorated.next_questions, vec!["Which cap must hold?".to_string()], "{decorated:?}");
+        // P1-5: <think> blocks stripped before parsing (closed and unclosed).
+        let thought = parse_micro_dsl("<think>\nARCHETYPE: Fake :: inside think\nVETO: hallucinated veto\n</think>\nARCHETYPE: Real arch :: works :: trades").expect("think-stripped micro-dsl");
+        assert_eq!(thought.archetypes.len(), 1, "{thought:?}");
+        assert!(thought.archetypes[0].starts_with("Real arch"), "{thought:?}");
+        assert!(thought.constraints_or_vetoes.is_empty(), "think-block veto must not inject: {thought:?}");
+        assert!(parse_micro_dsl("<think>ARCHETYPE: Fake :: x\nVETO: never closed").is_none(), "unclosed think block drops the rest");
+        // P1-5: uppercase-only tags — ordinary prose never injects facts.
+        assert!(parse_micro_dsl("archetype: lower :: x\nask: why?").is_none());
+        assert!(parse_micro_dsl("Constraint: I need to think\nQuestion: why not?").is_none());
+        assert!(parse_micro_dsl("Archetype: Mixed case :: x").is_none());
+        // UPPERCASE aliases still work.
+        let alias = parse_micro_dsl("CONSTRAINT: No peanuts\nQUESTION: Which cap?").expect("uppercase aliases");
+        assert_eq!(alias.constraints_or_vetoes.len(), 1);
+        assert_eq!(alias.next_questions.len(), 1);
+    }
+
+    #[test]
+    fn micro_dsl_p1_cap_sentinel_scaling_and_hardware_word() {
+        // P1-2 sentinel: truncated CAP without trailing HARD/SOFT is dropped
+        // (previously became a bogus 1-unit HARD border via inference).
+        assert!(parse_micro_dsl("CAP: unit_bom_usd <= 1").is_none(), "no sentinel, no cap");
+        assert!(parse_micro_dsl("CAP: budget <= 30 USD").is_none(), "unit but no HARD/SOFT sentinel");
+        assert!(parse_micro_dsl("CAP: budget <= 30 USD HARD").is_some());
+        // P1-2 whole-word: `hardware` must not match `hard`.
+        let hw = parse_micro_dsl("CAP: hardware budget <= 30 USD SOFT").expect("hardware SOFT cap");
+        assert_eq!(hw.caps_or_borders.len(), 1);
+        let diff = facts_to_diff(&hw, &empty_graph());
+        assert!(!diff.borders_add[0].hard_limit, "SOFT + hardware word stays soft: {:?}", diff.borders_add);
+        assert!(is_hard_cap_text("hardware budget <= 30 usd hard"));
+        assert!(!is_hard_cap_text("hardware budget <= 30 usd soft"));
+        assert!(is_hard_cap_text("plain budget <= 30 usd"), "legacy plain-cap default stays hard");
+        // P1-2 numeric integrity: k/M scaling and scientific-overflow rejection.
+        assert_eq!(parse_number_unit("budget <= 1.5k USD HARD").expect("1.5k cap").value, 1500.0);
+        assert_eq!(parse_number_unit("budget <= .5k USD HARD").expect(".5k cap").value, 500.0);
+        assert_eq!(parse_number_unit("budget <= 2M USD HARD").expect("2M cap").value, 2_000_000.0);
+        assert!(parse_number_unit("budget <= 1e400 USD HARD").is_none(), "scientific overflow rejected");
+        assert!(parse_micro_dsl("CAP: budget <= 1e400 USD HARD").is_none(), "overflow CAP dropped at the DSL layer");
+        let scaled = parse_micro_dsl("CAP: unit BOM <= 1.5k USD HARD\nCAP: total budget <= 2M USD SOFT").expect("scaled caps");
+        assert_eq!(scaled.caps_or_borders.len(), 2, "{scaled:?}");
+        let diff = facts_to_diff(&scaled, &empty_graph());
+        let ceilings: Vec<f64> = diff.borders_add.iter().map(|b| b.ceiling).collect();
+        assert!(ceilings.contains(&1500.0) && ceilings.contains(&2_000_000.0), "scaled ceilings: {ceilings:?}");
     }
 }
