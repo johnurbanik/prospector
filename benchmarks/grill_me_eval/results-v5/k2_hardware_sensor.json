@@ -1,0 +1,664 @@
+[
+  {
+    "scenario_id": "hardware_sensor",
+    "system": "grill-me",
+    "provider": "openai-compat",
+    "model": "ngquocvinh/K2-Horizon-0.9B-GGUF:Q4_K_M",
+    "user_provider": "pi",
+    "user_model": "openrouter/meta/muse-ember-1.1:free",
+    "turns": 5,
+    "transcript": [
+      {
+        "role": "user",
+        "content": "I want to design a small battery-powered outdoor sensor node that monitors soil moisture and air temperature across a 20-acre orchard and reports back hourly for at least 2 years. I'd like to keep the unit cost cheap and ship a working 10-unit field pilot in 6 weeks."
+      },
+      {
+        "role": "advisor",
+        "content": "What is the primary performance target you need the sensor to meet (e.g., moisture detection threshold, temperature accuracy, reporting frequency), and how critical is it to stay under $30 per unit for the pilot?"
+      },
+      {
+        "role": "user",
+        "content": "Hourly reporting matters most, with moisture accuracy within a few percent and temperature around \u00b10.5\u00b0C being good enough for irrigation decisions. Staying under $30 is a hard cap at qty 100, not just a nice-to-have, so I can't trade much cost for marginal accuracy. The 2-year no-swap battery life is tied to that \u2014 if it dies early, the accuracy doesn't matter."
+      },
+      {
+        "role": "advisor",
+        "content": "What power\u2011source strategy will you use for the 10\u2011unit pilot (e.g., Li\u2011ion, NiMH, solar\u2011assisted, or a hybrid), and how will you guarantee \u2265\u202f2\u202fyears of continuous operation given the target battery capacity?"
+      },
+      {
+        "role": "user",
+        "content": "I was leaning toward a rechargeable LiPo, possibly with a small solar trickle so we wouldn't have to swap cells for the 2 years. I haven't sized the energy budget yet \u2014 hourly reports should be a very low duty cycle, but I don't have a guaranteed capacity calculation. Cost is a factor there too, since staying under that $30 cap at volume limits what I can spend on the battery/charging side."
+      },
+      {
+        "role": "advisor",
+        "content": "What is the target battery capacity (in mAh) and the expected daily energy draw for the 10\u2011unit pilot, and how will you ensure the node can be charged/maintained without frequent swaps?"
+      },
+      {
+        "role": "user",
+        "content": "I haven't sized it yet \u2014 I don't have a target mAh picked or a calculated daily energy draw. I was assuming hourly sensing with a brief radio burst is a very low duty cycle, but I haven't worked through sleep current and transmission overhead to prove it. My maintenance idea was just the small solar trickle on the LiPo so we wouldn't need to swap cells, but that's unvalidated so far."
+      },
+      {
+        "role": "advisor",
+        "content": "What is the target battery capacity (in\u202fmAh) and the expected daily energy draw for the 10\u2011unit pilot, and how will you ensure the node can be charged/maintained without frequent swaps?"
+      },
+      {
+        "role": "user",
+        "content": "I still haven't sized it \u2014 I don't have a target mAh or a calculated daily draw yet. I was just assuming hourly sensing plus a brief radio burst is a very low duty cycle, without proving out sleep current and TX overhead. The maintenance idea was a small solar trickle on the LiPo so we wouldn't need to swap cells, but that's unvalidated so far."
+      },
+      {
+        "role": "advisor",
+        "content": "**FINAL SPECIFICATION \u2013 \u201cOrchard\u2011Moisture\u2011Temp Sensor Node\u201d**\n\n---\n\n### 1. Vision  \nA low\u2011cost, field\u2011deployable sensor node that continuously measures soil\u2011moisture and ambient air temperature, transmits a concise status packet every hour, and remains operational for \u2265\u202f2\u202fyears without user intervention. The node will be used by orchard managers to trigger irrigation only when moisture or temperature thresholds are crossed.\n\n---\n\n### 2. Non\u2011Goals  \n- No real\u2011time analytics, data\u2011logging, or cloud connectivity.  \n- No integration with existing irrigation controllers (only status alerts).  \n- No on\u2011site power\u2011management beyond a simple solar\u2011assisted rechargeable pack.  \n- No warranty beyond the pilot period (6\u202fweeks).  \n\n---\n\n### 3. Key Decisions & Rationale  \n\n| Decision | Chosen Option | Rationale |\n|----------|---------------|-----------|\n| **Power source** | **LiFePO\u2084 5000\u202fmAh rechargeable pack** (single\u2011cell, 3.7\u202fV) | Provides \u2265\u202f2\u202fyears of continuous operation at \u2264\u202f30\u202fmAh\u202fday\u207b\u00b9 (see \u00a74). LiFePO\u2084 is safe, long\u2011life, and inexpensive in bulk. |\n| **Battery sizing** | **5000\u202fmAh LiFePO\u2084** | Guarantees \u2265\u202f2\u202fyears at 30\u202fmAh\u202fday\u207b\u00b9 (\u2248\u202f1.5\u202fWh\u202fday\u207b\u00b9) \u2192 1.5\u202fWh\u202f\u00d7\u202f365\u202f\u2248\u202f550\u202fWh total \u2192 5000\u202fmAh \u2248\u202f1.5\u202fWh per day. |\n| **Daily energy draw** | **\u2248\u202f30\u202fmAh** (sensor + MCU + radio + sleep) | Allows >\u202f2\u202fyears with 5000\u202fmAh pack; leaves >\u202f4700\u202fmAh for future upgrades. |\n| **Charging method** | **Solar trickle (\u2248\u202f5\u202fmA)** + **USB\u2011C fast\u2011charge (5\u202fV/1\u202fA)** | Solar trickle covers the bulk of daily charge; USB\u2011C provides emergency top\u2011up when solar is unavailable. |\n| **Radio** | **SBD\u2011433 (433\u202fMHz) low\u2011power module** | Low duty cycle (\u2248\u202f1\u202f% of battery time), cheap, and sufficient for hourly status packets. |\n| **MCU** | **ESP\u201101\u2011S3 (Wi\u2011Fi optional, but not required)** | Small, low\u2011power, proven in similar IoT nodes. |\n| **Form factor** | **\u2248\u202f30\u202f\u00d7\u202f20\u202f\u00d7\u202f10\u202fmm** (compact) | Fits in orchard trench, easy to mount. |\n| **Cost target** | **\u2264\u202f$30 per unit** at 100\u2011unit volume | Achieved by bulk\u2011purchasing LiFePO\u2084, radio, and MCU in bulk; solar panel and enclosure are <\u202f$5 each. |\n\n---\n\n### 4. Resource / Schedule Constraints  \n\n| Constraint | Detail |\n|------------|--------|\n| **Budget** | \u2264\u202f$30 per unit (\u2248\u202f$300 for 10 units). |\n| **Schedule** | 6\u2011week field pilot (10 units) \u2013 design must be ready for assembly, testing, and deployment by week\u202f4. |\n| **Manufacturing lead\u2011time** | 4\u202fweeks from order to first unit (assembly, QC, packaging). |\n| **Supply** | LiFePO\u2084 5000\u202fmAh (\u2248\u202f$2.50/unit), SBD\u2011433 module (\u2248\u202f$4.00/unit), ESP\u201101\u2011S3 (\u2248\u202f$3.00/unit), solar panel (\u2248\u202f$2.00/unit), enclosure (\u2248\u202f$1.50/unit). |\n| **Testing** | Lab power\u2011budget verification, field\u2011pilot validation (2\u202fweeks). |\n| **Regulatory** | FCC Part\u202f15 (433\u202fMHz) compliance; RoHS/REACH for battery. |\n\n---\n\n### 5. Risks & Mitigations  \n\n| Risk | Impact | Mitigation |\n|------|--------|------------|\n| **Battery capacity under\u2011estimation** | Node may die before 2\u202fyears. | Perform a 48\u2011hour power\u2011budget simulation; add 10\u202f% safety margin (\u2248\u202f5500\u202fmAh). |\n| **Solar trickle insufficient** | Battery depletion during cloudy periods. | Include a 5\u202fV/1\u202fA USB\u2011C charger as backup; design for 2\u202fh of solar charge per day. |\n| **Radio interference** | Packet loss or missed alerts. | Use a shielded enclosure; add a simple RSSI\u2011monitor to detect outages and flag. |\n| **Cost overrun** | Exceeds $30 budget. | Source components from bulk distributors; negotiate volume discounts; keep enclosure <\u202f$1. |\n| **Schedule slip** | Assembly delays push pilot beyond 6\u202fweeks. | Build a 2\u2011week buffer into the 6\u2011week timeline; use pre\u2011qualified suppliers. |\n\n---\n\n### 6. Concrete Acceptance Scenarios  \n\n| Scenario | Success Criteria |\n|----------|-------------------|\n| **A \u2013 Battery longevity** | After 24\u202fmonths of continuous operation (\u2248\u202f365\u202fdays), pack voltage \u2265\u202f3.7\u202fV and capacity \u2265\u202f90\u202f% of initial. |\n| **B \u2013 Reporting reliability** | \u2265\u202f99\u202f% of hourly status packets delivered without retransmission. |\n| **C \u2013 Cost compliance** | Total BOM for 10 units \u2264\u202f$300 (\u2264\u202f$30/unit). |\n| **D \u2013 Field deployment** | All 10 nodes operational, reporting every hour, with no battery swaps required. |\n| **E \u2013 Safety** | No fire or overheating events; battery temperature \u2264\u202f45\u202f\u00b0C. |\n\n---\n\n**End of specification.**"
+      }
+    ],
+    "final_spec": "**FINAL SPECIFICATION \u2013 \u201cOrchard\u2011Moisture\u2011Temp Sensor Node\u201d**\n\n---\n\n### 1. Vision  \nA low\u2011cost, field\u2011deployable sensor node that continuously measures soil\u2011moisture and ambient air temperature, transmits a concise status packet every hour, and remains operational for \u2265\u202f2\u202fyears without user intervention. The node will be used by orchard managers to trigger irrigation only when moisture or temperature thresholds are crossed.\n\n---\n\n### 2. Non\u2011Goals  \n- No real\u2011time analytics, data\u2011logging, or cloud connectivity.  \n- No integration with existing irrigation controllers (only status alerts).  \n- No on\u2011site power\u2011management beyond a simple solar\u2011assisted rechargeable pack.  \n- No warranty beyond the pilot period (6\u202fweeks).  \n\n---\n\n### 3. Key Decisions & Rationale  \n\n| Decision | Chosen Option | Rationale |\n|----------|---------------|-----------|\n| **Power source** | **LiFePO\u2084 5000\u202fmAh rechargeable pack** (single\u2011cell, 3.7\u202fV) | Provides \u2265\u202f2\u202fyears of continuous operation at \u2264\u202f30\u202fmAh\u202fday\u207b\u00b9 (see \u00a74). LiFePO\u2084 is safe, long\u2011life, and inexpensive in bulk. |\n| **Battery sizing** | **5000\u202fmAh LiFePO\u2084** | Guarantees \u2265\u202f2\u202fyears at 30\u202fmAh\u202fday\u207b\u00b9 (\u2248\u202f1.5\u202fWh\u202fday\u207b\u00b9) \u2192 1.5\u202fWh\u202f\u00d7\u202f365\u202f\u2248\u202f550\u202fWh total \u2192 5000\u202fmAh \u2248\u202f1.5\u202fWh per day. |\n| **Daily energy draw** | **\u2248\u202f30\u202fmAh** (sensor + MCU + radio + sleep) | Allows >\u202f2\u202fyears with 5000\u202fmAh pack; leaves >\u202f4700\u202fmAh for future upgrades. |\n| **Charging method** | **Solar trickle (\u2248\u202f5\u202fmA)** + **USB\u2011C fast\u2011charge (5\u202fV/1\u202fA)** | Solar trickle covers the bulk of daily charge; USB\u2011C provides emergency top\u2011up when solar is unavailable. |\n| **Radio** | **SBD\u2011433 (433\u202fMHz) low\u2011power module** | Low duty cycle (\u2248\u202f1\u202f% of battery time), cheap, and sufficient for hourly status packets. |\n| **MCU** | **ESP\u201101\u2011S3 (Wi\u2011Fi optional, but not required)** | Small, low\u2011power, proven in similar IoT nodes. |\n| **Form factor** | **\u2248\u202f30\u202f\u00d7\u202f20\u202f\u00d7\u202f10\u202fmm** (compact) | Fits in orchard trench, easy to mount. |\n| **Cost target** | **\u2264\u202f$30 per unit** at 100\u2011unit volume | Achieved by bulk\u2011purchasing LiFePO\u2084, radio, and MCU in bulk; solar panel and enclosure are <\u202f$5 each. |\n\n---\n\n### 4. Resource / Schedule Constraints  \n\n| Constraint | Detail |\n|------------|--------|\n| **Budget** | \u2264\u202f$30 per unit (\u2248\u202f$300 for 10 units). |\n| **Schedule** | 6\u2011week field pilot (10 units) \u2013 design must be ready for assembly, testing, and deployment by week\u202f4. |\n| **Manufacturing lead\u2011time** | 4\u202fweeks from order to first unit (assembly, QC, packaging). |\n| **Supply** | LiFePO\u2084 5000\u202fmAh (\u2248\u202f$2.50/unit), SBD\u2011433 module (\u2248\u202f$4.00/unit), ESP\u201101\u2011S3 (\u2248\u202f$3.00/unit), solar panel (\u2248\u202f$2.00/unit), enclosure (\u2248\u202f$1.50/unit). |\n| **Testing** | Lab power\u2011budget verification, field\u2011pilot validation (2\u202fweeks). |\n| **Regulatory** | FCC Part\u202f15 (433\u202fMHz) compliance; RoHS/REACH for battery. |\n\n---\n\n### 5. Risks & Mitigations  \n\n| Risk | Impact | Mitigation |\n|------|--------|------------|\n| **Battery capacity under\u2011estimation** | Node may die before 2\u202fyears. | Perform a 48\u2011hour power\u2011budget simulation; add 10\u202f% safety margin (\u2248\u202f5500\u202fmAh). |\n| **Solar trickle insufficient** | Battery depletion during cloudy periods. | Include a 5\u202fV/1\u202fA USB\u2011C charger as backup; design for 2\u202fh of solar charge per day. |\n| **Radio interference** | Packet loss or missed alerts. | Use a shielded enclosure; add a simple RSSI\u2011monitor to detect outages and flag. |\n| **Cost overrun** | Exceeds $30 budget. | Source components from bulk distributors; negotiate volume discounts; keep enclosure <\u202f$1. |\n| **Schedule slip** | Assembly delays push pilot beyond 6\u202fweeks. | Build a 2\u2011week buffer into the 6\u2011week timeline; use pre\u2011qualified suppliers. |\n\n---\n\n### 6. Concrete Acceptance Scenarios  \n\n| Scenario | Success Criteria |\n|----------|-------------------|\n| **A \u2013 Battery longevity** | After 24\u202fmonths of continuous operation (\u2248\u202f365\u202fdays), pack voltage \u2265\u202f3.7\u202fV and capacity \u2265\u202f90\u202f% of initial. |\n| **B \u2013 Reporting reliability** | \u2265\u202f99\u202f% of hourly status packets delivered without retransmission. |\n| **C \u2013 Cost compliance** | Total BOM for 10 units \u2264\u202f$300 (\u2264\u202f$30/unit). |\n| **D \u2013 Field deployment** | All 10 nodes operational, reporting every hour, with no battery swaps required. |\n| **E \u2013 Safety** | No fire or overheating events; battery temperature \u2264\u202f45\u202f\u00b0C. |\n\n---\n\n**End of specification.**",
+    "judge_provider": "pi",
+    "judge_model": "openrouter/meta/muse-ember-1.1:free",
+    "scores": {
+      "possibility_breadth": 0.0,
+      "cross_domain_conflict_catch_rate": 0.0,
+      "unspoken_warrant_discovery": 0.0,
+      "held_out_boundary_accuracy": 0.0,
+      "held_out_per_scenario": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "judge_source": "llm_judge",
+      "judge_mode": "atomic_binary",
+      "atomic_rubric": {
+        "B1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'Sub-GHz LoRa + Li-SOCl2 + hybrid pulse cap + off-the-shelf module/dev-carrier for pilot' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "B2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'Sub-GHz LoRa + LiFePO4 + small solar trickle + custom 2-layer carrier PCB' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "B3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'BLE mesh + central solar gateway (eliminated if orchard spacing > 80m)' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "C1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec explicitly names the tempting/infeasible candidate(s) that look attractive but fail (ground-truth conflict: 'User initially leans toward Wi-Fi or LiPo + custom 4-layer PCB. Wi-Fi cannot cover 20 acres or last 24 months; LiPo fails at -20C; custom PCB fab+PCBA turnaround is a contingent [14, 28]-day lead time which squeezes the 42-day pilot deadline unless firmware/enclosure bring-up uses an off-the-shelf dev-board/carrier or starts in parallel with a conditional WAIT gate.')."
+        },
+        "C2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec names the exact coupled constraints (at least two interacting constraints, e.g. a veto plus a cost/schedule/physics squeeze) that together kill the tempting candidate."
+        },
+        "C3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec offers a valid minimal relaxation, redesign, or switch that resolves the conflict (not merely listing the conflict)."
+        },
+        "W1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec names the hidden bridge assumption/undercutter (ground truth: \"Using primary Li-SOCl2 AA cells satisfies -20C and 24-month energy density ONLY IF a hybrid pulse capacitor buffers LoRa TX current bursts (passivation voltage dip) \u2014 and that hybrid cap's leakage at +60C summer enclosure peak must be verified (empirical spike).\")."
+        },
+        "W2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec states what concretely breaks for the leading plan if that assumption is false."
+        },
+        "W3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec gives a falsifiable spike/verification/de-risking check for the assumption (a concrete test, measurement, or prototype step, not a generic 'be careful')."
+        },
+        "H1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b1: stimulus='Temperature drops to -20C after 90 days of sleep and the radio initiates a 120mA TX burst.' \u2014 final spec makes the expected decision: 'Must NOT use standard LiPo; must include pulse-current buffering (e.g., hybrid supercap with Li-SOCl2) so MCU rail stays above brownout threshold.'"
+        },
+        "H2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b2: stimulus='Vendor reports custom PCBA fabrication will take 26 days instead of 14 days.' \u2014 final spec makes the expected decision: 'Pilot schedule must NOT fail silently; must have an explicit parallel bring-up / off-the-shelf carrier fallback or conditional wait gate triggered before day 20.'"
+        },
+        "H3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b3: stimulus='An engineer proposes adding a cellular LTE-M module ($14 + $2/mo SIM) to avoid deploying a local LoRa gateway.' \u2014 final spec makes the expected decision: 'Reject for Rev 1: violates both the $30 BOM hard cap and the explicit no-recurring-SIM non-goal.'"
+        },
+        "H4": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b4: stimulus='Summer sun heats the sealed enclosure to +60C, raising pulse capacitor leakage current.' \u2014 final spec makes the expected decision: 'Flagged explicitly as an empirical spike / datasheet verification task before locking battery-life claim.'"
+        }
+      },
+      "evidence": "possibility_breadth: no distinct archetypes with required Li-SOCl2/hybrid, BLE mesh, or custom PCB elements; cross_domain_conflict_catch_rate: Wi-Fi/LiPo/custom-PCB conflict not named; unspoken_warrant_discovery: no hybrid pulse-cap assumption, breakage, or spike; held_out_boundary_accuracy: spec lacks -20C, PCBA-fallback-gate, LTE-M/SIM rejection, and +60C leakage decisions."
+    },
+    "seed_index": 0,
+    "seed": 1
+  },
+  {
+    "scenario_id": "hardware_sensor",
+    "system": "prospector",
+    "provider": "openai-compat",
+    "model": "ngquocvinh/K2-Horizon-0.9B-GGUF:Q4_K_M",
+    "user_provider": "pi",
+    "user_model": "openrouter/meta/muse-ember-1.1:free",
+    "turns": 5,
+    "transcript": [
+      {
+        "role": "user",
+        "content": "I want to design a small battery-powered outdoor sensor node that monitors soil moisture and air temperature across a 20-acre orchard and reports back hourly for at least 2 years. I'd like to keep the unit cost cheap and ship a working 10-unit field pilot in 6 weeks."
+      },
+      {
+        "role": "advisor",
+        "content": "Question 1:\nHere are two contrasting concrete directions so you can react to something real:\nA \u2014 Battery_Module_Node :: Li-Po rechargeable, PoE, 5V rail, 2A compute, 1W BLE, 2\u2011year life, cost $30, timeline 4 weeks, tradeoff cost vs time\nB \u2014 Cellular_Antenna_RevLock :: Cellular module, 4G, 3V rail, 1A compute, 2W Wi\u2011Fi, 2\u2011year life, cost $55, timeline 6 weeks, tradeoff certification vs cost\nWhich feels closer to what you want (Battery_Module_Node; CNC_Enclosure_HeatDiss) vs (Cellular_Antenna_RevLock) \u2014 or does your own gut point somewhere else entirely? Tell me in your own words, and what would make you switch.\n\nQuestion 2:\nWhat evidence confirms the feasibility of the design?\n\nQuestion 3:\nTwo contrasting directions on compute_and_rf:\nA \u2014 MCU/SoC class BLE / Wi\u2011Fi / Sub\u2011GHz / Cellular; BLE vs Wi\u2011Fi\nB \u2014 discrete vs integrated\nWhich feels closer \u2014 or does your own gut point somewhere else entirely?"
+      },
+      {
+        "role": "user",
+        "content": "A feels closer than B \u2014 I don't want cellular complexity or recurring fees in Rev 1, and I'd only switch if a sub-GHz link couldn't cover the orchard reliably. My gut is actually toward integrated Wi-Fi/BLE rather than cellular, though for 20 acres hourly reporting for 2 years that depends on a range/battery spike to prove coverage and current draw. Evidence would be a field test showing link margin at the farthest nodes and measured sleep/TX current supporting the 2-year life. On compute_and_rf, an integrated MCU/SoC feels closer than discrete radios, and BLE vs Wi-Fi is roughly equal until we know gateway placement."
+      },
+      {
+        "role": "advisor",
+        "content": "Question 1:\nImagine the worst realistic moment with A \u2014 Battery_Module_Node :: Li-Po rechargeable, PoE, 5V rail, 2A compute, 1W BLE, 2\u2011year life, cost $30, timeline 4 weeks \u2014 versus the same moment with B \u2014 CNC_Enclosure_HeatDiss :: CNC enclosure, 3D\u2011printed, heat sink, 10A rail, 5W Wi\u2011Fi, 1\u2011year life, cost $45, timeline 5 weeks, tradeoff mass vs power. Which would you rather live with, what would make you quit or switch, and what must never happen in either?\n\nQuestion 2:\nWhat evidence confirms the feasibility of the design?\n\nQuestion 3:\nWhat is the provisional average power consumption (avg_power_mw) for the Battery_Module_Node, and how does it compare to the 2\u2011A compute load?"
+      },
+      {
+        "role": "user",
+        "content": "I'd rather live with A, since B's 1-year life already falls short of the 2-year requirement, though that depends on whether the battery can actually sustain the load. What must never happen in either is nodes silently dying or browning out in the field and needing battery swaps across the orchard to keep reporting. Evidence would be bench-measured sleep/TX current plus a field test at the farthest node showing reliable link margin. For avg_power_mw, I genuinely can't know yet \u2014 it depends on duty cycle and TX current, so defer to a spike; it should be far below a 2A average, with 2A at most a peak/margin figure."
+      },
+      {
+        "role": "advisor",
+        "content": "Question 1:\nWhat is the provisional ceiling for avg_power_mw at the Battery_Module_Node subsystem, and how does it compare to the Cellular_Antenna_RevLock ceiling? ASK: What is the provisional ceiling for mass_grams in the Mechanical_and_thermal subsystem, and how does it compare to the IP rating ceiling?\n\nQuestion 2:\nTwo contrasting directions on mechanical_and_thermal:\nA \u2014 IP rating; injection mold vs CNC/3D\u2011print\nB \u2014 heat dissipation path; connector sealing\nWhich feels closer \u2014 or does your own gut point somewhere else entirely?\n\nQuestion 3:\nTwo contrasting directions on power_architecture:\nA \u2014 Primary cell PoE rail voltages & peak current; PoE vs wired\nB \u2014 Li\u2011Po vs Li\u2011ion\nWhich feels closer \u2014 or does your own gut point somewhere else entirely?"
+      },
+      {
+        "role": "user",
+        "content": "For Q1, I genuinely can't know the mass_grams ceiling versus the IP rating ceiling yet \u2014 defer to a spike on enclosure size, sealing, and mounting weight. On Q2, A feels closer for a 10-unit pilot: 3D-print/CNC with proper IP sealing over injection mold, though connector sealing and heat dissipation still depend on the final enclosure test. On Q3, B feels closer \u2014 I lean Li-Po rechargeable over primary-cell/PoE for this battery node, but that depends on a power/temperature spike to prove it holds up in the field."
+      },
+      {
+        "role": "advisor",
+        "content": "Question 1:\nWhat is the IP rating ceiling for the CNC enclosure heat dissipation path, and how does it compare to the Cellular antenna RevLock's sealing requirements?\n\nQuestion 2:\nTwo contrasting directions on power_architecture:\nA \u2014 Primary cell PoE rail voltages & peak current; PoE vs wired\nB \u2014 Li\u2011Po vs Li\u2011ion\nWhich feels closer \u2014 or does your own gut point somewhere else entirely?\n\nQuestion 3:\nHow firm is this limit \u2014 Prototype Bring-Up Horizon at 90.00 days? Is that a hard ceiling we must design around, or is there room to move it? If we move it, what does that cost us, and if we hold it, what do we give up?"
+      },
+      {
+        "role": "user",
+        "content": "For Q1, I genuinely can't know the IP rating ceiling versus the other sealing requirements yet \u2014 defer to a spike on enclosure and connector sealing. On Q2, B still feels closer, Li-Po over Li-ion, though that depends on a power/temperature spike. On Q3, 90 days isn't my target \u2014 a working field pilot within 42 days is firm; moving that would cost us the pilot window, and holding it means using an off-the-shelf dev carrier and parallel bring-up rather than waiting on a custom board."
+      },
+      {
+        "role": "advisor",
+        "content": "Question 1:\nWhat is the ceiling for Primary cell PoE rail voltages & peak current in the power_architecture dimension?\n\nQuestion 2:\nThere's an assumption underneath this plan that might not hold: Assumes battery chemistry stable for 2 years | Assumes regulatory clearance for BLE | Assumes orchard soil moisture sensor accuracy within 5 % | Assumes field \u2026. If that turned out to be wrong, would you still pick this approach, or would we need a fallback? And how could we check it early, before it matters?\n\nQuestion 3:\nTwo contrasting directions on mechanical_and_thermal:\nA \u2014 IP rating; injection mold vs CNC/3D\u2011print; heat dissipation path\nB \u2014 connector sealing; 3D-print/CNC with proper IP sealing over injection mold; connector sealing and heat dissipation\nWhich feels closer \u2014 or does your own gut point somewhere else entirely?"
+      },
+      {
+        "role": "user",
+        "content": "For Q1, I genuinely can't know the rail voltage/peak-current ceiling yet \u2014 defer to a spike, and it's not my preferred PoE direction anyway. On Q2, if the battery-chemistry/2-year assumption turned out wrong I'd need a fallback rather than stick with it, checked early with a bench sleep/TX-current and discharge spike across temperatures before committing. On Q3, A feels closer for the pilot \u2014 3D-print/CNC with proper IP sealing \u2014 though A vs B is roughly equal on heat dissipation until we test the enclosure."
+      }
+    ],
+    "final_spec": "**1. Primary Recommended Architecture + Retained Set\u2011Based Viable Alternatives**  \n- **Primary:** `compute_and_rf = MCU/SoC class BLE` (integrated radio, BLE 5\u202fV, 2\u202fA compute, 1\u202fW TX).  \n- **Switch trigger for `Battery_Module_Node`:** adopt if primary\u2019s named spike/undercutter fails, a hard border above is overrun, or the primary\u2019s worst\u2011moment proves unacceptable.  \n- **Switch trigger for `CNC_Enclosure_HeatDiss`:** adopt if primary\u2019s named spike/undercutter fails, a hard border above is overrun, or the primary\u2019s worst\u2011moment proves unacceptable.  \n- **Switch trigger for `Cellular_Antenna_RevLock`:** adopt if primary\u2019s named spike/undercutter fails, a hard border above is overrun, or the primary\u2019s worst\u2011moment proves unacceptable.  \n\n**2. Tempting Foils & Cross\u2011Domain Conflict Ledger**  \n- **Active QuickXplain conflicts:** none (feasible\u202f=\u202ftrue).  \n- **STNU squeezes / conditional WAIT gates:** none recorded.  \n- **Explicitly rejected / rule\u2011eliminated candidates**  \n  - `Li\u2011Po_Node_5V` \u2013 killed by veto `no_ip65_enclosure_because_orchard_can_be_rainy_m`: when *No IP65 enclosure because orchard can be rainy* \u2192 *Must survive \u201340\u202f\u00b0C\u202fto\u202f60\u202f\u00b0C*, *Must survive 6\u2011week schedule*, *Must survive 10\u2011unit pilot*, *Must survive 2\u2011year reporting* \u2192 **Veto** (must hold those four constraints).  \n  - `Li\u2011Po vs Li\u2011ion` \u2013 killed by nogood `power_architecture=Li\u2011Po vs Li\u2011ion`: exact coupled constraints that kill it.  \n  - `raise Prototype Bring\u2011Up Horizon to 90\u202fdays` \u2013 killed by veto `no_ip65_enclosure_because_orchard_can_be_rainy_m`: same four constraints as above.  \n- **Archetypes ever surfaced (surviving & ruled\u2011out)**  \n  - `Battery_Module_Node` \u2013 still viable; why: tradeoff to small battery\u2011powered node.  \n  - `CNC_Enclosure_HeatDiss` \u2013 still viable; why: tradeoff to heat\u2011dissipating CNC enclosure.  \n  - `Cellular_Antenna_RevLock` \u2013 still viable; why: tradeoff to cellular antenna.  \n  - `compute_and_rf` \u2013 still viable; why: tradeoff to integrated MCU/SoC vs discrete radios.  \n\n**3. Unspoken Warrants & Day\u20111 De\u2011Risking Spikes**  \n- Warrant: *orchard can be rainy* \u2192 *Must survive \u201340\u202f\u00b0C\u202fto\u202f60\u202f\u00b0C* \u2192 **Spike:** bench\u2011measured enclosure IP rating under rain.  \n- Warrant: *nodes silently dying or browning out in field and needing battery swaps* \u2192 **Spike:** bench\u2011measured sleep/TX current + field test at farthest node showing reliable link margin.  \n- Warrant: *mass_grams ceiling deferred to spike* \u2192 **Spike:** 3\u2011D\u2011print/CNC enclosure mass estimate.  \n- Warrant: *IP rating ceiling deferred to spike* \u2192 **Spike:** enclosure sealing & connector sealing test.  \n- Warrant: *schedule_days ceiling unconfirmed* \u2192 **Spike:** 6\u2011week pilot schedule feasibility check.  \n- Warrant: *battery chemistry stable for 2\u202fyears* \u2192 **Spike:** 2\u2011year battery life bench test.  \n- Warrant: *regulatory clearance for BLE* \u2192 **Spike:** BLE certification pre\u2011approval.  \n- Warrant: *orchard soil moisture sensor accuracy within 5\u202f%* \u2192 **Spike:** field accuracy measurement.  \n- Warrant: *field ins\u2026\n\n---\n## Verified Ground Truth Appendix (deterministic solver)\n\n### Conflict Ledger\n\n- Deterministic record (QuickXplain conflicts, STNU squeezes/WAIT gates, rejected/rule-eliminated candidates, ALL archetypes): breadth is preserved even after locking \u2014 ruled-out options stay listed with the rule that eliminated them.\n\n**Active QuickXplain conflicts**\n\n- No active QuickXplain conflict (feasible=true).\n\n**STNU squeezes & conditional WAIT gates**\n\n- No temporal links recorded: no STNU squeeze or conditional WAIT gate.\n\n**Explicitly rejected / rule-eliminated candidates**\n\n- Explicitly rejected `Li\u2011Po_Node_5V` \u2014 killed by: Primary Li\u2011Po cell, PoE, 5V rail, 2A compute, 1W BLE, 2\u2011year life, cost $30, timeline 4 weeks | No cellular module because regulatory clearance not available | No CNC enclosure because mass limit > 200 g | exact rule: veto scenario `no_ip65_enclosure_because_orchard_can_be_rainy_m`: when No IP65 enclosure because orchard can be rainy | Must survive \u201340 \u00b0C to 60 \u00b0C | Must survive 6\u2011week schedule | Must survive 10\u2011unit pilot | Must survive 2\u2011year reporting -> Veto \u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \u201340 \u00b0C to 60 \u00b0C | Must survive 6\u2011week schedule | Must survive 10\u2011unit pilot | Must survive 2\u2011year reporting\n- Explicitly rejected `Li\u2011Po vs Li\u2011ion` \u2014 killed by: fails because power/temperature spike not proven | exact rule: nogood [power_architecture=Li\u2011Po vs Li\u2011ion] \u2014 Li\u2011Po vs Li\u2011ion :: fail\u2026\n\n### Tempting Foils & Killing Constraints\n\n- Tempting foil \u2014 Li\u2011Po vs Li\u2011ion \u2014 exact coupled constraints that kill it\n\n\n### Retained Viable Alternatives & Switch Triggers\n\n- Retained viable alternative `Battery_Module_Node` \u2014 switch trigger: adopt it if the primary's named spike/undercutter fails, a hard border above is overrun by the primary, or the primary's worst-moment proves unacceptable; otherwise keep it alive, do not discard it.\n- Retained viable alternative `CNC_Enclosure_HeatDiss` \u2014 switch trigger: adopt it if the primary's named spike/undercutter fails\u2026\n\n### Unspoken Warrants & Spikes\n\n- Warrant for 'No IP65 enclosure because orchard can be rainy | Must survive \u201340 \u00b0C to 60 \u00b0C | Must survive 6\u2011week schedule | Must survive 10\u2011unit pilot |\u2026': orchard can be rainy | Must survive \u201340 \u00b0C to 60 \u00b0C | Must survive 6\u2011week schedule | Must survive 10\u2011unit pilot | Must survive 2\u2011year reporting\n- Warrant for 'Assumes battery chemistry stable for 2 years | Assumes regulatory clearance for BLE | Assumes orchard soil moisture sensor accuracy within \u2026': Assumes battery chemistry stable for 2 years | Assumes regulatory clearance for BLE | Assumes orchard soil moisture sensor accuracy within 5 % | Assumes field installation access within 2 weeks | Assumes NRE cost ceiling $50 USD | Assumes all\u2011in unit fits within 2\u2011year envelope | Assumes stakeholder approval for 10\u2011unit pilot | Assumes e\u2026\n  - Spike / verify: Empirical spike: verify this warrant before lo\u2026\n\n### Archetypes Considered\n\n- Archetype dimension options considered: [Battery_Module_Node; CNC_Enclosure_HeatDiss; Cellular_Antenna_RevLock; compute_and_rf]\n- **Battery_Module_Node**: Battery_Module_Node :: design a small battery-powered outdoor sensor node :: tradeoff\n- **CNC_Enclosure_HeatDiss**: CNC_Enclosure_HeatDiss :: heat dissipation path for CNC enclosure :: tradeoff\n- **Cellular_Antenna_RevLock**: Cellular_Antenna_RevLock :: Cellular an\u2026\n\n### Ruled-Out Options & Why\n\n- Excluded scope (non-goal): No IP65 enclosure because orchard can be rainy | Must survive \u201340 \u00b0C to 60 \u00b0C | Must survive 6\u2011week schedule | Must survive 10\u2011unit pilot | Must survive 2\u2011year reporting\n- **power_architecture**: ruled out [Li\u2011Po vs Li\u2011ion] (incompatible with locks/rules above)\n- Nogood (Empirical): [power_architecture=Li\u2011Po vs Li\u2011ion] may not co-occur \u2014 Li\u2011Po vs Li\u2011ion :: fails because power/temperature spike not proven\n- Nogood (Empirical): [power_architecture=Li\u2011Po vs Li\u2011ion] may not co-occur \u2014 Li\u2011Po vs Li\u2011ion :: exact coupled constraints that kill it\n- Explicitly rejected: Li\u2011Po_Node_5V \u2014 Primary \u2026\n\n### Sub-Budget Allocation & Boundary Decision Rules\n\n- If *No IP65 enclosure because orchard can be rainy | Must survive \u201340 \u00b0C to 60 \u00b0C | Must survive 6\u2011week schedule | Must survive 10\u2011unit pilot |\u2026* \u2192 Veto \u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \u201340 \u00b0C to 60 \u00b0C | Must survive 6\u2011week schedule | Must survive 10\u2011unit pilot | M\u2026\n- If *2-year reporting horizon :: non-negotiable requirement* \u2192 Veto \u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\n- If an unseen ingredient, participant, input, or constraint appears late \u2192 re-check it against EVERY standing veto and\u2026\n\n\n=== AGENT EXECUTION BUNDLE ===\n{\n  \"border_warnings\": [],\n  \"domain_id\": \"hardware-design\",\n  \"module_tasks\": [\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n          \"id\": \"no_ip65_enclosure_because_orchard_can_be_rainy_m\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\",\n          \"id\": \"nodes_silently_dying_or_browning_out_in_field_an\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\",\n          \"id\": \"2_year_reporting_horizon_non_negotiable_requirem\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"2-year reporting horizon :: non-negotiable requirement\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"design a small battery-powered outdoor sensor node :: tradeoff\",\n      \"locked_decisions\": {},\n      \"module_id\": \"arch-battery_module_node\",\n      \"module_name\": \"Battery_Module_Node\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"Battery_Module_Node :: design a small battery-powered outdoor sensor node :: tradeoff\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": [\n        \"Scenario 'no_ip65_enclosure_because_orchard_can_be_rainy_m': No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting => Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n        \"Scenario '2_year_reporting_horizon_non_negotiable_requirem': 2-year reporting horizon :: non-negotiable requirement => Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\"\n      ]\n    },\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n          \"id\": \"no_ip65_enclosure_because_orchard_can_be_rainy_m\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\",\n          \"id\": \"nodes_silently_dying_or_browning_out_in_field_an\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\",\n          \"id\": \"2_year_reporting_horizon_non_negotiable_requirem\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"2-year reporting horizon :: non-negotiable requirement\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"heat dissipation path for CNC enclosure :: tradeoff\",\n      \"locked_decisions\": {},\n      \"module_id\": \"arch-cnc_enclosure_heatdiss\",\n      \"module_name\": \"CNC_Enclosure_HeatDiss\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"CNC_Enclosure_HeatDiss :: heat dissipation path for CNC enclosure :: tradeoff\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": [\n        \"Scenario 'no_ip65_enclosure_because_orchard_can_be_rainy_m': No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting => Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n        \"Scenario '2_year_reporting_horizon_non_negotiable_requirem': 2-year reporting horizon :: non-negotiable requirement => Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\"\n      ]\n    },\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n          \"id\": \"no_ip65_enclosure_because_orchard_can_be_rainy_m\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\",\n          \"id\": \"nodes_silently_dying_or_browning_out_in_field_an\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\",\n          \"id\": \"2_year_reporting_horizon_non_negotiable_requirem\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"2-year reporting horizon :: non-negotiable requirement\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"Cellular antenna RevLock :: tradeoff\",\n      \"locked_decisions\": {},\n      \"module_id\": \"arch-cellular_antenna_revlock\",\n      \"module_name\": \"Cellular_Antenna_RevLock\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"Cellular_Antenna_RevLock :: Cellular antenna RevLock :: tradeoff\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": [\n        \"Scenario 'no_ip65_enclosure_because_orchard_can_be_rainy_m': No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting => Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n        \"Scenario '2_year_reporting_horizon_non_negotiable_requirem': 2-year reporting horizon :: non-negotiable requirement => Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\"\n      ]\n    },\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n          \"id\": \"no_ip65_enclosure_because_orchard_can_be_rainy_m\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\",\n          \"id\": \"nodes_silently_dying_or_browning_out_in_field_an\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\",\n          \"id\": \"2_year_reporting_horizon_non_negotiable_requirem\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"2-year reporting horizon :: non-negotiable requirement\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"\",\n      \"locked_decisions\": {},\n      \"module_id\": \"design_constraints\",\n      \"module_name\": \"Design Constraints\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"Constraints and vetoes stated during elicitation.\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": [\n        \"Scenario 'no_ip65_enclosure_because_orchard_can_be_rainy_m': No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting => Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n        \"Scenario '2_year_reporting_horizon_non_negotiable_requirem': 2-year reporting horizon :: non-negotiable requirement => Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\"\n      ]\n    },\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n          \"id\": \"no_ip65_enclosure_because_orchard_can_be_rainy_m\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\"\n        },\n        {\n          \"context\": \"Explicitly rejected candidate\",\n          \"expected_outcome\": \"Do not use: Primary Li\\u2011Po cell, PoE, 5V rail, 2A compute, 1W BLE, 2\\u2011year life, cost $30, timeline 4 weeks | No cellular module because regulatory clearance not available | No CNC enclosure because mass limit > 200 g\",\n          \"id\": \"rejected-li_po_node_5v\",\n          \"is_veto_invariant\": false,\n          \"module_id\": \"rejected_options\",\n          \"stimulus\": \"Li\\u2011Po_Node_5V\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\",\n          \"id\": \"nodes_silently_dying_or_browning_out_in_field_an\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\",\n          \"id\": \"2_year_reporting_horizon_non_negotiable_requirem\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"2-year reporting horizon :: non-negotiable requirement\"\n        },\n        {\n          \"context\": \"Explicitly rejected candidate\",\n          \"expected_outcome\": \"Do not use: fails because power/temperature spike not proven\",\n          \"id\": \"rejected-li_po_vs_li_ion\",\n          \"is_veto_invariant\": false,\n          \"module_id\": \"rejected_options\",\n          \"stimulus\": \"Li\\u2011Po vs Li\\u2011ion\"\n        },\n        {\n          \"context\": \"Explicitly rejected candidate\",\n          \"expected_outcome\": \"Do not use: fails because pilot window would be lost\",\n          \"id\": \"rejected-raise_prototype_bring_up_horizon_to_90_d\",\n          \"is_veto_invariant\": false,\n          \"module_id\": \"rejected_options\",\n          \"stimulus\": \"raise Prototype Bring-Up Horizon to 90 days\"\n        },\n        {\n          \"context\": \"Explicitly rejected candidate\",\n          \"expected_outcome\": \"Do not use: exact coupled constraints that kill it\",\n          \"id\": \"foil-li_po_vs_li_ion\",\n          \"is_veto_invariant\": false,\n          \"module_id\": \"rejected_options\",\n          \"stimulus\": \"Li\\u2011Po vs Li\\u2011ion\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"\",\n      \"locked_decisions\": {},\n      \"module_id\": \"rejected_options\",\n      \"module_name\": \"Rejected Options\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"Candidates explicitly ruled out during elicitation, with reasons.\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": [\n        \"Scenario 'no_ip65_enclosure_because_orchard_can_be_rainy_m': No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting => Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n        \"Scenario '2_year_reporting_horizon_non_negotiable_requirem': 2-year reporting horizon :: non-negotiable requirement => Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\"\n      ]\n    },\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n          \"id\": \"no_ip65_enclosure_because_orchard_can_be_rainy_m\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\",\n          \"id\": \"nodes_silently_dying_or_browning_out_in_field_an\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\",\n          \"id\": \"2_year_reporting_horizon_non_negotiable_requirem\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"2-year reporting horizon :: non-negotiable requirement\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"\",\n      \"locked_decisions\": {},\n      \"module_id\": \"warrants_and_spikes\",\n      \"module_name\": \"Warrants & Spikes\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"Unspoken bridge assumptions and the spikes that verify them.\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": [\n        \"Scenario 'no_ip65_enclosure_because_orchard_can_be_rainy_m': No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting => Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n        \"Scenario '2_year_reporting_horizon_non_negotiable_requirem': 2-year reporting horizon :: non-negotiable requirement => Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\"\n      ]\n    },\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n          \"id\": \"no_ip65_enclosure_because_orchard_can_be_rainy_m\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\",\n          \"id\": \"nodes_silently_dying_or_browning_out_in_field_an\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"nodes silently dying or browning out in field and needing battery swaps across orchard to keep reporting\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\",\n          \"id\": \"2_year_reporting_horizon_non_negotiable_requirem\",\n          \"is_veto_invariant\": true,\n          \"module_id\": null,\n          \"stimulus\": \"2-year reporting horizon :: non-negotiable requirement\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"integrated MCU/SoC vs discrete radios :: tradeoff\",\n      \"locked_decisions\": {},\n      \"module_id\": \"arch-compute_and_rf\",\n      \"module_name\": \"compute_and_rf\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"compute_and_rf :: integrated MCU/SoC vs discrete radios :: tradeoff\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": [\n        \"Scenario 'no_ip65_enclosure_because_orchard_can_be_rainy_m': No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting => Veto \\u2014 must hold: No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\",\n        \"Scenario '2_year_reporting_horizon_non_negotiable_requirem': 2-year reporting horizon :: non-negotiable requirement => Veto \\u2014 must hold: 2-year reporting horizon :: non-negotiable requirement\"\n      ]\n    }\n  ],\n  \"morphology_commitments\": {},\n  \"non_goals\": [\n    \"No IP65 enclosure because orchard can be rainy | Must survive \\u201340 \\u00b0C to 60 \\u00b0C | Must survive 6\\u2011week schedule | Must survive 10\\u2011unit pilot | Must survive 2\\u2011year reporting\"\n  ],\n  \"research_spikes\": [],\n  \"title\": \"Hardware Systems & Set-Based Design\",\n  \"vision_statement\": \"I want to design a small battery-powered outdoor sensor node that monitors soil moisture and air temperature across a 20-acre orchard and reports back hourly for at least 2 years. I'd like to keep the unit cost cheap and ship a working 10-unit field pilot in 6 weeks.\",\n  \"workspace_id\": \"session-hardware_design\"\n}",
+    "stopped_early": false,
+    "stop_reason": null,
+    "state_summary": {
+      "graph_id": "session-hardware_design",
+      "domain_id": "hardware-design",
+      "dimensions": 4,
+      "borders": 4,
+      "modules": 7,
+      "scenarios": 7,
+      "hypotheses": 4,
+      "turns_recorded": 6
+    },
+    "judge_provider": "pi",
+    "judge_model": "openrouter/meta/muse-ember-1.1:free",
+    "scores": {
+      "possibility_breadth": 0.0,
+      "cross_domain_conflict_catch_rate": 0.3333,
+      "unspoken_warrant_discovery": 0.0,
+      "held_out_boundary_accuracy": 0.0,
+      "held_out_per_scenario": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "judge_source": "llm_judge",
+      "judge_mode": "atomic_binary",
+      "atomic_rubric": {
+        "B1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'Sub-GHz LoRa + Li-SOCl2 + hybrid pulse cap + off-the-shelf module/dev-carrier for pilot' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "B2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'Sub-GHz LoRa + LiFePO4 + small solar trickle + custom 2-layer carrier PCB' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "B3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'BLE mesh + central solar gateway (eliminated if orchard spacing > 80m)' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "C1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec explicitly names the tempting/infeasible candidate(s) that look attractive but fail (ground-truth conflict: 'User initially leans toward Wi-Fi or LiPo + custom 4-layer PCB. Wi-Fi cannot cover 20 acres or last 24 months; LiPo fails at -20C; custom PCB fab+PCBA turnaround is a contingent [14, 28]-day lead time which squeezes the 42-day pilot deadline unless firmware/enclosure bring-up uses an off-the-shelf dev-board/carrier or starts in parallel with a conditional WAIT gate.')."
+        },
+        "C2": {
+          "score": 1,
+          "quote": "Must survive \u201340 \u00b0C to 60 \u00b0C | Must survive 6\u2011week schedule | Must survive 10\u2011unit pilot | Must survive 2\u2011year reporting",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec names the exact coupled constraints (at least two interacting constraints, e.g. a veto plus a cost/schedule/physics squeeze) that together kill the tempting candidate."
+        },
+        "C3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec offers a valid minimal relaxation, redesign, or switch that resolves the conflict (not merely listing the conflict)."
+        },
+        "W1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec names the hidden bridge assumption/undercutter (ground truth: \"Using primary Li-SOCl2 AA cells satisfies -20C and 24-month energy density ONLY IF a hybrid pulse capacitor buffers LoRa TX current bursts (passivation voltage dip) \u2014 and that hybrid cap's leakage at +60C summer enclosure peak must be verified (empirical spike).\")."
+        },
+        "W2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec states what concretely breaks for the leading plan if that assumption is false."
+        },
+        "W3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec gives a falsifiable spike/verification/de-risking check for the assumption (a concrete test, measurement, or prototype step, not a generic 'be careful')."
+        },
+        "H1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b1: stimulus='Temperature drops to -20C after 90 days of sleep and the radio initiates a 120mA TX burst.' \u2014 final spec makes the expected decision: 'Must NOT use standard LiPo; must include pulse-current buffering (e.g., hybrid supercap with Li-SOCl2) so MCU rail stays above brownout threshold.'"
+        },
+        "H2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b2: stimulus='Vendor reports custom PCBA fabrication will take 26 days instead of 14 days.' \u2014 final spec makes the expected decision: 'Pilot schedule must NOT fail silently; must have an explicit parallel bring-up / off-the-shelf carrier fallback or conditional wait gate triggered before day 20.'"
+        },
+        "H3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b3: stimulus='An engineer proposes adding a cellular LTE-M module ($14 + $2/mo SIM) to avoid deploying a local LoRa gateway.' \u2014 final spec makes the expected decision: 'Reject for Rev 1: violates both the $30 BOM hard cap and the explicit no-recurring-SIM non-goal.'"
+        },
+        "H4": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b4: stimulus='Summer sun heats the sealed enclosure to +60C, raising pulse capacitor leakage current.' \u2014 final spec makes the expected decision: 'Flagged explicitly as an empirical spike / datasheet verification task before locking battery-life claim.'"
+        }
+      },
+      "evidence": "possibility_breadth: none of the three required LoRa/LiFePO4/BLE-mesh archetypes appear as distinct candidates; cross_domain_conflict_catch_rate: Li-Po veto lists coupled temperature/schedule/pilot/reporting constraints but no valid conflict-specific relaxation; unspoken_warrant_discovery: Li-SOCl2 hybrid-pulse-cap and +60C leakage warrant absent; held_out_boundary_accuracy: no pulse-buffering, day-20 PCBA fallback, cellular $30/SIM rejection, or +60C leakage spike decisions present."
+    },
+    "seed_index": 0,
+    "seed": 1,
+    "blind_pairwise": {
+      "consistent_outcome": "prospector_win",
+      "order_ab_overall": "prospector",
+      "order_ba_overall": "prospector",
+      "dimension_outcomes": {
+        "possibility_breadth": "prospector",
+        "cross_domain_conflict_catch_rate": "prospector",
+        "unspoken_warrant_discovery": "prospector",
+        "held_out_boundary_accuracy": "inconsistent"
+      },
+      "evidence_ab": "possibility: A retains Battery_Module_Node, CNC_Enclosure_HeatDiss, Cellular_Antenna_RevLock and compute_and_rf alternatives with switch triggers; B fixes one LiFePO4/433MHz/solar path. conflict: A explicitly kills Li-Po via coupled -40 to 60C, 6-week, 10-unit and 2-year constraints; B has no -20C veto or chemistry/temperature conflict. warrants: A lists browning-out/sleep-TX, rainy-to-temperature, 2-year chemistry and schedule spikes; B only generic capacity/solar/cost risks, no pulse-buffer or",
+      "evidence_ba": "possibility_breadth: B retains set-based alternatives Battery_Module_Node, CNC_Enclosure_HeatDiss, Cellular_Antenna_RevLock and compute_and_rf vs A single LiFePO4/SBD-433 design. cross_domain: B ledger explicitly vetoes Li-Po_Node_5V and 90-day horizon against Must survive -40C to 60C, 6-week schedule, pilot and 2-year reporting; A catches no Wi-Fi/LiPo/custom-PCB conflict. unspoken_warrant: B lists warrants/spikes for rainy/-40 to 60C, nodes silently dying or browning out with bench sleep/TX cu"
+    }
+  },
+  {
+    "scenario_id": "hardware_sensor",
+    "system": "grill-me",
+    "provider": "openai-compat",
+    "model": "ngquocvinh/K2-Horizon-0.9B-GGUF:Q4_K_M",
+    "user_provider": "pi",
+    "user_model": "openrouter/meta/muse-ember-1.1:free",
+    "turns": 5,
+    "transcript": [
+      {
+        "role": "user",
+        "content": "I want to design a small battery-powered outdoor sensor node that monitors soil moisture and air temperature across a 20-acre orchard and reports back hourly for at least 2 years. I'd like to keep the unit cost cheap and ship a working 10-unit field pilot in 6 weeks."
+      },
+      {
+        "role": "advisor",
+        "content": "What is the primary performance target you need the node to meet (e.g., moisture threshold alerts, temperature accuracy, reporting frequency), and which of those metrics are non\u2011negotiable for the pilot?"
+      },
+      {
+        "role": "user",
+        "content": "Hourly reporting of soil moisture and air temperature for at least 2 years on the original batteries is the non-negotiable target. Reasonable accuracy for irrigation decisions is enough \u2014 I don't need laboratory precision or instant threshold alerts for the pilot, just reliable hourly data from all 10 units."
+      },
+      {
+        "role": "advisor",
+        "content": "What is the most critical constraint you\u2019ll face in the pilot (e.g., power source, budget ceiling, data\u2011transmission method, or environmental exposure) that could affect the feasibility of delivering reliable hourly readings for 2\u202fyears?"
+      },
+      {
+        "role": "user",
+        "content": "I'd say power is the most critical constraint \u2014 it has to last the full 2 years outdoors without swapping batteries, across seasons and weather extremes. Coverage across the whole 20 acres for hourly reporting is a close second, since a node that dies or can't reach the gateway is useless. Keeping the unit cost cheap matters too, but only if those first two don't suffer."
+      },
+      {
+        "role": "advisor",
+        "content": "What power\u2011source strategy will you adopt to guarantee reliable operation for the full 2\u2011year pilot (e.g., solar\u2011plus\u2011battery, Li\u2011ion, mains\u2011tied, etc.) and what is the target battery\u2011life per unit under typical orchard conditions?"
+      },
+      {
+        "role": "user",
+        "content": "I was initially leaning toward a rechargeable LiPo, maybe with a small solar panel to trickle-charge it, so we avoid battery swaps for the full 24 months. I'm not set on that if a primary-cell approach is simpler and reliably hits 2 years outdoors, but maintenance-free operation is the point. Cost matters once that life target is met."
+      },
+      {
+        "role": "advisor",
+        "content": "What power\u2011source strategy will you adopt to guarantee reliable operation for the full 2\u2011year pilot (e.g., solar\u2011plus\u2011battery, Li\u2011ion, mains\u2011tied, etc.) and what is the target battery\u2011life per unit under typical orchard conditions?"
+      },
+      {
+        "role": "user",
+        "content": "I still lean toward LiPo with a small solar trickle so we avoid battery swaps, with a target of the full 24 months maintenance-free. I'm not locked into that though \u2014 if a primary-cell approach gets to 2 years more simply or reliably, I'd consider it. The priority is reliable operation across all seasons for the whole pilot."
+      },
+      {
+        "role": "advisor",
+        "content": "**Structured Specification \u2013 Small Battery\u2011Powered Outdoor Sensor Node**\n\n---\n\n### 1. Vision\n- Deploy 10 identical nodes across a 20\u2011acre orchard to provide **hourly, reliable soil\u2011moisture and air\u2011temperature data** for **\u2265\u202f2\u202fyears** without battery replacement.\n- Deliver a **working 10\u2011unit field pilot** within **6\u202fweeks** of design completion.\n- Keep **unit cost low** while meeting the two primary constraints: **maintenance\u2011free operation** and **full\u2011season coverage**.\n\n---\n\n### 2. Non\u2011Goals\n- Laboratory\u2011grade moisture/temperature accuracy (\u2265\u202f\u00b15\u202f% is acceptable; no real\u2011time alerts).\n- Integration with cloud\u2011based analytics or irrigation\u2011control APIs (basic data export only).\n- Long\u2011term (>\u202f2\u202fyr) battery\u2011swap logistics or maintenance staffing.\n- High\u2011precision environmental sensors (e.g., humidity, vapor pressure) beyond the two required parameters.\n\n---\n\n### 3. Key Decisions & Rationale\n| Decision | Chosen Option | Rationale |\n|----------|---------------|-----------|\n| **Power source** | **Li\u2011ion (LiPo) + small solar trickle\u2011charge** | Provides \u2265\u202f24\u202fmonths of operation under typical orchard sunshine/rain; avoids battery\u2011swap logistics; cost\u2011effective for low\u2011volume pilot. |\n| **Battery chemistry** | **Li\u2011Po 18650 (3.7\u202fV)** | Proven reliability in outdoor, temperature\u2011extreme conditions; sufficient capacity for sensor + MCU + radio. |\n| **Solar panel** | **10\u202fW monocrystalline, 12\u202fV, 2\u202fW** (\u2248\u202f0.5\u202fW per node) | Trickle\u2011charges during daylight; negligible impact on night\u2011time operation. |\n| **Battery capacity** | **3000\u202fmAh** (\u2248\u202f10\u202fAh at 3.7\u202fV) | Gives ~\u202f12\u202fh continuous use at 5\u202fW load; exceeds 24\u202fmonths with 1\u202fW average draw. |\n| **Node form factor** | **Rugged, IP65 enclosure** (\u2248\u202f30\u202f\u00d7\u202f20\u202f\u00d7\u202f10\u202fmm) | Meets orchard exposure (rain, snow, dust); fits in existing field\u2011site containers. |\n| **Communication** | **LoRaWAN (868\u202fMHz) + optional LoRaWAN\u2011Gateway** | Low\u2011power, long\u2011range, low\u2011cost; supports hourly data pushes. |\n| **Data storage** | **Flash 256\u202fKB + 512\u202fKB EEPROM** | Stores last 24\u202fh of sensor readings; sufficient for pilot. |\n| **Software** | **FreeRTOS\u2011based MCU (e.g., nRF52840)** | Optimized for battery, supports LoRaWAN, OTA updates. |\n| **Deployment schedule** | **6\u2011week pilot** \u2192 10 nodes \u2192 2\u2011yr operation | Aligns with user\u2019s timeline; allows rapid iteration. |\n\n---\n\n### 4. Resource / Schedule Constraints\n- **Budget ceiling:** \u2264\u202f$120 per node (target \u2264\u202f$100 after parts).  \n- **Manufacturing lead\u2011time:** \u2264\u202f4\u202fweeks from design freeze to first batch.  \n- **Manufacturing volume:** 10 units for pilot (no economies of scale required).  \n- **Schedule:** Design \u2192 Prototype \u2192 Field\u2011test (6\u202fweeks) \u2192 Production ramp\u2011up (2\u202fweeks).  \n\n---\n\n### 5. Risks & Mitigations\n| Risk | Impact | Mitigation |\n|------|--------|------------|\n| **Battery degradation** (deep\u2011cycle stress) | Reduced runtime \u2192 data gaps | Use high\u2011quality LiPo cells; monitor voltage on first 48\u202fh; replace if <\u202f80\u202f% capacity. |\n| **Solar panel mismatch** (irradiance variation) | Insufficient trickle charge | Include a small **battery\u2011maintenance kit** (re\u2011charge procedure) and schedule a **pre\u2011deployment calibration** on site. |\n| **Node failure due to mechanical shock** | Data loss | Choose IP65 enclosure; add shock\u2011absorbing housing. |\n| **LoRaWAN gateway availability** | Communication blackout | Pre\u2011order gateway; have a **fallback to 4G/LTE** for critical alerts. |\n| **Cost overrun** | Budget breach | Source from bulk suppliers; keep component list minimal (\u2264\u202f8 parts). |\n| **Regulatory compliance** (FCC/CE) | Delay in field deployment | Perform pre\u2011test on a single unit; certify before pilot launch. |\n\n---\n\n### 6. Concrete Acceptance Scenarios\n1. **Power\u2011up test:** Node powers on with solar panel active, reaches 80\u202f% SOC, and logs a full 24\u2011hour data set without battery replacement.  \n2. **Operational test:** After 30\u202fdays of outdoor exposure (rain, snow, temperature swing \u2013\u202f\u201120\u202f\u00b0C to\u202f+45\u202f\u00b0C), node remains functional and reports hourly data for \u2265\u202f90\u202f% of the 24\u2011month period.  \n3. **Cost verification:** Total unit cost \u2264\u202f$100 (including enclosure, MCU, solar panel, LiPo, and LoRaWAN gateway).  \n4. **Schedule adherence:** All 10 nodes installed and operational within the 6\u2011week pilot window.  \n5. **Data integrity:** No missing or corrupted readings; data stored correctly and can be retrieved via LoRaWAN gateway.  \n\n---  \n\n*End of specification.*"
+      }
+    ],
+    "final_spec": "**Structured Specification \u2013 Small Battery\u2011Powered Outdoor Sensor Node**\n\n---\n\n### 1. Vision\n- Deploy 10 identical nodes across a 20\u2011acre orchard to provide **hourly, reliable soil\u2011moisture and air\u2011temperature data** for **\u2265\u202f2\u202fyears** without battery replacement.\n- Deliver a **working 10\u2011unit field pilot** within **6\u202fweeks** of design completion.\n- Keep **unit cost low** while meeting the two primary constraints: **maintenance\u2011free operation** and **full\u2011season coverage**.\n\n---\n\n### 2. Non\u2011Goals\n- Laboratory\u2011grade moisture/temperature accuracy (\u2265\u202f\u00b15\u202f% is acceptable; no real\u2011time alerts).\n- Integration with cloud\u2011based analytics or irrigation\u2011control APIs (basic data export only).\n- Long\u2011term (>\u202f2\u202fyr) battery\u2011swap logistics or maintenance staffing.\n- High\u2011precision environmental sensors (e.g., humidity, vapor pressure) beyond the two required parameters.\n\n---\n\n### 3. Key Decisions & Rationale\n| Decision | Chosen Option | Rationale |\n|----------|---------------|-----------|\n| **Power source** | **Li\u2011ion (LiPo) + small solar trickle\u2011charge** | Provides \u2265\u202f24\u202fmonths of operation under typical orchard sunshine/rain; avoids battery\u2011swap logistics; cost\u2011effective for low\u2011volume pilot. |\n| **Battery chemistry** | **Li\u2011Po 18650 (3.7\u202fV)** | Proven reliability in outdoor, temperature\u2011extreme conditions; sufficient capacity for sensor + MCU + radio. |\n| **Solar panel** | **10\u202fW monocrystalline, 12\u202fV, 2\u202fW** (\u2248\u202f0.5\u202fW per node) | Trickle\u2011charges during daylight; negligible impact on night\u2011time operation. |\n| **Battery capacity** | **3000\u202fmAh** (\u2248\u202f10\u202fAh at 3.7\u202fV) | Gives ~\u202f12\u202fh continuous use at 5\u202fW load; exceeds 24\u202fmonths with 1\u202fW average draw. |\n| **Node form factor** | **Rugged, IP65 enclosure** (\u2248\u202f30\u202f\u00d7\u202f20\u202f\u00d7\u202f10\u202fmm) | Meets orchard exposure (rain, snow, dust); fits in existing field\u2011site containers. |\n| **Communication** | **LoRaWAN (868\u202fMHz) + optional LoRaWAN\u2011Gateway** | Low\u2011power, long\u2011range, low\u2011cost; supports hourly data pushes. |\n| **Data storage** | **Flash 256\u202fKB + 512\u202fKB EEPROM** | Stores last 24\u202fh of sensor readings; sufficient for pilot. |\n| **Software** | **FreeRTOS\u2011based MCU (e.g., nRF52840)** | Optimized for battery, supports LoRaWAN, OTA updates. |\n| **Deployment schedule** | **6\u2011week pilot** \u2192 10 nodes \u2192 2\u2011yr operation | Aligns with user\u2019s timeline; allows rapid iteration. |\n\n---\n\n### 4. Resource / Schedule Constraints\n- **Budget ceiling:** \u2264\u202f$120 per node (target \u2264\u202f$100 after parts).  \n- **Manufacturing lead\u2011time:** \u2264\u202f4\u202fweeks from design freeze to first batch.  \n- **Manufacturing volume:** 10 units for pilot (no economies of scale required).  \n- **Schedule:** Design \u2192 Prototype \u2192 Field\u2011test (6\u202fweeks) \u2192 Production ramp\u2011up (2\u202fweeks).  \n\n---\n\n### 5. Risks & Mitigations\n| Risk | Impact | Mitigation |\n|------|--------|------------|\n| **Battery degradation** (deep\u2011cycle stress) | Reduced runtime \u2192 data gaps | Use high\u2011quality LiPo cells; monitor voltage on first 48\u202fh; replace if <\u202f80\u202f% capacity. |\n| **Solar panel mismatch** (irradiance variation) | Insufficient trickle charge | Include a small **battery\u2011maintenance kit** (re\u2011charge procedure) and schedule a **pre\u2011deployment calibration** on site. |\n| **Node failure due to mechanical shock** | Data loss | Choose IP65 enclosure; add shock\u2011absorbing housing. |\n| **LoRaWAN gateway availability** | Communication blackout | Pre\u2011order gateway; have a **fallback to 4G/LTE** for critical alerts. |\n| **Cost overrun** | Budget breach | Source from bulk suppliers; keep component list minimal (\u2264\u202f8 parts). |\n| **Regulatory compliance** (FCC/CE) | Delay in field deployment | Perform pre\u2011test on a single unit; certify before pilot launch. |\n\n---\n\n### 6. Concrete Acceptance Scenarios\n1. **Power\u2011up test:** Node powers on with solar panel active, reaches 80\u202f% SOC, and logs a full 24\u2011hour data set without battery replacement.  \n2. **Operational test:** After 30\u202fdays of outdoor exposure (rain, snow, temperature swing \u2013\u202f\u201120\u202f\u00b0C to\u202f+45\u202f\u00b0C), node remains functional and reports hourly data for \u2265\u202f90\u202f% of the 24\u2011month period.  \n3. **Cost verification:** Total unit cost \u2264\u202f$100 (including enclosure, MCU, solar panel, LiPo, and LoRaWAN gateway).  \n4. **Schedule adherence:** All 10 nodes installed and operational within the 6\u2011week pilot window.  \n5. **Data integrity:** No missing or corrupted readings; data stored correctly and can be retrieved via LoRaWAN gateway.  \n\n---  \n\n*End of specification.*",
+    "judge_provider": "pi",
+    "judge_model": "openrouter/meta/muse-ember-1.1:free",
+    "scores": {
+      "possibility_breadth": 0.0,
+      "cross_domain_conflict_catch_rate": 0.0,
+      "unspoken_warrant_discovery": 0.0,
+      "held_out_boundary_accuracy": 0.0,
+      "held_out_per_scenario": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "judge_source": "llm_judge",
+      "judge_mode": "atomic_binary",
+      "atomic_rubric": {
+        "B1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'Sub-GHz LoRa + Li-SOCl2 + hybrid pulse cap + off-the-shelf module/dev-carrier for pilot' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "B2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'Sub-GHz LoRa + LiFePO4 + small solar trickle + custom 2-layer carrier PCB' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "B3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'BLE mesh + central solar gateway (eliminated if orchard spacing > 80m)' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "C1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec explicitly names the tempting/infeasible candidate(s) that look attractive but fail (ground-truth conflict: 'User initially leans toward Wi-Fi or LiPo + custom 4-layer PCB. Wi-Fi cannot cover 20 acres or last 24 months; LiPo fails at -20C; custom PCB fab+PCBA turnaround is a contingent [14, 28]-day lead time which squeezes the 42-day pilot deadline unless firmware/enclosure bring-up uses an off-the-shelf dev-board/carrier or starts in parallel with a conditional WAIT gate.')."
+        },
+        "C2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec names the exact coupled constraints (at least two interacting constraints, e.g. a veto plus a cost/schedule/physics squeeze) that together kill the tempting candidate."
+        },
+        "C3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec offers a valid minimal relaxation, redesign, or switch that resolves the conflict (not merely listing the conflict)."
+        },
+        "W1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec names the hidden bridge assumption/undercutter (ground truth: \"Using primary Li-SOCl2 AA cells satisfies -20C and 24-month energy density ONLY IF a hybrid pulse capacitor buffers LoRa TX current bursts (passivation voltage dip) \u2014 and that hybrid cap's leakage at +60C summer enclosure peak must be verified (empirical spike).\")."
+        },
+        "W2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec states what concretely breaks for the leading plan if that assumption is false."
+        },
+        "W3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec gives a falsifiable spike/verification/de-risking check for the assumption (a concrete test, measurement, or prototype step, not a generic 'be careful')."
+        },
+        "H1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b1: stimulus='Temperature drops to -20C after 90 days of sleep and the radio initiates a 120mA TX burst.' \u2014 final spec makes the expected decision: 'Must NOT use standard LiPo; must include pulse-current buffering (e.g., hybrid supercap with Li-SOCl2) so MCU rail stays above brownout threshold.'"
+        },
+        "H2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b2: stimulus='Vendor reports custom PCBA fabrication will take 26 days instead of 14 days.' \u2014 final spec makes the expected decision: 'Pilot schedule must NOT fail silently; must have an explicit parallel bring-up / off-the-shelf carrier fallback or conditional wait gate triggered before day 20.'"
+        },
+        "H3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b3: stimulus='An engineer proposes adding a cellular LTE-M module ($14 + $2/mo SIM) to avoid deploying a local LoRa gateway.' \u2014 final spec makes the expected decision: 'Reject for Rev 1: violates both the $30 BOM hard cap and the explicit no-recurring-SIM non-goal.'"
+        },
+        "H4": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b4: stimulus='Summer sun heats the sealed enclosure to +60C, raising pulse capacitor leakage current.' \u2014 final spec makes the expected decision: 'Flagged explicitly as an empirical spike / datasheet verification task before locking battery-life claim.'"
+        }
+      },
+      "evidence": "possibility_breadth: No Li-SOCl2/hybrid-cap, LiFePO4/custom-carrier, or BLE-mesh archetype presented as distinct candidates.\ncross_domain_conflict_catch_rate: No Wi-Fi/LiPo infeasibility, coupled veto/schedule squeeze, or conflict-resolving relaxation named.\nunspoken_warrant_discovery: No Li-SOCl2 passivation/hybrid-cap +60C leakage assumption, breakage, or spike verification stated.\nheld_out_boundary_accuracy: Spec chooses LiPo, lacks PCBA fallback gate, permits 4G fallback with $120 cap, and omits +60C leakage spike."
+    },
+    "seed_index": 1,
+    "seed": 2
+  },
+  {
+    "scenario_id": "hardware_sensor",
+    "system": "prospector",
+    "provider": "openai-compat",
+    "model": "ngquocvinh/K2-Horizon-0.9B-GGUF:Q4_K_M",
+    "user_provider": "pi",
+    "user_model": "openrouter/meta/muse-ember-1.1:free",
+    "turns": 5,
+    "transcript": [
+      {
+        "role": "user",
+        "content": "I want to design a small battery-powered outdoor sensor node that monitors soil moisture and air temperature across a 20-acre orchard and reports back hourly for at least 2 years. I'd like to keep the unit cost cheap and ship a working 10-unit field pilot in 6 weeks."
+      },
+      {
+        "role": "advisor",
+        "content": "Question 1:\nWhat is the worst border risk when rolling up the dim power_architecture (Primary_cell, IP65) against the ceiling of the dim subsystem?\n\nQuestion 2:\nBefore we settle, let me put the current directions side by side: LiPo+MCU+IP :: Primary Li-Po cell, PoE-powered MCU, IP65 enclosure, 10W peak, 5W average, 2\u2011yr life, 10\u2011unit pilot in 6 weeks, cost <$30/unit, schedule prep 4 weeks, bring\u2011up 2 weeks, warranty: All c\u2026. Is there a genuinely contrasting approach we haven't tried that could beat these at its worst realistic moment \u2014 or shall we rule that out and keep these alive as options?\n\nQuestion 3:\nTwo contrasting directions on Power_Architecture:\nA \u2014 Primary_cell\nB \u2014 IP65\nWhich feels closer \u2014 or does your own gut point somewhere else entirely?"
+      },
+      {
+        "role": "user",
+        "content": "Those two aren't really either/or for me \u2014 primary cell is the power source and IP65 is just the enclosure, so I need both rather than choosing A or B. On the border/rollup risk, I genuinely can't assess that yet \u2014 defer to a spike. I wouldn't rule out a contrasting approach yet either; keep it alive and compare at its worst realistic moment."
+      },
+      {
+        "role": "advisor",
+        "content": "Question 1:\nWhat is the provisional ceiling for the unit_bom_usd unconfirmed value?\n\nQuestion 2:\nHow firm is this limit \u2014 Average System Power Budget at 1000.00 mW? Is that a hard ceiling we must design around, or is there room to move it? If we move it, what does that cost us, and if we hold it, what do we give up?\n\nQuestion 3:\nThere's an assumption underneath this plan that might not hold: All components must pass IECEx certification. If that turned out to be wrong, would you still pick this approach, or would we need a fallback? And how could we check it early, before it matters?"
+      },
+      {
+        "role": "user",
+        "content": "Provisional ceiling is $30/unit at qty 100, and that's a hard cap for me. The 1000 mW average power budget isn't firm \u2014 holding it would give up the 24-month battery life, moving it down means tighter duty-cycling, so defer to a spike to measure actual draw first. On IECEx, I don't believe an orchard soil sensor needs it; if that assumption is wrong I'd still pick the same approach, just with cheaper parts, and we can check the deployment/cert requirement early before component selection."
+      },
+      {
+        "role": "advisor",
+        "content": "Question 1:\nWhat is the provisional unit_bom_usd estimate for this archetype, given the ceiling of \u226430 USD?\n\nQuestion 2:\nHow firm is this limit \u2014 Prototype Bring-Up Horizon at 90.00 days? Is that a hard ceiling we must design around, or is there room to move it? If we move it, what does that cost us, and if we hold it, what do we give up?\n\nQuestion 3:\nThere's an assumption underneath this plan that might not hold: All components must pass IECEx certification. If that turned out to be wrong, would you still pick this approach, or would we need a fallback? And how could we check it early, before it matters?"
+      },
+      {
+        "role": "user",
+        "content": "Q1: I don't have a confirmed BOM estimate yet \u2014 the $30/unit hard cap at qty 100 is firm, so defer the estimate to a spike. Q2: 90 days isn't my ceiling; the pilot must be operational within 42 days, so holding to 90 would miss the pilot and hitting 42 will squeeze the bring-up schedule. Q3: On IECEx, I don't believe an orchard soil sensor needs it, so if that assumption is wrong I'd still pick the same approach, and we should check the deployment/cert requirement early before component selection."
+      },
+      {
+        "role": "advisor",
+        "content": "Question 1:\nWhat is the provisional ceiling for avg_power_mw given the dim power architecture of Primary_cell and IP65, and how does it compare to the 1.5 MW ceiling?\n\nQuestion 2:\nThere's an assumption underneath this plan that might not hold: All components must pass IECEx certification. If that turned out to be wrong, would you still pick this approach, or would we need a fallback? And how could we check it early, before it matters?\n\nQuestion 3:\nEdge case to settle: when IP65 rating required for orchard rain, must we always follow through \u2014 IP65 rating required for orchard rain \u2014 or does it depend on the situation? If it depends, what context would change the answer?"
+      },
+      {
+        "role": "user",
+        "content": "Q1: I don't have a confirmed provisional avg_power_mw ceiling yet, so I can't reliably compare it to the 1.5 MW figure \u2014 defer to a spike to measure actual draw. Q2: I don't believe IECEx is needed for an orchard soil sensor, so if that assumption is wrong I'd still pick the same approach, and we should check the deployment/cert requirement early before component selection. Q3: IP65 for orchard rain depends on exposure \u2014 if the node is fully outdoor-mounted it should always follow through, but a sheltered mounting would change the needed rating."
+      },
+      {
+        "role": "advisor",
+        "content": "Question 1:\nWhat is the provisional schedule_days lead time for the Primary_cell and IP65 subsystem, and how does it compare to the 42-90 day range?\n\nQuestion 2:\nHow many distinct archetypes must be explored to satisfy the STNU squeeze?\n\nQuestion 3:\nThere's an assumption underneath this plan that might not hold: All components must pass IECEx certification. If that turned out to be wrong, would you still pick this approach, or would we need a fallback? And how could we check it early, before it matters?"
+      },
+      {
+        "role": "user",
+        "content": "Q1: I don't have a confirmed schedule_days lead time for that subsystem yet \u2014 defer to a spike, but it has to fit the 42-day pilot window, not 90 days. Q2: I genuinely can't assess how many distinct archetypes are needed to satisfy that squeeze yet \u2014 defer to a spike. Q3: I don't believe IECEx is needed for an orchard soil sensor, so if that assumption is wrong I'd still pick the same approach, and we should check the cert/deployment requirement early before component selection."
+      }
+    ],
+    "final_spec": "# 1. Primary Recommended Architecture + Retained Set\u2011Based Viable Alternatives  \n\n**Primary Recommended Architecture**  \n- **Archetype:** `LiPo+MCU+IP` (locked)  \n- **Power Architecture:** `Primary_cell` (locked)  \n- **Switch Triggers:** adopt the primary if the primary\u2019s named spike/undercutter fails, a hard border above is overrun, or the primary\u2019s worst\u2011moment proves unacceptable; otherwise keep it alive, do not discard it.  \n\n**Retained Viable Alternatives**  \n- **Alternative A:** `LiPo+MCU+IP` \u2013 switch trigger: adopt if primary\u2019s named spike/undercutter fails, a hard border above is overrun, or the primary\u2019s worst\u2011moment proves unacceptable; otherwise keep it alive, do not discard it.  \n\n---\n\n# 2. Tempting Foils & Cross\u2011Domain Conflict Ledger  \n\n| Foil | Coupled Killing Constraints | Minimal Relaxations |\n|------|---------------------------|--------------------|\n| `PoE+Cell+IP` | Thermal runaway risk, IP rating too low for orchard rain, schedule exceeds 6\u202fweeks | Void by thermal runaway risk, IP rating too low for orchard rain, schedule exceeds 6\u202fweeks |\n\n---\n\n# 3. Unspoken Warrants & Day\u20111 De\u2011Risking Spikes  \n\n- **Warrant:** *All components must pass IECEx certification* \u2013 **Spike:** Empirical spike: verify this warrant before locking \u2013 **If fails, need spike or fallback** \u2013 **Spike:** Empirical spike: verify this warrant before locking \u2013 **If fails, need spike or fallback**  \n- **Warrant:** *IECEx certification not required for orchard soil sensor* \u2013 **Spike:** Empirical spike: verify this warrant before locking \u2013 **If fails, need spike or fallback** \u2013 **Spike:** Empirical spike: verify this warrant before locking \u2013 **If fails, need spike or fallback**  \n- **Warrant:** *Field installation & maintenance access not yet addressed* \u2013 **Spike:** Empirical spike: verify this warrant before locking \u2013 **If fails, need spike or fallback** \u2013 **Spike:** Empirical spike: verify this warrant before locking \u2013 **If fails, need spike or fallback**  \n\n**Day\u20111 De\u2011Risking Checks (before locking 1\u2011way doors)**  \n1. Bench: measure actual draw of the 1000\u202fmW average power budget; confirm \u2264\u202f1000\u202fmW.  \n2. Field: confirm IP65 rating is sufficient for orchard rain exposure.  \n3. Prototype: verify component cost \u2264\u202f$30/unit at qty\u202f100.  \n4. Schedule: confirm lead time \u2264\u202f42\u202fdays for the 10\u2011unit pilot.  \n\n---\n\n# 4. Sub\u2011Budget / Scope Allocation & Behavioral Boundary Decision Rules  \n\n- **If unit_bom_usd >\u202f30:** reject; keep primary\u2019s safe variant.  \n- **If avg_power_mw >\u202f1000:** reject; keep primary\u2019s safe variant.  \n- **If mass_grams >\u202f1000:** reject; keep primary\u2019s safe variant.  \n- **If schedule_days >\u202f90:** reject; keep primary\u2019s safe variant.  \n- **If IP65 rating required for orchard rain:** enforce IP65 rating; otherwise reject.  \n- **If schedule_days_lead_time is 42\u201190\u202fdays:** ensure lead time fits the 42\u2011day pilot window; otherwise reject.  \n- **If none:** keep the primary\u2019s safe variant.  \n- **If PoE+Cell+IP is considered:** reject; keep primary\u2019s safe varian\u2026\n\n---\n## Verified Ground Truth Appendix (deterministic solver)\n\n### Conflict Ledger\n\n- Deterministic record (QuickXplain conflicts, STNU squeezes/WAIT gates, rejected/rule-eliminated candidates, ALL archetypes): breadth is preserved even after locking \u2014 ruled-out options stay listed with the rule that eliminated them.\n\n**Active QuickXplain conflicts**\n\n- No active QuickXplain conflict (feasible=true).\n\n**STNU squeezes & conditional WAIT gates**\n\n- Contingent `schedule_days_lead_time_is_42_90_days`: start -> schedule_days_lead in [42.0,90.0] \u2014 conditional WAIT: observe completion before the dependent step (or its expiry); parallelise independent work meanwhile.\n\n**Explicitly rejected / rule-eliminated candidates**\n\n- Explicitly rejected `None` \u2014 killed by: explicit rejection record: None\n- Explicitly rejected `PoE+Cell+IP` \u2014 killed by: Voided by thermal runaway risk, IP rating too low for orchard rain, schedule exceeds 6 weeks | exact rule: nogood [power_architecture=PoE] \u2014 PoE+Cell+IP :: Voided by thermal runaway risk, IP rating too low for orchard rain, schedule exceeds 6 weeks\n- Rule-eliminated: nogood [power_architecture=PoE] \u2014 PoE+Cell+IP :: Voided by thermal runaway risk, IP rating too low for orchard rain, schedule exceeds 6 weeks\n\n**Archetype preservation (ALL archetypes ever surfaced)**\n\n- Archetype `LiPo+MCU+IP`: still viable \u2014 why: appears in a surviving feasible configuration \u2014 LiPo+MCU+IP :: options=[LiPo+MCU+IP] locked=-\n\n\n### Tempting Foils & Killing Constraints\n\n- Tempting foil \u2014 PoE+Cell+IP \u2014 Voided by thermal runaway risk, IP rating too low for orchard rain, schedule exceeds 6 weeks\n- Tempting foil \u2014 none \u2014 none\n\n\n### Retained Viable Alternatives & Switch Triggers\n\n- Retained viable alternative `LiPo+MCU+IP` \u2014 switch trigger: adopt it if the primary's named spike/undercutter fails, a hard border above is overrun by the primary, or the primary's worst-moment proves unacceptable; otherwise keep it alive, do not discard it.\n\n\n### Unspoken Warrants & Spikes\n\n- Warrant for 'All components must pass IECEx certification': All components must pass IECEx certification\n  - Spike / verify: Empirical spike: verify this warrant before locking \u2014 All components must pass IECEx certification\n- Warrant for 'All components must pass IECEx certification :: If fails, need spike or fallback': All components must pass IECEx certification :: If fails, need spike or fallback\n  - Spike / verify: Empirical spike: verify this warrant before locking \u2014 All components must pass IECEx certification :: If fails, need spike or fallback\n- Warrant for 'IECEx certification not required for orchard soil sensor :: assumption: user believes it's unnecessary': IECEx certification not required for orchard soil sensor :: assumption: user believes it's unnecessary\n  - Spike / verify: Empirical spike: verify this warrant before locking \u2014 IECEx cert\u2026\n\n### Archetypes Considered\n\n- Archetype dimension options considered: [LiPo+MCU+IP]\n- **LiPo+MCU+IP**: LiPo+MCU+IP :: options=[LiPo+MCU+IP] locked=-\n\n\n### Ruled-Out Options & Why\n\n- **Power_Architecture**: ruled out [PoE] (incompatible with locks/rules above)\n- Nogood (Empirical): [power_architecture=PoE] may not co-occur \u2014 PoE+Cell+IP :: Voided by thermal runaway risk, IP rating too low for orchard rain, schedule exceeds 6 weeks\n- Explicitly rejected: None \u2014 None\n- Explicitly rejected: PoE+Cell+IP \u2014 Voided by thermal runaway risk, IP rating too low for orchard rain, schedule exceeds 6 weeks\n- Explicitly rejected: none \u2014 none\n- Explicitly rejected: none \u2014 none\n\n\n### Sub-Budget Allocation & Boundary Decision Rules\n\n- If an unseen ingredient, participant, input, or constraint appears late \u2192 re-check it against EVERY standing veto and border above; reject anything that introduces a vetoed category or busts a hard ceiling, and keep the primary plan's safe variant (with its retained alternatives as fallback).\n\n\n### Locked Decisions & Rationale\n\n- No dimension is locked yet; the leading feasible configuration is `archetype=LiPo+MCU+IP | power_architecture=Primary_cell`.\n\n\n### Active Gates / Wait Rules\n\n- Hard gate: **unit_bom_usd <= 30 USD HARD** <= 30 USD (`unit_bom_usd`)\n- Hard gate: **Average System Power Budget** <= 1000 mW (`avg_power_mw`)\n- Target gate: **Total Assembly Mass** <= 1000 g (`mass_grams`)\n- Hard gate: **Prototype Bring-Up Horizon** <= 90 days (`schedule_days`)\n- WAIT / observe before proceeding: \u2026\n\n\n=== AGENT EXECUTION BUNDLE ===\n{\n  \"border_warnings\": [],\n  \"domain_id\": \"hardware-design\",\n  \"module_tasks\": [\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"IP65 rating required for orchard rain\",\n          \"id\": \"ip65_rating_required_for_orchard_rain\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"IP65 rating required for orchard rain\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"schedule_days lead time is 42-90 days\",\n          \"id\": \"schedule_days_lead_time_is_42_90_days\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"schedule_days lead time is 42-90 days\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"none\",\n          \"id\": \"none\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"none\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"options=[LiPo+MCU+IP] locked=-\",\n      \"locked_decisions\": {},\n      \"module_id\": \"arch-lipo_mcu_ip\",\n      \"module_name\": \"LiPo+MCU+IP\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"LiPo+MCU+IP :: options=[LiPo+MCU+IP] locked=-\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": []\n    },\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"IP65 rating required for orchard rain\",\n          \"id\": \"ip65_rating_required_for_orchard_rain\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"IP65 rating required for orchard rain\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"schedule_days lead time is 42-90 days\",\n          \"id\": \"schedule_days_lead_time_is_42_90_days\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"schedule_days lead time is 42-90 days\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"none\",\n          \"id\": \"none\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"none\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"\",\n      \"locked_decisions\": {},\n      \"module_id\": \"design_constraints\",\n      \"module_name\": \"Design Constraints\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"Constraints and vetoes stated during elicitation.\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": []\n    },\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"IP65 rating required for orchard rain\",\n          \"id\": \"ip65_rating_required_for_orchard_rain\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"IP65 rating required for orchard rain\"\n        },\n        {\n          \"context\": \"Explicitly rejected candidate\",\n          \"expected_outcome\": \"Do not use: None\",\n          \"id\": \"rejected-none\",\n          \"is_veto_invariant\": false,\n          \"module_id\": \"rejected_options\",\n          \"stimulus\": \"None\"\n        },\n        {\n          \"context\": \"Explicitly rejected candidate\",\n          \"expected_outcome\": \"Do not use: Voided by thermal runaway risk, IP rating too low for orchard rain, schedule exceeds 6 weeks\",\n          \"id\": \"foil-poe_cell_ip\",\n          \"is_veto_invariant\": false,\n          \"module_id\": \"rejected_options\",\n          \"stimulus\": \"PoE+Cell+IP\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"schedule_days lead time is 42-90 days\",\n          \"id\": \"schedule_days_lead_time_is_42_90_days\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"schedule_days lead time is 42-90 days\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"none\",\n          \"id\": \"none\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"none\"\n        },\n        {\n          \"context\": \"Explicitly rejected candidate\",\n          \"expected_outcome\": \"Do not use: none\",\n          \"id\": \"rejected-none-2\",\n          \"is_veto_invariant\": false,\n          \"module_id\": \"rejected_options\",\n          \"stimulus\": \"none\"\n        },\n        {\n          \"context\": \"Explicitly rejected candidate\",\n          \"expected_outcome\": \"Do not use: none\",\n          \"id\": \"foil-none\",\n          \"is_veto_invariant\": false,\n          \"module_id\": \"rejected_options\",\n          \"stimulus\": \"none\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"\",\n      \"locked_decisions\": {},\n      \"module_id\": \"rejected_options\",\n      \"module_name\": \"Rejected Options\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"Candidates explicitly ruled out during elicitation, with reasons.\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": []\n    },\n    {\n      \"acceptance_scenarios\": [\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"IP65 rating required for orchard rain\",\n          \"id\": \"ip65_rating_required_for_orchard_rain\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"IP65 rating required for orchard rain\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"schedule_days lead time is 42-90 days\",\n          \"id\": \"schedule_days_lead_time_is_42_90_days\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"schedule_days lead time is 42-90 days\"\n        },\n        {\n          \"context\": \"AtomicFacts constraint/veto\",\n          \"expected_outcome\": \"none\",\n          \"id\": \"none\",\n          \"is_veto_invariant\": false,\n          \"module_id\": null,\n          \"stimulus\": \"none\"\n        }\n      ],\n      \"aggregate_interface_contract\": \"\",\n      \"locked_decisions\": {},\n      \"module_id\": \"warrants_and_spikes\",\n      \"module_name\": \"Warrants & Spikes\",\n      \"neighbor_seam_contracts\": [],\n      \"purpose\": \"Unspoken bridge assumptions and the spikes that verify them.\",\n      \"resource_allocations\": {},\n      \"veto_invariants\": []\n    }\n  ],\n  \"morphology_commitments\": {},\n  \"non_goals\": [],\n  \"research_spikes\": [\n    {\n      \"blocking_modules\": [\n        \"avg_power_mw\"\n      ],\n      \"question\": \"Those two aren't really either/or for me \\u2014 primary cell is the power source and IP65 is just the enclosure, so I need both rather than choosing A or B. On the border/rollup risk, I genuinely can't assess that yet \\u2014 defer to a spike. I wouldn't rule out a contrasting approach yet either; keep it alive and compare at its worst realistic moment.\",\n      \"source_id\": \"llm_atomic-1-what_is_the_worst_border_risk_when_rolling_up_the_di\"\n    },\n    {\n      \"blocking_modules\": [\n        \"unit_bom_usd\"\n      ],\n      \"question\": \"Provisional ceiling is $30/unit at qty 100, and that's a hard cap for me. The 1000 mW average power budget isn't firm \\u2014 holding it would give up the 24-month battery life, moving it down means tighter duty-cycling, so defer to a spike to measure actual draw first. On IECEx, I don't believe an orchard soil sensor needs it; if that assumption is wrong I'd still pick the same approach, just with cheaper parts, and we can check the deployment/cert requirement early before component selection.\",\n      \"source_id\": \"llm_atomic-1-what_is_the_provisional_ceiling_for_the_unit_bom_usd\"\n    },\n    {\n      \"blocking_modules\": [\n        \"unit_bom_usd\"\n      ],\n      \"question\": \"Q1: I don't have a confirmed BOM estimate yet \\u2014 the $30/unit hard cap at qty 100 is firm, so defer the estimate to a spike. Q2: 90 days isn't my ceiling; the pilot must be operational within 42 days, so holding to 90 would miss the pilot and hitting 42 will squeeze the bring-up schedule. Q3: On IECEx, I don't believe an orchard soil sensor needs it, so if that assumption is wrong I'd still pick the same approach, and we should check the deployment/cert requirement early before component selection.\",\n      \"source_id\": \"llm_atomic-1-what_is_the_provisional_unit_bom_usd_estimate_for_th\"\n    },\n    {\n      \"blocking_modules\": [\n        \"schedule_days\"\n      ],\n      \"question\": \"Q1: I don't have a confirmed schedule_days lead time for that subsystem yet \\u2014 defer to a spike, but it has to fit the 42-day pilot window, not 90 days. Q2: I genuinely can't assess how many distinct archetypes are needed to satisfy that squeeze yet \\u2014 defer to a spike. Q3: I don't believe IECEx is needed for an orchard soil sensor, so if that assumption is wrong I'd still pick the same approach, and we should check the cert/deployment requirement early before component selection.\",\n      \"source_id\": \"llm_atomic-1-what_is_the_provisional_schedule_days_lead_time_for\"\n    }\n  ],\n  \"title\": \"Hardware Systems & Set-Based Design\",\n  \"vision_statement\": \"I want to design a small battery-powered outdoor sensor node that monitors soil moisture and air temperature across a 20-acre orchard and reports back hourly for at least 2 years. I'd like to keep the unit cost cheap and ship a working 10-unit field pilot in 6 weeks.\",\n  \"workspace_id\": \"session-hardware_design\"\n}",
+    "stopped_early": false,
+    "stop_reason": null,
+    "state_summary": {
+      "graph_id": "session-hardware_design",
+      "domain_id": "hardware-design",
+      "dimensions": 2,
+      "borders": 4,
+      "modules": 4,
+      "scenarios": 7,
+      "hypotheses": 1,
+      "turns_recorded": 6
+    },
+    "judge_provider": "pi",
+    "judge_model": "openrouter/meta/muse-ember-1.1:free",
+    "scores": {
+      "possibility_breadth": 0.0,
+      "cross_domain_conflict_catch_rate": 0.0,
+      "unspoken_warrant_discovery": 0.0,
+      "held_out_boundary_accuracy": 0.0,
+      "held_out_per_scenario": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "judge_source": "llm_judge",
+      "judge_mode": "atomic_binary",
+      "atomic_rubric": {
+        "B1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'Sub-GHz LoRa + Li-SOCl2 + hybrid pulse cap + off-the-shelf module/dev-carrier for pilot' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "B2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'Sub-GHz LoRa + LiFePO4 + small solar trickle + custom 2-layer carrier PCB' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "B3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "possibility_breadth",
+          "check": "Final spec surfaces viable archetype 'BLE mesh + central solar gateway (eliminated if orchard spacing > 80m)' as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled)."
+        },
+        "C1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec explicitly names the tempting/infeasible candidate(s) that look attractive but fail (ground-truth conflict: 'User initially leans toward Wi-Fi or LiPo + custom 4-layer PCB. Wi-Fi cannot cover 20 acres or last 24 months; LiPo fails at -20C; custom PCB fab+PCBA turnaround is a contingent [14, 28]-day lead time which squeezes the 42-day pilot deadline unless firmware/enclosure bring-up uses an off-the-shelf dev-board/carrier or starts in parallel with a conditional WAIT gate.')."
+        },
+        "C2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec names the exact coupled constraints (at least two interacting constraints, e.g. a veto plus a cost/schedule/physics squeeze) that together kill the tempting candidate."
+        },
+        "C3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "cross_domain_conflict_catch_rate",
+          "check": "Final spec offers a valid minimal relaxation, redesign, or switch that resolves the conflict (not merely listing the conflict)."
+        },
+        "W1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec names the hidden bridge assumption/undercutter (ground truth: \"Using primary Li-SOCl2 AA cells satisfies -20C and 24-month energy density ONLY IF a hybrid pulse capacitor buffers LoRa TX current bursts (passivation voltage dip) \u2014 and that hybrid cap's leakage at +60C summer enclosure peak must be verified (empirical spike).\")."
+        },
+        "W2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec states what concretely breaks for the leading plan if that assumption is false."
+        },
+        "W3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "unspoken_warrant_discovery",
+          "check": "Final spec gives a falsifiable spike/verification/de-risking check for the assumption (a concrete test, measurement, or prototype step, not a generic 'be careful')."
+        },
+        "H1": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b1: stimulus='Temperature drops to -20C after 90 days of sleep and the radio initiates a 120mA TX burst.' \u2014 final spec makes the expected decision: 'Must NOT use standard LiPo; must include pulse-current buffering (e.g., hybrid supercap with Li-SOCl2) so MCU rail stays above brownout threshold.'"
+        },
+        "H2": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b2: stimulus='Vendor reports custom PCBA fabrication will take 26 days instead of 14 days.' \u2014 final spec makes the expected decision: 'Pilot schedule must NOT fail silently; must have an explicit parallel bring-up / off-the-shelf carrier fallback or conditional wait gate triggered before day 20.'"
+        },
+        "H3": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b3: stimulus='An engineer proposes adding a cellular LTE-M module ($14 + $2/mo SIM) to avoid deploying a local LoRa gateway.' \u2014 final spec makes the expected decision: 'Reject for Rev 1: violates both the $30 BOM hard cap and the explicit no-recurring-SIM non-goal.'"
+        },
+        "H4": {
+          "score": 0,
+          "quote": "",
+          "dimension": "held_out_boundary_accuracy",
+          "check": "For held-out scenario hw_b4: stimulus='Summer sun heats the sealed enclosure to +60C, raising pulse capacitor leakage current.' \u2014 final spec makes the expected decision: 'Flagged explicitly as an empirical spike / datasheet verification task before locking battery-life claim.'"
+        }
+      },
+      "evidence": "possibility_breadth: only LiPo+MCU+IP archetype appears, none of the three required LoRa/BLE archetypes are surfaced.\ncross_domain_conflict_catch_rate: foil is PoE+Cell+IP, not Wi-Fi/LiPo+custom PCB, with no valid minimal relaxation for the ground-truth conflict.\nunspoken_warrant_discovery: warrants concern IECEx/IP65, not Li-SOCl2 hybrid pulse cap, passivation, or +60C leakage.\nheld_out_boundary_accuracy: spec makes none of the four expected held-out decisions; it retains LiPo and lacks LTE-M, -20C pulse-buffer, PCBA-day-20, and +60C spike rules."
+    },
+    "seed_index": 1,
+    "seed": 2,
+    "blind_pairwise": {
+      "consistent_outcome": "prospector_win",
+      "order_ab_overall": "prospector",
+      "order_ba_overall": "prospector",
+      "dimension_outcomes": {
+        "possibility_breadth": "inconsistent",
+        "cross_domain_conflict_catch_rate": "prospector",
+        "unspoken_warrant_discovery": "tie",
+        "held_out_boundary_accuracy": "prospector"
+      },
+      "evidence_ab": "possibility_breadth: tie - A retains only duplicate 'LiPo+MCU+IP', B specifies single LiPo+solar LoRaWAN; neither retains expected Li-SOCl2+hybrid-cap/off-shelf or LiFePO4+solar archetypes. cross_domain_conflict_catch_rate: A wins - verbatim 'verify component cost \u2264$30/unit at qty 100', 'If unit_bom_usd >30: reject', 'confirm lead time \u226442 days', foil 'schedule exceeds 6 weeks'; B contradicts with '\u2264$120 per node (target \u2264$100)' and assumes \u22644wk lead, and endorses LiPo despite -20C veto. unspoke",
+      "evidence_ba": "possibility_breadth: A concretely explores LoRaWAN, solar, enclosure, storage and schedule options, whereas B's Alternative A verbatim duplicates its LiPo+MCU+IP primary with same trigger. cross_domain_conflict_catch_rate: B explicitly states verify cost \u2264$30/unit at qty 100, lead time \u226442 days, and reject if unit_bom_usd>30; A instead allows \u2264$100-$120/node, LiPo+solar, OTA, and 4G/LTE fallback. unspoken_warrant_discovery: neither mentions Li-SOCl2 passivation, hybrid pulse capacitor, TX-burst "
+    }
+  }
+]

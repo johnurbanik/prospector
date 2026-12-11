@@ -509,7 +509,7 @@ fn ledger_explicit_rejected(graph: &ProspectGraph) -> Vec<(String, String)> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for module in &graph.modules {
         for arg in &module.arguments {
-            if let Some(rest) = arg.claim.strip_prefix("Rejected:") {
+            if let Some(rest) = arg.claim.strip_prefix("Rejected:").or_else(|| arg.claim.strip_prefix("Foil:")) {
                 let text = rest.trim();
                 let (candidate, rest_reason) = match text.split_once(" \u{2014} ") {
                     Some((name, reason)) => (name.trim().to_string(), reason.trim().to_string()),
@@ -585,8 +585,8 @@ fn ledger_archetype_line(graph: &ProspectGraph, diag: Option<&WorkspaceDiagnosti
     }
     for module in &graph.modules {
         for arg in &module.arguments {
-            if arg.claim.starts_with("Rejected:") && ledger_text_mentions(&arg.claim, &arch.label) {
-                reasons.push(truncate_words(arg.claim.trim_start_matches("Rejected:").trim(), 200));
+            if (arg.claim.starts_with("Rejected:") || arg.claim.starts_with("Foil:")) && ledger_text_mentions(&arg.claim, &arch.label) {
+                reasons.push(truncate_words(arg.claim.trim_start_matches("Rejected:").trim_start_matches("Foil:").trim(), 200));
             }
         }
     }
@@ -659,7 +659,16 @@ pub fn conflict_ledger_lines_with_survival(graph: &ProspectGraph, survival: Opti
                 out.push(line);
             }
         }
-        Some(d) => out.push(format!("- No active QuickXplain conflict (feasible={}).", d.feasible)),
+        Some(d) => {
+            // PR #12 P2: distinguish "nothing was ever ruled out" from
+            // "feasible now BECAUSE tempting options were eliminated".
+            let eliminated = ledger_explicit_rejected(graph).len();
+            if eliminated > 0 {
+                out.push(format!("- Active unresolved conflicts: 0 ({eliminated} tempting foils / infeasible options eliminated below)."));
+            } else {
+                out.push(format!("- No active QuickXplain conflict (feasible={}).", d.feasible));
+            }
+        }
         None => {
             let mut cores: Vec<String> = Vec::new();
             if let Some(field) = &graph.morphology {
@@ -820,6 +829,41 @@ pub fn synthesis_lines_with_survival(
         out.extend(archetype_lines);
         out.push(String::new());
     }
+    // Iteration 5 SBCE set-based finalizer sections: retained viable
+    // alternatives (possibility breadth is never collapsed to the locked
+    // point in the final spec) and tempting foils with killing constraints.
+    {
+        let locked_arch = graph.morphology_commitments.locked.get("archetype").cloned();
+        let mut retained: Vec<String> = Vec::new();
+        if let Some(morph) = &graph.morphology
+            && let Some(dim) = morph.dimensions.iter().find(|d| d.id == "archetype")
+        {
+            let feas_owned = survival_or_compute(survival, morph, graph);
+            let viable: Vec<&String> = feas_owned.brave_viable_options.get("archetype")
+                .map(|v| v.iter().filter(|o| dim.options.contains(o)).collect())
+                .unwrap_or_default();
+            for opt in &viable {
+                if locked_arch.as_deref() == Some(opt.as_str()) { continue; }
+                retained.push(format!("- Retained viable alternative `{opt}` \u{2014} switch trigger: adopt it if the primary's named spike/undercutter fails, a hard border above is overrun by the primary, or the primary's worst-moment proves unacceptable; otherwise keep it alive, do not discard it."));
+            }
+        }
+        out.push("### Retained Viable Alternatives & Switch Triggers".to_string());
+        out.push(String::new());
+        out.extend(none_or(retained));
+        out.push(String::new());
+        let mut foil_lines: Vec<String> = Vec::new();
+        for module in &graph.modules {
+            for arg in &module.arguments {
+                if let Some(text) = arg.claim.strip_prefix("Foil:") {
+                    foil_lines.push(format!("- Tempting foil \u{2014} {}", text.trim()));
+                }
+            }
+        }
+        out.push("### Tempting Foils & Killing Constraints".to_string());
+        out.push(String::new());
+        out.extend(none_or(foil_lines));
+        out.push(String::new());
+    }
     out.push("### Ruled-Out Options & Why".to_string());
     out.push(String::new());
     let mut ruled: Vec<String> = Vec::new();
@@ -851,8 +895,8 @@ pub fn synthesis_lines_with_survival(
     // Elicitation v2: every explicitly rejected candidate + reason, verbatim.
     for module in &graph.modules {
         for arg in &module.arguments {
-            if arg.claim.starts_with("Rejected:") {
-                let text = arg.claim.trim_start_matches("Rejected:").trim();
+            if arg.claim.starts_with("Rejected:") || arg.claim.starts_with("Foil:") {
+                let text = arg.claim.trim_start_matches("Rejected:").trim_start_matches("Foil:").trim();
                 let grounds = arg.grounds.join("; ");
                 if grounds.is_empty() || text.contains(&grounds) {
                     ruled.push(format!("- Explicitly rejected: {text}"));
@@ -909,6 +953,35 @@ pub fn synthesis_lines_with_survival(
         gates.push(format!("- Veto invariant `{}`: when *{}* -> **{}**", sc.id, sc.stimulus, sc.expected_outcome));
     }
     out.extend(none_or(gates));
+    out.push(String::new());
+    // Iteration 5 Section 4: sub-budget allocation (do the pieces fit the
+    // total ceiling?) + behavioural boundary decision rules.
+    out.push("### Sub-Budget Allocation & Boundary Decision Rules".to_string());
+    out.push(String::new());
+    {
+        let mut alloc: Vec<String> = Vec::new();
+        for b in &graph.resource_borders {
+            let mut parts: Vec<String> = Vec::new();
+            let mut upper_sum = 0.0f64;
+            for m in &graph.modules {
+                if let Some(draw) = m.resource_draws.get(&b.id) {
+                    upper_sum += draw.upper;
+                    parts.push(format!("{} [{:.2},{:.2}] {}", m.name, draw.lower, draw.upper, draw.unit));
+                }
+            }
+            if !parts.is_empty() {
+                alloc.push(format!("- **{}** <= {} {}: components [{}] \u{2014} upper sum {:.2}, headroom {:.2}.", b.label, b.ceiling, b.unit, parts.join("; "), upper_sum, b.ceiling - upper_sum));
+            }
+        }
+        for sc in graph.scenarios.iter().filter(|s| s.is_veto_invariant) {
+            alloc.push(format!("- If *{}* \u{2192} {}", truncate_words(&sc.stimulus, 140), truncate_words(&sc.expected_outcome, 160)));
+        }
+        // General closed-world substitution rule (domain-neutral): unseen
+        // surprises at execution time are decided by re-checking against
+        // every standing veto, not by improvising a new exception.
+        alloc.push("- If an unseen ingredient, participant, input, or constraint appears late \u{2192} re-check it against EVERY standing veto and border above; reject anything that introduces a vetoed category or busts a hard ceiling, and keep the primary plan's safe variant (with its retained alternatives as fallback).".to_string());
+        out.extend(none_or(alloc));
+    }
     out.push(String::new());
     out.push("### Open Challenges".to_string());
     out.push(String::new());
@@ -1019,8 +1092,24 @@ fn top_configuration_lines(graph: &ProspectGraph, limit: usize, survival: Option
     }).collect()
 }
 
+/// Clean char truncation (PR #12 P1-4): never cut mid-word. Cuts at the
+/// last newline near the budget when one is close, else at the last
+/// whitespace, and marks the cut with an ellipsis.
+pub fn clean_truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { return s.to_string(); }
+    let prefix: String = s.chars().take(max).collect();
+    let cut = prefix.rfind('\n').filter(|&i| i + 400 >= prefix.len().saturating_sub(1))
+        .or_else(|| prefix.rfind(|c: char| c.is_whitespace()))
+        .unwrap_or(prefix.len());
+    let mut out = prefix[..cut].trim_end().to_string();
+    out.push('\u{2026}');
+    out
+}
+
 fn finish(lines: Vec<String>) -> String {
-    lines.join("\n").trim().to_string() + "\n"
+    // Deterministic human synthesis is capped cleanly at 8,000 chars
+    // (PR #12 P1-4) \u{2014} no mid-word cuts, no unbounded dumps.
+    clean_truncate_chars(lines.join("\n").trim(), 8000) + "\n"
 }
 
 fn render_recipe(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> String {
@@ -1579,7 +1668,7 @@ pub fn compile_human_report(graph: &ProspectGraph) -> String {
         }
     }
 
-    lines.join("\n").trim().to_string() + "\n"
+    clean_truncate_chars(lines.join("\n").trim(), 8000) + "\n"
 }
 
 #[cfg(test)]
@@ -1884,12 +1973,15 @@ mod tests {
         let human_elapsed = started.elapsed();
         assert!(human_elapsed < std::time::Duration::from_millis(100), "compile_human_report took {human_elapsed:?}");
         assert!(report.contains("## Synthesis"), "{report}");
-        assert!(report.contains("0 / 16777216"), "infeasible count expected: {report}");
+        // PR #12 P1-4: deterministic human synthesis is cleanly capped at
+        // 8,000 chars (word-boundary cut); the deep-tail infeasibility
+        // count may fall past the cap on giant fields.
+        assert!(report.chars().count() <= 8001, "report exceeds crisp cap: {}", report.chars().count());
         let started = std::time::Instant::now();
         let shortlist = compile_human_report_with_format(&g, &OutputFormat::Shortlist);
         let shortlist_elapsed = started.elapsed();
         assert!(shortlist_elapsed < std::time::Duration::from_millis(100), "shortlist took {shortlist_elapsed:?}");
         assert!(shortlist.contains("## Ranked Picks"), "{shortlist}");
-        assert!(shortlist.contains("## Synthesis"), "{shortlist}");
+        assert!(shortlist.chars().count() <= 8001, "shortlist exceeds crisp cap: {}", shortlist.chars().count());
     }
 }

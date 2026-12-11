@@ -162,6 +162,33 @@ pub struct LlmProvider {
     /// transport; tool_calls in a response are handled automatically
     /// even when this is false.
     pub tool_calling: bool,
+    /// Iteration 5 pointwise 2-call micro-pipeline (openai-compat small
+    /// models): Call 1 extracts state facts only, Call 2 asks questions
+    /// given a fresh Rust solver brief. Enabled by `--pointwise`,
+    /// `PROSPECTOR_POINTWISE=1`, or auto-detected for local/small
+    /// openai-compat endpoints.
+    pub pointwise: bool,
+}
+
+fn pointwise_env_default() -> Option<bool> {
+    std::env::var("PROSPECTOR_POINTWISE").ok().map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Auto-pointwise for openai-compat: local loopback endpoints and
+/// known small-model ids get the 2-call pipeline; remote/large models
+/// keep the single-call path unless explicitly enabled.
+fn pointwise_auto(kind: &LlmProviderKind, model: Option<&str>) -> bool {
+    if let Some(v) = pointwise_env_default() { return v; }
+    let LlmProviderKind::OpenAiCompat { base_url, .. } = kind else { return false };
+    let local = base_url.contains("127.0.0.1") || base_url.contains("localhost") || base_url.contains("::1");
+    if local { return true; }
+    let m = model.unwrap_or_default().to_ascii_lowercase();
+    // Parameter-size pattern only (no hardcoded vendor/model names):
+    // a token like `1.7b` / `0.9b` with size <= 2B marks a small model.
+    m.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+        .filter_map(|tok| tok.strip_suffix('b'))
+        .filter_map(|num| num.parse::<f64>().ok())
+        .any(|size| size > 0.0 && size <= 2.0)
 }
 
 fn tool_calling_env_default() -> bool {
@@ -213,6 +240,14 @@ pub fn atomic_tool_definitions() -> serde_json::Value {
             "task": {"type": "string", "description": "Task with the lead/prep window"},
             "window": {"type": "string", "description": "<min>..<max> <unit>"}
         }), &["task", "window"]),
+        tool("add_dimension", "Add one orthogonal design dimension with 2+ options.", serde_json::json!({
+            "name": {"type": "string", "description": "Dimension name"},
+            "options": {"type": "string", "description": "Options separated by |"}
+        }), &["name", "options"]),
+        tool("add_foil", "Record one tempting candidate killed by coupled constraints.", serde_json::json!({
+            "option": {"type": "string", "description": "Tempting candidate"},
+            "reason": {"type": "string", "description": "Exact coupled constraints that kill it"}
+        }), &["option", "reason"]),
         tool("ask_user", "Ask the user one crisp high-leverage question.", serde_json::json!({
             "question": {"type": "string", "description": "One sharp natural question"}
         }), &["question"]),
@@ -436,6 +471,28 @@ pub fn tool_call_to_micro_dsl(name: &str, args: &serde_json::Value) -> Option<St
                 (None, None) => return None,
             }
         }
+        "add_dimension" | "dimension" | "dim" | "add_dim" => {
+            let n = tool_arg_str(args, &["name", "dimension", "dim", "title", "text"]);
+            let o = tool_arg_str(args, &["options", "option", "values"]);
+            match (n, o) {
+                (Some(n), Some(_o)) if n.contains("::") => n,
+                (Some(n), Some(o)) => format!("{n} :: {o}"),
+                (Some(n), None) => n,
+                (None, Some(o)) => o,
+                (None, None) => return None,
+            }
+        }
+        "add_foil" | "foil" => {
+            let o = tool_arg_str(args, &["option", "candidate", "name", "text"]);
+            let r = tool_arg_str(args, &["reason", "why", "killing_constraints", "constraints", "description"]);
+            match (o, r) {
+                (Some(o), Some(_r)) if o.contains("::") => o,
+                (Some(o), Some(r)) => format!("{o} :: {r}"),
+                (Some(o), None) => o,
+                (None, Some(r)) => r,
+                (None, None) => return None,
+            }
+        }
         "ask_user" | "ask" | "add_question" | "question" => {
             tool_arg_str(args, &["question", "text"])?
         }
@@ -448,6 +505,8 @@ pub fn tool_call_to_micro_dsl(name: &str, args: &serde_json::Value) -> Option<St
         "reject_option" | "reject" | "add_rejection" => "REJECT",
         "add_warrant" | "warrant" => "WARRANT",
         "add_lead_time" | "lead_time" | "lead" | "add_lead" => "LEAD",
+        "add_dimension" | "dimension" | "dim" | "add_dim" => "DIM",
+        "add_foil" | "foil" => "FOIL",
         _ => "ASK",
     };
     let line = clean_tool_text(&line);
@@ -537,11 +596,23 @@ impl LlmProvider {
             },
             other => other,
         };
+        let pointwise = pointwise_auto(&kind, model.as_deref());
         Ok(Self {
             kind,
             model: model.filter(|m| !m.trim().is_empty()),
             tool_calling: tool_calling_env_default(),
+            pointwise,
         })
+    }
+
+    /// Builder-style opt-in/out for the pointwise 2-call pipeline.
+    pub fn with_pointwise(mut self, enabled: bool) -> Self {
+        self.pointwise = enabled;
+        self
+    }
+
+    pub fn pointwise_enabled(&self) -> bool {
+        self.pointwise && matches!(self.kind, LlmProviderKind::OpenAiCompat { .. })
     }
 
     /// Builder-style opt-in/out for native OpenAI tool calling.
@@ -591,6 +662,13 @@ impl LlmProvider {
     pub fn complete(&self, prompt: &str) -> Result<String, String> {
         if self.kind == LlmProviderKind::Mock { return Ok(mock_complete(prompt)); }
         if matches!(self.kind, LlmProviderKind::OpenAiCompat { .. }) { return self.complete_openai_compat(prompt); }
+        // PR #12 P2: one transient retry (2s backoff) for subscription-CLI
+        // subprocess failures (e.g. pi -p aborts) so a single abort does
+        // not zero out a whole benchmark cell.
+        retry_once_transient(|| self.complete_cli_once(prompt))
+    }
+
+    fn complete_cli_once(&self, prompt: &str) -> Result<String, String> {
         let (bin, args) = self.command_for(prompt).expect("non-mock command");
         let resolved = resolve_binary(&bin);
         let stdin_data = if self.kind == LlmProviderKind::Pi { Some(prompt) } else { None };
@@ -686,6 +764,89 @@ impl LlmProvider {
         discovered
     }
 
+    /// One facts-only completion (pointwise Call 1): parse Micro-DSL or
+    /// AtomicFacts JSON, with exactly one validate-and-repair round.
+    fn complete_facts_only(&self, prompt: &str) -> Result<prospector_core::elicitation::AtomicFacts, String> {
+        use prospector_core::elicitation::{AtomicFacts, parse_micro_dsl};
+        fn parse_facts(raw: &str) -> Option<AtomicFacts> {
+            if let Some(facts) = parse_micro_dsl(raw) && !facts.is_empty() { return Some(facts); }
+            if let Ok(facts) = parse_json::<AtomicFacts>(raw) && !facts.is_empty() { return Some(facts); }
+            None
+        }
+        match self.complete_for_atomic(prompt) {
+            Ok(raw) => match parse_facts(&raw) {
+                Some(f) => Ok(f),
+                None => {
+                    let repair = repair_atomic_prompt(prompt, "expected Micro-DSL fact lines only (no ASK lines)", &raw);
+                    let raw2 = self.complete_for_atomic(&repair)?;
+                    parse_facts(&raw2).ok_or_else(|| "pointwise extractor returned no parseable fact lines after 1 repair round".to_string())
+                }
+            },
+            Err(e) => {
+                let repair = repair_atomic_prompt(prompt, &e, "");
+                let raw2 = self.complete_for_atomic(&repair).map_err(|e2| format!("pointwise extractor failed after 1 repair round: {e2} (first: {e})"))?;
+                parse_facts(&raw2).ok_or_else(|| "pointwise extractor returned no parseable fact lines after 1 repair round".to_string())
+            }
+        }
+    }
+
+    /// Iteration 5 pointwise 2-call micro-pipeline (small local models):
+    /// Call 1 emits ONLY state fact lines (ARCHETYPE/DIM/FOIL/VETO/CAP/
+    /// LEAD/REJECT/WARRANT); Rust then computes a fresh 5-line solver
+    /// brief on the updated graph; Call 2 emits ONLY 2 sharp ASK lines
+    /// targeting the brief's #1 conflict/warrant/crux. Two short focused
+    /// calls instead of one overloaded prompt (Lei & Cooper 2026).
+    fn complete_atomic_or_diff_pointwise(&self, prompt: &str, graph: &prospector_core::models::ProspectGraph, state: Option<&prospector_core::elicitation::ElicitationSessionState>) -> Result<prospector_core::elicitation::GraphDiff, String> {
+        use prospector_core::elicitation::{ElicitationSessionState, SessionTurn, apply_graph_diff, build_solver_brief, facts_to_diff, parse_micro_dsl};
+        let extractor_prompt = pointwise_extractor_prompt(prompt);
+        let mut facts = self.complete_facts_only(&extractor_prompt)?;
+        facts.next_questions.clear();
+        // Fresh solver brief on the graph AFTER extraction (Rust kernel,
+        // not the stale pre-answer brief embedded in the Turn-t prompt).
+        // PR #12 P1-3: clone the FULL session state (turn_history,
+        // confirmed_scenario_ids, asked probes) and update its graph, so
+        // cruxes already asked in earlier turns are not shown as Unprobed.
+        let brief = {
+            let partial = facts_to_diff(&facts, graph);
+            let tmp = if let Some(st) = state {
+                let mut cloned = st.clone();
+                let _ = apply_graph_diff(&mut cloned.graph, &partial);
+                // The pending bundle was just asked this turn: record it so
+                // already_asked() in the brief reflects Turn-t reality.
+                if !cloned.pending_probe_bundle.is_empty() {
+                    cloned.turn_history.push(SessionTurn {
+                        turn: cloned.turn_history.len(), user_answer: String::new(),
+                        probe_id: cloned.pending_probe.as_ref().map(|p| p.id.clone()),
+                        probe_ids: cloned.pending_probe_bundle.iter().map(|p| p.id.clone()).collect(),
+                        probe_kind: cloned.pending_probe.as_ref().map(|p| p.kind),
+                        observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None,
+                    });
+                }
+                cloned
+            } else {
+                let mut applied = graph.clone();
+                let _ = apply_graph_diff(&mut applied, &partial);
+                let goal = prompt.lines().find_map(|l| l.trim().strip_prefix("GOAL:")) .unwrap_or("").trim().to_string();
+                ElicitationSessionState::new(applied, goal)
+            };
+            let diag = prospector_core::workspace_solver::WorkspaceSolver::new().analyze(&tmp.graph);
+            build_solver_brief(&tmp, &diag)
+        };
+        let questioner_prompt = pointwise_questioner_prompt(&brief, &facts);
+        let questions = match self.complete_for_atomic(&questioner_prompt) {
+            Ok(raw2) => {
+                if let Some(parsed) = parse_micro_dsl(&raw2) {
+                    parsed.next_questions
+                } else {
+                    pointwise_ask_lines(&raw2)
+                }
+            }
+            Err(_) => Vec::new(), // deterministic probes still surface cruxes
+        };
+        facts.next_questions = questions.into_iter().take(2).collect();
+        Ok(facts_to_diff(&facts, graph))
+    }
+
     /// Elicitation v3 bridge completion: Micro-DSL first, then AtomicFacts JSON, then legacy GraphDiff. Parse AtomicFacts (the flat
     /// 6-key schema), translate deterministically to a GraphDiff against
     /// `graph`, and return the diff. A legacy GraphDiff reply (provider
@@ -694,7 +855,17 @@ impl LlmProvider {
     /// yields content; a reply that parses to an empty object is a no-op
     /// diff (session seeding / deterministic narrowing still apply),
     /// matching the previous GraphDiff `{}` behaviour.
+    #[allow(dead_code)] // exercised by bridge tests; session paths use _with_state
     pub fn complete_atomic_or_diff(&self, prompt: &str, graph: &prospector_core::models::ProspectGraph) -> Result<prospector_core::elicitation::GraphDiff, String> {
+        self.complete_atomic_or_diff_with_state(prompt, graph, None)
+    }
+
+    /// Like [`Self::complete_atomic_or_diff`], but pointwise Call 2 sees
+    /// the FULL session state (PR #12 P1-3) when one is available.
+    pub fn complete_atomic_or_diff_with_state(&self, prompt: &str, graph: &prospector_core::models::ProspectGraph, state: Option<&prospector_core::elicitation::ElicitationSessionState>) -> Result<prospector_core::elicitation::GraphDiff, String> {
+        if self.pointwise_enabled() {
+            return self.complete_atomic_or_diff_pointwise(prompt, graph, state);
+        }
         use prospector_core::elicitation::{AtomicFacts, GraphDiff, facts_to_diff, parse_micro_dsl};
         fn nonempty_diff(d: &GraphDiff) -> bool {
             d.title.is_some() || d.vision_statement.is_some() || !d.non_goals_add.is_empty()
@@ -769,6 +940,18 @@ struct ParsedBaseUrl { authority: String, host: String, port: u16, prefix: Strin
 
 /// Strip `user:pass@` userinfo from a URL for display in error messages
 /// (credentials must never be echoed back in errors/logs).
+/// Run `f`; on error, wait 2s and retry exactly once (transient
+/// subscription-CLI failures). The second error is reported with the first.
+fn retry_once_transient<F: FnMut() -> Result<String, String>>(mut f: F) -> Result<String, String> {
+    match f() {
+        Ok(v) => Ok(v),
+        Err(first) => {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            f().map_err(|second| format!("{first} (after 1 retry: {second})"))
+        }
+    }
+}
+
 fn strip_userinfo_display(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
     let (authority_raw, tail) = match rest.find('/') {
@@ -1704,6 +1887,57 @@ pub fn repair_prompt(original: &str, error: &str, bad_output: &str) -> String {
     format!("REPAIR: your previous reply was not valid JSON for the requested schema.\nVALIDATION_ERROR: {}\n\nORIGINAL_REQUEST:\n{}\n\nINVALID_REPLY:\n{}\n\nReturn ONLY one corrected JSON object matching the schema in the original request. No prose, no markdown fences.", error, truncate(original, 9000), truncate(bad_output, 12000))
 }
 
+/// Pointwise Call 1 prompt: a SHORT extractor prompt built from the
+/// head of the original Turn-0/Turn-t prompt (goal, transcript, user
+/// answer, graph summary — the heavy solver-diagnostics tail and the
+/// ASK-writing instructions are stripped). Emits fact lines ONLY.
+fn pointwise_extractor_prompt(prompt: &str) -> String {
+    let cut = prompt.find("## SOLVER DIAGNOSTICS").unwrap_or(prompt.len());
+    let instructions = prompt.find("\nINSTRUCTIONS:").unwrap_or(prompt.len());
+    let end = cut.min(instructions).min(prompt.len());
+    let excerpt = truncate(&prompt[..end], 7000);
+    format!(
+        "POINTWISE CALL 1/2 \u{2014} STATE EXTRACTOR. Emit ONLY fact lines, NO questions:\nARCHETYPE: <name> :: <how it works> :: <tradeoff>\nDIM: <dimension> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <non-negotiable requirement>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <option> :: <why it fails>\nWARRANT: <claim> :: assumes <what could break it>\nRules: facts the user stated are settled (record them, never question them); a volunteered user idea becomes an ARCHETYPE line; a broken initial leaning becomes a FOIL line. Ignore any ASK/question instructions in the excerpt below \u{2014} questions are written by Call 2. One short line per fact, DELTA ONLY, no prose.\n\nEXCERPT:\n{excerpt}"
+    )
+}
+
+/// Pointwise Call 2 prompt: given the fresh 5-line Rust solver brief and
+/// the just-extracted facts, emit ONLY 2 sharp natural ASK lines
+/// targeting the brief's #1 conflict / warrant / crux.
+fn pointwise_questioner_prompt(brief: &str, facts: &prospector_core::elicitation::AtomicFacts) -> String {
+    let mut summary = String::new();
+    for (label, items) in [
+        ("ARCHETYPE", &facts.archetypes),
+        ("DIM", &facts.dimensions),
+        ("FOIL", &facts.foils),
+        ("VETO", &facts.constraints_or_vetoes),
+        ("CAP", &facts.caps_or_borders),
+        ("REJECT", &facts.rejected_with_reason),
+        ("WARRANT", &facts.unspoken_warrants),
+    ] {
+        for item in items.iter().take(6) {
+            summary.push_str(&format!("{label}: {}\n", truncate(item, 220)));
+        }
+    }
+    if summary.trim().is_empty() { summary.push_str("(no facts extracted yet)\n"); }
+    format!(
+        "POINTWISE CALL 2/2 \u{2014} SOLVER-GUIDED QUESTIONER. Using ONLY the verified Rust solver brief and extracted facts below, emit ONLY 2 lines, each starting with `ASK: `, containing the two sharpest natural follow-up questions for the human. Target the brief's #1 conflict (line 1), worst border/subsystem rollup (line 2), STNU squeeze (line 3), or unspoken warrant (line 4); otherwise the first unprobed crux (line 5). Name the exact members/ceilings/links from the brief, offer concrete contrasting examples when the user might be unsure, and NEVER ask the user to re-confirm a fact they already stated. No facts, no prose, no other line kinds.\n\nSOLVER BRIEF (fresh, after extraction):\n{brief}\n\nEXTRACTED FACTS:\n{summary}"
+    )
+}
+
+/// Fallback ASK extraction for Call 2 replies that are not clean DSL:
+/// keep lines starting with ASK:/ask:, strip the prefix.
+fn pointwise_ask_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .filter_map(|line| {
+            let t = line.trim().trim_start_matches(['#', '*', '-', '`', ' ']);
+            let rest = t.strip_prefix("ASK:").or_else(|| t.strip_prefix("ask:"))?;
+            let q = rest.trim().trim_matches('`');
+            (!q.is_empty()).then(|| q.to_string())
+        })
+        .collect()
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>()) }
 }
@@ -1990,7 +2224,7 @@ mod tests {
         assert!(facts2.rejected_with_reason[0].contains("ble_mesh"));
         // complete_atomic_or_diff happy path through the mock provider:
         // flat facts translate into an archetype dimension + hypotheses.
-        let provider = LlmProvider { kind: LlmProviderKind::Mock, model: None, tool_calling: false };
+        let provider = LlmProvider { kind: LlmProviderKind::Mock, model: None, tool_calling: false, pointwise: false };
         let graph = prospector_core::models::ProspectGraph { id: "g".into(), title: "G".into(), domain_id: "hardware-design".into(), vision_statement: String::new(), non_goals: vec![], phase: prospector_core::models::WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![] };
         let diff = provider.complete_atomic_or_diff(t0, &graph).unwrap();
         assert!(diff.dimensions_add.iter().any(|d| d.id == "archetype" && d.options.len() == 3), "{diff:?}");
@@ -2143,7 +2377,7 @@ mod tests {
     fn provider_parse_and_command_shapes() {
         assert_eq!(LlmProviderKind::parse("PI").unwrap(), LlmProviderKind::Pi);
         assert!(LlmProviderKind::parse("gpt").is_err());
-        let pi = LlmProvider { kind: LlmProviderKind::Pi, model: Some("openrouter/meta/muse-ember-1.1:free".to_string()), tool_calling: false };
+        let pi = LlmProvider { kind: LlmProviderKind::Pi, model: Some("openrouter/meta/muse-ember-1.1:free".to_string()), tool_calling: false, pointwise: false };
         let (bin, args) = pi.command_for("hello").unwrap();
         assert_eq!(bin, "pi");
         assert!(args.contains(&"--no-session".to_string()) && args.contains(&"--no-tools".to_string()) && args.contains(&"--no-context-files".to_string()));
@@ -2329,7 +2563,7 @@ mod tests {
         let content = "ARCHETYPE: Alpha traybake :: oven traybake served hot :: fastest\nARCHETYPE: Beta stew :: stovetop stew reheated :: deeper flavour\nCAP: unit BOM <= 30 USD HARD\nLEAD: Custom PCBA fabrication 14..28 days\nREJECT: Wi-Fi radio :: cannot cover the orchard\nWARRANT: Hybrid cap buffers the dip :: assumes passivation stays bounded\nASK: What hard cap must not be crossed?\nCAP: budget <= 3";
         let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":content}}]}).to_string();
         let (port, handle) = stub_serve_once(body);
-        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap();
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap().with_pointwise(false);
         assert!(!provider.tool_calling);
         let diff = provider.complete_atomic_or_diff("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS", &stub_graph()).unwrap();
         let req = handle.join().unwrap();
@@ -2357,7 +2591,7 @@ mod tests {
             {"id":"c7","type":"function","function":{"name":"ask_user","arguments":"{\"question\":\"What hard cap must not be crossed?\"}"}}
         ]}}]}).to_string();
         let (port, handle) = stub_serve_once(body);
-        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap().with_tool_calling(true);
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap().with_tool_calling(true).with_pointwise(false);
         let diff = provider.complete_atomic_or_diff("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS", &stub_graph()).unwrap();
         let req = handle.join().unwrap();
         for needle in ["\"tools\"", "add_archetype", "set_cap", "add_lead_time", "ask_user"] {
@@ -2383,7 +2617,7 @@ mod tests {
             {"type":"function","function":{"name":"ask_user","arguments":"{\"question\":\"What breaks first?"}}
         ]}}]}).to_string();
         let (port, handle) = stub_serve_once(body);
-        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap();
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap().with_pointwise(false);
         assert!(!provider.tool_calling);
         let diff = provider.complete_atomic_or_diff("prompt", &stub_graph()).unwrap();
         let req = handle.join().unwrap();
@@ -2395,12 +2629,111 @@ mod tests {
         assert!(tool_calls_to_micro_dsl(&serde_json::json!({"choices":[{"message":{"function_call":{"name":"functions.add_veto","arguments":"not json at all"}}}]})).is_none());
         let defs = atomic_tool_definitions();
         let names: Vec<&str> = defs.as_array().unwrap().iter().map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or_default()).collect();
-        assert_eq!(names, vec!["add_archetype", "add_veto", "set_cap", "reject_option", "add_warrant", "add_lead_time", "ask_user"]);
+        assert_eq!(names, vec!["add_archetype", "add_veto", "set_cap", "reject_option", "add_warrant", "add_lead_time", "add_dimension", "add_foil", "ask_user"]);
         let no_tools = openai_compat_request_body("m", "p", false);
         assert!(no_tools.get("tools").is_none());
         let with_tools = openai_compat_request_body("m", "p", true);
         assert_eq!(with_tools["tool_choice"], serde_json::json!("auto"));
-        assert_eq!(with_tools["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(with_tools["tools"].as_array().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn openai_compat_pointwise_two_call_stub_extracts_then_asks() {
+        // Iteration 5 pointwise: Call 1 (extractor) returns fact lines only;
+        // Call 2 (questioner, given the fresh solver brief) returns ASK lines.
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut requests: Vec<String> = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = String::from_utf8_lossy(&read_http_request(&mut stream)).into_owned();
+                let content = if req.contains("SOLVER-GUIDED QUESTIONER") {
+                    "ASK: Which assumption bends first if the ceiling cannot hold?\nASK: What would make you switch archetypes?"
+                } else {
+                    "ARCHETYPE: Alpha traybake :: oven traybake served hot :: fastest\nCAP: unit BOM <= 30 USD HARD\nASK: this extractor ask line must be dropped"
+                };
+                let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":content}}]}).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+                requests.push(req);
+            }
+            requests
+        });
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap().with_pointwise(true);
+        assert!(provider.pointwise_enabled());
+        let diff = provider.complete_atomic_or_diff("TURN_0_POSSIBILITY_ENUMERATION\nGOAL: traybake dinner", &stub_graph()).unwrap();
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2, "pointwise must make exactly two calls: {requests:?}");
+        assert!(requests[0].contains("STATE EXTRACTOR"), "call 1 is the extractor: {}", requests[0]);
+        assert!(requests[1].contains("SOLVER-GUIDED QUESTIONER"), "call 2 is the questioner: {}", requests[1]);
+        assert!(requests[1].contains("SOLVER BRIEF"), "call 2 carries the fresh brief: {}", requests[1]);
+        let arch = diff.dimensions_add.iter().find(|d| d.id == "archetype").expect("archetype from call 1");
+        assert_eq!(arch.options, vec!["Alpha traybake".to_string()], "{arch:?}");
+        // Only Call-2 questions become probes; the extractor's stray ASK is gone.
+        assert_eq!(diff.probes.len(), 2, "{:?}", diff.probes);
+        assert!(diff.probes.iter().all(|p| !p.question.contains("extractor ask")), "{:?}", diff.probes);
+        assert!(diff.probes.iter().any(|p| p.question.contains("switch archetypes")), "{:?}", diff.probes);
+    }
+
+    #[test]
+    fn pointwise_call2_brief_preserves_asked_cruxes_p1_3() {
+        // PR #12 P1-3: a crux asked in Turn 1 (recorded in turn_history)
+        // must NOT reappear as Unprobed in the Turn-2 Call-2 brief.
+        use std::io::Write as _;
+        use prospector_core::elicitation::{ElicitationSessionState, SessionTurn};
+        use prospector_core::models::ResourceBorder;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut requests: Vec<String> = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = String::from_utf8_lossy(&read_http_request(&mut stream)).into_owned();
+                let content = if req.contains("SOLVER-GUIDED QUESTIONER") {
+                    "ASK: What else remains open?"
+                } else {
+                    "CAP: other_metric <= 9 USD HARD"
+                };
+                let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":content}}]}).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+                requests.push(req);
+            }
+            requests
+        });
+        let mut graph = stub_graph();
+        graph.resource_borders = vec![ResourceBorder { provisional: true, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 30.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None }];
+        let mut state = ElicitationSessionState::new(graph.clone(), "goal");
+        state.turn_history = vec![SessionTurn {
+            turn: 1, user_answer: "keep it".to_string(),
+            probe_id: Some("expanded_tradeoff-budget_usd".to_string()),
+            probe_ids: vec!["expanded_tradeoff-budget_usd".to_string()],
+            probe_kind: None, observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None,
+        }];
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap().with_pointwise(true);
+        let _diff = provider.complete_atomic_or_diff_with_state("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS\nGOAL: goal", &graph, Some(&state)).unwrap();
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].contains("SOLVER BRIEF"), "{}", requests[1]);
+        assert!(!requests[1].contains("cap budget_usd unconfirmed"), "asked crux reappears as unprobed in Call-2 brief: {}", requests[1]);
+    }
+
+    #[test]
+    fn retry_once_transient_retries_exactly_once_p2() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let ok = retry_once_transient(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 { Err("transient abort".to_string()) } else { Ok("fine".to_string()) }
+        });
+        assert_eq!(ok.unwrap(), "fine");
+        assert_eq!(calls.get(), 2);
+        let calls2 = Cell::new(0);
+        let err = retry_once_transient(|| { calls2.set(calls2.get() + 1); Err::<String, String>("boom".to_string()) });
+        assert!(err.unwrap_err().contains("after 1 retry"));
+        assert_eq!(calls2.get(), 2, "exactly one retry, never more");
     }
 
     #[test]

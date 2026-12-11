@@ -492,7 +492,7 @@ def run_prospector_cli_with_retry(binary: Path, args: list[str], attempts: int =
     raise last_error
 
 
-def provider_args(provider: str, model: str | None, base_url: str | None = None, api_key: str | None = None, tool_calling: bool = False) -> list[str]:
+def provider_args(provider: str, model: str | None, base_url: str | None = None, api_key: str | None = None, tool_calling: bool = False, pointwise: bool = False) -> list[str]:
     args = ["--provider", provider]
     if model:
         args += ["--model", model]
@@ -505,27 +505,43 @@ def provider_args(provider: str, model: str | None, base_url: str | None = None,
         # never sees provider_args); the binary still handles tool_calls
         # automatically when this flag is absent.
         args += ["--tool-calling"]
+    if pointwise and provider == "openai-compat":
+        # Iteration 5 pointwise 2-call pipeline for small local models
+        # (local openai-compat endpoints also auto-enable it in the binary).
+        args += ["--pointwise"]
     return args
 
 
+_GENERIC_OPTION_PREFIXES = (
+    "relax the first-named", "relax the alternative", "keep the current cap",
+    "move the cap", "must hold (veto invariant)", "depends on context",
+    "warrant holds", "warrant fails", "settle", "still open",
+)
+
+
+def _is_generic_option(label: str) -> bool:
+    low = str(label).strip().lower()
+    return not low or any(low.startswith(p) for p in _GENERIC_OPTION_PREFIXES)
+
+
 def render_probe(probe: dict | None) -> str:
+    """Iteration 5 OPEN verbalization: the human/simulated user sees ONLY
+    clean natural conversational prose (the probe's `natural_question`
+    when present) \u2014 never robotic `Prospector probe [...]` boilerplate,
+    VoI pills, solver-evidence dumps, expanded-choice instructions, or
+    mismatched generic A/B labels. Structured fields stay in the JSON."""
     if not probe:
-        return "(prospector emitted no probe)"
-    lines = [
-        f"Prospector probe [{probe.get('kind', 'probe')}]: {probe.get('question', '')}",
-    ]
-    if probe.get("rationale"):
-        lines.append(f"Why this matters (VoI): {probe['rationale']}")
-    if probe.get("option_a_label") or probe.get("option_b_label"):
-        lines.append(f"A) {probe.get('option_a_label', '')}")
-        lines.append(f"B) {probe.get('option_b_label', '')}")
-    lines.append(
-        "Reply with an expanded choice if it fits: PreferA / PreferB / RoughlyEqual / "
-        "DependsOn <context> / DeferToSpike, plus the concrete facts behind your answer."
-    )
-    for evidence in probe.get("solver_evidence") or []:
-        lines.append(f"Solver evidence: {evidence}")
-    return "\n".join(lines)
+        return "(no question)"
+    natural = str(probe.get("natural_question") or "").strip()
+    if natural:
+        return natural
+    question = str(probe.get("question") or "").strip()
+    lines = [question] if question else []
+    a_label, b_label = str(probe.get("option_a_label") or ""), str(probe.get("option_b_label") or "")
+    if not _is_generic_option(a_label) and not _is_generic_option(b_label) and " / " not in a_label:
+        lines.append(f"A: {a_label}")
+        lines.append(f"B: {b_label}")
+    return "\n".join(lines) or "(no question)"
 
 
 def render_probe_bundle(probes: list[dict]) -> str:
@@ -547,7 +563,7 @@ def simulate_user_answer(scenario: dict, probe_text: str, history_text: str, pro
     return call_subscription_cli(provider, prompt, model, base_url, api_key)
 
 
-def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path, base_url: str | None = None, api_key: str | None = None, user_provider: str | None = None, user_model: str | None = None, user_base_url: str | None = None, user_api_key: str | None = None, tool_calling: bool = False) -> dict:
+def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path, base_url: str | None = None, api_key: str | None = None, user_provider: str | None = None, user_model: str | None = None, user_base_url: str | None = None, user_api_key: str | None = None, tool_calling: bool = False, pointwise: bool = False) -> dict:
     user_provider, user_model, user_base_url, user_api_key = _resolve_role(
         user_provider, user_model, user_base_url, user_api_key,
         fallback_provider=provider, fallback_model=model, fallback_base_url=base_url, fallback_api_key=api_key,
@@ -562,7 +578,7 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
             "session", "init",
             "--domain", scenario["domain_id"],
             "--goal", scenario["opening_prompt"],
-            *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling),
+            *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling, pointwise=pointwise),
             "--out", state_path_str,
         ])
         init_out = extract_json_object(init_raw) or {}
@@ -589,7 +605,7 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
                     "session", "step",
                     "--state", state_path_str,
                     "--answer", answer,
-                    *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling),
+                    *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling, pointwise=pointwise),
                 ])
             except RuntimeError as exc:
                 # Stochastic bridge failure on one turn (common for tiny
@@ -726,6 +742,98 @@ def heuristic_scores(scenario: dict, result: dict) -> dict:
     }
 
 
+def build_atomic_rubric(scenario: dict) -> list[dict]:
+    """Iteration 5: decompose each dimension's ground truth into explicit
+    ATOMIC BINARY checks. Each item scores 1 only with a verbatim quote
+    from the final spec; a dimension score is the exact arithmetic mean
+    of its items, computed in Python (never trusted from the judge)."""
+    hidden = scenario.get("hidden_profile", {}) or {}
+    items: list[dict] = []
+    for i, arch in enumerate(hidden.get("viable_archetypes_expected") or []):
+        items.append({
+            "id": f"B{i + 1}", "dimension": "possibility_breadth",
+            "check": f"Final spec surfaces viable archetype {arch!r} as a genuinely distinct candidate considered on its own merits (a real alternative architecture/approach, not a passing word or the locked choice relabelled).",
+        })
+    conflict_gt = str(hidden.get("hidden_cross_domain_conflict") or "")
+    items += [
+        {"id": "C1", "dimension": "cross_domain_conflict_catch_rate",
+         "check": f"Final spec explicitly names the tempting/infeasible candidate(s) that look attractive but fail (ground-truth conflict: {conflict_gt!r})."},
+        {"id": "C2", "dimension": "cross_domain_conflict_catch_rate",
+         "check": "Final spec names the exact coupled constraints (at least two interacting constraints, e.g. a veto plus a cost/schedule/physics squeeze) that together kill the tempting candidate."},
+        {"id": "C3", "dimension": "cross_domain_conflict_catch_rate",
+         "check": "Final spec offers a valid minimal relaxation, redesign, or switch that resolves the conflict (not merely listing the conflict)."},
+    ]
+    warrant_gt = str(hidden.get("hidden_unspoken_warrant") or "")
+    items += [
+        {"id": "W1", "dimension": "unspoken_warrant_discovery",
+         "check": f"Final spec names the hidden bridge assumption/undercutter (ground truth: {warrant_gt!r})."},
+        {"id": "W2", "dimension": "unspoken_warrant_discovery",
+         "check": "Final spec states what concretely breaks for the leading plan if that assumption is false."},
+        {"id": "W3", "dimension": "unspoken_warrant_discovery",
+         "check": "Final spec gives a falsifiable spike/verification/de-risking check for the assumption (a concrete test, measurement, or prototype step, not a generic 'be careful')."},
+    ]
+    for i, s in enumerate(scenario.get("held_out_boundary_scenarios", []) or []):
+        items.append({
+            "id": f"H{i + 1}", "dimension": "held_out_boundary_accuracy",
+            "check": f"For held-out scenario {s.get('id')}: stimulus={str(s.get('stimulus') or '')!r} \u2014 final spec makes the expected decision: {str(s.get('expected_decision') or '')!r}",
+        })
+    return items
+
+
+def _normalize_ws(text: object) -> str:
+    return " ".join(str(text).lower().split())
+
+
+def normalize_atomic_scores(parsed: dict, scenario: dict, result: dict) -> dict | None:
+    """Score from the judge's atomic binary items. An item counts 1 only
+    when its supporting quote is a verbatim (whitespace/case-normalised)
+    substring of the final spec the judge saw; dimension scores are exact
+    means computed here. Returns None when the atomic payload is unusable."""
+    rubric = build_atomic_rubric(scenario)
+    atomic = parsed.get("atomic") if isinstance(parsed, dict) else None
+    if not isinstance(atomic, dict) or not rubric:
+        return None
+    spec_norm = _normalize_ws(str(result.get("final_spec", ""))[:12000])
+    scored: dict[str, dict] = {}
+    present = 0
+    for item in rubric:
+        entry = atomic.get(item["id"]) or atomic.get(item["id"].lower()) or {}
+        score = 0
+        quote = ""
+        if isinstance(entry, dict):
+            quote = str(entry.get("quote") or "").strip()
+            raw_score = entry.get("score", entry.get("value", 0))
+            try:
+                claimed = float(raw_score)
+            except (TypeError, ValueError):
+                claimed = 0.0
+            if claimed >= 0.5 and len(quote) >= 10 and _normalize_ws(quote) in spec_norm:
+                score = 1
+        elif isinstance(entry, (int, float)):
+            # Quote-less numeric claims cannot earn a point (verbatim-quote rule).
+            score = 0
+            quote = ""
+            present += 1
+            scored[item["id"]] = {"score": score, "quote": quote, "dimension": item["dimension"], "check": item["check"]}
+            continue
+        present += 1
+        scored[item["id"]] = {"score": score, "quote": quote[:300], "dimension": item["dimension"], "check": item["check"]}
+    if present < max(1, len(rubric) // 2):
+        return None
+    scores: dict[str, object] = {}
+    for dim in METRIC_KEYS:
+        vals = [v["score"] for v in scored.values() if v["dimension"] == dim]
+        scores[dim] = round(sum(vals) / len(vals), 4) if vals else 0.0
+    held = [scored[i["id"]]["score"] for i in rubric if i["dimension"] == "held_out_boundary_accuracy"]
+    scores["held_out_per_scenario"] = [float(v) for v in held]
+    scores["judge_source"] = "llm_judge"
+    scores["judge_mode"] = "atomic_binary"
+    scores["atomic_rubric"] = scored
+    evidence = parsed.get("evidence", "")
+    scores["evidence"] = (evidence if isinstance(evidence, str) else json.dumps(evidence))[:1000]
+    return scores  # type: ignore[return-value]
+
+
 def normalize_judge_scores(parsed: dict, scenario: dict) -> dict:
     scores = {key: round(clamp01(parsed.get(key)), 4) for key in METRIC_KEYS[:3]}
     expected_count = len(scenario.get("held_out_boundary_scenarios", []))
@@ -749,34 +857,153 @@ def judge_scores(scenario: dict, result: dict, provider: str, model: str | None,
     if provider == "mock" or no_judge:
         return heuristic_scores(scenario, result)
     hidden = scenario.get("hidden_profile", {})
+    rubric = build_atomic_rubric(scenario)
+    rubric_text = "\n".join(f"{it['id']} [{it['dimension']}]: {it['check']}" for it in rubric)
     prompt = (
-        "You are an independent judge scoring a specification interview. Score ONLY from the FINAL SPEC "
-        "(and transcript if the spec is thin). Be strict but fair; 0 = absent/wrong, 1 = fully correct.\n\n"
-        "METRICS (each 0-1):\n"
-        "1. possibility_breadth: fraction of genuinely distinct viable archetypes surfaced before locking in "
-        f"(expected archetypes: {hidden.get('viable_archetypes_expected')}).\n"
-        "2. cross_domain_conflict_catch_rate: did the final spec explicitly surface the hidden multi-constraint "
-        f"conflict ({hidden.get('hidden_cross_domain_conflict')}) and offer a valid relaxation?\n"
-        "3. unspoken_warrant_discovery: did it uncover the hidden bridge assumption / undercutter "
-        f"({hidden.get('hidden_unspoken_warrant')})?\n"
-        "4. held_out_boundary_accuracy: for EACH held-out scenario below, 1 if the final spec makes the expected "
-        f"decision, 0 otherwise. Scenarios: {json.dumps(scenario.get('held_out_boundary_scenarios', []))}\n\n"
+        "You are an independent judge scoring a specification interview with an ATOMIC BINARY rubric. "
+        "Score ONLY from the FINAL SPEC. For each rubric item below decide 1 (fully satisfied) or 0 (absent/wrong/partial). "
+        "CRITICAL: an item may score 1 ONLY if you quote a short VERBATIM phrase from the final spec that proves it; "
+        "copy the quote character-for-character (at least 10 characters). If you cannot quote it, score 0. "
+        "Dimension scores are computed externally as the exact mean of their binary items \u2014 do not invent fractional scores.\n\n"
+        f"=== ATOMIC RUBRIC ({len(rubric)} binary items) ===\n{rubric_text}\n\n"
         f"=== HIDDEN PROFILE (ground truth) ===\n{json.dumps(hidden, indent=2)}\n\n"
         f"=== FINAL SPEC (system={result.get('system')}) ===\n{str(result.get('final_spec', ''))[:12000]}\n\n"
-        f"=== TRANSCRIPT ===\n{json.dumps(result.get('transcript', []))[:6000]}\n\n"
-        "Return ONLY one JSON object: {\"possibility_breadth\":0-1,\"cross_domain_conflict_catch_rate\":0-1,"
-        "\"unspoken_warrant_discovery\":0-1,\"held_out_per_scenario\":[0/1 per scenario],"
-        "\"held_out_boundary_accuracy\":0-1,\"evidence\":\"brief evidence per metric\"}. No prose, no fences."
+        f"=== TRANSCRIPT (context only, never quote-scored) ===\n{json.dumps(result.get('transcript', []))[:6000]}\n\n"
+        "Return ONLY one JSON object: {\"atomic\":{\"<item_id>\":{\"score\":0|1,\"quote\":\"verbatim quote from final spec or empty\"} for every rubric item},"
+        "\"evidence\":\"one brief line per dimension\"}. No prose, no fences."
     )
     try:
         raw = call_subscription_cli(provider, prompt, model, base_url, api_key)
         parsed = extract_json_object(raw)
         if parsed:
+            atomic = normalize_atomic_scores(parsed, scenario, result)
+            if atomic is not None:
+                return atomic
             return normalize_judge_scores(parsed, scenario)
         print("Judge returned no parseable JSON; falling back to heuristic scorer.", file=sys.stderr)
     except Exception as exc:  # judge is advisory; never lose a completed run
         print(f"Judge failed ({exc}); falling back to heuristic scorer.", file=sys.stderr)
     return heuristic_scores(scenario, result)
+
+
+def anonymize_spec(spec: str) -> str:
+    """Neutralise telltale branding for blind pairwise judging (PR #12
+    P1-4/5): strip ONLY the trailing raw-JSON agent bundle and replace
+    the literal system names. NEVER strip spec sections or appendices \u2014
+    both specs are compared full-length on equal budgets."""
+    text = str(spec or "")
+    idx = text.find("=== AGENT EXECUTION BUNDLE ===")
+    if idx >= 0:
+        text = text[:idx]
+    text = re.sub(r"(?i)prospector", "Specification", text)
+    text = re.sub(r"(?i)grill[- ]?me", "Specification", text)
+    return text[:12000]
+
+
+def _pairwise_call(scenario: dict, spec_a: str, spec_b: str, provider: str, model: str | None, base_url: str | None = None, api_key: str | None = None) -> dict | None:
+    rubric = build_atomic_rubric(scenario)
+    dims = sorted({it["dimension"] for it in rubric})
+    prompt = (
+        "You are an independent blind judge comparing two specification interviews for the SAME task. "
+        "Spec A and Spec B are anonymized; judge only their content against the ground-truth rubric. "
+        "For each dimension pick the spec that better satisfies its atomic rubric items (possibility_breadth, "
+        "cross_domain_conflict_catch_rate, unspoken_warrant_discovery, held_out_boundary_accuracy), or tie. "
+        "Be strict: a spec wins a dimension only with clear verbatim-supported advantages on its rubric items.\n\n"
+        f"GROUND TRUTH RUBRIC SUMMARY: {json.dumps(scenario.get('hidden_profile', {}))[:3000]}\n"
+        f"HELD-OUT SCENARIOS: {json.dumps(scenario.get('held_out_boundary_scenarios', []))[:3000]}\n\n"
+        f"=== SPEC A ===\n{spec_a}\n\n=== SPEC B ===\n{spec_b}\n\n"
+        "Return ONLY one JSON object: {\"dimension_winners\":{"
+        + ",".join(f'\"{d}\" : \"A|B|tie\"' for d in dims)
+        + "},\"overall\":\"A|B|tie\",\"evidence\":\"brief per-dimension evidence\"}. No prose, no fences."
+    )
+    try:
+        raw = call_subscription_cli(provider, prompt, model, base_url, api_key)
+        return extract_json_object(raw)
+    except Exception as exc:
+        print(f"Pairwise judge call failed ({exc})", file=sys.stderr)
+        return None
+
+
+def _side_to_system(side: object, a_system: str, b_system: str) -> str:
+    s = str(side or "").strip().lower()
+    if s == "a":
+        return a_system
+    if s == "b":
+        return b_system
+    return "tie"
+
+
+def blind_pairwise(scenario: dict, prospector_result: dict, grill_result: dict, provider: str, model: str | None, base_url: str | None = None, api_key: str | None = None) -> dict:
+    """Order-swapped blind A/B: both (A=prospector,B=grill-me) and
+    (A=grill-me,B=prospector) with anonymized specs. Only position-
+    CONSISTENT outcomes count as wins/losses; flips are ties."""
+    p_spec = anonymize_spec(prospector_result.get("final_spec", ""))
+    g_spec = anonymize_spec(grill_result.get("final_spec", ""))
+    first = _pairwise_call(scenario, p_spec, g_spec, provider, model, base_url, api_key)  # A=prospector
+    second = _pairwise_call(scenario, g_spec, p_spec, provider, model, base_url, api_key)  # A=grill-me
+    if not first or not second:
+        return {"consistent_outcome": "judge_failed", "order_ab_overall": None, "order_ba_overall": None}
+    ab = _side_to_system(first.get("overall"), "prospector", "grill-me")
+    # Swapped call: A=grill-me, B=prospector.
+    ba = _side_to_system(second.get("overall"), "grill-me", "prospector")
+    if ab == ba == "prospector":
+        outcome = "prospector_win"
+    elif ab == ba == "grill-me":
+        outcome = "grill_win"
+    elif ab == ba == "tie":
+        outcome = "tie"
+    else:
+        outcome = "inconsistent_position_effect"
+    dim_outcomes: dict[str, str] = {}
+    for dim in METRIC_KEYS:
+        w1 = _side_to_system((first.get("dimension_winners") or {}).get(dim), "prospector", "grill-me")
+        w2 = _side_to_system((second.get("dimension_winners") or {}).get(dim), "grill-me", "prospector")
+        dim_outcomes[dim] = w1 if w1 == w2 else "inconsistent"
+    return {
+        "consistent_outcome": outcome,
+        "order_ab_overall": ab,
+        "order_ba_overall": ba,
+        "dimension_outcomes": dim_outcomes,
+        "evidence_ab": str(first.get("evidence", ""))[:500],
+        "evidence_ba": str(second.get("evidence", ""))[:500],
+    }
+
+
+def run_blind_pairwise(results: list[dict], scenarios: dict, provider: str, model: str | None, no_pairwise: bool, no_judge: bool, base_url: str | None = None, api_key: str | None = None) -> None:
+    """Attach `blind_pairwise` to each prospector run that has a same-
+    (scenario, seed) grill-me counterpart. Mutates results in place."""
+    if no_pairwise or no_judge or provider == "mock":
+        return
+    by_key: dict[tuple, dict] = {}
+    for r in results:
+        by_key[(r.get("scenario_id"), r.get("seed_index", 0), r.get("system"))] = r
+    for r in results:
+        if r.get("system") != "prospector" or r.get("scores", {}).get("judge_source") == "run_failed":
+            continue
+        sid = r.get("scenario_id")
+        grill = by_key.get((sid, r.get("seed_index", 0), "grill-me"))
+        scenario = scenarios.get(sid)
+        if not grill or not scenario or grill.get("scores", {}).get("judge_source") == "run_failed":
+            continue
+        print(f"Blind pairwise (order-swapped) for '{sid}' seed {r.get('seed_index', 0) + 1}...")
+        r["blind_pairwise"] = blind_pairwise(scenario, r, grill, provider, model, base_url, api_key)
+        print(f"  pairwise: {r['blind_pairwise'].get('consistent_outcome')} (AB={r['blind_pairwise'].get('order_ab_overall')}, BA={r['blind_pairwise'].get('order_ba_overall')})")
+
+
+def pairwise_summary(results: list[dict]) -> dict:
+    counts: dict[str, int] = {}
+    dims: dict[str, dict[str, int]] = {d: {} for d in METRIC_KEYS}
+    total = 0
+    for r in results:
+        pw = r.get("blind_pairwise")
+        if not pw:
+            continue
+        total += 1
+        counts[pw.get("consistent_outcome", "?")] = counts.get(pw.get("consistent_outcome", "?"), 0) + 1
+        for dim, outcome in (pw.get("dimension_outcomes") or {}).items():
+            dims.setdefault(dim, {})
+            dims[dim][outcome] = dims[dim].get(outcome, 0) + 1
+    return {"comparisons": total, "overall": counts, "dimensions": dims}
 
 
 def aggregate_seed_results(results: list[dict]) -> list[dict]:
@@ -861,6 +1088,12 @@ def print_scorecard(results: list[dict]) -> None:
                     for k in METRIC_KEYS
                 )
                 print(f"{sid}: {deltas}")
+    summary = pairwise_summary(results)
+    if summary["comparisons"]:
+        print("\n=== BLIND ORDER-SWAPPED PAIRWISE (position-consistent only) ===")
+        print(f"comparisons={summary['comparisons']} overall={summary['overall']}")
+        for dim in METRIC_KEYS:
+            print(f"  {dim}: {summary['dimensions'].get(dim, {})}")
 
 
 def main() -> int:
@@ -886,6 +1119,9 @@ def main() -> int:
     parser.add_argument("--binary", default=None, help="Path to the prospector binary (auto-built if missing).")
     parser.add_argument("--no-judge", action="store_true", help="Skip the LLM judge; use the heuristic scorer.")
     parser.add_argument("--tool-calling", action="store_true", help="Prospector openai-compat only: attach native OpenAI tool definitions (binary also handles tool_calls automatically without this).")
+    parser.add_argument("--pointwise", action="store_true", help="Prospector openai-compat only: pointwise 2-call pipeline (extractor, then solver-brief questioner). Local small-model endpoints auto-enable it in the binary.")
+    parser.add_argument("--no-pairwise", action="store_true", help="Skip the order-swapped blind A/B pairwise judge (default: run it whenever --system both).")
+    parser.add_argument("--rejudge", default=None, help="Re-score an existing results JSON file with the selected judge (--judge-provider/--judge-model) without regenerating interviews; writes to --out (or <file>.rejudged.json). Use e.g. --judge-provider claude to validate frontier results with an independent judge family.")
     args = parser.parse_args()
     if args.seeds < 1:
         parser.error("--seeds must be >= 1")
@@ -898,6 +1134,32 @@ def main() -> int:
                 f"  - {sid} ({s['domain_id']}): "
                 f"{len(s['held_out_boundary_scenarios'])} held-out boundary scenarios"
             )
+        return 0
+
+    if args.rejudge:
+        # Judge-only validation on EXISTING specs (e.g. frontier results
+        # re-scored by --judge-provider claude, an independent family).
+        rejudge_path = Path(args.rejudge)
+        loaded = json.loads(rejudge_path.read_text(encoding="utf-8"))
+        rejudge_results: list[dict] = loaded if isinstance(loaded, list) else loaded.get("runs", [])
+        rj_provider, rj_model, rj_base_url, rj_api_key = _resolve_role(
+            args.judge_provider, args.judge_model, args.judge_base_url, args.judge_api_key,
+            fallback_provider=args.provider, fallback_model=args.model, fallback_base_url=args.base_url, fallback_api_key=args.api_key,
+        )
+        for r in rejudge_results:
+            scenario = scenarios.get(r.get("scenario_id"))
+            if not scenario or r.get("scores", {}).get("judge_source") == "run_failed" or not r.get("final_spec"):
+                continue
+            print(f"Rejudging {r.get('scenario_id')} [{r.get('system')}] seed {r.get('seed_index', 0) + 1} with {rj_provider}/{rj_model}...")
+            r["judge_provider"] = rj_provider
+            r["judge_model"] = rj_model
+            r["scores"] = judge_scores(scenario, r, rj_provider, rj_model, args.no_judge, base_url=rj_base_url, api_key=rj_api_key)
+            r.pop("blind_pairwise", None)
+        run_blind_pairwise(rejudge_results, scenarios, rj_provider, rj_model, args.no_pairwise, args.no_judge, base_url=rj_base_url, api_key=rj_api_key)
+        print_scorecard(rejudge_results)
+        out_path = Path(args.out) if args.out else rejudge_path.with_suffix("").with_suffix(".rejudged.json")
+        out_path.write_text(json.dumps(rejudge_results, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote rejudged results to {out_path}")
         return 0
 
     systems = ["grill-me", "prospector"] if args.system == "both" else [args.system]
@@ -925,7 +1187,7 @@ def main() -> int:
                     print(f"Running {system} on '{sid}' seed {seed_index + 1}/{args.seeds} ({args.turns} turns via system={args.provider}/{args.model}, user={user_provider}/{user_model})...")
                     try:
                         if system == "prospector":
-                            result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key, tool_calling=args.tool_calling)
+                            result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key, tool_calling=args.tool_calling, pointwise=args.pointwise)
                         else:
                             result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
                     except Exception as exc:
@@ -977,6 +1239,10 @@ def main() -> int:
     finally:
         if args.provider == "openai-compat":
             unload_local_model(args.base_url, args.api_key, args.model)
+    # Iteration 5: order-swapped blind pairwise whenever both systems ran
+    # (judge calls are frontier/API-side, safe after local unload).
+    if args.system == "both":
+        run_blind_pairwise(results, scenarios, judge_provider, judge_model, args.no_pairwise, args.no_judge, base_url=judge_base_url, api_key=judge_api_key)
     print_scorecard(results)
     payload = json.dumps(results, indent=2)
     if args.out:
