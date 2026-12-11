@@ -1,21 +1,33 @@
 # Prospector
 
-**A small, portable, open-source neuro-symbolic workbench for visual sensemaking, decision-making, and specification compilation.**
+**Think through hard problems visually—then turn them into plans humans and AI agents can actually execute.**
 
-Prospector began in 2020 as an Ought-inspired "Twenty Questions" belief-distribution solver ([`legacy/2020-streamlit/`](./legacy/2020-streamlit/)). Rethought for 2026, it bridges **60+ years of formal decision, design, and planning science** with **existing LLM subscriptions and a unified self-contained Rust solver core**—giving individuals and teams a principled, local-first visual alternative to both unstructured whiteboards (Miro/Lucid) and stateless chat interviews (`/grill-me`).
+Prospector is a small, portable, local-first open-source workbench for anyone trying to turn a fuzzy goal into a solid plan: designing a hardware project, structuring a research study, building a high-stakes presentation deck, aligning a team spec, or working through a big personal decision.
 
-You start with a fuzzy goal—designing a hardware project, structuring a research study, architecting a high-stakes presentation deck, aligning a team spec, or clarifying a personal life decision. Prospector runs locally on your machine, connects to your existing LLM subscription (via CLI bridge or MCP—no local GPU or extra API key required), externalizes the modular and morphological structure on a spatial canvas, asks only the highest-expected-information-gain questions one card at a time, catches hidden cross-domain contradictions in `<5ms`, and compiles **both a Human Domain Report and a Modular Agent Execution Bundle**. When you want multiplayer (**"Grill Us"**, team canvas, or **SOKA** blind-spot feedback), `prospector share` opens an ephemeral tunnel (`cloudflared` / `ngrok` / `zrok` / Tailscale) with a zero-install browser link—no hosted SaaS database ever holds your data.
+It runs locally on your machine using your **existing AI subscriptions** (Claude, ChatGPT/Codex, Gemini, or Pi—no cloud platform or extra API billing required), and opens a temporary browser link whenever you want teammates or a trusted friend to weigh in.
 
 ---
 
-## Core Design Principles (Grounded in Our 140-Paper Corpus)
+## Why Prospector Works Better Than `/grill-me` (or a Blank Whiteboard)
 
-1. **Unified Self-Contained Neuro-Symbolic Core (No 2 GB Solver Zoo):** One compact Rust engine (`crates/prospector-core`) unifies discrete/linear constraints + `QuickXplain`, Dual-Newton Min-KL + Credal LP + Bisdorff Ordinal Outranking + `BED-LLM` EIG, and Simonian DSM + STNU Dynamic Controllability—delivering `<5ms` cross-domain conflict explanations in a single portable binary.
-2. **Subscription-First LLM Bridge:** Works with users' existing **Claude, ChatGPT/Codex, Gemini, or Pi** subscriptions via CLI subprocess bridge and native MCP server (plus optional direct HTTP APIs), using standard JSON Schema validate-and-repair instead of local-only logit masking.
-3. **Simonian Bordered Block-Diagonal Architecture:** Organizes specs into nearly decomposable modules exposing low-dimensional interface summaries ("one thermometer per room"), sparse cross-module tension seams, and global resource conservation borders (*Simon 1962*; *Parnas 1972*; *Kruchten 1995*).
-4. **Possibility Space Before Commitment Space:** Keeps early exploration in Set-Based *Ideas/Aspirations* framing (avoiding *requirements fixation*, *Mohanani et al. 2019*) and prunes logical/empirical incompatibilities strictly *before* applying normative preferences (*Ritchey 2006*; *Raudberget 2012 SBCE*).
-5. **Relative & Ordinal First, Expanded Choice Always:** Respects the human uncertainty communication paradox (*Wallsten & Budescu 1993*), supports `RoughlyEqual`, `DependsOn`, and `DeferToSpike` (*Mahajan et al. 2026*), cures high-stakes overprecision via visual bucket allocation (*Campbell & Moore 2026*), and avoids fake numerical weights (*Bisdorff 2004*).
-6. **Dual-Target Compilation:** Compiles to domain-native **Human Reports** (Assertion–Evidence slide storyboards, Strong-Inference protocols, SBCE hardware ICDs, SOKA reflection maps) *and* **Simonian-Modular Agent Execution Bundles** with concrete acceptance scenarios.
+If you've ever used a `/grill-me` chat prompt to plan a project—or stared at a messy Miro board—you've probably hit the same walls. Here is how Prospector fixes them:
+
+1. **You see the whole board, not a scrolling wall of chat:** In a long AI chat, your decisions, budgets, and tradeoffs get buried 30 messages up. Prospector puts your options, constraints, and tensions on a visual canvas where you can **click, drag, lasso, and cross out ideas directly**—not just answer a 20-question quiz.
+2. **It widens your options *before* locking you in:** Standard AI chats latch onto the first plausible idea and drill down inside that box. Prospector maps out genuinely distinct approaches upfront (including unconventional wildcards) and keeps what's *physically possible* separate from what you *currently prefer*.
+3. **Fewer, sharper questions—and no forced false choices:** Every question explains *why* it matters right now and always lets you say **"roughly equal," "it depends on X,"** or **"I don't know—go investigate."** Prospector looks up factual details itself rather than quizzing you, and automatically stops asking once remaining details stop changing the plan.
+4. **It catches silent contradictions across your plan:** Humans and LLMs alike lose track when a choice made early on quietly breaks your budget, timeline, or an unspoken assumption later. Prospector's built-in reasoning engine spots the exact 2–3 things colliding and shows you the smallest change that resolves the clash.
+5. **It outputs two clean artifacts, not one messy chat summary:**
+   - **For humans:** A crisp, domain-native blueprint (an Assertion–Evidence slide storyboard, a falsification-driven research protocol, a hardware BOM/schedule spec, or a personal decision map).
+   - **For AI agents:** A cleanly partitioned, modular execution bundle with concrete edge-case acceptance tests—ready to hand straight to Claude Code, Codex, or Pi.
+6. **Private by default, multiplayer in one click:** Your files and optional personal memory stay in plain text on your own disk. When you want team alignment or outside feedback, `prospector share` opens an ephemeral tunnel (`cloudflared` / `ngrok` / `zrok` / Tailscale) with a zero-install browser link that disappears when you close the session.
+
+---
+
+## Under the Hood (For Engineers & Researchers)
+
+- **Small, Single Portable Rust Binary:** Self-contained pure-Rust constraint, optimization, and temporal reasoning kernels (`crates/prospector-core`)—no multi-gigabyte Python/C++ solver setup.
+- **Subscription-First AI Bridge:** Connects to your authenticated local CLIs (`claude`, `codex`, `pi`, `gemini`) or runs as an MCP server, with optional direct HTTP APIs.
+- **Research-Grounded:** Built on a tracked corpus of **168 full-text papers** across decision analysis, morphological design, visual sensemaking, active elicitation, and systems architecture ([`research/LITERATURE_SYNTHESIS.md`](./research/LITERATURE_SYNTHESIS.md)).
 
 ---
 
@@ -37,12 +49,11 @@ prospector/
 │   └── adr/
 │       ├── 0001-visual-ui-stack.md                # Embedded Canvas2D/TS Studio + Ephemeral Tunnels
 │       └── 0002-neurosymbolic-backend-ecosystem.md# Unified Rust Solver Core + Subscription-First LLMs
-├── research/                                      # 140 full-text extracted papers + 380-paper catalog
+├── research/                                      # 168 full-text extracted papers + 470-paper catalog
 │   ├── CORPUS_INDEX.md
 │   ├── LITERATURE_SYNTHESIS.md
 │   ├── papers_catalog.json
 │   └── texts/                                     # Tracked full-text corpus for agent dogfooding
-└── legacy/2020-streamlit/                         # Archived Sept 2020 prototype (`twenty-q-dist`)
 ```
 
 ---

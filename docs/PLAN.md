@@ -14,9 +14,8 @@ This plan turns the 140-paper research synthesis (`research/LITERATURE_SYNTHESIS
 
 ---
 
-## Phase 0 — Research Foundation, Architecture & Rust Core Skeleton (Current)
-- [x] Archive 2020 `twenty-q-dist` prototype cleanly under `legacy/2020-streamlit/`.
-- [x] Harvest 380 papers and extract **140 full-text academic papers** (`research/texts/`, `research/CORPUS_INDEX.md`, `research/LITERATURE_SYNTHESIS.md`).
+## Phase 0 — Research Foundation, Architecture & Rust Core Skeleton (Complete)
+- [x] Harvest 470 papers and extract **168 full-text academic papers** (`research/texts/`, `research/CORPUS_INDEX.md`, `research/LITERATURE_SYNTHESIS.md`).
 - [x] Lock `ADR-0001` (Embedded Canvas2D/TS Visual Studio + Ephemeral Tunnels) and `ADR-0002` (Unified Self-Contained Rust Solver Core + Subscription-First LLM Bridge).
 - [x] Publish declarative starter Domain Packs (`domains/*.toml`) and canonical JSON Schemas (`schemas/`).
 - [x] Scaffold compiling, unit-tested Rust Cargo workspace (`crates/prospector-core`, `crates/prospector-cli`) with baseline implementations of:
