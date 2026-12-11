@@ -1,0 +1,1317 @@
+Polymind: Parallel Visual Diagramming with Large Language
+Models to Support Prewriting Through Microtasks
+QIAN WAN, City University of Hong Kong, Hong Kong
+JIANNAN LI, Singapore Management University, Singapore
+HUANCHEN WANG, City University of Hong Kong, China and Southern University of Science and
+Technology, China
+ZHICONG LU, George Mason University, USA
+Fig. 1. The microtasking workflow of Polymind: A) A user can delegate new microtasks, and configure
+microtasks by specifying input & output types, prompts, initiative modes, etc. B) An active microtask notifies
+users when results are ready and provides previews on the canvas. C) Once expanded, resulting diagrams are
+displayed using a hollow shape in contrast to user created diagrams, and distinctive border colours indicating
+which microtasks they are from.
+Authors’ Contact Information: Qian Wan, City University of Hong Kong, Hong Kong, Hong Kong, qianwan3-c@my.cityu.
+edu.hk; Jiannan Li, Singapore Management University, Singapore, Singapore, jiannanli@smu.edu.sg; Huanchen Wang,
+Department of Computer Science, City University of Hong Kong, Hong Kong, China , Department of Computer Science and
+Engineering and Southern University of Science and Technology, Shenzhen, Guangdong, China, hc.wang@my.cityu.edu.hk;
+Zhicong Lu, George Mason University, Fairfax, USA, zhiconlu@cityu.edu.hk.
+Permission to make digital or hard copies of all or part of this work for personal or classroom use is granted without fee
+provided that copies are not made or distributed for profit or commercial advantage and that copies bear this notice and the
+full citation on the first page. Copyrights for components of this work owned by others than the author(s) must be honored.
+Abstracting with credit is permitted. To copy otherwise, or republish, to post on servers or to redistribute to lists, requires
+prior specific permission and/or a fee. Request permissions from permissions@acm.org.
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+arXiv:2502.09577v2 [cs.HC] 12 Aug 2025
+
+--- PAGE ---
+
+316:2 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+Prewriting is the process of generating and organising ideas before a first draft. It consists of a combination
+of informal, iterative, and semi-structured strategies such as visual diagramming, which poses a challenge
+for collaborating with large language models (LLMs) in a turn-taking conversational manner. We present
+Polymind, a visual diagramming tool that leverages multiple LLM-powered agents to support prewriting. The
+system features a parallel collaboration workflow in place of the turn-taking conversational interactions. It
+defines multiple “microtasks” to simulate group collaboration scenarios such as collaborative writing and group
+brainstorming. Instead of repetitively prompting a chatbot for various purposes, Polymind enables users to
+orchestrate multiple microtasks simultaneously. Users can configure and delegate customised microtasks, and
+manage their microtasks by specifying task requirements and toggling visibility and initiative. Our evaluation
+revealed that, compared to ChatGPT, users had more customizability over collaboration with Polymind, and
+were thus able to quickly expand personalised writing ideas during prewriting.
+CCS Concepts: • Human-centered computing → Interactive systems and tools.
+Additional Key Words and Phrases: Prewriting, Diagramming, Creativity Support, Microtasking, Human-AI
+Collaboration
+ACM Reference Format:
+Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu. 2025. Polymind: Parallel Visual Diagramming with
+Large Language Models to Support Prewriting Through Microtasks. Proc. ACM Hum.-Comput. Interact. 9, 7,
+Article 316 (November 2025), 29 pages. https://doi.org/10.1145/3757497
+1 Introduction
+In creative ideation, people often apply semi-structured diagrammatic methods, such as mind
+mapping, concept mapping, and argument mapping [6, 63]. These thinking strategies support
+humans’ visual exploration of key topics, concepts, arguments, and their relationships [62] by
+connecting, arranging, and grouping the corresponding graphical representations.
+In addition to using visual thinking tools, creativity-related research has highlighted that certain
+global thinking strategies can enhance creativity. One strategy that has been found beneficial for
+creative thinking in numerous domains [29, 60], such as writing [1, 2] and problem solving [68], is
+parallel thinking [12, 28]. It encourages systematic exploration and evaluation of ideas with distinct
+modes of thought. For ideation activities, two modes of thinking are of key significance: divergent
+and convergent thinking [71]. The former involves generating multiple solutions, while the latter
+focuses on working out a single correct or best solution to a given problem. However, successfully
+applying both convergent and divergent thinking simultaneously often requires considerable
+training [28, 39], as it breaks away from traditional cognitive patterns by asking for an explicit
+switch of mental modes. In practice, people often rely on group collaboration to achieve convergent
+and divergent thinking in parallel, where individual group members offer separate angles of
+thought. Previous creativity literature has further proved that real-time parallel inputs in human
+collaboration can produce significantly more unique ideas than serial interaction interfaces [47, 77],
+and presenting multiple ideas in parallel can stimulate more productive and creative outcomes
+than serial presentation [31].
+We are thus interested in exploring human-AI collaborative ideation where “virtual collaborators”
+powered by generative artificial intelligence enhance visual diagramming and facilitate parallel
+thinking. Our effort focused on the creative act of prewriting, the first stage of the writing process
+where writers discover and develop new ideas before they are “ready for the words and the page” [70].
+Research has shown prewriting strategies [5, 70] can improve the quality of final documents by
+© 2025 Copyright held by the owner/author(s). Publication rights licensed to ACM.
+ACM 2573-0142/2025/11-ART316
+https://doi.org/10.1145/3757497
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:3
+relieving memory strain [34, 53] and incubating new ideas with organised schema of existing
+knowledge [27, 61].
+Authors often apply visual diagramming to expand and organize their ideas in prewriting [63].
+There has been a growing interest in leveraging Large Language Models (LLMs) to support writing
+in general [21, 23, 80, 95] and specifically to enhance writers’ idea diversity [7, 74]. However,
+conversational LLM interfaces, as exemplified by ChatGPT, fit poorly into diagramming-based
+ideation workflows. A conversational interface removes its users from the often diagrammatic
+and divergent thinking context, making it difficult for users to leverage existing information
+represented in the diagrams. Furthermore, productive parallel thinking requires systematically
+applying multiple distinct angles of thoughts over the ideas at hand. For a pure-text, turn-taking
+conversational interface, this entails that a user has to remember the specific prompt for each angle
+and repeatedly apply them throughout the often iterative prewriting process [70]. Although several
+previous systems have already incorporated diagrammatic interfaces and multiple distinct LLM
+operations for prewriting (e.g., [62, 80, 95]), they are still far from achieving parallel thinking effects
+in that the interactions remained a serial manner where each LLM operations waited for users to
+switch into different modes of thoughts.
+In this paper, we introduce Polymind, a visual diagramming tool infused with multiple distinct
+LLM agents working in parallel to facilitate prewriting. Polymind supports a writer’s initiative
+in listing, arranging, and connecting ideas via a diagramming interface while augmenting this
+visual thinking process in-situ with LLM-powered parallel angles of thought. These angles cover
+a repertoire of key prewriting techniques involving both convergent and divergent thinking,
+such as ideation, association, summarisation, drafting, as informed by our literature review of
+both writing and creativity support tools. We operationalize these techniques through small,
+manageable, and independent “microtasks” that LLMs execute over diagrams nodes as the writer’s
+virtual collaborators. Microtasking is commonly used in human group collaboration, including
+crowdsourcing [17, 56], collaborative writing [11, 48, 81], and group brainstorming [20, 81], as
+it proves to effectively simplify complex tasks [18, 54], facilitate recovery from interruptions,
+and produce higher quality results [18]. In Polymind these microtasks process ideas and their
+relationships as represented in the diagrams to expand, transform, and re-organize them. The
+results are reflected back in the diagrams as new or modified nodes and connections. Further,
+Polymind allows users to run and orchestrate multiple microtasks simultaneously to achieve
+efficient expansion and iteration of ideas.
+Our evaluation involved 10 non-expert writers with limited technical background performing
+two prewriting sessions. Results showed that Polymind was overall seen as more creative and
+customisable for prewriting than a turn-taking conversational interface. Parallel LLM assistance
+allowed participants to efficiently leverage both convergent and divergent modes of thinking.
+This lent support to a number of new ideation capabilities, including quick expansion of existing
+diagrams (e.g., a concept tree). Meanwhile, our mixed-initiative workflows granted easier and
+faster control over LLM generation on a prewriting canvas. Our study results also highlighted
+more nuanced design considerations around parallel LLM assistance for human-AI co-creativity,
+suggesting the value of dynamically adjusting AI pro-activity levels and balancing awareness of AI
+actions and non-intrusiveness to human workflows.
+Our paper makes the following contributions to HCI:
+• a human-AI collaborative ideation workflow with multiple, heterogeneous AI-based micro￾taskers to achieve parallel thinking for visual diagramming.
+• a set of user interface designs to support the management of these microtasks in a mixed￾initiative manner to support users’ creative agency and control.
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:4 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+• a functional implementation of the workflow and interface designs as an LLM-based, microtask￾enhanced diagramming tool for creative prewriting.
+• a user study that shows the feasibility and potential of the microtasking workflow
+2 Related Work
+In this section, we briefly review related work on human-AI co-creativity, writing support, and
+recent large large language models augmented writing tools.
+2.1 From Human-human Co-creativity to Human-AI Co-creativity
+Supporting human co-creativity scenarios such as group brainstorming have been extensively
+explored in CSCW. Early systems generally used visual or cross-modality stimuli to facilitate
+ideation in face-to-face brainstorming sessions. For example, Wang et al. proposed IdeaExpander,
+which was deployed in a group chat to process group conversations, and retrieve related pictures to
+stimulate ideation [85]. It later proved to produce significantly more ideas than no picture support
+in a follow-up study [86]. Shi et al. proposed IdeaWall that continuously presents semantic and
+visual stimuli by extracting key information from verbal discussions [76]. Although no significant
+enhancement of diversity or quantity of ideas was reported, they found that pictorial support can
+significantly stimulate group dynamics, which were measured as duration and quantity of lulls
+during conversations.
+Another line of research aims to leverage group dynamics to make brainstorming more produc￾tive. Wang et al., for example, probed the cultural differences as a source of conceptual diversity [86].
+Their study found that intercultural brainstorming pairs can cover significantly broader concepts
+than intracultural pairs given proper visual stimuli. Chan et al. proposed a groupware that aug￾mented crowd innovation with real-time expert guidance [16]. They found that experienced expert
+facilitators increased both the quantity and creativity of crowd workers’ ideas compared to the
+group without facilitators. Shih et al. [77] designed GroupMind that enabled multiple users to
+contribute in parallel to a digital mind-mapping whiteboard. In a controlled lab study, they found
+that the parallel-input workflow can produce significantly more unique ideas than serial inputs.
+With the advance of AI, especially generative AI models, how they might shape creative activities
+and influence creative output has become a question of research interest. Wan et al. studied the
+human-AI co-creativity process during the prewriting stage [84]. They identified three key stages
+of collaboration with large language models: Ideation, Illumination, and Implementation. Shaer
+et al. examined the potential of large language models to support collaborative ideation in two
+phases of creativity: the divergent phase as an idea generator, and the convergent phase as an idea
+evaluator [74]. Their findings suggest that GPT-4 can be used to provide unique and expanded
+perspectives, and evaluate ideas with similar qualities compared to human experts.
+In this paper, we contributed a novel workflow to support human-AI co-creativity during prewrit￾ing. Inspired by prior work on human-human and human-AI co-creativity workflow, we enabled
+parallel collaboration with multiple heterogeneous microtasks processed by LLMs, which in our
+user study proved to afford more user agency, control, and creativity.
+2.2 Writing Support and Prewriting
+Writing support is a long-standing research topic in HCI. For decades a number of systems were
+designed to support different aspects of writing in varying phases, such as spelling and grammar
+checking [57], real-time summarisation [26], computer-generated feedback [83], visualisation of
+topic flow [66, 67], etc. For example, Dang et al. [26] proposed a text editor that provides auto￾updating summaries of paragraphs as margin annotations to help users plan, structure, and reflect
+on their writing. Iqbal et al. [48] proposed a micro-productivity tool that decomposed the complex
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:5
+task of document editing into smaller and simpler “microtasks” to enable users to edit Word
+documents via mobile devices. These work usually aimed to improve writing efficiency through
+various computer support.
+There is a line of research that particularly focused on collaborative writing, in which the idea
+of “microtask” was constantly used. For example, to facilitate group collaboration, Teevan et al.
+[81] decomposed a writing task into three types of microtasks: idea generation, idea labeling and
+organisation, and writing paragraphs based on given ideas. Each microtask can be completed with
+limited awareness of the progress of others. Bernstein et al. [8] proposed a tool that splits the task
+of writing and editing into stages and invites crowd workers to make suggestions, shorten, and
+proofread text.
+Few writing tools cover the prewriting process, which often values both creativity and efficiency.
+Sadauskas et al. [73] designed a dedicated system to support prewriting. Their system helps high
+school students prepare meaningful writing topics by mining their existing content on their social
+media. Lu et al. [62] proposed a pen-and-touch-based tool to support prewriting via intelligent
+visual diagramming. Their system supports a set of diagram-based features such as the structuring
+of diagrams, automatic outline generation, etc.
+Several creativity support tools (CSTs) were also developed to assist in generating writing ideas,
+although not explicitly framed as prewriting tools. For instance, Huang et al. [45] designed an
+add-on for Google Docs that enables writers to gather story ideas from the crowd using a role-play
+strategy. To support creative writing, Gero [37] et al. designed a data-driven interface for writers to
+brainstorm metaphorical connections to an input word that are coherent with the context.
+Our system contributes to HCI with an LLM-enhanced prewriting tool, which borrows the idea
+of “microtask” to support human-AI collaborative diagramming. The system aims to support pre￾writing, and features a microtask management workflow to scaffold the collaborative diagramming
+process. Many common features of prewriting and writing support (e.g., real-time summary [26],
+idea generation [8], argument elaboration [82], etc.) can be achieved using our predefined microtasks,
+and users can also define their own microtasks to extend the system’s capability for various purposes.
+2.3 Large Language Models to Support Writing
+Over the past few years, research in Artificial Intelligence (AI) has led to the development of in￾creasingly powerful large language models (LLMs), including OpenAI’s GPT-series [69] (Generative
+Pre-trained Transformer) such as ChatGPT and GPT-4 [65]. These LLMs demonstrate astonishing
+capabilities in handling a variety of complex Natural Language Processing (NLP) tasks.
+With the development of LLMs, there has been an increasing interest in design goals beyond just
+efficiency, which has historically been the focus of writing assistance research [49]. As such, there
+have been various design efforts to explore the potential of LLMs in supporting writing interface
+and interaction, including story writing [78], text revision [25, 94], supporting inspiration [9, 58, 78],
+language abilities [14], or creative writing [23]. For example, Chung et al. proposed TaleBrush
+[21, 22], a system that enables users to co-create stories with LLMs via sketch interaction. Users
+can sketch how the protagonist’s fortune should change chronologically in a story, and TaleBrush
+will generate story sentences and visualize the resulting fortune in the generation over the original
+sketch. Clark et al. [23] investigated the user experience of writing with language models by
+conducting case studies involving 46 participants given a slogan writing and a story writing task.
+Their findings reveal that users find unexpectedness in generations helpful and generally prefer
+a “machine-in-the-loop” mode where the language model plays a supporting role as a proactive
+writing partner.
+It is worth noting that, randomness and unexpectedness in LLM generations can often be intrusive
+or cause breakdowns during human-AI collaborative writing [23]. Therefore, along this line of
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:6 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+research, some literature was particularly dedicated to making LLM generations more controllable
+and explainable. For example, Wu et al. [90, 91] proposed the idea of chaining LLM operations
+together. They break up complex writing tasks into smaller steps where the output of one or more
+steps can be used as input for the next.
+Despite the potential benefits of using LLMs to support prewriting, there is still a paucity of
+research on effectively integrating LLMs into the prewriting process. Recently, Jiang et al. [51]
+proposed a novel LLM augmented diagramming interface to decompose complex information in
+prewriting tasks. Following their paradigm, we aim to transform the existing turn-taking workflow
+into a more efficient and creative alternative. It is similar to other diagrammatic interface such as
+ChainForge [3, 4] or Sensecape [80] that present multiple results simultaneously, but we allow AI
+agents for distinct purposes to proactively contribute visual diagrams in parallel. To this end we
+use the notion of “microtasking” in human collaboration, which proves to be effective in our study.
+3 Formative Study
+To understand how large language models could support diagramming-based prewriting, we
+conducted a formative study involving 10 participants with daily writing habits ranging from
+news articles to fiction writing. We used snowball sampling to recruit students in writing- or
+creativity-related majors (e.g., creative media, design, English literature etc.). All participants were
+ethnically Chinese, and English was their second language.
+3.1 Protocol
+After participants consented to the study, we asked them to develop a science fiction or thriller story
+plot using an LLM together with the traditional tools (a pen and a piece of paper) for diagramming
+or illustrating their ideas. Participants accessed the LLM using the GPT-3 playground interface.
+They were asked to think aloud during the prewriting process. After completing the tasks, we
+asked participants to reflect on their experiences and strategies.
+The whole process was audio-taped, screen-recorded, and later transcribed for analysis. Two
+coders performed thematic analysis [24] of the transcripts with reference to the screen recording
+to extract collaboration strategies, patterns, and breakdowns. The coders later held a discussion to
+reach a consensus on the themes.
+3.2 Findings
+We report the findings of our formative study in two themes: human-LLM collaboration workflow
+and common challenges encountered. We found our participants already anthropomorphized the
+LLM as a collaborator, and delegated to it distinct tasks for both divergent and convergent thinking.
+3.2.1 Human-LLM Collaboration Workflow: Tasks and Initiative. We observed that participants
+already implemented the parallel thinking strategy consciously or unconsciously. They expected
+the LLM to perform multiple but distinctive functions, including generating additional ideas,
+elaborating on concepts, organizing fleeting thoughts, and enriching existing writing with details.
+These functions were typically seen in creativity processes, covering both convergent and divergent
+thinking phases.
+We found that users almost always preferred to take the initiative during the whole collaboration
+process, unless they ran out of ideas. They would use LLMs mostly to enrich their ideas with details,
+such as bridging a logical gap in a plot or providing a nuanced portrait of a scene. Only when users
+had no initial ideas or hit writer’s block, would they let the LLM take the initiative to generate
+ideas. P3 described the ideal role of LLM as similar to a “second mind” that “processes all the context
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:7
+in parallel” and “provides ideas when requested”, while he could still take control of the general
+prewriting process.
+Meanwhile, we also noticed that users were generally tolerant and did not mind following the
+ideas in LLM output, which were often initially vague or confusing. Some users (P3-4, P8-9) were
+found to spend a long time iteratively refining their own prompts to improve the LLM’s output.
+3.2.2 Challenges: Progress Tracking & Communication Breakdown.
+Progress Tracking. Many of our participants (P2-4, P6-7) particularly emphasized that tracking
+collaboration progress, and maintaining the ever-changing collaboration history while prewriting
+with the LLM was challenging. Because prewriting is iterative, and LLM generations can be random,
+our participants frequently needed to expand on specific points within a lengthy piece of writing in
+a new context, or re-generate content from a previous version. On such occasions, some participants
+(e.g., P2, P7, P10) mentioned they would need examples, suggestions, or templates as a reference to
+polish their prompts, and requested features to maintain the history of collaboration with LLM.
+Communication Breakdown. The uncertainty of prompt-based communication can often cause
+LLMs to generate unsatisfactory or even nonsensical results during prewriting. P2 and P4 reflected
+that, to effectively communicate with an LLM, proper and sufficient context should be articulated via
+prompts, which can be difficult in complex writing tasks. On these occasions, instead of rewriting
+their prompts, most participants (e.g., P1-4, P6, P9-10) chose to provide more context and ask LLMs
+to polish previous output. For example, P4 found the ending of an LLM-generated science fiction
+lacks originality. Instead of deleting the result and requesting a new one, she asked the LLM to avoid
+using banal superhero endings and explore existential questions, using an imperative sentence as if
+giving feedback to a human collaborator.
+3.3 Summary
+Our formative study reveals the creative nature of human-LLM collaboration during prewriting,
+where LLMs could offer additional perspectives and handle a range of complex ideation tasks.
+Although participants would like to take control most of the time, it is particularly beneficial that
+LLMs can run in parallel with users’ diagramming activities and provide assistance when requested.
+During the collaboration, participants often found progress tracking and communication with the
+LLM using a conversational interface challenging. They requested features to support managing
+collaboration progress, and favoured an incremental feedback process to facilitate iteration.
+4 Design Goals
+Our primary design goal is to integrate LLMs into a diagramming-based interface to facilitate the
+application of the parallel thinking strategy in prewriting. We first introduce how we derive the
+core idea of “microtasking” to operationalize parallel thinking, and then report our three design
+goals to support a microtasking workflow.
+Microtasking for parallel thinking. The notion of “parallel thinking” separates the human
+thinking process into distinct functions and roles. In reality, parallel thinking can often be practiced
+through group collaboration, where each of the distinct roles can be played by different individuals
+or groups in parallel. We seek to simulate group collaboration to break down prewriting workflows
+into smaller, manageable, and independent tasks that support both divergent and convergent
+thinking processes.
+To this end, we adopt the concept of “microtasks”, commonly used in crowd sourcing [17, 56],
+collaborative writing [11, 48, 81], and group brainstorming [20, 81]. Previous studies suggest that a
+microtasking workflow simplifies complex tasks [18, 54], facilitates recovery from interruptions,
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:8 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+and leads to higher quality of results [18]. Similarly, in a human-LLM collaboration scenario, we
+expect small manageable microtasks that require little context of one another to run concurrently
+can make complex prewriting tasks easier to coordinate, and save the need to iteratively articulate
+complex context in prompts. Specifically, we derive the following three design goals to implement
+this idea.
+Microtask Input Type Output Type Prompt
+Brainstorm [36, 45, 62, 81, 85, 88] keyword keyword Find Related: Brainstorm keywords related to [placeholder].
+Find Synonym: Find synonyms for [placeholder].
+Summarise [26, 73] sticky note sticky note TLDR: Provide a TLDR version of the following:\n[placeholder]
+Top 3 keywords: Summarise top 3 keywords of the following:\n[placeholder]
+Elaborate [50, 73, 82] concept concept Provide Examples: What are examples of [placeholder].
+Clarification: Provide a simple explanation of [placeholder].
+Draft [21, 62] section sticky note Abstract: [placeholder]\n\nWrite an abstract of the above outline.
+Overview: [placeholder].\n\nWrite an overview of the above outline.
+Freewrite [6, 62] sticky note sticky note Co-creation: [placeholder].\n Continue to write.
+Associate [20, 32, 37, 43, 87, 88] nodes keyword Find Relationship: Clarify the relationship between [placeholder] and [placeholder] in simple words.
+Table 1. Six default microtasks of Polymind
+Goal 1: Scaffold visual-diagramming-based prewriting with microtasks. We aim to scaf￾fold the prewriting process with a diagramming tool that supports common strategies such as
+concept mapping, mind mapping, outlining, etc. To enable natural collaboration with an LLM
+while diagramming, we are inspired by the concept of “macros” [55] and seek to address the
+uncertainty of collaboration goals by defining default microtasks, and allowing users to customise
+their requirements or rapidly delegate their own microtasks.
+Our formative study inspired us to draw upon existing literature on creativity support tools
+(CSTs) beyond prewriting itself to define default microtasks, as the collaboration workflow appeared
+to be a typical creativity process. We conducted a survey of both CST and writing tool literature by
+searching two academic databases, ACM Digital Library and Google Scholar, using three keywords:
+“writing”, “prewriting”, and “creativity support”. We reviewed the top 100 entries for each keyword.
+Based on this survey, we identified 6 microtasks: “Brainstorm”, “Elaborate”, “Summarise”, “Draft”,
+“Freewrite”, and “Associate”, as summarised in Table 1. Of these microtasks, “Brainstorm” and
+“Associate” are typical divergent thinking tasks seen in existing CSTs (e.g., conceptual blending
+of [20, 87], attribute detection of [50], group ideation of [81, 85], etc.) “Draft” and “Freewrite” are
+common features in prewriting tools [62, 73]. “Elaborate” and “Summarise” are commonly used in
+the literature of writing support [26, 82], as convergent thinking tasks to help articulate or organise
+existing ideas.
+Goal 2: Facilitate task management. Task management is crucial in human collaboration. In
+our scenario, a user acts as a leader who determines the goals and progress of the collaboration.
+Therefore, she should be granted sufficient control to manage microtasks. To this end, we further
+derive three sub-goals from the literature on human collaboration and our formative study.
+Goal 2.1: Provide awareness. The awareness information about other collaborators while using
+groupware [40] is vital in tasks such as collaborative writing [11] and collaborative learning [35].
+On a prewriting interface (e.g., a diagramming canvas), where elements can be loosely organised
+and often scattered around, it might be hard to notice other collaborators’ operations without proper
+design support. Therefore we seek to provide awareness features so that users can easily track the
+status of each microtask, and the results returned by each microtask. As informed by [38], we aim
+to design different levels of awareness features that match the utility of different interruption types.
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:9
+Goal 2.2: Support progress tracking. Progress tracking is an essential aspect of many col￾laboration tasks, especially collaborative writing [10, 11]. Our formative study suggests that it is
+also a concern while collaborating with an LLM. We aim to help users manage the results of each
+microtask in a less demanding way, so that they do not clutter users’ diagrams but can be merged
+into them once accepted.
+Goal 2.3: Facilitate human feedback. Feedback is essential for improvements [30, 42, 46]. In
+our formative study, users generally preferred feedback-like communication upon unsatisfactory
+generations. Therefore we aim to facilitate user feedback to enhance LLM-generated content.
+In our system, the “feedback” is provided to an LLM, which implies that it should convert user
+requirements into actionable prompts.
+Goal 3: Apply mixed initiative. Although users preferred to maintain control most of the time
+in our formative study, they still wanted the LLM to take the initiative when running out of ideas,
+a common hurdle during prewriting. Sometimes, they even expected the LLM to further clarify
+or improve its output. Therefore, we aim to apply the principle of “mixed initiative” [44], and
+allow a microtasking LLM to infer the focus of attention of the user to determine the timing of
+suggestions. To keep users in control and minimize the cost of inference errors, we aim to enable
+users to manage the initiative of each individual microtask.
+5 Use Case Scenario
+In this section, we illustrate the workflow of Polymind via a use case scenario. Suppose that Bob,
+an HCI researcher, would like to use fictional narratives to promote his research on social media.
+He therefore chooses to use Polymind to plan his fiction writing.
+Task Management
+Bob starts with the key insights of his paper, that parallel inputs from AI agents such as LLMs can
+significantly increase writers’ creativity. His primary goals of using Polymind are brainstorming
+narrative lines, and working out a rough outline. Therefore he keeps three microtasks in the
+proactive mode to quickly expand his ideas: Brainstorm , Elaborate , and Associate ; and switched
+all other microtasks to the reactive mode so that they will not be intrusive.
+Collaborative Brainstorming
+To get some initial ideas, Bob uses Polymind to perform mind mapping, which focuses on tracking
+spontaneous and free-form ideas, and their associations. He first creates some keywords and
+concepts on the canvas: such as “parallel collaboration”, “creative writing”, etc. The three proactive
+microtasks, Brainstorm , Elaborate , Associate shortly returns some related keywords, example
+scenarios, and associations between these diagrams.
+Bob accepts three diagrams: “synchronous tasks”, “mutual goals”, and “flash fiction”. These
+remind him of a story where a former fiction writer revolutionizes the fiction writing industry
+by leveraging multiple robots in an assembly line to mass produce flash fictions. Each robot is
+configured to handle a distinct microtask on the assembly line, working synchronously towards a
+common goal.
+Task Delegation
+At this point, Bob feels he has obtained some concrete ideas, and would like to organize them via
+concept mapping. This method aims to outline structures and relationships between concepts. He
+also wants to ask the LLM how to make a story more engaging. Therefore, he delegates a new
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:10 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+microtask Improve , which returns suggestions for improvements. He leaves it in the reactive mode
+so that it can provide suggestions based on the ever-changing diagram upon request.
+Idea Clarification
+Bob starts concept mapping by specifying elements of the story. He creates some diagram nodes,
+such as “Character: Fiction Writer & Robots”, “Event: Revolutionizing the industry through assembly
+lines of flash fictions”, etc. He then creates a section over these diagrams to group them together,
+and uses the microtask Draft to request an outline, and clicks the Freewrite microtask several
+times to continue writing to see different endings.
+Bob feels that these results are somewhat bland, and therefore asks the microtask Improve
+to suggest improvements based on these diagrams. The results suggest adding to the beginning
+the conflict between the fiction writer and his former boss that fired him for lacking creativity. It
+reminds Bob that he could depict the former boss as a firm advocate of turn-taking conversational
+robots, and unveil the superiority of a parallel collaboration through the main character’s adventure.
+Fig. 2. The interface of Polymind comprises: A. a diagramming canvas B. a toolbar C. a task board
+6 Designing Polymind
+Polymind’s interface provides a range of diagramming features commonly used in prewriting
+strategies, and a “task board” overlaid on the canvas for microtask management, as shown in Figure 1
+and Figure 2. We map the input and output of each microtask to diagram types on the canvas. To
+facilitate collaboration and task management, we introduce the notion of “task header”, and “task
+cards”. The former displays notifications and previews of microtask results on a specific diagram,
+while the latter displays specifications of a microtask on the “task board”. To apply mixed initiative,
+we define two initiative modes: proactive and reactive. We also design a set of workflows to provide
+awareness information. In this section, we first provide an overview of the Polymind interface, and
+then elaborate on each of our key features.
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:11
+Fig. 3. Polymind supports three basic diagrams (or nodes), and allows users to draw a section over diagrams.
+The task board interface supports microtask management, and maps microtask input and output to different
+diagram types on the canvas. The results of microtasks are displayed as notifications and previews on the
+task header before being expanded and accepted.
+6.1 Main Interface
+The interface of Polymind comprises a diagramming canvas, a task board, and a toolbar (Figure 2).
+The diagramming canvas includes all diagrams and their topological connections. We defined three
+basic diagrams: keyword, concept, sticky note, each with a unique shape affording varying text
+lengths (keywords the shortest, and sticky notes for the longest pieces of text). Users can connect
+diagrams through directed or undirected edges, or draw a section over diagrams (see Figure 3).
+The task board displays all microtasks and their specifications in distinct “task cards”, each
+including input and output types, prompts, etc. The results of each microtask are displayed as
+notifications and previews on the “task header” over that processed diagram before they are
+expanded and accepted (see Figure 8).
+6.1.1 The Diagramming Canvas. The diagramming canvas supports most common diagrams. Over
+each of these diagrams, a task header is attached to display the status of microtasks. All resulting
+diagrams of microtasks are displayed using a hollow shape in contrast to user created diagrams.
+Diagrams. To scaffold the diagramming process for Goal 1, we define three primitive diagrams
+that are commonly used in diagramming or prewriting tools (e.g., Inkplanner [62], Figma 1
+, etc.):
+keyword (displayed as text labels), concept (represented by an ellipse), and sticky note (see
+Figure 3). We use sizes, shapes and the placeholder text upon creation (“Add Keyword”, “Add
+Concept”, “Add text”) to guide users to type text of different lengths and of different functions
+into different diagrams (e.g, brief words in keyword, short phrases in concept, long paragraphs in
+sticky note), so that we can properly define microtasks handling various types of input to support
+all three stages of LLM usage (see 3.2.1).
+These three primitive diagrams can be selected, moved, resized or scaled as per users’ needs.
+Additionally, users can establish two types of connection between these diagrams: directed (arrow)
+or undirected (line). We also allow users to create a section (Figure 3) among these diagrams,
+and assign titles to these sections. On such an interface, users can perform most diagram-based
+prewriting strategies such as mind mapping, concept mapping, argument mapping, etc.
+1https://www.figma.com/
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:12 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+It is important to note that the diagramming canvas maintains a graph-like (usually tree-like)
+structure, and we later refer to those primitive diagrams as “nodes” at times for simplicity.
+The Task Header. To support Goal 2 (especially Goal 2.1) and Goal 3, we design a task header that
+is attached to each diagram (i.e., keyword, concept, sticky note, and section) on the diagramming
+canvas to display the status of each microtask on the diagram element (Figure 8). On the task
+header, the name of each microtask is displayed as small text labels. By default, all microtasks are
+activated (see 6.3.2) and filled with distinctive colours. Each task header also has a preview panel
+(Figure 7) that displays key points of unread microtask results. It will only pop up when users hover
+over the task header, and there are unread microtask results.
+Fig. 4. (a) When the user hovers over the three icons
+over the resulting diagram, suggestions to improve the
+generation will pop up. The user can click on these
+suggestions to request a regeneration. (b) If a user clicks
+on the question mark icon, the system will return an
+explanation of the generated result.
+Fig. 5. Once the mouse hovers over key
+points of a microtask on the preview panel
+for 1.5 seconds, the system will present a
+summary of the generated results using a
+news ticker effect.
+Results of Microtasks. To support Goal 2.2 we display all resulting diagram nodes using a hollow
+shape (filled in white), including keyword, concept, and sticky note. The border colour indicates
+the specific microtask each resulting node belongs to. A user can choose to discard or accept a
+resulting node; upon acceptance it will be displayed normally, the same as user-created diagram
+nodes.
+Apart from the two icons for accepting or discarding the diagram node, to support Goal 2.3,
+we design a “question mark” icon (see Figure 4) that users can click on to request an explanation
+for this specific generation. For each resulting node, we also provide three heuristic suggestions
+for users to request a regenerated node, “Be creative”, “Be more specific”, and “Be brief”. These
+suggestions will pop up if users hover over those three icons (see Figure 4).
+6.1.2 The Task Board. The task board of Polymind enables users to configure and delegate micro￾tasks, to support our Goal 2. The task board borrows the design of Trello 2 board, which consists of
+2https://trello.com/
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:13
+(a) The first page (b) The second page (c) Toggling initiative modes
+Fig. 6. The task card of a microtask. The text label of the task name is indicated with a distinctive colour. (a)
+By default, the card shows information of its input and output types, which are configurable. (b) Users can
+click on the arrow at the bottom of the card to turn pages, and edit prompts in the second page. The user can
+also switch between predefined prompts. (c) The user can click on the text label to toggle initiative modes
+globally, or the “visibility” icon to display or hide all resulting diagrams.
+a list of “task cards”. Users can click on the “add” icon to delegate a new microtask, or toggle the
+“visibility” switch on the upper-right corner to hide all task headers on the diagramming canvas.
+Task Card. A task card contains specifications of a microtask, including the task name, input
+type, output type, initiative mode (global), visibility (global), and prompts to communicate with
+the LLM (Figure 6). The name of the microtask is always displayed in the upper-left corner, each
+indicated by a distinctive colour (same as resulting diagrams or labels on task headers).
+Users can browse through task specifications by clicking on the “page turn” icon at the bottom;
+delete the microtask by clicking on the “delete” icon; toggle visibility of all resulting diagrams on
+the canvas by clicking on the “visibility” icon; toggle the initiative modes (see 6.3.2) by clicking on
+the task name (the text label). They can also change the specifications of each microtask (see 6.3.3).
+Default Microtasks. There are 6 predefined microtasks in Polymind, which are Brainstorm ,
+Elaborate , Summarise , Draft , Freewrite , and Associate , as specified in our Goal 1. Each mi￾crotask has a default input and output type, and prompt templates to communicate with the LLM.
+In practice, when operating on an input node, each microtask will replace the “[placeholder]” with
+the text in that node to prompt the LLM. For details, we refer our readers to Table 1. These defaults
+can all be changed later as per users’ needs.
+For the input type of “nodes”, the microtask will, given a node on the canvas, sample another
+nearby node to perform an operation, and generated diagrams will be linked to both nodes. For
+the “section” input, the microtask will calculate the outline of all nodes (similar to [62]) within the
+section by performing a depth-first search (DFS) of all non-leaf nodes. For example, for a section
+with a standalone keyword “creativity”, and a root node “writing” connecting to another two
+keywords, “drafting”, “proofreading”, the resulting DFS sequence will be:
+Writing
+- Drafting
+- Proofreading
+Creativity
+6.1.3 The Toolbar. The toolbar comprises four icons, a pile of sticky notes, and an ellipse repre￾senting a concept (see Figure 1). Users can drag a sticky note or a concept (the ellipse) from the
+toolbar to the diagramming canvas, or click on the “text” icon and then click on the canvas again
+to add a keyword. The two leftmost icons are used for connecting diagram nodes using arrows
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:14 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+(directed) and lines (undirected). Users can click on the icon and select anchor points of a node to
+connect with another. There is also an icon for sectioning where users can click on it, and draw a
+rectangle over diagrams as a section.
+6.2 Processing a Proactive Microtask
+To achieve our Goal 3, we introduce two initiative modes: proactive and reactive (Figure 8). In the
+reactive mode, the microtask will function similarly to a button, and will not execute until a user
+clicks on its label on a task header. Those reactive microtasks will be displayed using a gray colour
+on the task header. By default, all microtasks are activated and run automatically in parallel with
+user activities. We sample every x (in practice, 𝑥 = 5) seconds a diagram node for each input type:
+keyword, concept, sticky note, and section. Each microtask will operate on the sampled diagram
+corresponding to its input type, if it does not have unchecked notifications and is not displaying
+results on that diagram. Results of these microtasks will be displayed as notifications and previews
+before users manually expand all resulting diagrams.
+6.2.1 Inferring User Attention. In an earlier pilot study of our system, we found that users might
+lose track of generation results if a microtask was constantly operating on diagram nodes far away
+from users’ focus of attention. Therefore, for our Goal 2.1, we want each proactive microtask to infer
+the user’s attention and mainly operate on diagrams of a user’s focus. We make the assumption
+that diagram nodes that can be most easily selected are nodes of users’ focus. In other words, the
+wider the node, or the closer to the mouse cursor, the more likely the node is the focus of users’
+attention, and operating on it will more likely make users aware. In practice, every x seconds, for
+each node among each of the 5 types of input, we compute an index of difficulty (𝐼𝐷) according to
+Fitts’ law [33]:
+𝐼𝐷 = log2
+2𝐷
+𝑊
+where 𝐷 denotes the distance between the current mouse position and the node centre, and 𝑊
+denotes the width of the node.
+However, if we choose the node with the lowest 𝐼𝐷 each time, we will end up always choosing
+the same node for operation if a user barely moves the mouse within a period of time. Therefore,
+in practice, we sample a node from a uniform distribution where the probability of a node 𝑖 being
+sampled as an input type 𝑇 is computed as:
+𝑝(𝑖,𝑇 ) =
+𝐼𝐷𝑖
+Í
+𝑗 ∈𝑇
+𝐼𝐷𝑗
+𝑇 includes keyword, concept, sticky note, and section. For microtasks that operate on two nodes
+(e.g., the default Associate ), we first sample a primitive diagram, and then randomly sample a
+nearby diagram for prompting.
+6.2.2 Notifications and Previews of Microtask Results. We use two levels of attention draw features:
+notifications and previews of microtask results to support Goal 2.1, so that results ready for display
+will not intrude users’ diagramming process.
+Notifications. To notify the user once results of a proactive microtask are ready, it will first “draw
+a curtain” (see Figure 7) over the task header of the node being operated. The curtain will be filled
+with a distinctive colour indicating which microtask those results are from, and meanwhile, display
+key points summarising the generated results. Users can click on the “expand” icon on the right to
+display results, and then click on the “collapse” icon to hide them. If the user does not perform any
+operations, the curtain will collapse, and those results will be marked as “unread” with a small red
+circle on the upper-left corner as a sign of notification. (the red circle in Figure 7).
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:15
+Fig. 7. The processing of a proactive microtask. Once results are obtained from the LLM, it will first “draw a
+curtain” over the task header to notify users, displaying key points of the generation. Users can click on the
+“expand” icon on the “curtain” for a quick view. If a user does not expand these result, it will be marked as
+unread notifications. Once users hovers over the task header, a preview panel will pop up, showing a preview
+of all unread results.
+Previews. Once there are unread results, the preview panel of a task header will store a preview
+of these results. When a user hovers over the task header, the preview panel (should there be any
+results unread) will pop up, displaying key points of results of each microtask, using labels filled
+with distinctive colours (see Figure 7). Once a user hovers over a specific label for 1.5 seconds, the
+key point will turn into a brief summary of the microtask results, displayed using effects resembling
+a news ticker (see Figure 5)
+6.3 Managing Microtasks
+To support our Goal 2 and Goal 3, we design a set of features to support configuring existing
+microtasks, and delegating new microtasks.
+Fig. 8. Different status of a microtask on a particular node.
+6.3.1 Toggling Visibility. For the purpose of Goal 2.2, users can toggle the visibility of microtask
+results both globally and locally. By clicking on the “visibility” icon on each task card Figure 6a,
+users can display all corresponding generations on the canvas. Users can also click on the task
+name label on each task header Figure 8 to display generations corresponding to the specific node
+locally.
+For a reactive microtask, generations are only requested once users click on the label on a task
+header. On such occasions, the label turns black once generations are ready, and users can click on
+the label again to hide all generations. For a proactive microtask, besides clicking on the “expand”
+icon on the “curtain” (Figure 7), users can also click on the label on task headers to see all resulting
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:16 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+diagrams of a microtask. In this case, the microtask on this node is in “display” mode, and the text
+on the label is underlined. Should there be unread results, there would also be an “expand all” icon
+that users can click on to show the results of all microtasks. Should there be any microtask in
+“display” mode, there would also be a “close all” icon for users to hide the results of all microtasks.
+6.3.2 Toggling Initiative Modes. The initiative modes (proactive vs. reactive) can also be toggled
+both globally and locally for our Goal2 and Goal 3. Users can either click on the task name label on
+the “task card” to deactivate it globally (Figure 6c), or control-click labels on each task header to
+deactivate the microtask for a specific node (Figure 8). Once a microtask is globally deactivated, the
+corresponding label will turn gray and function solely as a button on all task headers, provided
+that it is not in “display” mode and has no notifications. Task headers of newly created diagrams
+will also have this microtask turned off.
+6.3.3 Task Configuration and Delegation. To support our Goal 2, we allow users to specify microtask
+requirements, including input and output types, and prompts. We also enable users to rapidly create
+and delegate a new microtask to the LLM.
+Configuring Task Specifications. Users can change the input and output types of a microtask by
+clicking on the left and right arrow triangle icon (Figure 6a). We currently support four input types
+(keyword, concept, sticky note, section) and three output types (keyword, concept, sticky note).
+Users can also change prompts by double-clicking the text box of the prompt (Figure 6b). For some
+microtasks, they can also switch between predefined prompt examples. Each prompt should have a
+“[placeholder]” to be filled with the text of a node (Figure 6b).
+Delegating a New Microtask. For our Goal 2.3, a user can click the “add” icon on the task board
+to create a new microtask (Figure 1B). After clicking, the task board will spawn a new card for
+users to specify the task name and the example prompt. Users can later change input and output
+type, or toggle visibility or initiative on a newly added task card after clicking “confirm”. When a
+user clicks to specify a task name, the system will prompt the LLM to suggest a task name. Once a
+task name is specified, the system will also request an example prompt for users from the LLM.
+Figure 9 illustrates the whole process of adding a new microtask.
+Fig. 9. The workflow of delegating a new microtask. (a) The user first clicks on the “add” icon and a new card
+will appear. (b) After user inputs a task name, the system requests an example prompt from the LLM. (c) User
+clicks “confirm” to add the microtask.
+6.4 Implementation
+Polymind was implemented using Javascript, React 3
+and react-konva 4
+. The backend LLM was
+ChatGPT (GPT-4), and the temperature was set to 0.7. We set 𝑥 = 5 based on our pilot study,
+i.e., every 5 seconds, we sample a diagram node for each of the 5 input types to be processed by
+3https://react.dev/
+4https://konvajs.org/docs/react/Intro.html
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:17
+proactive microtasks. If x were too small, users would be overwhelmed with notifications of new
+results; if too large, there would be noticeable latency, and users will often end up waiting for
+results. Once the user confirms an update of a diagram node’s text content, a re-sampling of the
+corresponding input type will be executed immediately.
+To reduce the computational cost, we quit prompting ChatGPT with the sampled diagram node
+if a proactive microtask has unchecked results (i.e., notifications) or expanded diagrams on it. To
+make generations less random, in each prompt we added constraints on its output. For keyword,
+we request 3 generations, each no more than 3 words; for concept we request 3 generations no
+more than 5 words; for sticky note we request 1 generation no more than 150 words. Whenever
+ChatGPT returns results, we preserve the previous dialogue in each resulting diagram node. Once
+users request an explanation or a regeneration of the node, we further prompt the ChatGPT based
+on the saved dialogue (see ??). When the system requests a microtask name, we use names of
+predefined microtask as a few-shot template to prompt the ChatGPT. When the system requests a
+prompt for a new microtask, we use name-prompt pairs of predefined microtasks as a few-shot
+template. We refer our readers to ?? for more details.
+7 Evaluation
+We conducted an exploratory evaluation of Polymind, focusing on the usability, creativity, and
+usefulness of its parallel collaboration workflow. More specifically, the study aimed to answer the
+following two questions:
+(1) Is Polymind easy to use, and useful for prewriting?
+(2) How effective are Polymind’s parallel collaboration workflow and microtasking features for
+supporting creativity in prewriting?
+7.1 Participants
+We used convenience sampling to recruit 10 participants (4 male, 6 female) mainly from local uni￾versities. All participants are L2 English speaker. Similar to our formative study, we mainly reached
+out to participants with creative writing experience or related majors, though not necessarily expert
+writers. All participants had experience using prewriting or diagramming tools such as Figma or
+Miro, but reported limited knowledge or experience of AI or programming. We refer to them as
+V1-10. For each participant, we offered a coupon equivalent to 50 HKD.
+7.2 Study Design
+7.2.1 Tasks. To evaluate our Polymind in both divergent and convergent thinking phases, we
+divide a creative pre-writing task into two sessions: story ideation, and story outlining. In the
+story ideation, participants were required to brainstorm as many distinct storylines as possible.
+Each storyline only needs to be one or two sentences long that specifies main characters, events,
+locations, time, etc. In the story outlining session, participants were asked to pick one favourite
+storyline from the previous session, and draft a rough outline with as many details as possible. An
+outline needs to specify a clear structure (such as the classic beginning-climax-ending structure),
+and key events along the structure.
+7.2.2 Conditions. The study compared our system, Polymind to a turn-taking, conversational
+interface, plus Polymind’s diagramming canvas, as a baseline using two creative writing prompts.
+The baseline allows users to take notes and keep track of conversational results using the canvas,
+but does not require nor allow users to interact with the AI via diagrams. Specifically, two system
+conditions were used:
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:18 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+• GPT-4 & Canvas OpenAI ChatGPT-4 interface plus Polymind’s diagramming canvas. All
+microtasking features were turned off.
+• Polymind: full version of Polymind with six predefined default microtasks.
+Two creative writing prompts were chosen:
+• Write a story where your character is traveling a road that has no end, either literally or
+metaphorically.
+• Write a story in which a character is running away from something, literally or metaphorically.
+We used a Latin square experimental design [72] to achieve a balanced sequence of writing prompts
+and system conditions.
+7.2.3 Study Procedure. After giving consent to our study, users were invited to use two systems
+in turn to complete two sessions: story ideation and story outlining, given two different writing
+prompts. Each session lasted 12 minutes, and users were given time to transfer their prewriting
+results (generations, diagrams, or merely thoughts and ideas in their minds) to another document
+after each session concluded. Before using Polymind, we walked the participants through all of its
+features and offered approximately 10 minutes for them to try out the system.
+After two sessions concluded for a system condition, each participant was required to complete
+a survey, including a NASA Task Load Index (NASA-TLX) [41], and three dimensions (2 questions
+each) of Creativity Support Index (CSI) [19]: Enjoyment, Exploration, and Expressiveness. Two
+dimensions (Collaboration & Immersion) of the original CSI were dropped because they were
+irrelevant to the two questions we sought to answer.
+To evaluate the final results (outlines), we invited two expert writers to score participants outlines
+using Torrance Test of Creative Writing (TTCW) [15], instead of the self-rated score of CSI. We
+did a quick interview after the scoring to ask about their general feedback, and to compare results
+of two conditions and pick out examples with most noticeable differences. One of our expert is a
+professional fiction writer and has a doctoral degree in film studies. She used to be a screenwriter
+before becoming a fiction writer. The other expert is an AO3 (Archive of Our Own) writer that has
+posted over 400K words and accumulated over 250K views.
+After using two system conditions (4 sessions in total), each participant was then required to
+complete a survey to rate the usefulness of each Polymind features. We then conducted a brief
+interview (5-10 min) to ask about their overall use experience, feedback on Polymind’s workflow,
+perceptions of creativity support, and perceived differences between the two workflows and their
+impact on the final results.
+The whole study procedure lasted around 2 hours, and was screen recorded. The interviews
+were audio-taped and transcribed for analysis.
+7.3 Study Results
+In this subsection, we report the findings of our study. On balance, Polymind’s parallel microtasking
+workflow granted more customizability and was more controllable. Therefore users reported a
+stronger sense of agency, ownership of results, and a higher level of expressiveness. The microtask￾ing workflow could also help quickly expand idea trees through “chaining”-like effects [91].
+7.3.1 Usability & Usefulness. Despite efforts of microtask and diagram management and the
+potential learning curve, to our surprise, Polymind was almost perceived as easy to use as the
+ChatGPT interface, and significantly reduced frustration towards generated results (as shown
+Figure 10). ChatGPT interface was demanding mainly due to efforts of digesting longer text
+information (e.g., V4-5), and typing and iteratively refining lengthy prompts (e.g., V1-2). For
+Polymind, the main cause of demand was said by V2-3, & V10 to be the efforts of mannually
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:19
+Mental Demand Physical Demand Performance Effort Frustration
+1
+2
+3
+4
+5
+6
+7
+p < 0.05
+Polymind
+Baseline
+Fig. 10. NASA Task Load Index of Polymind and Baseline conditions (the lower, the better).
+managing the canvas, adjusting its layout, and progressing through diagrams. Notably, V1 & V2
+said that Polymind’s interface was easier to navigate, and easier to read, because its generations
+were mainly short phrases, and had structures (including lines, sections, & microtask colours).
+Besides, the randomness of ChatGPT generations also caused higher frustration level and worse
+perceived performance than Polymind among some participants (e.g., V5, V8).
+The key features of Polymind were mainly perceived useful for prewriting, as shown in Figure 11.
+Of them awareness-related features, such as notifications, previews, and initiative modes, were
+found most controversial, which revealed the tension of our Goal 2.1 and being overall non￾intrusive. V3 felt a proactive microtask was particularly annoying and intrusive, but we observed
+that all other participants left key microtasks proactive. Some said (e.g., V5, V7) they would need
+proactive microtasks in divergent thinking phases for quick ideas, but sometimes did not want
+to be interrupted while thinking. Therefore, most participants thought the feature of switching
+intiative modes particularly helpful.
+Fig. 11. The perceived usefulness of Polymind features
+7.3.2 Creativity Support. In terms of creativity, participants generally felt Polymind was more
+supportive (see Figure 12), but the results were not significant (𝑃𝐸𝑛𝑗𝑜𝑦𝑚𝑒𝑛𝑡 = 0.67, 𝑃𝐸𝑥𝑝𝑙𝑜𝑟𝑎𝑡𝑖𝑜𝑛 = 0.19,
+𝑃𝐸𝑥𝑝𝑟𝑒𝑠𝑠𝑖𝑣𝑒𝑛𝑒𝑠𝑠 = 0.05). Notably, the expressiveness dimension has almost shown significance, as
+many (e.g., V3 & V5) reported that Polymind’s diagramming interface and microtasking workflow
+put them in dominant roles that encouraged them to freely express their brief ideas. In terms of
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:20 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+results, two conditions produced similar number of ideas (𝑃𝑜𝑙𝑦𝑚𝑖𝑛𝑑𝑚𝑒𝑑𝑖𝑎𝑛 = 3, 𝑃𝑜𝑙𝑦𝑚𝑖𝑛𝑑𝑠𝑡𝑑𝑒𝑣 =
+1.06, 𝐵𝑎𝑠𝑒𝑙𝑖𝑛𝑒𝑚𝑒𝑑𝑖𝑎𝑛 = 3, 𝐵𝑎𝑠𝑒𝑙𝑖𝑛𝑒𝑠𝑡𝑑𝑒𝑣 = 8.51) in the ideation session.
+In addition, experts’ scores showed that the baseline condition produced outlines that were able
+to pass 5.7 TTCW tests, as compared to Polymind’s 4 tests (𝑃 = 0.23) (see Figure 12). Experts did
+not particularly mention any noticeable differences in quality between two conditions except that
+Polymind’s results were much shorter and lacked details to pass some tests. Besides, they both
+expressed concern of overused or clichéd results. One expert said she was initially interested by
+V2’s story (baseline), but only to find out that it was from The Vampire Diaries This is expected,
+as ChatGPT interface could quickly generate “complete and detailed outlines with simple prompts”
+(V2), while Polymind usually encouraged users to make progress in diagrams with limited words.
+Although some (e.g., V8) noted that they could still generate a complete outline using Polymind,
+but they simply did not want to, because they would like to take control, and create a story from
+their own fragmented ideas, instead of borrowing all results from ChatGPT.
+Fig. 12. The results of Creativity Support Index (CSI) and Torrance Test of Creative Writing (TTCW)
+7.3.3 Microtask Usage: Quick Chaining and Idea Expansion. All default microtasks have been
+applied by 10 participants to produce their final results, as shown in Table 2. In some cases users
+might have default microtasks slightly edited. For example, V2 changed the prompt of Brainstorm
+and switched the output type to sticky note to request detailed settings of a story. Four participants
+have delegated a total of 8 customized microtasks. For example, V8 delegated Beginning & Climax
+to generate a beginning and climax of a given storyline. V4 delegated Juice to juice up a given
+story in a sticky note with more details.
+We also found participants came up with creative and efficient ways of using a combination
+of microtasks. By leaving some microtasks in the proactive mode, Polymind can easily perform
+the “chaining” operation [91] to expand users’ ideas in a tree-like structure. During this process,
+multiple distinct microtasks could contribute simultaneously in parallel to users’ main operations,
+which made the collaboration more efficient and creative. Some participants complimented that
+the parallel microtasks were like “a mature pipeline that needs little efforts” (V5), “as if splitting
+(brainstorming) indefinitely” (V6). For example, V2 mainly used two proactive microtasks: Freewrite
+& Summarise during the story ideation session. He later explained that Freewrite was used to
+quickly generate stories in a sticky note given a few keywords or concepts within a section, while
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:21
+Summarise presented brief summaries in a sticky note of Freewrite ’s generations so that he
+would not need to read whole stories.
+V10 instead was mainly using Brainstorm and Elaborate to expand her ideas in brief keywords
+and concepts. She used Brainstorm to request related ideas and Elaborate to provide concrete
+examples of an idea. In a comparison to the ChatGPT interface, she commented that,
+“I feel that ChatGPT often generated something irrelevant, and missed my expectations. But
+this system (Polymind) stuck to my main concept by generating relevant ideas. Although
+the results were only brief keywords, but it was fast. It could produce a huge idea tree
+within a short period of time, and you could easily find something intriguing and figure
+out a coherent story.”.
+Task I Task II
+default custom default custom
+V1 Elaborate Freewrite Characteristics Summarise Freewrite
+V2 Brainstorm Summarise Freewrite Elaborate Freewrite Structure
+V3 Brainstorm Freewrite Draft Associate Brainstorm Summarise Freewrite
+V4 Brainstorm Structure Juice (up) Brainstorm Structure Theme
+V5 Brainstorm Freewrite Associate Brainstorm Freewrite Associate
+V6 Brainstorm Associate Brainstorm Associate
+V7 Brainstorm Brainstorm Elaborate
+V8 Brainstorm Draft Associate Brainstorm Draft Freewrite Beginning Climax
+V9 Brainstorm Draft Associate Draft
+V10 Brainstorm Elaborate Associate Brainstorm Associate
+Table 2. Microtasks used by each participant in Polymind condition during two sessions that produced the
+final results. The input & output types and prompts of default microtasks might have been edited.
+V3 was one of the three participants that showed clear preference for the ChatGPT interface,
+but she also added that experimenting ideas with Polymind were much easier. She explained that
+Polymind “had a structure” and could perform chaining-like operations easily “by using sections”
+and parallel microtasks, while for ChatGPT, “combining elements (like some characters, events, or
+settings) from its generations to re-prompt it was challenging”. Similarly, V6 noted that brainstorming
+associations between key events or scenes was much easier with Polymind by “using several proactive
+microtasks operating on nodes or sections”.
+7.3.4 Polymind is More Controllable. While ChatGPT-4’s conversational interface was able to
+generate long pieces of text with many ideas and details (V2-4, V7-9), most of our participants
+(V1-2, V4-5, V7-8, V10) mentioned that Polymind felt more controllable in a prewriting task. This is
+because Polymind directly operated on diagrams that were often shorter and thus easier to digest
+and re-prompt than ChatGPT-4’s conversations, and the canvas progressed in a structured manner
+with parallel microtasks handling very specific requirements.
+The longer generations of the conversational interface were often criticised for being hallucina￾tory (e.g., “not that creative or sensible as it appears” – V7), too random (e.g., “not what I expected”
+– V5, “irrelevant” – V10), or “mediocre” (V2) during a story pre-writing session. In comparison,
+Polymind generations were perceived by many to be relevant (V2, V5, V10), and its microtasks
+more responsive to users’ requests (V5, V8, V10), although it might require some efforts to manage
+or configure them (V4). This echoes with the usability score of the two conditions, where Polymind
+was on the same level with the baseline, despite the efforts of managing a diagramming interface.
+V8 said in retrospect that,
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:22 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+“I think this (Polymind) would be very helpful for coming up with a story. Cause you can
+specify your beginning, you can specify your climax, and the ending too... And I think
+customizing microtasks is also a nice feature... You can really outline everything. While
+for GPT, you often don’t know what is beginning, what is climax or ending.”
+Additionally, V1, V2 and V8 noted that Polymind’s microtasking workflow made it easier to
+re-prompt. V8 said,
+“If I want to change something, I know where the part is. Like the character, I only need
+to change several keywords, like, Oh I’d like the character to be a dragon... I felt that my
+prompts were actually considered (by microtasks), while GPT sometimes doesn’t process
+all my prompts.”
+For the conversational interface, it often took multiple iterations to reach a decent draft (V4-5), and
+each prompt had to be lengthy to change the context (V1-2, V5), which was demanding. V2 also
+added that the Polymind interface was neater because with some parallel microtasks it required
+little to no efforts of note taking to ask multiple follow-up questions of different ideas.
+It is worth noting that, three participants that disliked Polymind’s workflows mentioned that it
+was quite demanding sometimes to configure microtasks (V3-4), and progress in diagrams (V9). V9
+said, “GPT could generate a lot with a single prompt, while Polymind only little by little.” V10 shared
+similar sentiments. She noted prompting ChatGPT would be much easier than using Polymind’s
+diagrammatic workflow if its generations were not random. However, she added that Polymind was
+in reality less demanding because you could explore more options and easily drop random results.
+7.3.5 Polymind Affords Agency. Our participants almost unanimously said that Polymind put users
+in a dominant role, while with the conversational interface they were completely guided by the
+GPT. This aligns with our Goal 2 that aims to put humans in a role of managing all microtasks.
+Participants without any ideas, such as V3 & V4, generally did not mind following the ChatGPT. This
+is expected, and agrees with our formative study. However, same as almost all other participants,
+they particularly mentioned that they felt these results were not their ideas, as ChatGPT generated
+almost everything. While using Polymind, participants said that they had more freedom and control
+(V3, V6-8), and needed to think a lot (V4-5, V8).
+One of the participants, V5, particularly said he had no trust in AI because “it could not be
+truly creative”. He therefore became very annoyed with the ChatGPT interface when it did not
+generate what he expected, saying it was “bad usability”, while attributing “good usability” to the
+task management workflow. V7 also expressed concerns for using the conversational interface for
+brainstorming,
+“At first sight, it might seem it had generated everything you could think of, but then
+you’d find many were indeed non-sensical. But I felt I was confined to these generations
+after reading them. It was especially hard for a novice writer like me to come up with
+other possibilities. So it felt like it was GPT that was composing a fiction, rather than me.”
+She later added that her own results from Polymind felt more “logical”, and “rigorous”.
+Of the participants that said very positively of the ChatGPT interface, V3 stressed that Polymind
+encouraged her to express her own ideas, while ChatGPT did not. That was why she assigned a
+very low score of expressiveness in the CSI survey when using ChatGPT.
+8 Discussion
+In this section, we discuss insights of our design and study, and reflect on potential future work.
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:23
+8.1 Revisiting AI Initiative
+Previous literature suggests that AI can be frustrating and cause breakdowns and distrust if it
+fails to understand users’ intentions while taking the initiative [13, 23, 64]. Our evaluation further
+reveals that the preferences of initiative modes are most likely task-dependent. Considering these
+challenges, we suggest that a generative AI should be more transparent about its task-specific
+limitations [79], and dynamically adjust its level of initiative accordingly. A generative AI could
+proactively provide suggestions on tasks it is good at, but it should play mostly a supporting role
+on tasks where it might be unreliable.
+Furthermore, we believe that initiative modes of future generative AI design should go beyond a
+simple on/off switch. Task-specific capabilities of AI can vary greatly across a continuous spectrum;
+therefore, the control of AI initiative should also be at least partly continuous. For example, while
+an AI is taking the initiative and proactively providing suggestions, it can signal uncertainty and
+make suggestions more subtle and non-intrusive when the user switches to a task it is not familiar
+with or good at, instead of being completely “turned off”. We might also consider designing features
+to support users in managing initiative levels of AI instead of fully automating it.
+Additionally, while supporting users through microtasking, or with multiple functions or roles,
+the design of AI initiative should also take into account the frequency of use (as suggested by S6),
+the intrusiveness of potential generations (as suggested by S8), and users’ possible processing order
+of microtasks (as suggested by S10), based on the nature of specific tasks. Both our formative study
+and system evaluation also suggest that users are more likely to let AI take control in divergent
+thinking tasks such as brainstorming. Therefore, it might be reasonable to apply different initiative
+modes for divergent and convergent thinking scenarios: AI-dominant mode for divergent thinking,
+and user-dominant mode for convergent thinking. The corresponding microtask management
+features should also be adapted in accordance with the human-AI dynamics.
+8.2 Designing Awareness Features
+Our study unveils the challenge of balancing awareness features of AI (or multiple AI functions or
+roles) and the overall non-intrusiveness of the collaboration workflow. This is especially challenging
+on a diagramming canvas because an operation might occur on an arbitrary node, thus calling
+for users’ attention from arbitrary locations. In general, our participants perceived our awareness
+features to be non-intrusive, but it is worth pointing out that this perception might be biased
+due to participants finding microtask suggestions to be overall helpful and relevant. Our findings
+also suggest that users might not always be satisfied with a minimal preview or notification as
+awareness information: some found it could be hard to notice, but enlarging it might be distracting.
+To this end, we believe a future study is needed to investigate the specific design requirements
+of awareness features for generative AI results on other diagram-based (or even canvas-based in
+general) interface beyond prewriting (e.g., sketch-based diagramming [52, 93], visual programming
+[59], etc.). It is also worth studying how attention and interruption should be balanced on such
+interfaces [38]. Furthermore, we believe awareness features should go beyond animations of
+discrete levels of attention-drawing strength. It is reasonable to assume that suggestions with
+higher quality deserve more attention. Our user study suggests that perceptions of result quality
+can have a significant impact on perceived mental demand. For creative tasks such as prewriting,
+“quality” implies both originality and relevance. How to take into account these contextual factors
+in awareness design poses yet another significant question.
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:24 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+8.3 Diagramming and Prewriting
+Our evaluation shows that a microtasking workflow on a diagramming canvas can efficiently
+provide creative writing ideas in an organised and non-interrupting manner. This aligns with
+previous results about parallel input workflows in human collaboration scenarios, which found
+them to be more creative than serial interactions [47, 77]. Microtasking complements Jiang et
+al. [51]’s diagrammatic workflow by facilitating parallel collaboration to enhance creativity. The
+implementation of this workflow, including awareness features, initiative modes, etc., could set a
+paradigm for future endeavor to incorporate LLMs into diagramming interfaces for prewriting.
+Furthermore, the choices of predefined microtasks in Polymind’s workflow represented a range
+of prewriting needs, which covered both convergent and divergent modes of thinking in a creativity
+process. Findings of our study suggests that, Polymind could not only provide more ideas, but also
+effectively organise or synthesize existing information on the canvas for further iterations. Users
+were able to quickly generate a first draft by sectioning over a set of diagrams, or request new ideas
+based on a summary of existing diagrams. This finding might inspire future design to transform
+prewriting workflows, including but not limited to visual diagramming. Although prewriting by
+nature is iterative not linear [70], most previous prewriting tools divides the prewriting process into
+distinct linear phases: Lu et al.’s Inkplanner roughly has three phases: diagramming, structuring, and
+outlining [62]; Sadauskas’s design covers three phases: content aggregation, content re-experience,
+and narrative development [73]. As a result, these tools might not accommodate intermediate
+results well, especially those generated in iterations while collaborating with LLMs. Additionally, as
+suggested by previous studies of diagrammatic prewriting [27, 61], efficient information synthesis
+is key to fruitful results. Future design can further consider to support organising and digesting
+information of complex diagram information in an iterative prewriting workflow.
+8.4 Generalizability and Future Work
+Although the design of Polymind was motivated by parallel thinking strategies for creativity and
+prewriting, we expect that the microtasking workflow proposed can generalise to other diagram￾ming interface, or other scenarios beyond prewriting or writing to enable parallel collaboration with
+generative AI models. As our evaluation suggests, the microtasking workflow affords multiple small,
+distinct, and manageable interactions at the same time for enhanced efficiency and creativity, but
+requires significant efforts of configuring, and compromises in-depth serial interactions. To apply
+such workflows to other human-AI collaboration tasks, the task management features with respect
+to our Goal 2 need to be adapted to the new context, which entails the redesign of input, output,
+and prompts specification, and features to support progress tracking, feedback and awareness.
+For a writing task, for example, we anticipate that a microtasking interface will enhance the
+overall writing efficiency, quality, and creativity. Future work can adapt NLP models to accommodate
+writing tasks at differnt structural levels, such as sentence-level proofreading, paragraph-level
+summary, document-level ideation, etc. Task management features can be designed based on
+traditional group writing scenarios (e.g., Google Docs) [10, 11]. Users can delegate their own
+customized microtasks, or configure task specifications, including input or output types, initiative
+modes, prompts, etc.
+For other scenarios such as drawing or design prototyping, we need to take into account the
+affordances of AI models across different modalities, as well as the nature of the task or interface.
+For instance, on a drawing canvas, we can use multiple AI models for different purposes, such as
+sketch completion [75], colorization [92], style transfer [89], etc. Each AI model might have unique
+input and output types, so the progress visualization, initiative modes, and awareness features,
+such as previews or notifications, should be properly redesigned on the drawing canvas.
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:25
+8.5 Limitations
+Despite promising results of our user study, our system has several limitations that should be taken
+into account. First, the predefined microtasks we utilized were primarily based on existing literature
+on writing and creativity and may not cover all possible real-life prewriting scenarios, although
+users can define their own microtasks as needed. Second, our user evaluation was conducted as
+a controlled session of around 1 hour, which may not fully reflect the challenges and benefits of
+using our system in actual prewriting settings. Third, due to time constraints and the complexity of
+our evaluation task, the structure of the resulting diagrams was simple. While our participants did
+not report cognitive overload, future work could investigate users’ cognitive load in more involved
+prewriting scenarios that would produce more complex diagrams. To deploy our prototype in
+real-life scenarios, we should also consider using auto-layout algorithms to help semi-automatically
+arrange diagrams on the canvas.
+9 Conclusion
+This work explored the design and evaluation of Polymind, which leverages large language models
+to support visual diagramming during prewriting. We introduced the notion of “microtasking” into
+human-AI collaborative diagramming, and designed a set of features to support managing these
+microtasks in parallel, including “task headers”, “task cards”, “notifications and previews”, etc. Our
+evaluation tentatively reveals the usefulness and the potential of such a system and workflow and
+opens up opportunities for future research endeavors.
+References
+[1] M Al-Khataybeh and NS Al-Tarawneh. 2015. The effect of using the six thinking hats method on the development of
+EFL female eleventh grade students’ writing skill in Southern Al-Mazar directorate of education. International Journal
+of Arts and Humanities 1, 4 (2015), 24–37.
+[2] Majid Mohammad Al-Khataybeh. 2018. The Effect of Using the ‘Six Thinking Hats’ and Fishbone Strategies for
+Developing Saudi EFL Learners’ Writing Competence. Asian EFL Journal Research Articles 1 (2018), 27.
+[3] Ian Arawjo, Chelse Swoopes, Priyan Vaithilingam, Martin Wattenberg, and Elena L Glassman. 2024. ChainForge: A
+Visual Toolkit for Prompt Engineering and LLM Hypothesis Testing. In Proceedings of the CHI Conference on Human
+Factors in Computing Systems. 1–18.
+[4] Ian Arawjo, Priyan Vaithilingam, Martin Wattenberg, and Elena Glassman. 2023. ChainForge: An open-source visual
+programming environment for prompt engineering. In Adjunct Proceedings of the 36th Annual ACM Symposium on
+User Interface Software and Technology. 1–3.
+[5] Marva A Barnett. 1989. Writing as a process. The French Review 63, 1 (1989), 31–44.
+[6] Ismail Baroudy. 2008. A Procedural Approach to Process Theory of Writing: Prewriting Techniques. The International
+Journal of Language Society and Culture 24, 4 (2008), 45–52.
+[7] Karim Benharrak, Tim Zindulka, Florian Lehmann, Hendrik Heuer, and Daniel Buschek. 2024. Writer-Defined AI
+Personas for On-Demand Feedback Generation. In Proceedings of the CHI Conference on Human Factors in Computing
+Systems (Honolulu, HI, USA) (CHI ’24). Association for Computing Machinery, New York, NY, USA, Article 1049,
+18 pages. doi:10.1145/3613904.3642406
+[8] Michael S Bernstein, Greg Little, Robert C Miller, Björn Hartmann, Mark S Ackerman, David R Karger, David Crowell,
+and Katrina Panovich. 2010. Soylent: a word processor with a crowd inside. In Proceedings of the 23nd annual ACM
+symposium on User interface software and technology. 313–322.
+[9] Advait Bhat, Saaket Agashe, Parth Oberoi, Niharika Mohile, Ravi Jangir, and Anirudha Joshi. 2023. Interacting with
+Next-Phrase Suggestions: How Suggestion Systems Aid and Influence the Cognitive Processes of Writing (IUI ’23).
+436–452. doi:10.1145/3581641.3584060
+[10] Jeremy Birnholtz and Steven Ibara. 2012. Tracking changes in collaborative writing: edits, visibility and group
+maintenance. In Proceedings of the ACM 2012 conference on Computer Supported Cooperative Work. 809–818.
+[11] Jeremy Birnholtz, Stephanie Steinhardt, and Antonella Pavese. 2013. Write here, write now! An experimental study of
+group maintenance in collaborative writing. In Proceedings of the SIGCHI Conference on Human Factors in Computing
+Systems. 961–970.
+[12] E de Bono. 1985. Six thinking hats: An essential approach to business management.
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:26 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+[13] Daniel Buschek, Benjamin Bisinger, and Florian Alt. 2018. ResearchIME: A mobile keyboard application for studying
+free typing behaviour in the wild. In Proceedings of the 2018 CHI Conference on Human Factors in Computing Systems.
+1–14.
+[14] Daniel Buschek, Martin Zürn, and Malin Eiband. 2021. The impact of multiple parallel phrase suggestions on email
+input and composition behaviour of native and non-native english writers. In Proceedings of the 2021 CHI Conference
+on Human Factors in Computing Systems. 1–13.
+[15] Tuhin Chakrabarty, Philippe Laban, Divyansh Agarwal, Smaranda Muresan, and Chien-Sheng Wu. 2023. Art or
+artifice? large language models and the false promise of creativity. arXiv preprint arXiv:2309.14556 (2023).
+[16] Joel Chan, Steven Dang, and Steven P Dow. 2016. Improving crowd innovation with expert facilitation. In Proceedings
+of the 19th ACM Conference on Computer-Supported Cooperative Work & Social Computing. 1223–1235.
+[17] Chen Chen, Xiaojun Meng, Shengdong Zhao, and Morten Fjeld. 2017. ReTool: Interactive microtask and workflow
+design through demonstration. In Proceedings of the 2017 CHI Conference on Human Factors in Computing Systems.
+3551–3556.
+[18] Justin Cheng, Jaime Teevan, Shamsi T Iqbal, and Michael S Bernstein. 2015. Break it down: A comparison of macro-and
+microtasks. In Proceedings of the 33rd Annual ACM Conference on Human Factors in Computing Systems. 4061–4064.
+[19] Erin Cherry and Celine Latulipe. 2014. Quantifying the creativity support of digital tools through the creativity support
+index. ACM Transactions on Computer-Human Interaction (TOCHI) 21, 4 (2014), 1–25.
+[20] Lydia B Chilton, Savvas Petridis, and Maneesh Agrawala. 2019. VisiBlends: A flexible workflow for visual blends. In
+Proceedings of the 2019 CHI Conference on Human Factors in Computing Systems. 1–14.
+[21] John Joon Young Chung, Wooseok Kim, Kang Min Yoo, Hwaran Lee, Eytan Adar, and Minsuk Chang. 2022. TaleBrush:
+sketching stories with generative pretrained language models. In Proceedings of the 2022 CHI Conference on Human
+Factors in Computing Systems. 1–19.
+[22] John Joon Young Chung, Wooseok Kim, Kang Min Yoo, Hwaran Lee, Eytan Adar, and Minsuk Chang. 2022. TaleBrush:
+visual sketching of story generation with pretrained language models. In CHI Conference on Human Factors in Computing
+Systems Extended Abstracts. 1–4.
+[23] Elizabeth Clark, Anne Spencer Ross, Chenhao Tan, Yangfeng Ji, and Noah A Smith. 2018. Creative writing with a
+machine in the loop: Case studies on slogans and stories. In 23rd International Conference on Intelligent User Interfaces.
+329–340.
+[24] Juliet Corbin and Anselm Strauss. 2014. Basics of qualitative research: Techniques and procedures for developing grounded
+theory. Sage publications.
+[25] Wenzhe Cui, Suwen Zhu, Mingrui Ray Zhang, H Andrew Schwartz, Jacob O Wobbrock, and Xiaojun Bi. 2020. Justcorrect:
+Intelligent post hoc text correction techniques on smartphones. In Proceedings of the 33rd Annual ACM Symposium on
+User Interface Software and Technology. 487–499.
+[26] Hai Dang, Karim Benharrak, Florian Lehmann, and Daniel Buschek. 2022. Beyond Text Generation: Supporting Writers
+with Continuous Automatic Text Summaries. In Proceedings of the 35th Annual ACM Symposium on User Interface
+Software and Technology. 1–13.
+[27] Martin Davies. 2011. Concept mapping, mind mapping and argument mapping: what are the differences and do they
+matter? Higher education 62 (2011), 279–301.
+[28] Edward De Bono. 2017. Six Thinking Hats: The multi-million bestselling guide to running better meetings and making
+faster decisions. Penguin uk.
+[29] Claudio Dell’Era, Stefano Magistretti, Cabirio Cautela, Roberto Verganti, and Francesco Zurlo. 2020. Four kinds of
+design thinking: From ideating to making, engaging, and criticizing. Creativity and Innovation Management 29, 2
+(2020), 324–344.
+[30] Steven Dow, Anand Kulkarni, Brie Bunge, Truc Nguyen, Scott Klemmer, and Björn Hartmann. 2011. Shepherding
+the crowd: managing and providing feedback to crowd workers. In CHI’11 Extended Abstracts on Human Factors in
+Computing Systems. 1669–1674.
+[31] Steven P Dow, Alana Glassco, Jonathan Kass, Melissa Schwarz, Daniel L Schwartz, and Scott R Klemmer. 2010.
+Parallel prototyping leads to better design results, more divergence, and increased self-efficacy. ACM Transactions on
+Computer-Human Interaction (TOCHI) 17, 4 (2010), 1–24.
+[32] Haakon Faste and Honray Lin. 2012. The untapped promise of digital mind maps. In Proceedings of the SIGCHI
+conference on human factors in computing systems. 1017–1026.
+[33] Paul M Fitts. 1954. The information capacity of the human motor system in controlling the amplitude of movement.
+Journal of experimental psychology 47, 6 (1954), 381.
+[34] Linda Flower and John R Hayes. 1981. A cognitive process theory of writing. College composition and communication
+32, 4 (1981), 365–387.
+[35] Jos Fransen, Paul A Kirschner, and Gijsbert Erkens. 2011. Mediating team effectiveness in the context of collaborative
+learning: The importance of team and task awareness. Computers in human Behavior 27, 3 (2011), 1103–1113.
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:27
+[36] Katy Ilonka Gero and Lydia B Chilton. 2019. How a Stylistic, Machine-Generated Thesaurus Impacts a Writer’s Process.
+In Proceedings of the 2019 on Creativity and Cognition. 597–603.
+[37] Katy Ilonka Gero and Lydia B Chilton. 2019. Metaphoria: An algorithmic companion for metaphor creation. In
+Proceedings of the 2019 CHI conference on human factors in computing systems. 1–12.
+[38] Jennifer Gluck, Andrea Bunt, and Joanna McGrenere. 2007. Matching attentional draw with utility in interruption. In
+Proceedings of the SIGCHI Conference on Human Factors in Computing Systems. 41–50.
+[39] Sue Gregory and Yvonne Masters. 2012. Real thinking with virtual hats: A role-playing activity for pre-service teachers
+in Second Life. Australasian Journal of Educational Technology 28, 3 (2012).
+[40] Carl Gutwin and Saul Greenberg. 2002. A descriptive framework of workspace awareness for real-time groupware.
+Computer Supported Cooperative Work (CSCW) 11 (2002), 411–446.
+[41] Sandra G Hart. 1986. NASA task load index (TLX). (1986).
+[42] Saskia Haug and Alexander Maedche. 2021. Feeasy: An Interactive Crowd-Feedback System. In Adjunct Proceedings of
+the 34th Annual ACM Symposium on User Interface Software and Technology. 41–43.
+[43] Tom Hope, Ronen Tamari, Daniel Hershcovich, Hyeonsu B Kang, Joel Chan, Aniket Kittur, and Dafna Shahaf. 2022.
+Scaling Creative Inspiration with Fine-Grained Functional Aspects of Ideas. In Proceedings of the 2022 CHI Conference
+on Human Factors in Computing Systems. 1–15.
+[44] Eric Horvitz. 1999. Principles of mixed-initiative user interfaces. In Proceedings of the SIGCHI conference on Human
+Factors in Computing Systems. 159–166.
+[45] Chieh-Yang Huang, Shih-Hong Huang, and Ting-Hao Kenneth Huang. 2020. Heteroglossia: In-situ story ideation with
+the crowd. In Proceedings of the 2020 CHI Conference on Human Factors in Computing Systems. 1–12.
+[46] Yi-Ching Huang, Hao-Chuan Wang, and Jane Yung-jen Hsu. 2018. Feedback Orchestration: Structuring Feedback for
+Facilitating Reflection and Revision in Writing. In Companion of the 2018 ACM Conference on Computer Supported
+Cooperative Work and Social Computing. 257–260.
+[47] Charles McLaughlin Hymes and Gary M Olson. 1992. Unblocking brainstorming through the use of a simple group
+editor. In Proceedings of the 1992 ACM conference on Computer-supported cooperative work. 99–106.
+[48] Shamsi T Iqbal, Jaime Teevan, Dan Liebling, and Anne Loomis Thompson. 2018. Multitasking with play write, a
+mobile microproductivity writing tool. In Proceedings of the 31st Annual ACM Symposium on User Interface Software
+and Technology. 411–422.
+[49] Maurice Jakesch, Advait Bhat, Daniel Buschek, Lior Zalmanson, and Mor Naaman. 2023. Co-Writing with Opinionated
+Language Models Affects Users’ Views. arXiv preprint arXiv:2302.00560 (2023).
+[50] Youngseung Jeon, Seungwan Jin, Patrick C Shih, and Kyungsik Han. 2021. FashionQ: an ai-driven creativity support
+tool for facilitating ideation in fashion design. In Proceedings of the 2021 CHI Conference on Human Factors in Computing
+Systems. 1–18.
+[51] Peiling Jiang, Jude Rayan, Steven P Dow, and Haijun Xia. 2023. Graphologue: Exploring Large Language Model
+Responses with Interactive Diagrams. arXiv preprint arXiv:2305.11473 (2023).
+[52] Levent Burak Kara and Thomas F Stahovich. 2004. Hierarchical parsing and recognition of hand-sketched diagrams. In
+Proceedings of the 17th annual ACM symposium on User interface software and technology. 13–22.
+[53] Ronald T Kellogg. 1990. Effectiveness of prewriting strategies as a function of task demands. The American Journal of
+Psychology (1990), 327–342.
+[54] Nicolas Kokkalis, Thomas Köhn, Johannes Huebner, Moontae Lee, Florian Schulze, and Scott R Klemmer. 2013.
+Taskgenies: Automatically providing action plans helps people complete tasks. ACM Transactions on Computer-Human
+Interaction (TOCHI) 20, 5 (2013), 1–25.
+[55] David Kurlander and Steven Feiner. 1992. A history-based macro by example system. In Proceedings of the 5th annual
+ACM symposium on User interface software and technology. 99–106.
+[56] Thomas D LaToza, W Ben Towne, Christian M Adriano, and André Van Der Hoek. 2014. Microtask programming:
+Building software with a crowd. In Proceedings of the 27th annual ACM symposium on User interface software and
+technology. 43–54.
+[57] Claudia Leacock, Martin Chodorow, Michael Gamon, and Joel Tetreault. 2010. Automated grammatical error detection
+for language learners. Synthesis lectures on human language technologies 3, 1 (2010), 1–134.
+[58] Mina Lee, Percy Liang, and Qian Yang. 2022. Coauthor: Designing a human-ai collaborative writing dataset for
+exploring language model capabilities. In Proceedings of the 2022 CHI Conference on Human Factors in Computing
+Systems. 1–19.
+[59] Jingyi Li, Joel Brandt, Radomír Mech, Maneesh Agrawala, and Jennifer Jacobs. 2020. Supporting visual artists in
+programming through direct inspection and control of program execution. In Proceedings of the 2020 CHI Conference
+on Human Factors in Computing Systems. 1–12.
+[60] Chung Kwan Lo and Khe Foon Hew. 2017. A critical review of flipped classroom challenges in K-12 education: Possible
+solutions and recommendations for future research. Research and practice in technology enhanced learning 12, 1 (2017),
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+316:28 Qian Wan, Jiannan Li, Huanchen Wang, and Zhicong Lu
+1–22.
+[61] Barbara Lorenz, Tim Green, and Abbie Brown. 2009. Using multimedia graphic organizer software in the prewriting
+activities of primary school students: What are the benefits? Computers in the Schools 26, 2 (2009), 115–129.
+[62] Zhicong Lu, Mingming Fan, Yun Wang, Jian Zhao, Michelle Annett, and Daniel Wigdor. 2018. Inkplanner: Supporting
+prewriting via intelligent visual diagramming. IEEE transactions on visualization and computer graphics 25, 1 (2018),
+277–287.
+[63] Mogahed M Mogahed. 2013. Planning out pre-writing activities. International Journal of English and Literature 4, 3
+(2013), 60–68.
+[64] Changhoon Oh, Jungwoo Song, Jinhan Choi, Seonghyeon Kim, Sungwoo Lee, and Bongwon Suh. 2018. I lead, you help
+but only with enough details: Understanding user experience of co-creation with artificial intelligence. In Proceedings
+of the 2018 CHI Conference on Human Factors in Computing Systems. 1–13.
+[65] OpenAI. 2023. GPT-4 Technical Report. arXiv:2303.08774 [cs.CL]
+[66] Stephen T O’Rourke and Rafael A Calvo. 2009. Visualizing paragraph closeness for academic writing support. In 2009
+Ninth IEEE International Conference on Advanced Learning Technologies. IEEE, 688–692.
+[67] Stephen T O’Rourke, Rafael A Calvo, and Danielle S McNamara. 2011. Visualizing Topic Flow in Students’ Essays.
+Journal of Educational Technology & Society 14, 3 (2011).
+[68] Tim O Peterson and Dale A Lunsford. 1998. Parallel thinking: A technique for group interaction and problem solving.
+Journal of Management Education 22, 4 (1998), 537–554.
+[69] Alec Radford, Karthik Narasimhan, Tim Salimans, Ilya Sutskever, et al. 2018. Improving language understanding by
+generative pre-training. (2018).
+[70] D Gordon Rohman. 1965. Pre-writing the stage of discovery in the writing process. College composition and communi￾cation 16, 2 (1965), 106–112.
+[71] Mark A Runco. 2023. Creativity: Research, development, and practice. Academic Press.
+[72] Thomas P Ryan and JP Morgan. 2007. Modern experimental design. Journal of Statistical Theory and Practice 1, 3-4
+(2007), 501–506.
+[73] John Sadauskas, Daragh Byrne, and Robert K Atkinson. 2015. Mining memories: Designing a platform to support
+social media based writing. In Proceedings of the 33rd Annual ACM Conference on Human Factors in Computing Systems.
+3691–3700.
+[74] Orit Shaer, Angelora Cooper, Osnat Mokryn, Andrew L Kun, and Hagit Ben Shoshan. 2024. AI-Augmented Brainwriting:
+Investigating the use of LLMs in group ideation. In Proceedings of the CHI Conference on Human Factors in Computing
+Systems. 1–17.
+[75] Yang Shi, Nan Cao, Xiaojuan Ma, Siji Chen, and Pei Liu. 2020. Emog: Supporting the sketching of emotional expressions
+for storyboarding. In Proceedings of the 2020 CHI Conference on Human Factors in Computing Systems. 1–12.
+[76] Yang Shi, Yang Wang, Ye Qi, John Chen, Xiaoyao Xu, and Kwan-Liu Ma. 2017. IdeaWall: Improving creative collaboration
+through combinatorial visual stimuli. In Proceedings of the 2017 ACM Conference on Computer Supported Cooperative
+Work and Social Computing. 594–603.
+[77] Patrick C Shih, David H Nguyen, Sen H Hirano, David F Redmiles, and Gillian R Hayes. 2009. GroupMind: supporting
+idea generation through a collaborative mind-mapping tool. In Proceedings of the 2009 ACM International Conference
+on Supporting Group Work. 139–148.
+[78] Nikhil Singh, Guillermo Bernal, Daria Savchenko, and Elena L Glassman. 2022. Where to hide a stolen elephant: Leaps
+in creative writing with multimodal machine intelligence. ACM Transactions on Computer-Human Interaction (2022).
+[79] Jessie J Smith, Saleema Amershi, Solon Barocas, Hanna Wallach, and Jennifer Wortman Vaughan. 2022. Real ml:
+Recognizing, exploring, and articulating limitations of machine learning research. In 2022 ACM Conference on Fairness,
+Accountability, and Transparency. 587–597.
+[80] Sangho Suh, Bryan Min, Srishti Palani, and Haijun Xia. 2023. Sensecape: Enabling multilevel exploration and
+sensemaking with large language models. In Proceedings of the 36th Annual ACM Symposium on User Interface Software
+and Technology. 1–18.
+[81] Jaime Teevan, Shamsi T Iqbal, and Curtis Von Veh. 2016. Supporting collaborative writing with microtasks. In
+Proceedings of the 2016 CHI conference on human factors in computing systems. 2657–2668.
+[82] Masaki Uto and Maomi Ueno. 2015. Academic writing support system using bayesian networks. In 2015 IEEE 15th
+International Conference on Advanced Learning Technologies. IEEE, 385–387.
+[83] Jorge Villalón, Paul Kearney, Rafael A Calvo, and Peter Reimann. 2008. Glosser: Enhanced feedback for student writing
+tasks. In 2008 eighth IEEE international conference on advanced learning technologies. IEEE, 454–458.
+[84] Qian Wan, Siying Hu, Yu Zhang, Piaohong Wang, Bo Wen, and Zhicong Lu. 2024. " It Felt Like Having a Second
+Mind": Investigating Human-AI Co-creativity in Prewriting with Large Language Models. Proceedings of the ACM on
+Human-Computer Interaction 8, CSCW1 (2024), 1–26.
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.
+
+--- PAGE ---
+
+Polymind: Parallel Visual Diagramming with Large Language Models to Support Prewriting Through Microtasks 316:29
+[85] Hao-Chuan Wang, Dan Cosley, and Susan R Fussell. 2010. Idea expander: supporting group brainstorming with
+conversationally triggered visual thinking stimuli. In Proceedings of the 2010 ACM conference on Computer supported
+cooperative work. 103–106.
+[86] Hao-Chuan Wang, Susan R Fussell, and Dan Cosley. 2011. From diversity to creativity: Stimulating group brainstorming
+with cultural differences and conversationally-retrieved pictures. In Proceedings of the ACM 2011 conference on Computer
+supported cooperative work. 265–274.
+[87] Sitong Wang, Savvas Petridis, Taeahn Kwon, Xiaojuan Ma, and Lydia B Chilton. 2021. PopBlends: Strategies for
+Conceptual Blending with Large Language Models. arXiv preprint arXiv:2111.04920 (2021).
+[88] Yunlong Wang, Priyadarshini Venkatesh, and Brian Y Lim. 2022. Interpretable Directed Diversity: Leveraging Model
+Explanations for Iterative Crowd Ideation. In Proceedings of the 2022 CHI Conference on Human Factors in Computing
+Systems. 1–28.
+[89] Di Wu, Zhiwang Yu, Nan Ma, Jianan Jiang, Yuetian Wang, Guixiang Zhou, Hanhui Deng, and Yi Li. 2023. StyleMe:
+Towards Intelligent Fashion Generation with Designer Style. In Proceedings of the 2023 CHI Conference on Human
+Factors in Computing Systems. 1–16.
+[90] Tongshuang Wu, Ellen Jiang, Aaron Donsbach, Jeff Gray, Alejandra Molina, Michael Terry, and Carrie J Cai. 2022.
+Promptchainer: Chaining large language model prompts through visual programming. In CHI Conference on Human
+Factors in Computing Systems Extended Abstracts. 1–10.
+[91] Tongshuang Wu, Michael Terry, and Carrie Jun Cai. 2022. Ai chains: Transparent and controllable human-ai interaction
+by chaining large language model prompts. In Proceedings of the 2022 CHI Conference on Human Factors in Computing
+Systems. 1–22.
+[92] Chuan Yan, John Joon Young Chung, Yoon Kiheon, Yotam Gingold, Eytan Adar, and Sungsoo Ray Hong. 2022. FlatMagic:
+Improving flat colorization through AI-driven design for digital comic professionals. In Proceedings of the 2022 CHI
+Conference on Human Factors in Computing Systems. 1–17.
+[93] Robert C Zeleznik, Andrew Bragdon, Chu-Chi Liu, and Andrew Forsberg. 2008. Lineogrammer: creating diagrams by
+drawing. In Proceedings of the 21st annual ACM symposium on User interface software and technology. 161–170.
+[94] Mingrui Ray Zhang, He Wen, and Jacob O Wobbrock. 2019. Type, then correct: intelligent text correction techniques
+for mobile text entry using neural networks. In Proceedings of the 32nd Annual ACM Symposium on User Interface
+Software and Technology. 843–855.
+[95] Zheng Zhang, Jie Gao, Ranjodh Singh Dhaliwal, and Toby Jia-Jun Li. 2023. VISAR: A Human-AI Argumentative
+Writing Assistant with Visual Programming and Rapid Draft Prototyping. arXiv preprint arXiv:2304.07810 (2023).
+Received July 2024; revised December 2024; accepted March 2025
+Proc. ACM Hum.-Comput. Interact., Vol. 9, No. 7, Article 316. Publication date: November 2025.

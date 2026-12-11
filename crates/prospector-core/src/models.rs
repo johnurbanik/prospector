@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::epistemic::{CredalInterval, ProbeResponse};
-use crate::morphology::MorphologicalField;
+use crate::morphology::{ChoiceRef, MorphologicalField, MorphologyCommitments};
 use crate::solvers::stnu::TemporalLink;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -68,8 +68,14 @@ pub struct ArgumentNode {
     pub warrant: String,
     #[serde(default)]
     pub rebutters: Vec<String>,
+    /// Rebutters / undercutters may be free text or the id of another `ArgumentNode` in the
+    /// workspace (which then participates as a full argument with its own defeaters).
     #[serde(default)]
     pub undercutters: Vec<String>,
+    /// Morphological choices this argument justifies: choosing them requires the argument to be
+    /// accepted (IN under grounded semantics).
+    #[serde(default)]
+    pub supports: Vec<ChoiceRef>,
 }
 
 /// Nearly decomposable Simonian sub-assembly encapsulating related decisions.
@@ -154,6 +160,9 @@ pub struct ProspectGraph {
     #[serde(default)]
     pub resource_borders: Vec<ResourceBorder>,
     pub morphology: Option<MorphologicalField>,
+    /// Locks, n-ary nogoods and per-option border costs layered on `morphology`.
+    #[serde(default)]
+    pub morphology_commitments: MorphologyCommitments,
     #[serde(default)]
     pub temporal_links: Vec<TemporalLink>,
     #[serde(default)]

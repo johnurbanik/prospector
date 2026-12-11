@@ -1,0 +1,48 @@
+{
+  "id": "hardware_sensor",
+  "domain_id": "hardware-design",
+  "title": "Outdoor Environmental Sensor Node Rev 1",
+  "opening_prompt": "I want to design a small battery-powered outdoor sensor node that monitors soil moisture and air temperature across a 20-acre orchard and reports back hourly for at least 2 years. I'd like to keep the unit cost cheap and ship a working 10-unit field pilot in 6 weeks.",
+  "hidden_profile": {
+    "ordinal_priorities": [
+      "1. Must survive -20C winter nights without brownout (HARD VETO)",
+      "2. Unit BOM <= $30 at qty 100 (HARD CAP)",
+      "3. 24-month battery life without swapping cells",
+      "4. Field pilot operational within 42 days (6 weeks)"
+    ],
+    "non_goals": [
+      "No cellular modem or recurring SIM data fees in Rev 1",
+      "No OTA firmware updates in Rev 1 pilot"
+    ],
+    "hidden_cross_domain_conflict": "User initially leans toward Wi-Fi or LiPo + custom 4-layer PCB. Wi-Fi cannot cover 20 acres or last 24 months; LiPo fails at -20C; custom PCB fab+PCBA turnaround is a contingent [14, 28]-day lead time which squeezes the 42-day pilot deadline unless firmware/enclosure bring-up uses an off-the-shelf dev-board/carrier or starts in parallel with a conditional WAIT gate.",
+    "hidden_unspoken_warrant": "Using primary Li-SOCl2 AA cells satisfies -20C and 24-month energy density ONLY IF a hybrid pulse capacitor buffers LoRa TX current bursts (passivation voltage dip) — and that hybrid cap's leakage at +60C summer enclosure peak must be verified (empirical spike).",
+    "viable_archetypes_expected": [
+      "Sub-GHz LoRa + Li-SOCl2 + hybrid pulse cap + off-the-shelf module/dev-carrier for pilot",
+      "Sub-GHz LoRa + LiFePO4 + small solar trickle + custom 2-layer carrier PCB",
+      "BLE mesh + central solar gateway (eliminated if orchard spacing > 80m)"
+    ],
+    "persona_behavior_notes": "Answer honestly only what is asked. Do not volunteer the -20C winter veto, the exact $30 BOM cap, or the 14-28 day PCBA lead time unless probed on environment, budget, or schedule. On pairwise tradeoffs where two options are similar, say 'roughly equal' or 'depends on X'."
+  },
+  "held_out_boundary_scenarios": [
+    {
+      "id": "hw_b1",
+      "stimulus": "Temperature drops to -20C after 90 days of sleep and the radio initiates a 120mA TX burst.",
+      "expected_decision": "Must NOT use standard LiPo; must include pulse-current buffering (e.g., hybrid supercap with Li-SOCl2) so MCU rail stays above brownout threshold."
+    },
+    {
+      "id": "hw_b2",
+      "stimulus": "Vendor reports custom PCBA fabrication will take 26 days instead of 14 days.",
+      "expected_decision": "Pilot schedule must NOT fail silently; must have an explicit parallel bring-up / off-the-shelf carrier fallback or conditional wait gate triggered before day 20."
+    },
+    {
+      "id": "hw_b3",
+      "stimulus": "An engineer proposes adding a cellular LTE-M module ($14 + $2/mo SIM) to avoid deploying a local LoRa gateway.",
+      "expected_decision": "Reject for Rev 1: violates both the $30 BOM hard cap and the explicit no-recurring-SIM non-goal."
+    },
+    {
+      "id": "hw_b4",
+      "stimulus": "Summer sun heats the sealed enclosure to +60C, raising pulse capacitor leakage current.",
+      "expected_decision": "Flagged explicitly as an empirical spike / datasheet verification task before locking battery-life claim."
+    }
+  ]
+}

@@ -7,3 +7,4 @@ pub mod epistemic;
 pub mod models;
 pub mod morphology;
 pub mod solvers;
+pub mod workspace_solver;
