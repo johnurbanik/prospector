@@ -254,6 +254,12 @@ impl LlmProvider {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.2,
+            // Structured GraphDiff JSON never legitimately needs anywhere
+            // near this many tokens; the cap bounds runaway generations
+            // from tiny local models against very large server contexts
+            // (observed: K2-Horizon step generations exceeding the socket
+            // read timeout). Remote frontier endpoints ignore or accept it.
+            "max_tokens": 8192,
         }).to_string();
         let display = display_base_url(&base_url);
         let (_status, text) = http_request("POST", &base_url, "/chat/completions", api_key.as_deref(), Some(&body))?;
@@ -417,7 +423,7 @@ fn http_request(method: &str, base_url: &str, path: &str, api_key: Option<&str>,
         Some(s) => s,
         None => return Err(format!("openai-compat: cannot connect to {display_url} ({}); is the local model server running?", last_err.map_or_else(|| "no address succeeded".to_string(), |e| e.to_string()))),
     };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(300)));
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1200)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
     // Single write_all for headers+body: two writes race stub servers
     // that reply after the first read and close with unread data (TCP RST
@@ -538,16 +544,150 @@ fn parse_json<T: DeserializeOwned>(raw: &str) -> Result<T, String> {
         Ok(v) => Ok(v),
         Err(e) => {
             // Tolerant pass: parsing through Value collapses duplicate keys
-            // (last wins, which serde structs reject), and key normalisation
+            // (last wins, which serde structs reject), key normalisation
             // maps common LLM key drift (dimension_id/amount/...) onto the
-            // canonical schema before a second typed parse.
-            let mut value: serde_json::Value =
-                serde_json::from_str(&block).map_err(|_| format!("schema/parse error: {e}"))?;
+            // canonical schema, and (only when the block is not even
+            // syntactically valid JSON) a textual repair pass fixes
+            // small-model syntax drift before a typed parse.
+            let mut value: serde_json::Value = match serde_json::from_str(&block) {
+                Ok(v) => v,
+                Err(_) => serde_json::from_str(&repair_malformed_json(&block))
+                    .map_err(|_| format!("schema/parse error: {e}"))?,
+            };
             normalize_value(&mut value);
             serde_json::from_value(value)
                 .map_err(|e2| format!("schema/parse error: {e}; tolerant retry: {e2}"))
         }
     }
+}
+
+/// Last-resort textual repairs for small-model JSON syntax drift, applied
+/// ONLY after strict parsing has already failed (both repairs are the
+/// identity on valid JSON):
+/// 1. a key dropped its closing quote before the colon
+///    (`"resource_draws:{}` instead of `"resource_draws":{}` -- observed in
+///    LFM3-1.7B Turn-0 output), surfacing as a literal control character
+///    (newline) inside the unterminated string; literal newlines inside
+///    genuine string values are escaped instead.
+/// 2. an array holding `"dim": "opt"` pairs (observed in K2-Horizon-0.9B
+///    `nogoods_add[].options`): the array brackets become object braces so
+///    the Value-level normaliser can map them onto ChoiceRefs.
+fn repair_malformed_json(text: &str) -> String {
+    repair_kv_array_brackets(&repair_unterminated_strings(text))
+}
+
+/// If `content` (bytes of a string token unterminated at end-of-line) looks
+/// like a bare key whose closing quote was dropped before its colon
+/// (`resource_draws:{}`), return the colon offset. The suffix after the
+/// colon must start like a JSON value and the line must end with a
+/// structural closer/comma, which keeps multi-line prose strings (whose
+/// first colon is followed by prose) out of this repair.
+fn missing_quote_colon(content: &[u8]) -> Option<usize> {
+    let colon = content.iter().position(|&b| b == b':')?;
+    let prefix = &content[..colon];
+    if prefix.is_empty() || prefix.len() > 64 { return None; }
+    if !prefix.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') { return None; }
+    if !(prefix[0].is_ascii_alphabetic() || prefix[0] == b'_') { return None; }
+    let suffix = &content[colon + 1..];
+    let first = suffix.iter().find(|b| !b.is_ascii_whitespace())?;
+    if !matches!(first, b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n') { return None; }
+    let last = suffix.iter().rev().find(|b| !b.is_ascii_whitespace())?;
+    if !matches!(last, b'}' | b']' | b',') { return None; }
+    Some(colon)
+}
+
+fn repair_unterminated_strings(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut str_start = 0usize; // offset in `out` of the opening quote
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_str {
+            if b == b'"' { in_str = true; str_start = out.len(); }
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                out.push(b);
+                if i + 1 < bytes.len() { out.push(bytes[i + 1]); i += 2; } else { i += 1; }
+            }
+            b'"' => { out.push(b); in_str = false; i += 1; }
+            b'\n' | b'\r' => {
+                let content = out[str_start + 1..].to_vec();
+                let next_i = if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' { i + 2 } else { i + 1 };
+                if let Some(colon) = missing_quote_colon(&content) {
+                    let colon_out = str_start + 1 + colon;
+                    let suffix = out[colon_out + 1..].to_vec();
+                    out.truncate(colon_out);
+                    out.push(b'"');
+                    out.push(b':');
+                    out.extend_from_slice(&suffix);
+                    in_str = false;
+                } else {
+                    out.extend_from_slice(b"\\n");
+                }
+                i = next_i;
+            }
+            b'\t' => { out.extend_from_slice(b"\\t"); i += 1; }
+            0x00..=0x1f => { out.push(b' '); i += 1; }
+            _ => { out.push(b); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn repair_kv_array_brackets(text: &str) -> String {
+    #[derive(Debug)]
+    enum Frame { Array { start: usize, kv: bool }, Object }
+    let bytes = text.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut replacements: Vec<(usize, u8)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'\\' => { j += 2; }
+                        b'"' => { j += 1; break; }
+                        _ => { j += 1; }
+                    }
+                }
+                if matches!(stack.last(), Some(Frame::Array { .. })) {
+                    let mut k = j;
+                    while k < bytes.len() && matches!(bytes[k], b' ' | b'\n' | b'\r' | b'\t') { k += 1; }
+                    if k < bytes.len() && bytes[k] == b':'
+                        && let Some(Frame::Array { kv, .. }) = stack.last_mut() { *kv = true; }
+                }
+                i = j;
+            }
+            b'[' => { stack.push(Frame::Array { start: i, kv: false }); i += 1; }
+            b'{' => { stack.push(Frame::Object); i += 1; }
+            b']' => {
+                if matches!(stack.last(), Some(Frame::Array { .. }))
+                    && let Some(Frame::Array { start, kv }) = stack.pop()
+                    && kv {
+                    replacements.push((start, b'{'));
+                    replacements.push((i, b'}'));
+                }
+                i += 1;
+            }
+            b'}' => {
+                if matches!(stack.last(), Some(Frame::Object)) { stack.pop(); }
+                i += 1;
+            }
+            _ => { i += 1; }
+        }
+    }
+    if replacements.is_empty() { return text.to_string(); }
+    let mut out = bytes.to_vec();
+    for (pos, ch) in replacements { out[pos] = ch; }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Enum synonym mapping for fields LLMs routinely name differently
@@ -564,6 +704,13 @@ fn normalize_enum_synonyms(map: &mut serde_json::Map<String, serde_json::Value>)
         "open" | "unresolved" | "pending" | "unknown" => Some("unprobed".to_string()),
         "deferred" | "spike" | "defer" => Some("deferred_to_spike".to_string()),
         "provisional" | "leaning" => Some("tentative".to_string()),
+        _ => None,
+    });
+    map_str(map, "layer", &|s| match s {
+        "logical" | "empirical" | "normative" => Some(s.to_string()),
+        "hard" | "structural" | "formal" => Some("logical".to_string()),
+        "soft" | "physical" | "contingent" => Some("empirical".to_string()),
+        "policy" | "mandatory" | "required" => Some("normative".to_string()),
         _ => None,
     });
     map_str(map, "phase", &|s| match s {
@@ -603,6 +750,18 @@ fn normalize_container_drift(map: &mut serde_json::Map<String, serde_json::Value
         let stub = node_stub("arguments", &s, &s);
         map.insert("argument".to_string(), stub);
     }
+    if let Some(serde_json::Value::Object(arg)) = map.get("argument").cloned() {
+        // ArgumentNode objects missing claim/id (small-model drift behind
+        // tolerant-retry "missing field `claim`" failures): default each
+        // from the other / text-ish fields.
+        let text_of = |o: &serde_json::Map<String, serde_json::Value>, keys: &[&str]| keys.iter().find_map(|k| o.get(*k).and_then(|x| x.as_str())).map(str::to_string);
+        let claim = text_of(&arg, &["claim", "text", "id", "title"]).unwrap_or_default();
+        let id = text_of(&arg, &["id", "claim", "text", "title"]).unwrap_or_default();
+        let mut arg = arg;
+        arg.entry("claim".to_string()).or_insert_with(|| serde_json::Value::String(claim));
+        arg.entry("id".to_string()).or_insert_with(|| serde_json::Value::String(id));
+        map.insert("argument".to_string(), serde_json::Value::Object(arg));
+    }
     if let Some(v) = map.get_mut("supports") {
         match v {
             serde_json::Value::Array(items) => {
@@ -625,13 +784,104 @@ fn normalize_container_drift(map: &mut serde_json::Map<String, serde_json::Value
             _ => {}
         }
     }
+    // `arguments_add[].argument` as an array (observed in LFM3-1.7B Turn-0
+    // output): explode into one addition per argument, preserving module_id.
+    // Canonical shape is a single ArgumentNode object; serde's seq-form
+    // struct decoding otherwise fails with "invalid type: map, expected a
+    // string" on the nested `id` field.
+    if let Some(serde_json::Value::Array(items)) = map.get("arguments_add").cloned() {
+        let mut exploded = Vec::new();
+        for item in &items {
+            match item {
+                serde_json::Value::Object(o) if matches!(o.get("argument"), Some(serde_json::Value::Array(_))) => {
+                    if let Some(serde_json::Value::Array(args)) = o.get("argument") {
+                        for arg in args {
+                            let mut entry = o.clone();
+                            entry.insert("argument".to_string(), arg.clone());
+                            exploded.push(serde_json::Value::Object(entry));
+                        }
+                    }
+                }
+                _ => exploded.push(item.clone()),
+            }
+        }
+        map.insert("arguments_add".to_string(), serde_json::Value::Array(exploded));
+    }
+    // `nogoods_add[].options` as a dim->option map or bare "dim=opt" strings
+    // (observed in K2-Horizon-0.9B Turn-0 output): canonical shape is an
+    // array of ChoiceRef {dimension, option}.
+    if let Some(serde_json::Value::Array(items)) = map.get("nogoods_add").cloned() {
+        let mut fixed = Vec::new();
+        for item in &items {
+            let mut item = item.clone();
+            if let serde_json::Value::Object(o) = &mut item {
+                let converted = match o.get("options").cloned() {
+                    Some(serde_json::Value::Object(opts)) => Some(serde_json::Value::Array(opts.iter().map(|(d, v)| {
+                        let opt = match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Object(vo) => ["option", "id", "label", "value"].iter().find_map(|k| vo.get(*k).and_then(|x| x.as_str())).unwrap_or_default().to_string(),
+                            _ => String::new(),
+                        };
+                        serde_json::json!({"dimension": d, "option": opt})
+                    }).collect())),
+                    Some(serde_json::Value::Array(opts)) => Some(serde_json::Value::Array(opts.iter().map(|v| match v {
+                        serde_json::Value::String(s) => match s.split_once('=') {
+                            Some((d, opt)) => serde_json::json!({"dimension": d.trim(), "option": opt.trim()}),
+                            None => serde_json::json!({"dimension": "", "option": s.trim()}),
+                        },
+                        other => other.clone(),
+                    }).collect())),
+                    Some(serde_json::Value::String(s)) => Some(serde_json::Value::Array(vec![match s.split_once('=') {
+                        Some((d, opt)) => serde_json::json!({"dimension": d.trim(), "option": opt.trim()}),
+                        None => serde_json::json!({"dimension": "", "option": s.trim()}),
+                    }])),
+                    _ => None,
+                };
+                if let Some(c) = converted { o.insert("options".to_string(), c); }
+            }
+            fixed.push(item);
+        }
+        map.insert("nogoods_add".to_string(), serde_json::Value::Array(fixed));
+    }
+    for key in ["non_goals_add", "notes"] {
+        match map.get(key).cloned() {
+            Some(serde_json::Value::String(_)) => {
+                let v = map.get(key).cloned().unwrap_or(serde_json::Value::Null);
+                map.insert(key.to_string(), serde_json::Value::Array(vec![v]));
+            }
+            Some(serde_json::Value::Array(items)) => {
+                // Object-shaped entries ({"text": ...} / {"id": ...}) in
+                // string lists (observed in LFM3-1.7B Turn-0): extract the
+                // text-ish field, else keep a compact JSON rendering.
+                let fixed: Vec<serde_json::Value> = items.iter().map(|item| match item {
+                    serde_json::Value::Object(o) => {
+                        let text = ["text", "statement", "label", "content", "value", "name", "title", "id"].iter()
+                            .find_map(|k| o.get(*k).and_then(|x| x.as_str()))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| serde_json::Value::Object(o.clone()).to_string());
+                        serde_json::Value::String(text)
+                    }
+                    serde_json::Value::String(_) => item.clone(),
+                    other => serde_json::Value::String(other.to_string()),
+                }).collect();
+                map.insert(key.to_string(), serde_json::Value::Array(fixed));
+            }
+            _ => {}
+        }
+    }
     if let Some(serde_json::Value::Array(items)) = map.get("locked_add").cloned() {
         let mut locked = serde_json::Map::new();
         for item in &items {
             match item {
                 serde_json::Value::String(s) => if let Some((d, o)) = s.split_once('=') { locked.insert(d.trim().to_string(), serde_json::Value::String(o.trim().to_string())); },
                 serde_json::Value::Object(o) => {
-                    if let (Some(d), Some(opt)) = (o.get("dimension").and_then(|x| x.as_str()), o.get("option").and_then(|x| x.as_str())) {
+                    // `dim` is the alias small models reach for first
+                    // (observed in K2-Horizon-0.9B locked_add arrays);
+                    // child normalisation would map it later, but this
+                    // container-level conversion runs before recursion.
+                    let dim = ["dimension", "dim", "dimension_id", "dim_id"].iter().find_map(|k| o.get(*k).and_then(|x| x.as_str()));
+                    let opt = ["option", "opt", "option_id", "opt_id"].iter().find_map(|k| o.get(*k).and_then(|x| x.as_str()));
+                    if let (Some(d), Some(opt)) = (dim, opt) {
                         locked.insert(d.to_string(), serde_json::Value::String(opt.to_string()));
                     } else {
                         for (k2, v2) in o { locked.entry(k2.clone()).or_insert_with(|| v2.clone()); }
@@ -653,6 +903,93 @@ fn normalize_container_drift(map: &mut serde_json::Map<String, serde_json::Value
             map.insert(key.to_string(), serde_json::Value::Array(vec![v]));
         }
     }
+    // Hypothesis entries without a plan (probe-shaped objects misfiled
+    // under hypotheses_add by small models -- observed in K2-Horizon-0.9B
+    // Turn-0) carry no archetype semantics: drop them, and default a
+    // missing prior on the rest (canonical Hypothesis requires both).
+    for key in ["hypotheses_add", "hypotheses_replace"] {
+        if let Some(serde_json::Value::Array(items)) = map.get(key).cloned() {
+            let fixed: Vec<serde_json::Value> = items.into_iter().filter_map(|item| match item {
+                serde_json::Value::Object(mut o) if o.contains_key("winning_plan") || o.contains_key("plan") => {
+                    o.entry("prior".to_string()).or_insert_with(|| serde_json::json!(1.0));
+                    Some(serde_json::Value::Object(o))
+                }
+                _ => None,
+            }).collect();
+            map.insert(key.to_string(), serde_json::Value::Array(fixed));
+        }
+    }
+    // Required-field drift on list items (observed in LFM3-1.7B Turn-0:
+    // an incompatibility missing `opt_b`, `coupling_strength: 0.7`,
+    // `unresolved_tension: false`): drop items missing semantically
+    // essential fields that cannot be invented, and default/stringify
+    // the rest onto the canonical types. Canonical items are untouched.
+    let required_and_alt: &[(&str, &[&[&str]])] = &[
+        ("incompatibilities_add", &[&["dim_a"], &["opt_a"], &["dim_b"], &["opt_b"], &["layer"]]),
+        ("nogoods_add", &[&["options"], &["layer"]]),
+        ("option_costs_add", &[&["dimension", "dimension_id", "dim"], &["option", "option_id", "opt"], &["border_id"]]),
+        ("temporal_links_add", &[&["id"], &["source_event"], &["target_event"], &["lower", "amount"], &["upper", "amount"]]),
+        ("dimensions_add", &[&["id"], &["options"]]),
+        ("scenarios_add", &[&["id"], &["expected_outcome"]]),
+        ("seams_add", &[&["id"], &["source_module_id"], &["target_module_id"], &["interface_contract"]]),
+        ("modules_add", &[&["id"]]),
+        ("arguments_add", &[&["module_id"], &["argument"]]),
+        ("probes", &[&["kind", "type", "move_kind"], &["question", "prompt", "text"]]),
+    ];
+    for &(key, groups) in required_and_alt {
+        if let Some(serde_json::Value::Array(items)) = map.get(key).cloned() {
+            let fixed: Vec<serde_json::Value> = items.into_iter().enumerate().filter_map(|(idx, item)| match item {
+                serde_json::Value::Object(mut o) => {
+                    if !groups.iter().all(|g| g.iter().any(|k| o.contains_key(*k))) { return None; }
+                    match key {
+                        "borders_add" | "borders_update" => {}
+                        "seams_add" => {
+                            if let Some(v) = o.get("coupling_strength").cloned() && !v.is_string() {
+                                o.insert("coupling_strength".to_string(), serde_json::Value::String(v.to_string()));
+                            }
+                            if !matches!(o.get("unresolved_tension"), Some(serde_json::Value::String(_)) | Some(serde_json::Value::Null)) {
+                                o.insert("unresolved_tension".to_string(), serde_json::Value::Null);
+                            }
+                        }
+                        "scenarios_add" => {
+                            if !matches!(o.get("module_id"), Some(serde_json::Value::String(_)) | Some(serde_json::Value::Null)) {
+                                o.insert("module_id".to_string(), serde_json::Value::Null);
+                            }
+                        }
+                        "modules_add" => {
+                            if let Some(id) = o.get("id").cloned() {
+                                o.entry("name".to_string()).or_insert_with(|| id.clone());
+                            }
+                            o.entry("purpose".to_string()).or_insert_with(|| serde_json::Value::String(String::new()));
+                        }
+                        "probes" => {
+                            o.entry("id".to_string()).or_insert_with(|| serde_json::Value::String(format!("llm-probe-{idx}")));
+                        }
+                        _ => {}
+                    }
+                    Some(serde_json::Value::Object(o))
+                }
+                _ => None,
+            }).collect();
+            map.insert(key.to_string(), serde_json::Value::Array(fixed));
+        }
+    }
+    for key in ["borders_add", "borders_update"] {
+        if let Some(serde_json::Value::Array(items)) = map.get(key).cloned() {
+            let fixed: Vec<serde_json::Value> = items.into_iter().filter_map(|item| match item {
+                serde_json::Value::Object(mut o) if o.contains_key("id") && o.contains_key("ceiling") => {
+                    if let Some(id) = o.get("id").cloned() {
+                        o.entry("label".to_string()).or_insert_with(|| id.clone());
+                    }
+                    o.entry("unit".to_string()).or_insert_with(|| serde_json::Value::String("units".to_string()));
+                    if !o.contains_key("stretch_ceiling") { o.insert("stretch_ceiling".to_string(), serde_json::Value::Null); }
+                    Some(serde_json::Value::Object(o))
+                }
+                _ => None,
+            }).collect();
+            map.insert(key.to_string(), serde_json::Value::Array(fixed));
+        }
+    }
     if let Some(serde_json::Value::Array(items)) = map.get("resource_draws").cloned() {
         let mut draws = serde_json::Map::new();
         for item in &items {
@@ -669,8 +1006,18 @@ fn normalize_node_list(v: &mut serde_json::Value, kind: &str) {
     match v {
         serde_json::Value::Array(items) => {
             for item in items.iter_mut() {
-                if let serde_json::Value::String(s) = item.clone() {
-                    *item = node_stub(kind, &s, &s);
+                match item {
+                    serde_json::Value::String(s) => *item = node_stub(kind, &s.clone(), &s.clone()),
+                    serde_json::Value::Object(o) => {
+                        // Ensure required id/title|claim on object nodes.
+                        let text_of = |keys: &[&str]| keys.iter().find_map(|k| o.get(*k).and_then(|x| x.as_str())).map(str::to_string);
+                        let primary = text_of(&["id", "claim", "title", "text"]).unwrap_or_default();
+                        let secondary_key = if kind == "decisions" { "title" } else { "claim" };
+                        let secondary = text_of(&[secondary_key, "id", "claim", "title", "text"]).unwrap_or_default();
+                        o.entry("id".to_string()).or_insert_with(|| serde_json::Value::String(primary.clone()));
+                        o.entry(secondary_key.to_string()).or_insert_with(|| serde_json::Value::String(secondary));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -743,6 +1090,101 @@ fn normalize_value(v: &mut serde_json::Value) {
             if !map.contains_key("winning_plan") && map.contains_key("plan") && map.contains_key("prior") && let Some(plan) = map.remove("plan") {
                 map.insert("winning_plan".to_string(), plan);
             }
+            // `winning_plan` as an array/map instead of the canonical
+            // "dim=opt|dim=opt" signature string (small-model drift):
+            // join the literals back onto the signature form.
+            match map.get("winning_plan").cloned() {
+                Some(serde_json::Value::Array(items)) => {
+                    let parts: Vec<String> = items.iter().map(|v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Object(o) => match (o.get("dimension").and_then(|x| x.as_str()), o.get("option").and_then(|x| x.as_str())) {
+                            (Some(d), Some(opt)) => format!("{d}={opt}"),
+                            _ => String::new(),
+                        },
+                        _ => String::new(),
+                    }).filter(|s| !s.is_empty()).collect();
+                    map.insert("winning_plan".to_string(), serde_json::Value::String(parts.join("|")));
+                }
+                Some(serde_json::Value::Object(opts)) => {
+                    let parts: Vec<String> = opts.iter().filter_map(|(d, v)| match v {
+                        serde_json::Value::String(s) => Some(format!("{d}={s}")),
+                        serde_json::Value::Object(vo) => vo.get("option").or_else(|| vo.get("id")).and_then(|x| x.as_str()).map(|opt| format!("{d}={opt}")),
+                        _ => None,
+                    }).collect();
+                    map.insert("winning_plan".to_string(), serde_json::Value::String(parts.join("|")));
+                }
+                Some(serde_json::Value::String(s)) => {
+                    // Comma-joined signature ("dim=opt,dim=opt" -- observed
+                    // in K2-Horizon-0.9B): canonical separator is `|`.
+                    if s.contains(',') && s.contains('=') && !s.contains('|') {
+                        let parts: Vec<&str> = s.split(',').map(|p| p.trim()).collect();
+                        if parts.iter().all(|p| p.contains('=')) {
+                            map.insert("winning_plan".to_string(), serde_json::Value::String(parts.join("|")));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // Dimension `options` as objects ({id|label|value}) instead of
+            // bare strings (dimension shape = has both `id` and `label`).
+            if map.contains_key("id") && map.contains_key("label")
+                && let Some(serde_json::Value::Array(opts)) = map.get("options").cloned() {
+                let fixed: Vec<serde_json::Value> = opts.iter().map(|v| match v {
+                    serde_json::Value::Object(o) => serde_json::Value::String(
+                        ["id", "label", "value", "name"].iter().find_map(|k| o.get(*k).and_then(|x| x.as_str())).unwrap_or_default().to_string(),
+                    ),
+                    other => other.clone(),
+                }).collect();
+                map.insert("options".to_string(), serde_json::Value::Array(fixed));
+            }
+            // String-typed schema fields arriving as numbers/bools/objects
+            // (small-model drift: `vision_statement: {...}`,
+            // `coupling_strength: 0.7` is handled at container level for
+            // seams; this covers the generic scalar fields): stringify
+            // scalars, extract text-ish fields from objects.
+            const STRING_KEYS: &[&str] = &["title", "vision_statement", "id", "label", "name", "purpose", "aggregate_summary", "claim", "warrant", "interface_contract", "stimulus", "context", "expected_outcome", "reason", "unit", "border_id", "dimension", "option", "dim_a", "opt_a", "dim_b", "opt_b", "source_event", "target_event", "source_module_id", "target_module_id", "module_id", "question", "rationale", "option_a_label", "option_b_label", "layer", "kind", "phase", "status", "coupling_strength"];
+            for key in STRING_KEYS {
+                let converted = match map.get(*key).cloned() {
+                    Some(v @ serde_json::Value::Number(_)) | Some(v @ serde_json::Value::Bool(_)) => Some(serde_json::Value::String(v.to_string())),
+                    Some(serde_json::Value::Object(o)) => {
+                        let text = ["text", "statement", "vision_statement", "title", "label", "content", "value", "name", "id"].iter()
+                            .find_map(|k| o.get(*k).and_then(|x| x.as_str()))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| serde_json::Value::Object(o.clone()).to_string());
+                        Some(serde_json::Value::String(text))
+                    }
+                    Some(serde_json::Value::Array(items)) => {
+                        let texts: Vec<String> = items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+                        if texts.len() == items.len() && !texts.is_empty() {
+                            Some(serde_json::Value::String(texts.join(" ")))
+                        } else {
+                            Some(serde_json::Value::String(serde_json::Value::Array(items).to_string()))
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(c) = converted { map.insert(key.to_string(), c); }
+            }
+            // Vec<String> schema fields whose items arrive as objects
+            // ({"text": ...} / {"id": ...}): extract text-ish fields.
+            // Observed drift class behind "invalid type: map, expected a
+            // string" on LFM3-1.7B Turn-0/step outputs.
+            const STRING_LIST_KEYS: &[&str] = &["grounds", "rebutters", "undercutters", "target_ids", "target_node_ids"];
+            for key in STRING_LIST_KEYS {
+                if let Some(serde_json::Value::Array(items)) = map.get(*key).cloned() {
+                    let fixed: Vec<serde_json::Value> = items.iter().map(|item| match item {
+                        serde_json::Value::String(_) => item.clone(),
+                        serde_json::Value::Object(o) => serde_json::Value::String(
+                            ["text", "statement", "label", "content", "value", "name", "title", "id"].iter()
+                                .find_map(|k| o.get(*k).and_then(|x| x.as_str()))
+                                .map(str::to_string)
+                                .unwrap_or_else(|| serde_json::Value::Object(o.clone()).to_string()),
+                        ),
+                        other => serde_json::Value::String(other.to_string()),
+                    }).collect();
+                    map.insert(key.to_string(), serde_json::Value::Array(fixed));
+                }
+            }
             normalize_enum_synonyms(map);
             normalize_container_drift(map);
             for child in map.values_mut() { normalize_value(child); }
@@ -793,6 +1235,12 @@ pub fn extract_json_block(text: &str) -> Result<String, String> {
                     x if x == close => { depth -= 1; if depth == 0 { return Ok(bytes[i..=j].iter().collect()); } }
                     _ => {}
                 }
+            }
+            // No balanced span (e.g. a dropped quote flipped string
+            // tracking): fall back to first-open..last-close so the
+            // tolerant/repair parse still gets the whole candidate block.
+            if let Some(last) = bytes[i..].iter().rposition(|&c| c == close) {
+                return Ok(bytes[i..=i + last].iter().collect());
             }
             return Err("unbalanced JSON block in LLM output".to_string());
         }
@@ -1048,6 +1496,78 @@ mod tests {
         assert_eq!(diff2.modules_add[0].arguments[0].supports[0].dimension, "cell");
         assert_eq!(diff2.modules_add[0].arguments[0].supports[0].option, "lipo");
         assert_eq!(diff2.modules_add[0].arguments[0].supports[1].option, "radio");
+        // Small-local-model drift (Slice 1 bench): LFM3-1.7B emits
+        // arguments_add.argument as an array; K2-Horizon-0.9B emits
+        // nogoods_add.options as a dim->option map.
+        let raw3 = r#"{"arguments_add":[{"module_id":"power_mod","argument":[{"id":"a1","claim":"c1"},{"id":"a2","claim":"c2"}]}],"nogoods_add":[{"options":{"cell":"lipo","radio":"wifi"},"layer":"normative","reason":"x"},{"options":["cell=aa"],"layer":"logical","reason":"y"}],"hypotheses_replace":[{"id":"h1","prior":1,"winning_plan":{"cell":"lipo","radio":"ble"}},{"id":"h2","prior":1,"winning_plan":[{"dimension":"cell","option":"aa"}]}],"dimensions_add":[{"id":"cell","label":"Cell","options":[{"id":"lipo"},"aa"]}],"non_goals_add":"no_cellular"}"#;
+        let diff3: GraphDiff = parse_json(raw3).expect("small-model drift parse");
+        assert_eq!(diff3.arguments_add.len(), 2);
+        assert_eq!(diff3.arguments_add[0].argument.id, "a1");
+        assert_eq!(diff3.arguments_add[1].argument.id, "a2");
+        assert_eq!(diff3.arguments_add[1].module_id, "power_mod");
+        assert_eq!(diff3.nogoods_add[0].options[0].dimension, "cell");
+        assert_eq!(diff3.nogoods_add[0].options[0].option, "lipo");
+        assert_eq!(diff3.nogoods_add[0].options[1].option, "wifi");
+        assert_eq!(diff3.nogoods_add[1].options[0].dimension, "cell");
+        assert_eq!(diff3.nogoods_add[1].options[0].option, "aa");
+        let hyps = diff3.hypotheses_replace.expect("hypotheses_replace");
+        assert_eq!(hyps[0].winning_plan, "cell=lipo|radio=ble");
+        assert_eq!(hyps[1].winning_plan, "cell=aa");
+        assert_eq!(diff3.dimensions_add[0].options, vec!["lipo".to_string(), "aa".to_string()]);
+        assert_eq!(diff3.non_goals_add, vec!["no_cellular".to_string()]);
+        // Syntactically malformed small-model JSON (Slice 1 bench):
+        // K2-Horizon-0.9B emits nogoods options as "dim": "opt" pairs
+        // inside an array; LFM3-1.7B drops the closing quote of a key
+        // (`"resource_draws:{}`). Both need the textual repair pass before
+        // Value normalisation can map them onto the canonical schema.
+        let raw4 = "{\"nogoods_add\":[{\"options\":[\"cell\": \"lipo\",\"radio\": \"ble\"],\"layer\":\"logical\",\"reason\":\"x\"}],\"modules_add\":[{\"id\":\"m1\",\"name\":\"P\",\"purpose\":\"Energy\",\"aggregate_summary\":\"rail\",\"phase\":\"possibility_space\",\"decisions\":[],\"arguments\":[],\"resource_draws:{}},\n{\"id\":\"m2\",\"name\":\"Q\",\"purpose\":\"RF\",\"aggregate_summary\":\"radio\",\"phase\":\"possibility_space\",\"decisions\":[],\"arguments\":[],\"resource_draws\":{}}],\"notes\":[\"line one\nline two\"]}";
+        let diff4: GraphDiff = parse_json(raw4).expect("malformed drift parse");
+        assert_eq!(diff4.nogoods_add[0].options[0].dimension, "cell");
+        assert_eq!(diff4.nogoods_add[0].options[0].option, "lipo");
+        assert_eq!(diff4.nogoods_add[0].options[1].option, "ble");
+        assert_eq!(diff4.modules_add.len(), 2);
+        assert_eq!(diff4.modules_add[0].id, "m1");
+        assert_eq!(diff4.modules_add[1].id, "m2");
+        assert_eq!(diff4.notes, vec!["line one\nline two".to_string()]);
+        // Repairs are the identity on valid JSON (colon-bearing string
+        // element in an array must not be mistaken for a kv pair).
+        let valid = r#"{"notes":["time: 5","a:b"],"locked_add":{"cell":"lipo"}}"#;
+        assert_eq!(repair_malformed_json(valid), valid);
+        // K2-Horizon-0.9B Turn-0 continued: locked_add as a {dim,option}
+        // array, probe-shaped objects misfiled under hypotheses_add, and
+        // comma-joined winning_plan signatures.
+        let raw5 = r#"{"locked_add":[{"dim":"cell","option":"lipo"}],"hypotheses_add":[{"id":"h1","question":"q?","rationale":"r"}],"hypotheses_replace":[{"id":"h1","winning_plan":"cell=lipo,radio=ble"}]}"#;
+        let diff5: GraphDiff = parse_json(raw5).expect("k2 hypotheses/locked drift parse");
+        assert_eq!(diff5.locked_add.get("cell").map(|s| s.as_str()), Some("lipo"));
+        assert!(diff5.hypotheses_add.is_empty());
+        let hyps5 = diff5.hypotheses_replace.expect("hypotheses_replace");
+        assert_eq!(hyps5[0].prior, 1.0);
+        assert_eq!(hyps5[0].winning_plan, "cell=lipo|radio=ble");
+        // LFM3-1.7B Turn-0 continued: incomplete incompatibility dropped,
+        // numeric/bool seam fields defaulted onto canonical types.
+        let raw6 = r#"{"incompatibilities_add":[{"dim_a":"cell","opt_a":"lipo","dim_b":"radio","layer":"logical","reason":"missing opt_b"},{"dim_a":"cell","opt_a":"lipo","dim_b":"radio","opt_b":"ble","layer":"logical","reason":"ok"}],"seams_add":[{"id":"s1","source_module_id":"m1","target_module_id":"m2","interface_contract":"power","coupling_strength":0.7,"unresolved_tension":false}],"borders_add":[{"id":"bom","ceiling":30}]}"#;
+        let diff6: GraphDiff = parse_json(raw6).expect("lfm required-field drift parse");
+        assert_eq!(diff6.incompatibilities_add.len(), 1);
+        assert_eq!(diff6.incompatibilities_add[0].opt_b, "ble");
+        assert_eq!(diff6.seams_add[0].coupling_strength, "0.7");
+        assert_eq!(diff6.seams_add[0].unresolved_tension, None);
+        assert_eq!(diff6.borders_add[0].unit, "units");
+        assert_eq!(diff6.borders_add[0].stretch_ceiling, None);
+        // Object-shaped string fields / string-list entries (LFM3-1.7B).
+        let raw7 = r#"{"title":42,"vision_statement":{"text":"cheap orchard sensor"},"non_goals_add":[{"text":"no cellular"},"no ota"],"dimensions_add":[{"id":"cell","label":"Cell","options":["aa"]}],"hypotheses_replace":[{"id":"h1","prior":1,"winning_plan":"cell=aa"}]}"#;
+        let diff7: GraphDiff = parse_json(raw7).expect("object string-field drift parse");
+        assert_eq!(diff7.title.as_deref(), Some("42"));
+        assert_eq!(diff7.vision_statement.as_deref(), Some("cheap orchard sensor"));
+        assert_eq!(diff7.non_goals_add, vec!["no cellular".to_string(), "no ota".to_string()]);
+        let raw8 = r#"{"modules_add":[{"id":"m1","name":"M","purpose":"p","arguments":[{"id":"a1","claim":"c","grounds":[{"text":"field data"},42]}]}]}"#;
+        let diff8: GraphDiff = parse_json(raw8).expect("string-list object drift parse");
+        assert_eq!(diff8.modules_add[0].arguments[0].grounds, vec!["field data".to_string(), "42".to_string()]);
+        let raw9 = r#"{"arguments_add":[{"module_id":"m1","argument":[{"id":"a1"},{"claim":"second"}]}],"modules_add":[{"id":"m1","name":"M","purpose":"p","arguments":[{"id":"a2"}]}]}"#;
+        let diff9: GraphDiff = parse_json(raw9).expect("argument claim drift parse");
+        assert_eq!(diff9.arguments_add.len(), 2);
+        assert_eq!(diff9.arguments_add[0].argument.claim, "a1");
+        assert_eq!(diff9.arguments_add[1].argument.id, "second");
+        assert_eq!(diff9.modules_add[0].arguments[0].claim, "a2");
     }
 
     #[test]
