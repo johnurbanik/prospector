@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::brain::{MemoryChip, MemoryEntry, chips_from_entries, format_chips_for_turn0, format_priors_for_turn0};
 use crate::domains::DomainPack;
 use crate::epistemic::{ExpandedChoice, ProbeResponse, RelativeOddsBand};
 use crate::models::{
@@ -322,6 +323,15 @@ pub struct ElicitationSessionState {
     #[serde(default)] pub confirmed_scenario_ids: Vec<String>,
     #[serde(default)] pub stop_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub divergence: Option<f64>,
+    /// Personal Brain priors active for THIS session as visible chips.
+    /// Seeded from the ancestor-resolved Brain scope at Turn 0; ignoring
+    /// a chip removes it here only (session-only, Brain untouched).
+    #[serde(default)] pub active_memory_chips: Vec<MemoryChip>,
+    /// Memory ids the user ignored for this session (never persisted
+    /// back to the Brain; the entries stay active on disk).
+    #[serde(default)] pub ignored_memory_ids: Vec<String>,
+    /// Brain scope these chips were resolved from, when seeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub brain_scope: Option<String>,
 }
 
 impl ElicitationSessionState {
@@ -329,8 +339,42 @@ impl ElicitationSessionState {
         Self {
             graph, hypotheses: Vec::new(), turn_history: Vec::new(), diagnostics: None,
             domain_pack: None, goal: goal.into(), provider: String::new(), model: None, base_url: None,
-            pending_probe: None, pending_probe_bundle: Vec::new(), probe_bundle_size: DEFAULT_PROBE_BUNDLE_SIZE, candidate_probes: Vec::new(), stopped: false, confirmed_scenario_ids: Vec::new(), stop_reason: None, divergence: None,
+            pending_probe: None, pending_probe_bundle: Vec::new(), probe_bundle_size: DEFAULT_PROBE_BUNDLE_SIZE, candidate_probes: Vec::new(), stopped: false, confirmed_scenario_ids: Vec::new(), stop_reason: None, divergence: None, active_memory_chips: Vec::new(), ignored_memory_ids: Vec::new(), brain_scope: None,
         }
+    }
+
+    /// Seed visible Memory Chips from ancestor-resolved Brain entries
+    /// (active only; previously ignored ids stay excluded).
+    pub fn seed_memory_priors(&mut self, entries: &[MemoryEntry]) {
+        let ignored: BTreeSet<&str> = self.ignored_memory_ids.iter().map(|s| s.as_str()).collect();
+        self.active_memory_chips = chips_from_entries(entries).into_iter().filter(|c| !ignored.contains(c.memory_id.as_str())).collect();
+    }
+
+    /// Seed visible Memory Chips directly (already-built chips).
+    pub fn seed_memory_chips(&mut self, chips: Vec<MemoryChip>) {
+        let ignored: BTreeSet<&str> = self.ignored_memory_ids.iter().map(|s| s.as_str()).collect();
+        self.active_memory_chips = chips.into_iter().filter(|c| !ignored.contains(c.memory_id.as_str())).collect();
+    }
+
+    /// Ignore one chip for THIS session only. Returns true when a chip
+    /// was active. Never touches the on-disk Brain.
+    pub fn ignore_memory_chip(&mut self, memory_id: &str) -> bool {
+        let was_active = self.active_memory_chips.iter().any(|c| c.memory_id == memory_id);
+        if was_active {
+            self.active_memory_chips.retain(|c| c.memory_id != memory_id);
+            if !self.ignored_memory_ids.iter().any(|id| id == memory_id) {
+                self.ignored_memory_ids.push(memory_id.to_string());
+            }
+        }
+        was_active
+    }
+
+    /// Alias for [`Self::ignore_memory_chip`].
+    pub fn ignore_memory(&mut self, memory_id: &str) -> bool { self.ignore_memory_chip(memory_id) }
+
+    /// Chips currently in effect (active and not ignored this session).
+    pub fn visible_memory_chips(&self) -> Vec<MemoryChip> {
+        self.active_memory_chips.iter().filter(|c| !self.ignored_memory_ids.contains(&c.memory_id)).cloned().collect()
     }
 
     /// Observations for the `eig` filter derived from recorded turns.
@@ -706,6 +750,24 @@ pub fn init_session(goal: impl Into<String>, pack: Option<DomainPack>, turn0: Gr
     Ok(state)
 }
 
+/// Like [`init_session`], plus ancestor-resolved Personal Brain priors:
+/// they become this session's visible `active_memory_chips` (ignorable
+/// for this session without touching the Brain on disk).
+pub fn init_session_with_priors(goal: impl Into<String>, pack: Option<DomainPack>, turn0: GraphDiff, priors: &[MemoryEntry]) -> Result<ElicitationSessionState, String> {
+    let mut state = init_session(goal, pack, turn0)?;
+    state.seed_memory_priors(priors);
+    if let Some(scope) = priors.first().map(|e| e.scope.clone()) { state.brain_scope = Some(scope); }
+    Ok(state)
+}
+
+/// Like [`init_session`], seeding chips directly.
+pub fn init_session_with_memory_chips(goal: impl Into<String>, pack: Option<DomainPack>, turn0: GraphDiff, chips: Vec<MemoryChip>) -> Result<ElicitationSessionState, String> {
+    let mut state = init_session(goal, pack, turn0)?;
+    state.brain_scope = chips.first().map(|c| c.scope.clone());
+    state.seed_memory_chips(chips);
+    Ok(state)
+}
+
 // ---------------------------------------------------------------------------
 // Prompt builders (deterministic, zero-network)
 // ---------------------------------------------------------------------------
@@ -761,6 +823,23 @@ pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>
     out
 }
 
+/// Turn-0 prompt seeded with ancestor-resolved Personal Brain priors.
+/// With no active priors this is identical to [`build_turn0_prompt`].
+pub fn build_turn0_prompt_with_priors(goal: &str, domain_id: &str, pack: Option<&DomainPack>, priors: &[MemoryEntry]) -> String {
+    let block = format_priors_for_turn0(priors);
+    let base = build_turn0_prompt(goal, domain_id, pack);
+    if block.is_empty() { return base; }
+    base.replacen("\nSEED_DIMENSIONS:", &format!("\n{block}\nSEED_DIMENSIONS:"), 1)
+}
+
+/// Turn-0 prompt seeded from already-built Memory Chips.
+pub fn build_turn0_prompt_with_chips(goal: &str, domain_id: &str, pack: Option<&DomainPack>, chips: &[MemoryChip]) -> String {
+    let block = format_chips_for_turn0(chips);
+    let base = build_turn0_prompt(goal, domain_id, pack);
+    if block.is_empty() { return base; }
+    base.replacen("\nSEED_DIMENSIONS:", &format!("\n{block}\nSEED_DIMENSIONS:"), 1)
+}
+
 /// Turn-t solver-grounded probe-synthesis prompt. Injects the latest
 /// [`WorkspaceDiagnostics`]: QuickXplain conflicts, border tail risks,
 /// STNU wait/squeeze alerts, open argument challenges, and surviving
@@ -779,6 +858,15 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
     let _ = writeln!(out, "DOMAIN_ID: {}", graph.domain_id);
     let _ = writeln!(out, "GOAL: {}", one_line(&state.goal));
     let _ = writeln!(out, "WORKSPACE: {} — {}", graph.id, one_line(&graph.title));
+    {
+        let chips = state.visible_memory_chips();
+        if !chips.is_empty() {
+            let _ = writeln!(out, "ACTIVE_MEMORY_CHIPS (Personal Brain priors in effect for this session; soft priors never silently lock decisions):");
+            for chip in &chips {
+                let _ = writeln!(out, "- [{}] ({}) {} [id={}]", chip.scope, chip.kind.slug(), truncate(&chip.text, 240), chip.memory_id);
+            }
+        }
+    }
     if !graph.vision_statement.is_empty() { let _ = writeln!(out, "VISION: {}", one_line(&graph.vision_statement)); }
     match &state.pending_probe {
         Some(p) => { let _ = writeln!(out, "PENDING_PROBE: id={} kind={} question={} rationale={}", p.id, p.kind.slug(), one_line(&p.question), one_line(&p.rationale)); }
@@ -1859,6 +1947,47 @@ mod tests {
         assert!(prompt.contains("Return ONLY a single JSON object"));
         // Deterministic: same inputs, same prompt.
         assert_eq!(prompt, build_turn0_prompt("Design a 2-year outdoor sensor node", "hardware-design", Some(&p)));
+    }
+
+    #[test]
+    fn brain_priors_seed_turn0_chips_and_session_ignore_is_non_destructive() {
+        use crate::brain::MemoryKind;
+        let p = pack();
+        let priors = vec![
+            crate::brain::MemoryEntry::new("root", "prefers concise probes", MemoryKind::InteractionStyle).with_id("root-style"),
+            crate::brain::MemoryEntry::new("side-projects/hardware", "BOM <= $50", MemoryKind::DefaultBorder).with_id("hw-bom"),
+            crate::brain::MemoryEntry::inactive(crate::brain::MemoryEntry::new("root", "stale inactive", MemoryKind::SoftPrior).with_id("stale")),
+        ];
+        let plain = build_turn0_prompt("sensor", "hardware-design", Some(&p));
+        let seeded = build_turn0_prompt_with_priors("sensor", "hardware-design", Some(&p), &priors);
+        assert!(seeded.contains("PERSONAL BRAIN PRIORS"), "{seeded}");
+        assert!(seeded.contains("BOM <= $50") && seeded.contains("id=hw-bom"), "{seeded}");
+        assert!(seeded.contains("never silently lock"), "{seeded}");
+        assert!(!seeded.contains("stale inactive"), "{seeded}");
+        assert_eq!(plain, build_turn0_prompt_with_priors("sensor", "hardware-design", Some(&p), &[]), "no priors -> unchanged prompt");
+        // Chips seeded on the session; Turn-t prompt shows active chips.
+        let mut state = ElicitationSessionState::new(empty_graph(), "sensor");
+        state.brain_scope = Some("side-projects/hardware".to_string());
+        state.seed_memory_priors(&priors);
+        assert_eq!(state.active_memory_chips.len(), 2);
+        assert_eq!(state.visible_memory_chips().len(), 2);
+        let tp = build_turn_prompt(&state, "answer");
+        assert!(tp.contains("ACTIVE_MEMORY_CHIPS"), "{tp}");
+        assert!(tp.contains("BOM <= $50"), "{tp}");
+        // Ignore-for-this-session: chip leaves the session, Brain entry
+        // (the source slice passed in) is untouched, and re-seeding in a
+        // fresh session would show it again.
+        assert!(state.ignore_memory_chip("hw-bom"));
+        assert!(!state.ignore_memory_chip("hw-bom"));
+        assert_eq!(state.visible_memory_chips().len(), 1);
+        assert_eq!(state.ignored_memory_ids, vec!["hw-bom".to_string()]);
+        assert_eq!(priors[1].id, "hw-bom");
+        assert!(priors[1].active);
+        // init_session_with_priors carries chips + brain_scope.
+        let diff = GraphDiff { dimensions_add: vec![MorphologicalDimension { id: "cell".to_string(), label: "Cell".to_string(), options: vec!["lipo".to_string(), "lisocl2".to_string()] }], ..GraphDiff::default() };
+        let state2 = init_session_with_priors("sensor", Some(p.clone()), diff, &priors).unwrap();
+        assert_eq!(state2.active_memory_chips.len(), 2);
+        assert_eq!(state2.brain_scope.as_deref(), Some("root"));
     }
 
     #[test]

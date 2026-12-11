@@ -54,7 +54,7 @@ This plan turns the 140-paper research synthesis (`research/LITERATURE_SYNTHESIS
   - Subprocess drivers for `claude -p`, `codex exec`, `pi -p`, and `gemini` CLIs + optional direct Anthropic/OpenAI/Gemini/Ollama HTTP client.
   - Standard JSON Schema + 1-step deterministic validate-and-repair compiler turning rough user stickies/answers into valid `ProspectGraph` diffs.
   - Run automated head-to-head evals against a strong `/grill-me` baseline across all 4 starter domains measuring **Possibility Breadth**, **Cross-Domain Conflict Catch Rate**, **Turns to Behavioral Convergence**, and **Held-Out Boundary Scenario Accuracy** (`Mind the Gap`).
-- [ ] **2.2 Hierarchical Personal Brain (`~/.prospector/brain/`) & Opt-In Transcript Mining:**
+- [x] **2.2 Hierarchical Personal Brain (`~/.prospector/brain/`) & Opt-In Transcript Mining:**
   - Ancestor-only scoped TOML/Markdown memory tree (`root` $\to$ `life/*`, `work/*`, `side-projects/*`), full CRUD/move/forget CLI + Studio Brain Explorer, and local-redacted opt-in transcript mining (`claude`, `pi`, `codex`) with a human triage inbox.
 - [ ] **2.3 Native MCP Server (`prospector mcp`) & Lightweight Local Corpus Scouts:**
   - Expose `prospect_init`, `prospect_next_probe`, `prospect_answer`, `prospect_check`, and `prospect_compile` over stdio MCP.

@@ -7,10 +7,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use prospector_core::brain::{BrainStore, MemoryEntry, MemoryKind, MemoryPatch, MemoryProvenance, BorderHint, default_brain_dir};
 use prospector_core::compilers::{OutputFormat, compile_agent_bundle, compile_human_report, render_output_format};
 use prospector_core::domains::{DomainPack, load_domain_packs, parse_domain_pack};
 use prospector_core::elicitation::{
-    ElicitationSessionState, GraphDiff, apply_turn, build_turn0_prompt, build_turn_prompt,
+    ElicitationSessionState, GraphDiff, apply_turn, build_turn0_prompt_with_priors, build_turn_prompt,
     init_session, refresh_session,
 };
 use prospector_core::morphology::{
@@ -25,6 +26,7 @@ use prospector_core::models::{
     ScenarioTest, Seam, WorkspacePhase,
 };
 
+mod brain_miner;
 mod llm_bridge;
 
 use llm_bridge::LlmProvider;
@@ -282,7 +284,17 @@ fn print_usage() {
            prospector check <file.json> [--json]      Unified feasibility / conflict / DSM / STNU check\n\
            prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock|openai-compat> [--model <m>] [--base-url <url>] [--api-key <k>] [--bundle <n>] --out <state.json>\n\
            prospector session step --state <state.json> --answer <text> --provider <...> [--model <m>] [--base-url <url>] [--bundle <n>]\n\
-           prospector session finalize --state <state.json> --target <human|agent|both> [--format <auto|recipe|shortlist|gdd|slides|spec|decision|agent-bundle|custom:...>] [--polish --provider <...>]\n"
+           prospector session finalize --state <state.json> --target <human|agent|both> [--format <auto|recipe|shortlist|gdd|slides|spec|decision|agent-bundle|custom:...>] [--polish --provider <...>] [--brain-dir <path> --brain-scope <scope>] (on session init)\n\
+           prospector brain list [--dir <path>] [--scope <scope>] [--json]\n\
+           prospector brain resolve --scope <scope> [--dir <path>] [--json]\n\
+           prospector brain add --scope <scope> --kind <soft_prior|hard_veto|capability|default_border|calibration_prior|interaction_style> --text <text> [--dir <path>]\n\
+           prospector brain edit --id <id> [--text <...>] [--kind <...>] [--active <true|false>] [--dir <path>]\n\
+           prospector brain move --id <id> --to <scope> [--dir <path>]\n\
+           prospector brain forget --id <id> [--dir <path>]\n\
+           prospector brain mine --sources <claude,pi,codex> [--transcript-dir <dir>] [--provider <mock|pi|claude|codex|openai-compat>] [--dry-run] [--dir <path>]\n\
+           prospector brain inbox [--dir <path>] [--json]\n\
+           prospector brain approve --id <id> [--scope <override>] [--dir <path>]\n\
+           prospector brain reject --id <id> [--dir <path>]\n"
     );
 }
 
@@ -369,6 +381,7 @@ fn main() -> ExitCode {
             }
         }
         "session" => session_command(&args[1..]),
+        "brain" => brain_command(&args[1..]),
         other => {
             eprintln!("error: unknown command '{other}'");
             print_usage();
@@ -491,12 +504,315 @@ fn emit_selection(state: &ElicitationSessionState, turn: usize, state_path: &str
         "divergence": state.divergence,
         "diagnostics_issues": issues,
         "feasible": state.diagnostics.as_ref().map(|d| d.feasible),
+        "memory_chips": state.active_memory_chips,
+        "ignored_memory_ids": state.ignored_memory_ids,
+        "brain_scope": state.brain_scope,
         "state": state_path,
     });
     match serde_json::to_string_pretty(&payload) {
         Ok(s) => { println!("{s}"); ExitCode::SUCCESS }
         Err(e) => fail(e),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2.2 Personal Brain CLI
+// ---------------------------------------------------------------------------
+
+fn flag_value_any(args: &[String], name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    for arg in args {
+        if let Some(v) = arg.strip_prefix(&prefix) && !v.is_empty() { return Some(v.to_string()); }
+    }
+    flag_value(args, name)
+}
+
+fn flag_alias(args: &[String], names: &[&str]) -> Option<String> {
+    names.iter().find_map(|n| flag_value_any(args, n))
+}
+
+fn collect_flag_values(args: &[String], names: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let mut matched = false;
+        for name in names {
+            let prefix = format!("{name}=");
+            if let Some(v) = arg.strip_prefix(&prefix) {
+                if !v.is_empty() { out.push(v.to_string()); }
+                matched = true;
+                break;
+            }
+            if arg == name {
+                if let Some(v) = args.get(i + 1) && !v.starts_with("--") { out.push(v.clone()); }
+                matched = true;
+                break;
+            }
+        }
+        if matched && !arg.contains('=') { i += 1; }
+        i += 1;
+    }
+    out
+}
+
+fn brain_dir(args: &[String]) -> PathBuf {
+    if let Some(d) = flag_value_any(args, "--dir") { return PathBuf::from(d); }
+    if let Ok(d) = env::var("PROSPECTOR_BRAIN_DIR") && !d.trim().is_empty() { return PathBuf::from(d); }
+    let person = env::var("PROSPECTOR_BRAIN_PERSON").ok().filter(|v| !v.trim().is_empty())
+        .or_else(|| env::var("PROSPECTOR_PERSON").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| env::var("USERNAME").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| env::var("USER").ok().filter(|v| !v.trim().is_empty()));
+    default_brain_dir(person.as_deref())
+}
+
+fn brain_store(args: &[String]) -> BrainStore { BrainStore::new(brain_dir(args)) }
+
+fn format_entry(entry: &MemoryEntry) -> String {
+    let id = if entry.id.trim().is_empty() { "(no id)" } else { entry.id.as_str() };
+    let mut line = format!("- [{}] ({}; {}) {}: {}", entry.scope, entry.kind.slug(), entry.provenance.label(), id, entry.text);
+    if !entry.active { line.push_str(" [inactive]"); }
+    if let Some(hint) = &entry.border_hint {
+        let desc = hint.describe();
+        if !desc.trim().is_empty() { line.push_str(&format!(" [border: {desc}]")); }
+    }
+    if !entry.notes.trim().is_empty() { line.push_str(&format!(" [notes: {}]", entry.notes.trim())); }
+    line
+}
+
+fn emit_entries(entries: &[MemoryEntry], args: &[String], empty_msg: &str) -> ExitCode {
+    if args.iter().any(|a| a == "--json") {
+        return match serde_json::to_string_pretty(entries) { Ok(s) => { println!("{s}"); ExitCode::SUCCESS } Err(e) => fail(e) };
+    }
+    if entries.is_empty() { println!("{empty_msg}"); } else { for e in entries { println!("{}", format_entry(e)); } }
+    ExitCode::SUCCESS
+}
+
+fn emit_entry(entry: &MemoryEntry, args: &[String], verb: &str) -> ExitCode {
+    if args.iter().any(|a| a == "--json") {
+        return match serde_json::to_string_pretty(entry) { Ok(s) => { println!("{s}"); ExitCode::SUCCESS } Err(e) => fail(e) };
+    }
+    println!("{verb} {}", format_entry(entry));
+    ExitCode::SUCCESS
+}
+
+fn parse_active_flag(args: &[String]) -> Result<Option<bool>, String> {
+    match flag_value_any(args, "--active") {
+        None => Ok(None),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" | "on" => Ok(Some(true)),
+            "false" | "no" | "0" | "off" => Ok(Some(false)),
+            other => Err(format!("invalid --active '{other}' (expected true|false)")),
+        },
+    }
+}
+
+fn parse_kind_flag(args: &[String]) -> Result<Option<MemoryKind>, String> {
+    match flag_value_any(args, "--kind") {
+        None => Ok(None),
+        Some(raw) => MemoryKind::parse(&raw).map(Some),
+    }
+}
+
+fn required_id(args: &[String]) -> Result<String, String> {
+    flag_value_any(args, "--id").ok_or_else(|| "missing --id <memory-id>".to_string())
+}
+
+fn brain_command(rest: &[String]) -> ExitCode {
+    match rest.first().map(|s| s.as_str()) {
+        Some("list") => brain_list(rest),
+        Some("resolve") => brain_resolve(rest),
+        Some("add") => brain_add(rest),
+        Some("edit") => brain_edit(rest),
+        Some("move") => brain_move(rest),
+        Some("forget") => brain_forget(rest),
+        Some("mine") => brain_mine(rest),
+        Some("inbox") => brain_inbox(rest),
+        Some("approve") => brain_approve(rest),
+        Some("reject") => brain_reject(rest),
+        Some("help") | Some("-h") | Some("--help") | None => { print_usage(); ExitCode::SUCCESS }
+        Some(other) => {
+            eprintln!("error: expected 'brain list|resolve|add|edit|move|forget|mine|inbox|approve|reject'");
+            let _ = other;
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn brain_list(args: &[String]) -> ExitCode {
+    let store = brain_store(args);
+    // `--scope <scope>` is canonical; an immediate positional scope is
+    // also accepted (`brain list life/food-dinner`).
+    let scope = flag_value_any(args, "--scope").or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned());
+    match store.list(scope.as_deref()) {
+        Ok(entries) => emit_entries(&entries, args, "(no memory entries)"),
+        Err(e) => fail(e),
+    }
+}
+
+fn brain_resolve(args: &[String]) -> ExitCode {
+    let Some(scope) = flag_value_any(args, "--scope").or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned()) else { return fail("missing --scope <scope>"); };
+    let store = brain_store(args);
+    match store.resolve_ancestors(&scope) {
+        Ok(entries) => emit_entries(&entries, args, "(no active ancestor-resolved memories)"),
+        Err(e) => fail(e),
+    }
+}
+
+fn brain_add(args: &[String]) -> ExitCode {
+    let Some(text) = flag_value_any(args, "--text") else { return fail("missing --text <text>"); };
+    let scope = flag_value_any(args, "--scope").unwrap_or_else(|| "root".to_string());
+    let kind = match parse_kind_flag(args) { Ok(k) => k.unwrap_or(MemoryKind::SoftPrior), Err(e) => return fail(e) };
+    let provenance_raw = flag_value_any(args, "--provenance").unwrap_or_else(|| "stated".to_string());
+    let provenance = match provenance_raw.trim().to_ascii_lowercase().as_str() {
+        "stated" => MemoryProvenance::Stated,
+        "revealed" => MemoryProvenance::Revealed,
+        "mined" => {
+            let Some(source) = flag_alias(args, &["--provenance-source", "--source"]) else { return fail("--provenance mined requires --source <source>"); };
+            MemoryProvenance::Mined { source: brain_miner::redact_secrets(&source) }
+        }
+        other => return fail(format!("invalid --provenance '{other}' (expected stated|revealed|mined)")),
+    };
+    let border_hint = if flag_alias(args, &["--border-id", "--border-ceiling", "--border-unit", "--border-label"]).is_some() || args.iter().any(|a| a == "--border-hard" || a == "--hard-limit") {
+        let ceiling = match flag_value_any(args, "--border-ceiling") {
+            Some(raw) => match raw.trim().parse::<f64>() { Ok(v) if v.is_finite() => Some(v), _ => return fail(format!("invalid --border-ceiling '{raw}'")) },
+            None => None,
+        };
+        Some(BorderHint {
+            border_id: flag_value_any(args, "--border-id").unwrap_or_else(|| "default_border".to_string()),
+            label: flag_value_any(args, "--border-label").unwrap_or_default(),
+            ceiling,
+            unit: flag_value_any(args, "--border-unit").unwrap_or_default(),
+            hard_limit: args.iter().any(|a| a == "--border-hard" || a == "--hard-limit"),
+        })
+    } else { None };
+    let entry = MemoryEntry {
+        id: flag_value_any(args, "--id").unwrap_or_default(),
+        scope,
+        text: brain_miner::redact_secrets(&text),
+        kind,
+        provenance,
+        active: true,
+        border_hint,
+        notes: flag_value_any(args, "--notes").map(|n| brain_miner::redact_secrets(&n)).unwrap_or_default(),
+        updated_at: String::new(),
+    };
+    let store = brain_store(args);
+    match store.add(entry) {
+        Ok(added) => emit_entry(&added, args, "added"),
+        Err(e) => fail(e),
+    }
+}
+
+fn brain_edit(args: &[String]) -> ExitCode {
+    let id = match required_id(args) { Ok(v) => v, Err(e) => return fail(e) };
+    let kind = match parse_kind_flag(args) { Ok(k) => k, Err(e) => return fail(e) };
+    let active = match parse_active_flag(args) { Ok(a) => a, Err(e) => return fail(e) };
+    let patch = MemoryPatch {
+        text: flag_value_any(args, "--text").map(|t| brain_miner::redact_secrets(&t)),
+        kind,
+        active,
+        notes: flag_value_any(args, "--notes").map(|n| brain_miner::redact_secrets(&n)),
+        border_hint: None,
+        updated_at: None,
+    };
+    let store = brain_store(args);
+    match store.edit(&id, patch) {
+        Ok(updated) => emit_entry(&updated, args, "edited"),
+        Err(e) => fail(e),
+    }
+}
+
+fn brain_move(args: &[String]) -> ExitCode {
+    let id = match required_id(args) { Ok(v) => v, Err(e) => return fail(e) };
+    let Some(to) = flag_alias(args, &["--to", "--scope", "--target", "--target-scope"]) else { return fail("missing --to <scope>"); };
+    let store = brain_store(args);
+    match store.move_scope(&id, &to) {
+        Ok(moved) => emit_entry(&moved, args, "moved"),
+        Err(e) => fail(e),
+    }
+}
+
+fn brain_forget(args: &[String]) -> ExitCode {
+    let id = match required_id(args) { Ok(v) => v, Err(e) => return fail(e) };
+    let store = brain_store(args);
+    match store.forget(&id) {
+        Ok(removed) => emit_entry(&removed, args, "forgot"),
+        Err(e) => fail(e),
+    }
+}
+
+fn brain_inbox(args: &[String]) -> ExitCode {
+    let store = brain_store(args);
+    match store.inbox_list() {
+        Ok(entries) => emit_entries(&entries, args, "(inbox empty)"),
+        Err(e) => fail(e),
+    }
+}
+
+fn brain_approve(args: &[String]) -> ExitCode {
+    let id = match required_id(args) { Ok(v) => v, Err(e) => return fail(e) };
+    let scope = flag_alias(args, &["--scope", "--to", "--target-scope"]);
+    let store = brain_store(args);
+    match store.inbox_approve(&id, scope.as_deref()) {
+        Ok(approved) => emit_entry(&approved, args, "approved"),
+        Err(e) => fail(e),
+    }
+}
+
+fn brain_reject(args: &[String]) -> ExitCode {
+    let id = match required_id(args) { Ok(v) => v, Err(e) => return fail(e) };
+    let store = brain_store(args);
+    match store.inbox_reject(&id) {
+        Ok(rejected) => emit_entry(&rejected, args, "rejected"),
+        Err(e) => fail(e),
+    }
+}
+
+fn brain_mine(args: &[String]) -> ExitCode {
+    let sources_raw = flag_alias(args, &["--sources", "--source"]).unwrap_or_else(|| "claude,pi,codex".to_string());
+    let sources: Vec<String> = sources_raw.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+    if sources.is_empty() { return fail("missing --sources <claude,pi,codex>"); }
+    let transcript_dir = flag_value_any(args, "--transcript-dir").map(PathBuf::from);
+    if transcript_dir.is_none() {
+        for s in &sources {
+            if !matches!(s.as_str(), "claude" | "pi" | "codex") {
+                return fail(format!("unknown transcript source '{s}' (expected claude|pi|codex)"));
+            }
+        }
+    }
+    let since = match flag_value_any(args, "--since") {
+        None => None,
+        Some(raw) => match brain_miner::parse_since(&raw) { Ok(t) => Some(t), Err(e) => return fail(e) },
+    };
+    let provider_name = flag_value_any(args, "--provider").unwrap_or_else(|| "mock".to_string());
+    let provider = match make_provider(args, Some(provider_name), None, None) { Ok(p) => p, Err(e) => return fail(e) };
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let store = brain_store(args);
+    let outcome = match brain_miner::mine_transcripts(&store, &provider, &sources, transcript_dir.as_deref(), since, dry_run) {
+        Ok(o) => o,
+        Err(e) => return fail(e),
+    };
+    if args.iter().any(|a| a == "--json") {
+        let payload = serde_json::json!({
+            "dry_run": outcome.dry_run,
+            "sources": sources,
+            "excerpts_scanned": outcome.excerpts_scanned,
+            "candidates": outcome.candidates,
+            "inbox": store.inbox_path().display().to_string(),
+        });
+        return match serde_json::to_string_pretty(&payload) { Ok(s) => { println!("{s}"); ExitCode::SUCCESS } Err(e) => fail(e) };
+    }
+    if dry_run {
+        println!("mine: scanned {} transcript excerpt(s) from [{}] (dry-run: nothing written)", outcome.excerpts_scanned, sources.join(","));
+        if outcome.candidates.is_empty() { println!("(no candidates extracted)"); } else {
+            for cand in &outcome.candidates { println!("{}", format_entry(cand)); }
+        }
+    } else {
+        println!("mine: scanned {} transcript excerpt(s) from [{}]; staged {} candidate(s) in triage inbox {} (Brain unchanged until approve)", outcome.excerpts_scanned, sources.join(","), outcome.candidates.len(), store.inbox_path().display());
+        for cand in &outcome.candidates { println!("{}", format_entry(cand)); }
+    }
+    ExitCode::SUCCESS
 }
 
 fn session_command(rest: &[String]) -> ExitCode {
@@ -524,9 +840,32 @@ fn session_init(args: &[String]) -> ExitCode {
     let canonical = pack.as_ref().map_or_else(|| canonical_domain(&domain_raw), |p| p.id.clone());
     let provider = match make_provider(args, None, None, None) { Ok(p) => p, Err(e) => return fail(e) };
     let model = provider.model.clone();
-    let prompt = build_turn0_prompt(&goal, &canonical, pack.as_ref());
+    // Phase 2.2: optional ancestor-resolved Personal Brain priors.
+    // `--brain-dir` without `--brain-scope` resolves scope `root`.
+    let brain_requested = flag_value_any(args, "--brain-dir").is_some() || flag_value_any(args, "--brain-scope").is_some();
+    let brain_scope_raw = flag_value_any(args, "--brain-scope").unwrap_or_else(|| "root".to_string());
+    let mut brain_entries: Vec<MemoryEntry> = Vec::new();
+    let mut brain_scope: Option<String> = None;
+    if brain_requested {
+        let store = BrainStore::new(match flag_value_any(args, "--brain-dir") { Some(d) => PathBuf::from(d), None => brain_dir(args) });
+        match store.resolve_ancestors(&brain_scope_raw) {
+            Ok(entries) => {
+                brain_scope = Some(prospector_core::brain::validate_scope(&brain_scope_raw).unwrap_or_else(|_| "root".to_string()));
+                brain_entries = entries;
+            }
+            Err(e) => return fail(e),
+        }
+    }
+    let prompt = build_turn0_prompt_with_priors(&goal, &canonical, pack.as_ref(), &brain_entries);
     let diff: GraphDiff = match provider.complete_json(&prompt) { Ok(d) => d, Err(e) => return fail(e) };
     let mut state = match init_session(goal, pack, diff) { Ok(s) => s, Err(e) => return fail(e) };
+    if brain_requested {
+        state.seed_memory_priors(&brain_entries);
+        state.brain_scope = brain_scope;
+    }
+    for ignored_id in collect_flag_values(args, &["--ignore-memory-chip", "--ignore-memory"]) {
+        state.ignore_memory_chip(&ignored_id);
+    }
     state.provider = provider.kind_name().to_string();
     state.model = model;
     state.base_url = provider.base_url();
@@ -546,10 +885,15 @@ fn session_step(args: &[String]) -> ExitCode {
     let Some(state_path) = flag_value(args, "--state") else { return fail("missing --state <state.json>"); };
     let Some(answer) = flag_value(args, "--answer") else { return fail("missing --answer <text>"); };
     let mut state = match load_state(&state_path) { Ok(s) => s, Err(e) => return fail(e) };
+    // Session-only chip ignores (`--ignore-memory-chip <id>`): applied
+    // before the Turn-t prompt is built and persisted in state only;
+    // the Brain on disk is never mutated by ignoring a chip.
+    let ignored_now = collect_flag_values(args, &["--ignore-memory-chip", "--ignore-memory"]);
+    for ignored_id in &ignored_now { state.ignore_memory_chip(ignored_id); }
     // Already stopped: step is a no-op (no LLM call, no appended turns).
     if state.stopped {
         let out_path = flag_value(args, "--out").unwrap_or_else(|| state_path.clone());
-        if out_path != state_path && let Err(e) = save_state(&out_path, &state) { return fail(e); }
+        if (out_path != state_path || !ignored_now.is_empty()) && let Err(e) = save_state(&out_path, &state) { return fail(e); }
         let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
         return emit_selection(&state, turn, &out_path);
     }
