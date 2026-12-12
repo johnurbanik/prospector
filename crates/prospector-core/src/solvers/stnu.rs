@@ -147,6 +147,15 @@ pub struct SqueezedContingency {
     pub link_id: String,
     pub declared: (f64, f64),
     pub allowed: (f64, f64),
+    /// Full source label of the squeezed window as stated on the graph
+    /// (filled by the workspace solver; empty from the bare STNU
+    /// kernel, which knows only ids and bounds).
+    #[serde(default)]
+    pub source_text: String,
+    /// Explicit duration unit stated for the window, when one is
+    /// stated (e.g. `months` for a 5-8 grow-out).
+    #[serde(default)]
+    pub unit: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -286,6 +295,8 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
                 link_id: link.id.clone(),
                 declared: (link.lower, link.upper),
                 allowed,
+                source_text: String::new(),
+                unit: String::new(),
             });
         }
     }

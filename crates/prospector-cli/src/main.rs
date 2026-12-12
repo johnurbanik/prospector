@@ -1104,6 +1104,21 @@ fn session_init(args: &[String]) -> ExitCode {
     for ignored_id in collect_flag_values(args, &["--ignore-memory-chip", "--ignore-memory"]) {
         state.ignore_memory_chip(&ignored_id);
     }
+    // Task 6 #1: starting a new session over an existing state file
+    // archives the previous board (sibling `<stem>.boards/`) instead
+    // of silently destroying its turn history.
+    if let Err(e) = crate::server::archive_workspace_file(std::path::Path::new(&out)) { return fail(e); }
+    // Task 6 N1: the core session id is shared by every start in a
+    // domain; mint this CLI board's own durable id (persisted in
+    // the graph) so same-domain starts never overwrite each other.
+    state.graph.id = crate::server::mint_unique_board_id_for_file(std::path::Path::new(&out));
+    // Task 6 R2: the new board also replaces the persistent board
+    // identity, invalidating guest links shared for the old board.
+    // Surface a failure to persist the rotation instead of silently
+    // continuing under the old identity.
+    if crate::server::rotate_board_identity_file(std::path::Path::new(&out)).is_none() {
+        return fail("could not update the board identity for the new session; the previous board's guest links were left unchanged");
+    }
     if let Err(e) = save_state(&out, &state) { return fail(e); }
     emit_selection(&state, 0, &out)
 }
