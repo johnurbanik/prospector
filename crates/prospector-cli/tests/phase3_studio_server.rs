@@ -103,8 +103,12 @@ fn extract_token(text: &str) -> Option<String> {
 
 /// Minimal HTTP/1.1 client over a raw socket. Returns (status, headers, body).
 fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> (u16, String, String) {
+    http_with_timeout(port, method, path, headers, body, 15)
+}
+
+fn http_with_timeout(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&[u8]>, timeout_secs: u64) -> (u16, String, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to server");
-    stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(timeout_secs))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(15))).ok();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
     for (k, v) in headers {
@@ -691,4 +695,559 @@ fn proposal_role_rate_limit_and_decided_eviction_p1_4() {
     assert!(!body.contains("gp-old-1"), "decided cleared: {body}");
     server.shutdown();
     let _ = std::fs::remove_file(&state_path);
+}
+
+fn task2_json(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).expect("response body is JSON")
+}
+
+fn task2_unique_state_path(tag: &str) -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let uniq = format!("{}-{}-{n}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0));
+    std::env::temp_dir().join(format!("prospector-task2-{tag}-{uniq}-state.json"))
+}
+
+fn task2_closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    port
+}
+
+#[test]
+fn serve_empty_and_legacy_demo_report_start_metadata_task2() {
+    // `--empty` boots a blank board (no user session); legacy bare
+    // `serve` keeps the built-in demo placeholder. Both advertise
+    // frictionless-start metadata so Studio v2 can show Freeform
+    // Start instead of the demo.
+    let mut empty = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty"], &[]);
+    let (status, _, body) = http(empty.port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["has_user_session"], false, "{ws}");
+    assert_eq!(ws["default_provider"], "mock", "{ws}");
+    assert_eq!(ws["default_domain"], "general", "{ws}");
+    assert_eq!(ws["revision"], 0, "{ws}");
+    assert_eq!(ws["graph"]["modules"].as_array().map(|m| m.len()), Some(0), "blank board: {ws}");
+    // In-memory session (no `--out`): revision stays monotonic across
+    // a legacy workspace write and a host session step.
+    let empty_port = empty.port;
+    let (status, _, body) = http(empty_port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Plan a study"}"#));
+    assert_eq!(status, 200, "{body}");
+    let started = task2_json(&body);
+    assert_eq!(started["revision"], 1, "{started}");
+    let ws_body = serde_json::json!({"graph": started["graph"], "revision": 1}).to_string();
+    let (status, _, body) = http(empty_port, "POST", "/api/workspace", &[], Some(ws_body.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["revision"], 2, "{body}");
+    let (status, _, body) = http(empty_port, "POST", "/api/session/step", &[], Some(br#"{"answer":"A lab study","revision":2}"#));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["revision"], 3, "step must advance past the workspace write: {body}");
+    empty.shutdown();
+
+    let mut demo = Server::spawn(&["serve", "--port", "0"], &[]);
+    let (status, _, body) = http(demo.port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["has_user_session"], false, "demo placeholder is not a user session: {ws}");
+    assert_eq!(ws["default_provider"], "pi", "{ws}");
+    assert_eq!(ws["default_domain"], "hardware-design", "{ws}");
+    assert_eq!(ws["graph"]["id"], "hw-sensor-rev1", "{ws}");
+    demo.shutdown();
+}
+
+#[test]
+fn host_session_mock_e2e_start_analyze_step_fail_finalize_task2() {
+    // (a) start, (b) stateless analyze/compile previews, (c) host step
+    // with combine/decline/ordered extras + stale-revision 409,
+    // (d) failing-provider 502 then save-note finalize — all over
+    // raw HTTP against `serve --provider mock --empty --out`.
+    let state_path = task2_unique_state_path("e2e");
+    let state_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty", "--out", &state_str], &[]);
+    let port = server.port;
+
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["has_user_session"], false);
+
+    // Cross-origin session POST is CSRF-blocked in local mode.
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[("Origin", "https://evil.example")], Some(br#"{"goal":"x"}"#));
+    assert_eq!(status, 403, "cross-origin start must be 403: {body}");
+
+    // Empty/whitespace goal -> 400.
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"   "}"#));
+    assert_eq!(status, 400, "empty goal must be 400: {body}");
+
+    // (a) Start creates a live Turn-0 session.
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Design a traybake dinner for six under $40"}"#));
+    assert_eq!(status, 200, "{body}");
+    let started = task2_json(&body);
+    assert_eq!(started["has_user_session"], true, "{started}");
+    assert_eq!(started["revision"], 1, "{started}");
+    assert!(!started["pending_probes"].as_array().expect("probes").is_empty(), "Turn-0 probes present: {started}");
+    assert_eq!(started["turn_history"].as_array().expect("turns").len(), 1, "{started}");
+    assert_eq!(started["turn_history"][0]["turn"], 0, "{started}");
+    assert!(started.get("diagnostics").is_some_and(|d| d.is_object()), "diagnostics exposed: {started}");
+    let saved_title = started["graph"]["title"].as_str().expect("title").to_string();
+    let archetypes: Vec<String> = started["graph"]["morphology"]["dimensions"].as_array().expect("dims").iter()
+        .find(|d| d["id"] == "archetype").expect("archetype dim")["options"].as_array().expect("options")
+        .iter().filter_map(|o| o.as_str().map(str::to_string)).collect();
+    assert!(archetypes.len() >= 2, "archetypes seeded: {archetypes:?}");
+    let first_border = started["graph"]["resource_borders"][0]["id"].as_str().expect("border id").to_string();
+    let on_disk = std::fs::read_to_string(&state_path).expect("--out state persisted at start");
+    assert!(on_disk.contains("traybake dinner"), "goal persisted: {on_disk}");
+
+    // (b) Stateless previews: an infeasible candidate (locked option
+    // also nogood-eliminated) analyzes infeasible and compiles,
+    // without mutating the saved workspace or its revision.
+    let mut candidate = started["graph"].clone();
+    candidate["title"] = serde_json::json!("Preview Title XYZ");
+    candidate["morphology_commitments"]["locked"] = serde_json::json!({"archetype": archetypes[0]});
+    candidate["morphology_commitments"]["nogoods"] = serde_json::json!([{ "options": [{ "dimension": "archetype", "option": archetypes[0] }], "layer": "empirical", "reason": "preview-only elimination" }]);
+    let analyze_body = serde_json::json!({"graph": candidate}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/analyze", &[], Some(analyze_body.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["feasible"], false, "infeasible preview: {body}");
+    let compile_body = serde_json::json!({"graph": candidate, "format": "shortlist"}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/compile", &[], Some(compile_body.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let compiled = task2_json(&body);
+    assert_eq!(compiled["format"], "shortlist", "{compiled}");
+    assert!(compiled["output"].as_str().expect("output").contains("Preview Title XYZ"), "preview graph compiled: {compiled}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["revision"], 1, "previews must not bump revision: {ws}");
+    assert_eq!(ws["graph"]["title"].as_str().expect("title"), saved_title, "previews must not mutate saved graph: {ws}");
+    // Compile with format-only body falls back to the SAVED graph.
+    let (status, _, body) = http(port, "POST", "/api/compile?format=decision", &[], Some(br#"{"format":"decision"}"#));
+    assert_eq!(status, 200, "{body}");
+    assert!(task2_json(&body)["output"].as_str().expect("output").contains(&saved_title), "saved-graph compile: {body}");
+
+    // (c) Host step applies immediately (never guest-proposals),
+    // with combine lineage, declined border, and ordered checks.
+    let step_body = serde_json::json!({
+        "answer": format!("I lean toward {}", archetypes[0]),
+        "combine_options": [archetypes[0], archetypes[1]],
+        "merged_label": "Combined Standard Lean",
+        "decline_borders": [first_border],
+        "ordered_checks": ["Scramble joins first", "Shuffle time within each colony second"],
+        "revision": 1,
+    }).to_string();
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(step_body.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let stepped = task2_json(&body);
+    assert_eq!(stepped["revision"], 2, "{stepped}");
+    assert_eq!(stepped["turn_history"].as_array().expect("turns").len(), 2, "{stepped}");
+    assert!(stepped["turn_history"][1]["user_answer"].as_str().expect("answer").contains("I lean toward"), "host reply recorded: {stepped}");
+    assert_eq!(stepped["guest_proposals"].as_array().expect("proposals").len(), 0, "host replies never queue as guest proposals: {stepped}");
+    let modules = stepped["graph"]["modules"].as_array().expect("modules");
+    let merged = modules.iter().find(|m| m["name"] == "Combined Standard Lean").expect("merged module on the board");
+    let parents: Vec<&str> = merged["parent_ideas"].as_array().expect("parents").iter().filter_map(|p| p.as_str()).collect();
+    assert!(parents.contains(&archetypes[0].as_str()) && parents.contains(&archetypes[1].as_str()), "visible combine lineage: {parents:?}");
+    let declined: Vec<&str> = stepped["graph"]["declined_border_ids"].as_array().expect("declined").iter().filter_map(|d| d.as_str()).collect();
+    assert!(declined.contains(&first_border.as_str()), "declined border recorded: {declined:?}");
+    assert!(!stepped["graph"]["resource_borders"].as_array().expect("borders").iter().any(|b| b["id"] == first_border), "declined border removed from active borders");
+    let check_labels: Vec<&str> = stepped["graph"]["ordered_checks"].as_array().expect("ordered").iter().filter_map(|c| c["label"].as_str()).collect();
+    assert_eq!(check_labels, ["Scramble joins first", "Shuffle time within each colony second"], "ordered sequence preserved verbatim");
+
+    // Stale revision -> 409 with fresh workspace, no mutation.
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(br#"{"answer":"stale reply","revision":1}"#));
+    assert_eq!(status, 409, "stale step must conflict: {body}");
+    let stale = task2_json(&body);
+    assert_eq!(stale["revision"], 2, "{stale}");
+    let (_status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(task2_json(&body)["turn_history"].as_array().expect("turns").len(), 2, "stale step must not append turns: {body}");
+
+    // (d) Failing provider -> 502, saved turns + revision untouched;
+    // then finalize with save_note preserves the reply verbatim.
+    let precious = "PRECIOUS REPLY that must survive verbatim 12345";
+    let closed = task2_closed_port();
+    let fail_body = serde_json::json!({"answer": precious, "provider": "openai-compat", "base_url": format!("http://127.0.0.1:{closed}/v1"), "model": "stub-model", "revision": 2}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(fail_body.as_bytes()));
+    assert_eq!(status, 502, "failing provider must be 502: {body}");
+    let failed = task2_json(&body);
+    assert_eq!(failed["retryable"], true, "{failed}");
+    assert_eq!(failed["saved_turns"], 2, "{failed}");
+    assert_eq!(failed["revision"], 2, "{failed}");
+    assert!(!failed["error"].as_str().expect("error").is_empty(), "{failed}");
+    let (_status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    let ws = task2_json(&body);
+    assert_eq!(ws["revision"], 2, "failed step must not bump revision: {ws}");
+    assert_eq!(ws["turn_history"].as_array().expect("turns").len(), 2, "failed step must not append turns: {ws}");
+    assert!(!body.contains(precious), "unapplied reply not in saved history yet: {body}");
+
+    let note_body = serde_json::json!({"format": "decision", "save_note": precious, "revision": 2}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/session/finalize", &[], Some(note_body.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let finished = task2_json(&body);
+    assert_eq!(finished["format"], "decision", "{finished}");
+    assert_eq!(finished["polished"], false, "{finished}");
+    assert_eq!(finished["revision"], 3, "save_note bumps revision: {finished}");
+    assert_eq!(finished["note_saved"], true, "{finished}");
+    assert!(finished["markdown"].as_str().expect("markdown").contains(precious), "note verbatim in Decision Note: {finished}");
+    let (_status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    let ws = task2_json(&body);
+    assert_eq!(ws["turn_history"].as_array().expect("turns").len(), 3, "{ws}");
+    assert_eq!(ws["turn_history"][2]["user_answer"], precious, "note recorded verbatim in turn_history: {ws}");
+    server.shutdown();
+    let on_disk = std::fs::read_to_string(&state_path).expect("state persisted after finalize");
+    assert!(on_disk.contains(precious), "note persisted verbatim to --out state: {on_disk}");
+
+    // Reopening the --out state resumes the user session.
+    let mut resumed = Server::spawn(&["serve", &state_str, "--port", "0", "--provider", "mock"], &[]);
+    let (status, _, body) = http(resumed.port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["has_user_session"], true, "{ws}");
+    assert_eq!(ws["revision"], 3, "{ws}");
+    assert!(body.contains(precious), "resumed session keeps the note: {body}");
+    resumed.shutdown();
+    let _ = std::fs::remove_file(&state_path);
+}
+
+#[test]
+fn guest_tokens_are_forbidden_on_host_session_endpoints_task2() {
+    // (e) grill-us/soka capability tokens can preview but can NEVER
+    // drive the host session lifecycle.
+    for mode in ["grill-us", "soka"] {
+        let mut server = Server::spawn(&["share", "--mode", mode, "--port", "0"], &[]);
+        let token = server.token();
+        for (path, body) in [
+            ("/api/session/start", br#"{"goal":"guest takeover"}"#.as_slice()),
+            ("/api/session/step", br#"{"answer":"guest reply"}"#.as_slice()),
+            ("/api/session/finalize", br#"{"format":"decision"}"#.as_slice()),
+        ] {
+            let (status, _, resp) = http(server.port, "POST", path, &[("X-Prospector-Token", &token)], Some(body));
+            assert_eq!(status, 403, "{mode} token must be forbidden on {path}: {resp}");
+        }
+        server.shutdown();
+    }
+}
+
+fn task2_raw_graph_fixture(tag: &str) -> (std::path::PathBuf, String) {
+    let graph_json = r#"{"id":"raw-ws","title":"Raw Out Title","domain_id":"general","vision_statement":"raw goal","non_goals":[],"phase":"possibility_space","modules":[{"id":"core_mod","name":"Core","purpose":"core purpose","aggregate_summary":"","phase":"possibility_space","decisions":[{"id":"d1","title":"Pick direction","door_kind":"one_way","status":"unprobed","candidates":["Alpha","Beta"],"selected":null,"rationale":"","volatility_rank":1,"priority_rank":1,"veto_condition":null}],"arguments":[],"resource_draws":{}}],"seams":[],"resource_borders":[{"id":"budget_usd","label":"Budget","ceiling":1000,"unit":"USD","hard_limit":true,"stretch_ceiling":null,"provisional":false}],"morphology":null,"temporal_links":[],"scenarios":[],"probe_history":[]}"#.to_string();
+    let path = task2_unique_state_path(tag);
+    std::fs::write(&path, &graph_json).expect("write raw graph fixture");
+    (path, graph_json)
+}
+
+#[test]
+fn freeform_step_stores_no_fabricated_strength_task2r2() {
+    // P1-1: plain freeform prose carries NO strength band (never a
+    // fabricated noticeable 3x); an explicit keyword is recorded;
+    // legacy serialized strength still round-trips.
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty"], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Plan the week"}"#));
+    assert_eq!(status, 200, "{body}");
+    let rev = task2_json(&body)["revision"].as_u64().expect("revision");
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(br#"{"answer":"the flux capacitor gleams amberly at dawn","revision":1}"#));
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    let last = ws["graph"]["probe_history"].as_array().expect("probe history").last().expect("response").clone();
+    assert_eq!(last["choice"], "freeform_response", "{last}");
+    assert!(last.get("strength").is_none() || last["strength"].is_null(), "freeform prose must not fabricate 3x strength: {last}");
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(br#"{"answer":"I strongly feel the mornings matter most","revision":2}"#));
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    let last = ws["graph"]["probe_history"].as_array().expect("probe history").last().expect("response").clone();
+    assert_eq!(last["choice"], "freeform_response", "{last}");
+    assert_eq!(last["strength"], "strong10x", "explicit keyword recorded: {last}");
+    assert_eq!(ws["revision"], rev + 2, "{ws}");
+    // Legacy graph carrying an explicit strength field round-trips.
+    let mut legacy_graph = ws["graph"].clone();
+    legacy_graph["probe_history"] = serde_json::json!([{ "probe_id": "legacy", "target_node_ids": [], "choice": "prefer_a", "strength": "noticeable3x", "depends_condition": null, "spike_question": null, "bucket_allocation": null, "notes": "old" }]);
+    let legacy_body = legacy_graph.to_string();
+    let (status, _, body) = http(port, "POST", "/api/graph", &[], Some(legacy_body.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(port, "GET", "/api/graph", &[], None);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"strength\":\"noticeable3x\""), "legacy strength preserved: {body}");
+    server.shutdown();
+}
+
+#[test]
+fn workspace_diagnostics_never_stale_after_edit_or_disk_reload_task2r2() {
+    // P1-3: after a winning infeasible edit (or a newer disk reload),
+    // GET / 409 payloads must report the CURRENT graph's verdict.
+    let state_path = task2_unique_state_path("diag");
+    let state_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty", "--out", &state_str], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Design a traybake dinner"}"#));
+    assert_eq!(status, 200, "{body}");
+    let started = task2_json(&body);
+    assert_eq!(started["diagnostics"]["feasible"], true, "{started}");
+    let arch0 = started["graph"]["morphology"]["dimensions"].as_array().expect("dims").iter().find(|d| d["id"] == "archetype").expect("archetype")["options"][0].as_str().expect("arch0").to_string();
+    let mut candidate = started["graph"].clone();
+    candidate["morphology_commitments"]["locked"] = serde_json::json!({"archetype": arch0});
+    candidate["morphology_commitments"]["nogoods"] = serde_json::json!([{ "options": [{ "dimension": "archetype", "option": arch0 }], "layer": "empirical", "reason": "preview elimination" }]);
+    let post_body = serde_json::json!({"graph": candidate, "revision": 1}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(post_body.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["feasible"], false, "winning edit verdict: {body}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["diagnostics"]["feasible"], false, "GET must not serve stale feasible:true: {ws}");
+    assert_eq!(ws["session"]["diagnostics"]["feasible"], false, "cached session diagnostics refreshed: {ws}");
+    // 409 payloads carry the fresh verdict too.
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(br#"{"answer":"stale","revision":1}"#));
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(task2_json(&body)["diagnostics"]["feasible"], false, "409 must not serve stale feasible:true: {body}");
+    // External disk writer reloads a feasible graph at a newer
+    // revision (its on-disk diagnostics cache still says false).
+    let mut envelope: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state file")).expect("envelope");
+    envelope["graph"]["title"] = serde_json::json!("Disk Reloaded Title");
+    envelope["graph"]["morphology_commitments"]["locked"] = serde_json::json!({});
+    envelope["graph"]["morphology_commitments"]["nogoods"] = serde_json::json!([]);
+    envelope["revision"] = serde_json::json!(3);
+    std::fs::write(&state_path, serde_json::to_string_pretty(&envelope).expect("serialize")).expect("external rewrite");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["graph"]["title"], "Disk Reloaded Title", "{ws}");
+    assert_eq!(ws["revision"], 3, "{ws}");
+    assert_eq!(ws["diagnostics"]["feasible"], true, "reloaded graph verdict: {ws}");
+    assert_eq!(ws["session"]["diagnostics"]["feasible"], true, "reload refreshed cached diagnostics: {ws}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&state_path);
+}
+
+#[test]
+fn out_existing_raw_graph_persists_edits_and_upgrades_task2r2() {
+    // P1-4: `--out <existing raw graph>` must persist graph edits to
+    // that path pre-start, and upgrade it to a full session envelope
+    // once a host session starts/steps.
+    let (path, _graph) = task2_raw_graph_fixture("outraw");
+    let path_str = path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--out", &path_str], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["has_user_session"], true, "loaded raw --out: {ws}");
+    assert!(ws["session"].is_null(), "raw graph has no session yet: {ws}");
+    let mut edited = ws["graph"].clone();
+    edited["title"] = serde_json::json!("Raw Edited Title");
+    let post_body = serde_json::json!({"graph": edited, "revision": 0}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(post_body.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["revision"], 1, "{body}");
+    let on_disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("raw out persisted")).expect("bare graph on disk");
+    assert_eq!(on_disk["title"], "Raw Edited Title", "graph edit persisted pre-start: {on_disk}");
+    assert!(on_disk.get("turn_history").is_none(), "still a bare graph pre-start: {on_disk}");
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Upgrade me to a session"}"#));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["revision"], 2, "{body}");
+    let on_disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("envelope persisted")).expect("envelope on disk");
+    assert!(on_disk.get("turn_history").is_some() && on_disk.get("pending_probe").is_some(), "upgraded to full session envelope: {on_disk}");
+    assert_eq!(on_disk["goal"], "Upgrade me to a session", "{on_disk}");
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(br#"{"answer":"step lands in the same file","revision":2}"#));
+    assert_eq!(status, 200, "{body}");
+    let on_disk = std::fs::read_to_string(&path).expect("state after step");
+    assert!(on_disk.contains("step lands in the same file"), "step persisted to --out: {on_disk}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn finalize_save_note_without_session_records_note_task2r2() {
+    // P2-1: save_note on a session-less (empty) server initializes a
+    // minimal session, records the note into graph+session, persists
+    // it, and reports note_saved: true.
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty"], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    assert!(task2_json(&body)["session"].is_null(), "no session before finalize");
+    let (status, _, body) = http(port, "POST", "/api/session/finalize", &[], Some(br#"{"format":"shortlist","save_note":"ORPHAN NOTE 777","revision":0}"#));
+    assert_eq!(status, 200, "{body}");
+    let finished = task2_json(&body);
+    assert_eq!(finished["note_saved"], true, "{finished}");
+    assert_eq!(finished["revision"], 1, "{finished}");
+    assert!(finished["markdown"].as_str().expect("markdown").contains("ORPHAN NOTE 777"), "{finished}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["has_user_session"], true, "{ws}");
+    assert!(!ws["session"].is_null(), "minimal session now live: {ws}");
+    assert_eq!(ws["turn_history"].as_array().expect("turns").last().expect("note turn")["user_answer"], "ORPHAN NOTE 777", "{ws}");
+    let last_probe = ws["graph"]["probe_history"].as_array().expect("probe history").last().expect("host note probe").clone();
+    assert_eq!(last_probe["notes"], "ORPHAN NOTE 777", "note recorded in graph: {last_probe}");
+    server.shutdown();
+}
+
+#[test]
+fn raw_graph_failed_step_leaves_session_none_task2r2() {
+    // P2-2: a synthesized candidate for a raw-graph server is stored
+    // into shared.session ONLY after the LLM step succeeds.
+    let (path, _graph) = task2_raw_graph_fixture("rawstep");
+    let path_str = path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", &path_str, "--port", "0", "--provider", "mock"], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    assert!(task2_json(&body)["session"].is_null(), "raw graph: no session");
+    let closed = task2_closed_port();
+    let fail_body = serde_json::json!({"answer": "must not stick", "provider": "openai-compat", "base_url": format!("http://127.0.0.1:{closed}/v1"), "model": "stub-model"}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(fail_body.as_bytes()));
+    assert_eq!(status, 502, "{body}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert!(ws["session"].is_null(), "failed step must leave shared.session untouched (None): {ws}");
+    assert!(!body.contains("must not stick"), "{body}");
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(br#"{"answer":"Alpha"}"#));
+    assert_eq!(status, 200, "{body}");
+    let (_status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    let ws = task2_json(&body);
+    assert!(!ws["session"].is_null(), "successful step stores the synthesized session: {ws}");
+    assert_eq!(ws["turn_history"].as_array().expect("turns").len(), 1, "{ws}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn slow_start_does_not_overwrite_winning_note_task2r2() {
+    // P1-2: a start whose Turn-0 LLM call is still in flight must 409
+    // (fresh workspace) when a note was saved meanwhile — never
+    // overwrite the newer state. The stub provider is gated: its
+    // first response is held until the test releases it.
+    use std::sync::{Condvar, Mutex};
+    let released = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("stub bind");
+    let stub_port = listener.local_addr().expect("stub addr").port();
+    {
+        let released = std::sync::Arc::clone(&released);
+        let seen = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let released = std::sync::Arc::clone(&released);
+                let seen = std::sync::Arc::clone(&seen);
+                std::thread::spawn(move || {
+                    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+                    // Read one full HTTP request (headers + Content-Length body).
+                    let mut raw: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let complete = loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break false,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                                    let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                                    if raw.len() >= head_end + 4 + len { break true; }
+                                }
+                            }
+                        }
+                    };
+                    if !complete { return; }
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    {
+                        let (lock, cv) = &*released;
+                        let mut flag = lock.lock().expect("gate lock");
+                        while !*flag {
+                            let (g, _) = cv.wait_timeout(flag, Duration::from_secs(15)).expect("gate wait");
+                            flag = g;
+                            if !*flag { break; }
+                        }
+                    }
+                    let content = "ARCHETYPE: Stub Alpha :: gated stub works :: balanced\nARCHETYPE: Stub Beta :: gated stub other :: risky\nVETO: Stub must not fail\nASK: Which stub?";
+                    let resp_body = serde_json::json!({"choices": [{"message": {"role": "assistant", "content": content}}]}).to_string();
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len()).as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+    }
+    let state_path = task2_unique_state_path("slowstart");
+    let state_str = state_path.to_string_lossy().into_owned();
+    let base_url = format!("http://127.0.0.1:{stub_port}/v1");
+    let mut server = Server::spawn(
+        &["serve", "--port", "0", "--empty", "--out", &state_str, "--provider", "openai-compat", "--base-url", &base_url, "--model", "stub-model"],
+        &[("PROSPECTOR_POINTWISE", "0")],
+    );
+    let port = server.port;
+    let start_result = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Slow stub goal","revision":0}"#)));
+        // Wait until the gated provider call is actually in flight.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !seen.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "stub never saw the start request");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Winning writer: save a note while start is in flight.
+        let (status, _, body) = http(port, "POST", "/api/session/finalize", &[], Some(br#"{"format":"decision","save_note":"WINNING NOTE","revision":0}"#));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(task2_json(&body)["note_saved"], true, "{body}");
+        {
+            let (lock, cv) = &*released;
+            *lock.lock().expect("gate lock") = true;
+            cv.notify_all();
+        }
+        handle.join().expect("start thread")
+    });
+    let (status, _, body) = start_result;
+    assert_eq!(status, 409, "slow start must conflict, not overwrite: {body}");
+    let conflict = task2_json(&body);
+    assert_eq!(conflict["revision"], 1, "{conflict}");
+    assert!(body.contains("WINNING NOTE"), "409 carries the newer workspace: {body}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["revision"], 1, "{ws}");
+    assert_eq!(ws["turn_history"].as_array().expect("turns").last().expect("note turn")["user_answer"], "WINNING NOTE", "{ws}");
+    assert!(ws["pending_probes"].as_array().expect("probes").is_empty(), "start must not have installed its session: {ws}");
+    server.shutdown();
+    let on_disk = std::fs::read_to_string(&state_path).expect("state file");
+    assert!(on_disk.contains("WINNING NOTE"), "{on_disk}");
+    assert!(!on_disk.contains("Slow stub goal"), "losing start must not overwrite disk: {on_disk}");
+    let _ = std::fs::remove_file(&state_path);
+}
+
+#[test]
+fn raw_out_guest_proposal_accept_does_not_deadlock_task2r3() {
+    // P1-A (Round 3): serving a RAW graph with `--out` (file-backed,
+    // session == None) and accepting a guest proposal must not
+    // re-lock the session mutex it already holds — tight 5s client
+    // timeouts turn any deadlock into a fast, loud failure instead
+    // of a hung suite, and the follow-up GET proves the server (and
+    // its mutation lock) is still alive.
+    let (raw_path, _graph) = task2_raw_graph_fixture("deadlock");
+    let raw_str = raw_path.to_string_lossy().into_owned();
+    let out_path = task2_unique_state_path("deadlock-out");
+    let out_str = out_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", &raw_str, "--port", "0", "--provider", "mock", "--out", &out_str], &[]);
+    let port = server.port;
+    let (status, _, body) = http_with_timeout(port, "GET", "/api/workspace", &[], None, 5);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert!(ws["session"].is_null(), "raw graph boot: no session: {ws}");
+    assert_eq!(ws["has_user_session"], true, "{ws}");
+    // Queue a decision-targeted guest proposal, then accept as host.
+    let (status, _, body) = http_with_timeout(port, "POST", "/api/guest-proposals", &[], Some(br#"{"decision_id":"d1","choice":"Alpha","answer":"Alpha"}"#), 5);
+    assert_eq!(status, 201, "{body}");
+    let proposal_id = task2_json(&body)["proposal"]["id"].as_str().expect("proposal id").to_string();
+    let accept_path = format!("/api/guest-proposals/{proposal_id}/accept");
+    let (status, _, body) = http_with_timeout(port, "POST", &accept_path, &[], Some(b"{}"), 5);
+    assert_eq!(status, 200, "accept must not deadlock on the session re-lock: {body}");
+    // The server (and its mutation lock) must still answer promptly.
+    let (status, _, body) = http_with_timeout(port, "GET", "/api/workspace", &[], None, 5);
+    assert_eq!(status, 200, "workspace GET after accept must return 200 within timeout: {body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["graph"]["modules"][0]["decisions"][0]["selected"], "Alpha", "accepted proposal applied: {ws}");
+    assert_eq!(ws["guest_proposals"].as_array().expect("proposals").iter().filter(|p| p["status"] == "accepted").count(), 1, "{ws}");
+    // --out received the persisted bare graph (no session envelope yet).
+    let on_disk = std::fs::read_to_string(&out_path).expect("--out persisted on accept");
+    assert!(on_disk.contains("\"selected\": \"Alpha\""), "accepted selection persisted to --out: {on_disk}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&raw_path);
+    let _ = std::fs::remove_file(&out_path);
 }

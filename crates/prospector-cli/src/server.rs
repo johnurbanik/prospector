@@ -31,7 +31,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,8 +40,8 @@ use prospector_core::elicitation::{
     ElicitationSessionState, GuestProposal, ProbeCard, SessionTurn, classify_answer_choice,
     refresh_session,
 };
-use prospector_core::epistemic::{ExpandedChoice, ProbeResponse, RelativeOddsBand};
-use prospector_core::models::{DecisionStatus, ProspectGraph};
+use prospector_core::epistemic::{ExpandedChoice, ProbeResponse};
+use prospector_core::models::{DecisionStatus, OrderedCheck, ProspectGraph};
 use prospector_core::workspace_solver::{WorkspaceSolver, refresh_border_label};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -118,6 +118,20 @@ struct Shared {
     mutation_lock: Mutex<()>,
     /// Per-token/IP proposal submission timestamps for rate limiting.
     proposal_rate: Mutex<BTreeMap<String, Vec<Instant>>>,
+    /// True when the workspace came from a user
+    /// `state.json`/`graph.json` (or a host `POST /api/session/start`
+    /// created it); false on the built-in demo placeholder / `--empty`
+    /// boot, so Studio v2 knows to show the Freeform Start screen.
+    has_user_session: AtomicBool,
+    /// Host provider defaults from `serve --provider/--model/--base-url`
+    /// (or a loaded session), inherited by `/api/session/*` calls
+    /// whose body omits them. The API key is never exposed in payloads.
+    default_provider: String,
+    default_model: Option<String>,
+    default_base_url: Option<String>,
+    default_api_key: Option<String>,
+    default_domain: String,
+    default_format: Mutex<Option<String>>,
 }
 
 pub(crate) const MAX_PENDING_PROPOSALS: usize = 64;
@@ -134,6 +148,13 @@ struct ServerConfig {
     tunnel: Option<String>,
     session: Option<ElicitationSessionState>,
     state_path: Option<PathBuf>,
+    has_user_session: bool,
+    default_provider: String,
+    default_model: Option<String>,
+    default_base_url: Option<String>,
+    default_api_key: Option<String>,
+    default_domain: String,
+    default_format: Option<String>,
 }
 
 /// Generate a random 128-bit capability token (32 hex chars) from OS
@@ -260,15 +281,27 @@ impl Drop for StateFileLock {
 /// then rename over the destination (with a Windows remove-retry).
 pub(crate) fn write_session_file(path: &std::path::Path, session: &ElicitationSessionState) -> Result<(), String> {
     let json = serde_json::to_string_pretty(session).map_err(|e| format!("serializing session: {e}"))?;
+    write_atomic_text(path, &format!("{json}\n"))
+}
+
+/// Atomically persist a bare ProspectGraph (pre-session `--out`
+/// targets and raw-graph-backed servers): same temp+rename dance
+/// as the session envelope writer.
+pub(crate) fn write_graph_file(path: &std::path::Path, graph: &ProspectGraph) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(graph).map_err(|e| format!("serializing graph: {e}"))?;
+    write_atomic_text(path, &format!("{json}\n"))
+}
+
+fn write_atomic_text(path: &std::path::Path, contents: &str) -> Result<(), String> {
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    std::fs::write(&tmp, format!("{json}\n"))
-        .map_err(|e| format!("writing session temp '{}': {e}", tmp.display()))?;
+    std::fs::write(&tmp, contents)
+        .map_err(|e| format!("writing temp '{}': {e}", tmp.display()))?;
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(_) => {
             let _ = std::fs::remove_file(path);
             std::fs::rename(&tmp, path)
-                .map_err(|e| format!("persisting session '{}': {e}", path.display()))
+                .map_err(|e| format!("persisting '{}': {e}", path.display()))
         }
     }
 }
@@ -283,23 +316,46 @@ fn parse_server_args(
     let mut host = "127.0.0.1".to_string();
     let mut mode = if share { ShareMode::Canvas } else { ShareMode::Local };
     let mut tunnel: Option<String> = None;
+    // Task 2 frictionless-start provider/domain defaults: inherited by
+    // `POST /api/session/*` when the request body omits them.
+    let mut provider_raw: Option<String> = None;
+    let mut model_raw: Option<String> = None;
+    let mut base_url_raw: Option<String> = None;
+    let mut api_key_raw: Option<String> = None;
+    let mut domain_raw: Option<String> = None;
+    let mut format_raw: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut empty = false;
+    const VALUE_FLAGS: [&str; 11] = ["--port", "--host", "--mode", "--tunnel", "--provider", "--model", "--base-url", "--api-key", "--domain", "--format", "--out"];
 
     while i < args.len() {
-        let arg = &args[i];
-        let inline = |name: &str| arg.strip_prefix(&format!("{name}=")).map(str::to_string);
-        if let Some(v) = inline("--port").or_else(|| inline("--host")).or_else(|| inline("--mode")).or_else(|| inline("--tunnel")) {
-            let kind = if arg.starts_with("--port") { "port" } else if arg.starts_with("--host") { "host" } else if arg.starts_with("--mode") { "mode" } else { "tunnel" };
-            match kind {
-                "port" => port = v.trim().parse().map_err(|_| format!("invalid --port '{v}'"))?,
-                "host" => host = v,
-                "mode" => mode = ShareMode::parse(&v)?,
-                _ => tunnel = Some(v),
+        let arg = args[i].clone();
+        if arg == "--empty" || arg.starts_with("--empty=") {
+            empty = !matches!(arg.strip_prefix("--empty=").unwrap_or(""), "false" | "0" | "no");
+            i += 1;
+            continue;
+        }
+        let inline_flag = VALUE_FLAGS.iter().find(|f| arg.starts_with(&format!("{f}=")));
+        if let Some(flag) = inline_flag {
+            let v = arg[flag.len() + 1..].to_string();
+            match *flag {
+                "--port" => port = v.trim().parse().map_err(|_| format!("invalid --port '{v}'"))?,
+                "--host" => host = v,
+                "--mode" => mode = ShareMode::parse(&v)?,
+                "--tunnel" => tunnel = Some(v),
+                "--provider" => provider_raw = Some(v),
+                "--model" => model_raw = Some(v),
+                "--base-url" => base_url_raw = Some(v),
+                "--api-key" => api_key_raw = Some(v),
+                "--domain" => domain_raw = Some(v),
+                "--format" => format_raw = Some(v),
+                _ => out_path = Some(PathBuf::from(v)),
             }
             i += 1;
             continue;
         }
         match arg.as_str() {
-            "--port" | "--host" | "--mode" | "--tunnel" => {
+            "--port" | "--host" | "--mode" | "--tunnel" | "--provider" | "--model" | "--base-url" | "--api-key" | "--domain" | "--format" | "--out" => {
                 let Some(v) = args.get(i + 1).filter(|n| !n.starts_with("--")) else {
                     return Err(format!("missing value for {arg}"));
                 };
@@ -307,7 +363,14 @@ fn parse_server_args(
                     "--port" => port = v.trim().parse().map_err(|_| format!("invalid --port '{v}'"))?,
                     "--host" => host = v.clone(),
                     "--mode" => mode = ShareMode::parse(v)?,
-                    _ => tunnel = Some(v.clone()),
+                    "--tunnel" => tunnel = Some(v.clone()),
+                    "--provider" => provider_raw = Some(v.clone()),
+                    "--model" => model_raw = Some(v.clone()),
+                    "--base-url" => base_url_raw = Some(v.clone()),
+                    "--api-key" => api_key_raw = Some(v.clone()),
+                    "--domain" => domain_raw = Some(v.clone()),
+                    "--format" => format_raw = Some(v.clone()),
+                    _ => out_path = Some(PathBuf::from(v)),
                 }
                 i += 2;
             }
@@ -338,17 +401,56 @@ fn parse_server_args(
         ));
     }
 
+    // Task 2: validate the optional serve-time defaults up front so a
+    // typo fails at boot, not on the first host turn.
+    let default_format: Option<String> = match &format_raw {
+        Some(raw) if !raw.trim().is_empty() => Some(OutputFormat::parse(raw)?.slug()),
+        _ => None,
+    };
+    if let Some(p) = provider_raw.as_deref().filter(|p| !p.trim().is_empty()) {
+        crate::llm_bridge::LlmProvider::new_with(p, model_raw.clone(), base_url_raw.clone(), api_key_raw.clone())?;
+    }
+    let explicit_domain: Option<String> = domain_raw.as_ref().map(|d| crate::canonical_domain(d)).filter(|d| !d.trim().is_empty());
+
     // PR #15: `serve <file>` accepts BOTH a raw ProspectGraph JSON and
     // a full ElicitationSessionState envelope (`state.json` with
     // pending probes / turn history / revision / proposals); the
     // envelope is kept whole so Studio edits persist back into it.
-    let (graph, session, state_path) = match &workspace {
+    // Task 2: `--out <state.json>` with no positional file resumes
+    // that file when it exists, else names the persistence target a
+    // later host `POST /api/session/start` will create; `--empty`
+    // boots a blank board instead of the built-in demo placeholder.
+    let (graph, session, mut state_path, has_user_session) = match &workspace {
         Some(path) => {
             let (g, s, p) = load_workspace_file(path)?;
-            (g, s, p)
+            (g, s, p, true)
         }
-        None => (crate::sample_check_graph(), None, None),
+        None => {
+            if let Some(out) = out_path.clone().filter(|p| p.exists()).as_ref() {
+                let (g, s, p) = load_workspace_file(out)?;
+                (g, s, p, true)
+            } else if empty {
+                let domain = explicit_domain.clone().unwrap_or_else(|| "general".to_string());
+                (prospector_core::elicitation::seed_session_graph(None, &domain, ""), None, out_path.clone(), false)
+            } else {
+                (crate::sample_check_graph(), None, out_path.clone(), false)
+            }
+        }
     };
+    // P1-4: an explicit `--out <path>` ALWAYS names the persistence
+    // target — even when <path> already existed as a raw graph (the
+    // loader returns no state_path for bare graphs, which previously
+    // silently dropped every later persist).
+    if out_path.is_some() {
+        state_path = out_path.clone();
+    }
+    let default_provider = provider_raw.clone()
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| session.as_ref().and_then(|s| (!s.provider.trim().is_empty()).then(|| s.provider.clone())))
+        .unwrap_or_else(|| "pi".to_string());
+    let default_domain = explicit_domain.clone()
+        .or_else(|| session.as_ref().and_then(|s| s.domain_pack.as_ref().map(|p| p.id.clone())))
+        .unwrap_or_else(|| graph.domain_id.clone());
 
     let tunnel = match tunnel.as_deref().map(str::trim) {
         None | Some("") | Some("none") => None,
@@ -376,7 +478,16 @@ fn parse_server_args(
 
     Ok((
         workspace,
-        ServerConfig { host, port, mode, token, graph, tunnel, session, state_path },
+        ServerConfig {
+            host, port, mode, token, graph, tunnel, session, state_path,
+            has_user_session,
+            default_provider,
+            default_model: model_raw,
+            default_base_url: base_url_raw,
+            default_api_key: api_key_raw,
+            default_domain,
+            default_format,
+        },
     ))
 }
 
@@ -561,6 +672,13 @@ fn run_server(config: &ServerConfig) -> Result<(), String> {
         guest_proposals: Mutex::new(initial_proposals),
         mutation_lock: Mutex::new(()),
         proposal_rate: Mutex::new(BTreeMap::new()),
+        has_user_session: AtomicBool::new(config.has_user_session),
+        default_provider: config.default_provider.clone(),
+        default_model: config.default_model.clone(),
+        default_base_url: config.default_base_url.clone(),
+        default_api_key: config.default_api_key.clone(),
+        default_domain: config.default_domain.clone(),
+        default_format: Mutex::new(config.default_format.clone()),
     });
 
     // Cap concurrent connections so a flood of slow/stalled clients cannot
@@ -898,10 +1016,12 @@ fn status_text(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "OK",
     }
@@ -1064,8 +1184,31 @@ fn tunnel_info(shared: &Shared) -> serde_json::Value {
 /// atomically and bump/return the revision; raw-graph servers only
 /// advance the in-memory revision guard. `bump=false` persists the
 /// proposal queue without invalidating a host's held revision.
+///
+/// LOCK DISCIPLINE (P1-A Round 3): this helper locks `shared.session`
+/// internally and `std::sync::Mutex` is NON-REENTRANT — callers must
+/// NEVER hold the session guard (or graph/queue guards) across a call
+/// here. Holding the workspace `mutation_lock` via `lock_workspace`
+/// is the expected/exclusive context. The guest-accept path once
+/// deadlocked by calling this with the session guard held.
 fn persist_workspace(shared: &Shared, graph: &ProspectGraph, proposals: Vec<GuestProposal>, bump: bool) -> Result<u64, String> {
     let Some(path) = &shared.state_path else {
+        // In-memory session (host-started without `--out`): keep the
+        // session envelope in lockstep with the atomic revision so
+        // later session-endpoint bumps can never go backwards.
+        if let Ok(mut guard) = shared.session.lock()
+            && let Some(sess) = guard.as_mut()
+        {
+            sess.graph = graph.clone();
+            sess.guest_proposals = proposals;
+            // P1-3: cached diagnostics must never go stale across a
+            // graph mutation — recompute before every persist.
+            sess.diagnostics = Some(WorkspaceSolver::new().analyze(graph));
+            if bump { sess.bump_revision(); }
+            let rev = sess.revision;
+            shared.revision.store(rev, Ordering::SeqCst);
+            return Ok(rev);
+        }
         if bump {
             return Ok(shared.revision.fetch_add(1, Ordering::SeqCst) + 1);
         }
@@ -1073,11 +1216,19 @@ fn persist_workspace(shared: &Shared, graph: &ProspectGraph, proposals: Vec<Gues
     };
     let mut guard = shared.session.lock().map_err(|_| "session lock poisoned".to_string())?;
     let Some(sess) = guard.as_mut() else {
-        if bump { return Ok(shared.revision.fetch_add(1, Ordering::SeqCst) + 1); }
+        // P1-4: file-backed but no session yet (raw graph / pre-start
+        // `--out`): graph edits still persist to the backing path as
+        // a bare graph; a later session start upgrades the same path
+        // to the full envelope via `persist_session_locked`.
+        if bump {
+            write_graph_file(path, graph)?;
+            return Ok(shared.revision.fetch_add(1, Ordering::SeqCst) + 1);
+        }
         return Ok(workspace_revision(shared));
     };
     sess.graph = graph.clone();
     sess.guest_proposals = proposals;
+    sess.diagnostics = Some(WorkspaceSolver::new().analyze(graph));
     if bump { sess.bump_revision(); }
     let rev = sess.revision;
     write_session_file(path, sess)?;
@@ -1094,9 +1245,14 @@ fn persist_workspace(shared: &Shared, graph: &ProspectGraph, proposals: Vec<Gues
 /// disk revisions are ignored (this process is ahead).
 fn reload_from_disk(shared: &Shared) {
     let Some(path) = &shared.state_path else { return };
-    let Ok((disk_graph, Some(disk_sess), _)) = load_workspace_file(path) else { return };
+    let Ok((disk_graph, Some(mut disk_sess), _)) = load_workspace_file(path) else { return };
     let current = workspace_revision(shared);
     if disk_sess.revision > current {
+        // P1-3: diagnostics cached on disk may predate the disk
+        // graph — recompute against the reloaded graph before
+        // anyone serves workspace/409 payloads from it.
+        disk_sess.diagnostics = Some(WorkspaceSolver::new().analyze(&disk_graph));
+        shared.has_user_session.store(true, Ordering::SeqCst);
         if let Ok(mut g) = shared.graph.lock() { *g = disk_graph; }
         if let Ok(mut s) = shared.session.lock() { *s = Some(disk_sess.clone()); }
         if let Ok(mut q) = shared.guest_proposals.lock() { *q = disk_sess.guest_proposals.clone(); }
@@ -1218,15 +1374,30 @@ fn workspace_payload(shared: &Shared, graph: &ProspectGraph) -> serde_json::Valu
         }
         ShareMode::Local | ShareMode::Canvas => {
             let graph_value = serde_json::to_value(graph).unwrap_or(serde_json::Value::Null);
+            // Task 2 + P1-3: top-level diagnostics are ALWAYS a
+            // fresh solver pass over the CURRENT graph (after disk
+            // reload or a winning edit) — a session-cached verdict
+            // can claim feasible:true over an infeasible graph.
+            // Plus the frictionless-start metadata Studio v2 keys
+            // its Freeform Start screen off.
+            let diagnostics = serde_json::to_value(WorkspaceSolver::new().analyze(graph)).unwrap_or(serde_json::Value::Null);
+            let default_format = shared.default_format.lock().map(|g| g.clone()).unwrap_or_default();
             serde_json::json!({
                 "graph": graph_value,
                 "session": session_value,
+                "diagnostics": diagnostics,
                 "pending_probes": pending,
                 "turn_history": turns,
                 "guest_proposals": proposals_snapshot(shared),
                 "revision": revision,
                 "tunnel": tunnel,
                 "mode": shared.mode.name(),
+                "has_user_session": shared.has_user_session.load(Ordering::SeqCst),
+                "default_provider": shared.default_provider,
+                "default_model": shared.default_model,
+                "default_base_url": shared.default_base_url,
+                "default_domain": shared.default_domain,
+                "default_format": default_format,
             })
         }
     }
@@ -1309,7 +1480,7 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
     // CSRF / media-type guards on every POST route: JSON Content-Type is
     // required in all modes; in Local mode a present Origin must also be
     // this server's own origin (cross-origin browser POSTs get 403).
-    if method == "POST" && (matches!(path, "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals") || path.starts_with("/api/guest-proposals/")) {
+    if method == "POST" && (matches!(path, "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals") || path.starts_with("/api/guest-proposals/") || path.starts_with("/api/session/")) {
         if shared.mode == ShareMode::Local && !origin_allowed(req, shared) {
             return error_json(403, "cross-origin POST rejected in local mode");
         }
@@ -1330,6 +1501,16 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
             return post_guest_proposal_decision(shared, parts[0], parts[1] == "accept");
         }
         return error_json(404, "not found");
+    }
+
+    // Task 2 host-only session lifecycle (start/step/finalize):
+    // strict host guards inside the handlers (403 for grill-us/soka
+    // guest tokens, Host/Origin/CSRF + JSON media-type in local mode).
+    if path.starts_with("/api/session/") {
+        if method != "POST" {
+            return error_json(405, "method not allowed");
+        }
+        return post_session_endpoint(req, shared, path);
     }
 
     match path {
@@ -1436,6 +1617,26 @@ fn graph_from_value(value: &serde_json::Value) -> Result<ProspectGraph, String> 
         b.label = refresh_border_label(&b.label, b.ceiling, b.ceiling);
     }
     Ok(graph)
+}
+
+/// Compile graph resolution: a bare graph is itself, a
+/// `{"graph": {...}, "format": ...}` wrapper unwraps, and a
+/// wrapper carrying only format/target (no graph) compiles the
+/// SAVED workspace. Stateless either way — no lock-workspace reload,
+/// no revision change, no disk write.
+fn compile_graph_from_body(req: &Request, shared: &Shared) -> Result<ProspectGraph, (u16, &'static str, Vec<u8>)> {
+    if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return graph_from_body(req, shared);
+    }
+    let text = std::str::from_utf8(&req.body).map_err(|_| error_json(400, "request body is not valid UTF-8"))?;
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| error_json(400, &format!("invalid JSON body: {e}")))?;
+    if value.get("modules").is_none() && value.get("id").is_none() && (value.get("format").is_some() || value.get("target").is_some()) && value.get("graph").is_none() {
+        if shared.mode == ShareMode::GrillUs {
+            return Err(error_json(403, "scoped guests must submit the graph to compile explicitly; the host workspace is not exposed"));
+        }
+        return shared.graph.lock().map(|g| g.clone()).map_err(|_| error_json(500, "workspace lock poisoned"));
+    }
+    graph_from_value(&value).map_err(|e| error_json(400, &format!("invalid ProspectGraph: {e}")))
 }
 
 fn diagnostics_with_graph(graph: &ProspectGraph) -> serde_json::Value {
@@ -1554,6 +1755,418 @@ fn soka_projection(g: &ProspectGraph) -> serde_json::Value {
         "mode": "soka",
         "mirror_prompts": mirror_prompts,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Task 2 host-only session lifecycle (`/api/session/start|step|finalize`)
+// ---------------------------------------------------------------------------
+
+/// Parse a request body as a JSON object (empty body = `{}`).
+fn session_json_object(req: &Request) -> Result<serde_json::Value, (u16, &'static str, Vec<u8>)> {
+    if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(serde_json::json!({}));
+    }
+    let text = std::str::from_utf8(&req.body).map_err(|_| error_json(400, "request body is not valid UTF-8"))?;
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| error_json(400, &format!("invalid JSON body: {e}")))?;
+    if !value.is_object() {
+        return Err(error_json(400, "session endpoints require a JSON object body"));
+    }
+    Ok(value)
+}
+
+fn body_string(value: &serde_json::Value, key: &str) -> Option<String> {
+    value.get(key).and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn body_string_list(value: &serde_json::Value, key: &str) -> Vec<String> {
+    match value.get(key) {
+        Some(serde_json::Value::Array(items)) => items.iter().filter_map(|i| i.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => Vec::new(),
+    }
+}
+
+/// Strict host-only guard for every `/api/session/*` endpoint:
+/// scoped guest modes (`grill-us`/`soka` capability-token holders)
+/// are always 403; local mode additionally re-checks the Host
+/// allowlist + same-origin Origin (CSRF) and requires a JSON
+/// Content-Type. Body size is already capped at the HTTP layer.
+fn session_host_guard(req: &Request, shared: &Shared) -> Result<(), (u16, &'static str, Vec<u8>)> {
+    if matches!(shared.mode, ShareMode::GrillUs | ShareMode::Soka) {
+        return Err(error_json(403, "session endpoints are host-only: guest capability tokens cannot start, step, or finalize the host session"));
+    }
+    if shared.mode == ShareMode::Local && !host_allowed(req, shared) {
+        return Err(error_json(403, "Host header is not allowlisted for local mode (expected 127.0.0.1, localhost, or [::1])"));
+    }
+    if shared.mode == ShareMode::Local && !origin_allowed(req, shared) {
+        return Err(error_json(403, "cross-origin POST rejected in local mode"));
+    }
+    if !has_json_content_type(req) {
+        return Err(error_json(415, "POST routes require Content-Type: application/json"));
+    }
+    Ok(())
+}
+
+/// Resolve provider wiring for a host session call: body overrides,
+/// then session-stored values (step/finalize inherit init settings),
+/// then the `serve --provider/--model/--base-url` defaults.
+fn resolve_provider_request(body: &serde_json::Value, shared: &Shared, state: Option<&ElicitationSessionState>) -> crate::ProviderRequest {
+    let state_provider = state.and_then(|s| (!s.provider.trim().is_empty()).then(|| s.provider.clone()));
+    crate::ProviderRequest {
+        provider: body_string(body, "provider").or(state_provider).or_else(|| Some(shared.default_provider.clone())),
+        model: body_string(body, "model").or_else(|| state.and_then(|s| s.model.clone())).or_else(|| shared.default_model.clone()),
+        base_url: body_string(body, "base_url").or_else(|| state.and_then(|s| s.base_url.clone())).or_else(|| shared.default_base_url.clone()),
+        api_key: body_string(body, "api_key").or_else(|| shared.default_api_key.clone()),
+    }
+}
+
+fn make_host_provider(body: &serde_json::Value, shared: &Shared, state: Option<&ElicitationSessionState>, final_turn: bool) -> Result<crate::llm_bridge::LlmProvider, String> {
+    let request = resolve_provider_request(body, shared, state);
+    let (fallback_provider, fallback_model, fallback_base_url, fallback_tool, fallback_pointwise, fallback_thinking) = match state {
+        Some(s) => (None, None, None, s.tool_calling, s.pointwise, s.thinking.clone()),
+        None => (None, None, None, false, false, None),
+    };
+    crate::make_provider_from_request(&request, fallback_provider, fallback_model, fallback_base_url, fallback_tool, fallback_pointwise, fallback_thinking, final_turn)
+}
+
+fn conflict_workspace_response(shared: &Shared, message: &str) -> (u16, &'static str, Vec<u8>) {
+    let graph = shared.graph.lock().map(|g| g.clone()).unwrap_or_else(|_| crate::sample_check_graph());
+    let mut payload = workspace_payload(shared, &graph);
+    if let serde_json::Value::Object(map) = &mut payload {
+        map.insert("error".to_string(), serde_json::json!(message));
+    } else {
+        payload = serde_json::json!({"error": message, "workspace": payload});
+    }
+    (409, "application/json", json_bytes(&payload))
+}
+
+/// Clone the live session, synthesizing a LOCAL candidate around a
+/// user-loaded raw graph when needed. Caller MUST hold the mutation
+/// guard. P2-2: synthesis is NOT stored into `shared.session` here —
+/// a candidate only becomes the live session when a mutation
+/// actually persists (`persist_session_locked`), so a failed (502)
+/// step on a raw-graph server leaves `shared.session` untouched.
+fn session_snapshot_locked(shared: &Shared) -> Option<ElicitationSessionState> {
+    if let Ok(guard) = shared.session.lock()
+        && let Some(sess) = guard.as_ref()
+    {
+        return Some(sess.clone());
+    }
+    if !shared.has_user_session.load(Ordering::SeqCst) {
+        return None;
+    }
+    let graph = shared.graph.lock().ok()?.clone();
+    let mut sess = ElicitationSessionState::new(graph, session_goal_of(shared));
+    sess.revision = workspace_revision(shared);
+    Some(sess)
+}
+
+fn session_goal_of(shared: &Shared) -> String {
+    shared.graph.lock().map(|g| g.vision_statement.clone()).unwrap_or_default()
+}
+
+/// Persist a host session mutation. Caller MUST hold the mutation
+/// guard (`lock_workspace`): writes the envelope atomically when
+/// backed by a file, then syncs graph/session/proposal slots and
+/// the atomic revision so every reader agrees.
+fn persist_session_locked(shared: &Shared, sess: &ElicitationSessionState) -> Result<u64, String> {
+    // P1-3: the persisted/live diagnostics cache always matches the
+    // graph being persisted (apply_turn refreshes too; recompute
+    // here so note-only and synthesized sessions cannot go stale).
+    let mut refreshed = sess.clone();
+    refreshed.diagnostics = Some(WorkspaceSolver::new().analyze(&refreshed.graph));
+    let sess = &refreshed;
+    if let Some(path) = &shared.state_path {
+        write_session_file(path, sess)?;
+    }
+    if let Ok(mut slot) = shared.graph.lock() { *slot = sess.graph.clone(); }
+    if let Ok(mut slot) = shared.session.lock() { *slot = Some(sess.clone()); }
+    if let Ok(mut slot) = shared.guest_proposals.lock() { *slot = sess.guest_proposals.clone(); }
+    shared.revision.store(sess.revision, Ordering::SeqCst);
+    shared.has_user_session.store(true, Ordering::SeqCst);
+    Ok(sess.revision)
+}
+
+fn post_session_endpoint(req: &Request, shared: &Shared, path: &str) -> (u16, &'static str, Vec<u8>) {
+    if let Err(resp) = session_host_guard(req, shared) {
+        return resp;
+    }
+    match path {
+        "/api/session/start" => post_session_start(req, shared),
+        "/api/session/step" => post_session_step(req, shared),
+        "/api/session/finalize" => post_session_finalize(req, shared),
+        _ => error_json(404, "not found"),
+    }
+}
+
+/// `POST /api/session/start`: Turn-0 init shared with CLI
+/// `session init` (`run_session_init_core`). The LLM completion runs
+/// BEFORE the mutation lock is taken; the lock then installs the new
+/// session, bumps the monotonic revision past every prior writer,
+/// and persists atomically when file-backed.
+fn post_session_start(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    let body = match session_json_object(req) { Ok(b) => b, Err(e) => return e };
+    let Some(goal) = body_string(&body, "goal") else {
+        return error_json(400, "session start requires a non-empty 'goal': describe what you are deciding in one sentence");
+    };
+    let format_slug: Option<String> = match body_string(&body, "format") {
+        Some(raw) => match OutputFormat::parse(&raw) { Ok(f) => Some(f.slug()), Err(e) => return error_json(400, &e) },
+        None => None,
+    };
+    let domain = body_string(&body, "domain").unwrap_or_else(|| shared.default_domain.clone());
+    if let Err(e) = crate::resolve_domain_pack(&domain, None) {
+        return error_json(400, &e);
+    }
+    let provider = match make_host_provider(&body, shared, None, false) { Ok(p) => p, Err(e) => return error_json(400, &e) };
+    // P1-2: snapshot the revision under lock BEFORE the (slow) Turn-0
+    // LLM call; a stale client revision 409s up front, and any writer
+    // landing mid-flight is caught after re-acquiring the lock below
+    // instead of being silently overwritten by this start.
+    let expected_revision = body.get("revision").and_then(|v| v.as_u64());
+    let start_rev = {
+        let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+        let current = workspace_revision(shared);
+        if let Some(exp) = expected_revision && exp != current {
+            return conflict_workspace_response(shared, &format!("stale revision {exp}: workspace is at revision {current} (re-load before starting)"));
+        }
+        current
+    };
+    let mut state = match crate::run_session_init_core(&goal, &domain, &provider, None, None, None) {
+        Ok(s) => s,
+        Err(e) => {
+            let saved_turns = shared.session.lock().map(|g| g.as_ref().map_or(0, |s| s.turn_history.len())).unwrap_or(0);
+            return (502, "application/json", json_bytes(&serde_json::json!({
+                "error": format!("provider '{}' failed to start the session: {e}. Your goal was not saved; check the provider is installed/authenticated (or use --provider mock) and retry.", provider.kind_name()),
+                "saved_turns": saved_turns,
+                "revision": workspace_revision(shared),
+                "retryable": true,
+            })));
+        }
+    };
+    let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+    let current = workspace_revision(shared);
+    if let Some(exp) = expected_revision && exp != current {
+        return conflict_workspace_response(shared, &format!("stale revision {exp}: workspace is at revision {current} (re-load before starting)"));
+    }
+    if current != start_rev {
+        return conflict_workspace_response(shared, &format!("workspace changed (revision {start_rev} -> {current}) while session start was running; the newer saved state was NOT overwritten — re-load and start again if intended"));
+    }
+    state.revision = current.saturating_add(1);
+    let graph = state.graph.clone();
+    if let Err(e) = persist_session_locked(shared, &state) {
+        return error_json(500, &format!("persisting session: {e}"));
+    }
+    if let Some(slug) = format_slug
+        && let Ok(mut slot) = shared.default_format.lock()
+    {
+        *slot = Some(slug);
+    }
+    (200, "application/json", json_bytes(&workspace_payload(shared, &graph)))
+}
+
+fn parse_ordered_check_extras(value: &serde_json::Value) -> Vec<OrderedCheck> {
+    let Some(items) = value.get("ordered_checks").and_then(|v| v.as_array()) else { return Vec::new() };
+    let mut out: Vec<OrderedCheck> = Vec::new();
+    for item in items {
+        let (label, rationale, id_hint) = match item {
+            serde_json::Value::String(s) => (s.trim().to_string(), String::new(), None),
+            serde_json::Value::Object(_) => (
+                ["label", "title", "text"].iter().find_map(|k| item.get(*k).and_then(|v| v.as_str())).unwrap_or("").trim().to_string(),
+                item.get("rationale").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+                item.get("id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            ),
+            _ => continue,
+        };
+        if label.is_empty() { continue; }
+        let mut id = id_hint.unwrap_or_else(|| prospector_core::elicitation::slugify(&label));
+        if out.iter().any(|c| c.id == id) { id = format!("{id}-{}", out.len() + 1); }
+        out.push(OrderedCheck { id, label, rationale, requires_options: Vec::new(), incompatible_options: Vec::new() });
+    }
+    out
+}
+
+/// `POST /api/session/step`: one host reply, applied immediately
+/// (never via the guest-proposal queue). The LLM completion runs
+/// OUTSIDE the mutation lock on a revision snapshot; the lock is
+/// re-acquired to verify no other writer moved the revision, apply
+/// the diff/extras, bump, and persist. Provider failure is a 502
+/// with saved state completely untouched.
+fn post_session_step(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    let body = match session_json_object(req) { Ok(b) => b, Err(e) => return e };
+    let expected_revision = body.get("revision").and_then(|v| v.as_u64());
+    let final_turn = body.get("final_turn").and_then(|v| v.as_bool()).unwrap_or(false);
+    let answer_raw = body.get("answer").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let choice_raw = body.get("choice").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let effective_answer = if !answer_raw.trim().is_empty() {
+        if !choice_raw.trim().is_empty() && !answer_raw.to_ascii_lowercase().contains(&choice_raw.trim().to_ascii_lowercase()) {
+            format!("{answer_raw} (choice: {})", choice_raw.trim())
+        } else {
+            answer_raw.clone()
+        }
+    } else {
+        choice_raw.clone()
+    };
+    let extras = crate::StepExtras {
+        combine_options: body_string_list(&body, "combine_options"),
+        merged_label: body_string(&body, "merged_label"),
+        decline_borders: body_string_list(&body, "decline_borders"),
+        ordered_checks: parse_ordered_check_extras(&body),
+    };
+    let has_extras = extras.combine_options.len() >= 2 || !extras.decline_borders.is_empty() || !extras.ordered_checks.is_empty();
+    if effective_answer.trim().is_empty() && !has_extras {
+        return error_json(400, "session step requires an 'answer' (or 'choice', or a structural combine/decline/ordered action)");
+    }
+    // Phase 1 (under lock): revision pre-check + snapshot.
+    let (snapshot, snapshot_revision) = {
+        let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+        let current = workspace_revision(shared);
+        if let Some(exp) = expected_revision && exp != current {
+            return conflict_workspace_response(shared, &format!("stale revision {exp}: workspace is at revision {current} (re-load before stepping)"));
+        }
+        let Some(sess) = session_snapshot_locked(shared) else {
+            return conflict_workspace_response(shared, "no active session: POST /api/session/start with a goal first");
+        };
+        if sess.stopped {
+            let graph = sess.graph.clone();
+            return (200, "application/json", json_bytes(&workspace_payload(shared, &graph)));
+        }
+        (sess, current)
+    };
+    // Phase 2 (no lock held): provider completion on the snapshot.
+    let provider = match make_host_provider(&body, shared, Some(&snapshot), final_turn) { Ok(p) => p, Err(e) => return error_json(400, &e) };
+    let prompt = crate::build_step_prompt_core(&snapshot, &effective_answer, final_turn);
+    let diff = match crate::complete_step_diff_core(&provider, &snapshot, &prompt) {
+        Ok(d) => d,
+        Err(e) => {
+            return (502, "application/json", json_bytes(&serde_json::json!({
+                "error": format!("provider '{}' failed; your reply was NOT applied and no saved turns were lost ({}) saved. Retry, or use Save reply and finish to keep your words verbatim. Details: {e}", provider.kind_name(), snapshot.turn_history.len()),
+                "saved_turns": snapshot.turn_history.len(),
+                "revision": snapshot_revision,
+                "retryable": true,
+            })));
+        }
+    };
+    // Phase 3 (under lock again): re-verify revision, apply, persist.
+    let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+    let current = workspace_revision(shared);
+    if let Some(exp) = expected_revision && exp != current {
+        return conflict_workspace_response(shared, &format!("stale revision {exp}: workspace is at revision {current} (re-load before stepping)"));
+    }
+    if current != snapshot_revision {
+        return conflict_workspace_response(shared, &format!("workspace changed (revision {snapshot_revision} -> {current}) while the provider was running; re-load and retry your reply"));
+    }
+    // P2-2: prefer the live session (proposal merges may have landed
+    // at the same revision); fall back to the Phase-1 local candidate
+    // only now that the LLM succeeded — `persist_session_locked`
+    // below is what stores it into `shared.session`.
+    let mut sess = session_snapshot_locked(shared).unwrap_or_else(|| snapshot.clone());
+    sess.revision = snapshot_revision;
+    let _selection = crate::apply_step_core(&mut sess, &effective_answer, diff, &extras);
+    crate::stamp_provider(&mut sess, &provider);
+    let graph = sess.graph.clone();
+    if let Err(e) = persist_session_locked(shared, &sess) {
+        return error_json(500, &format!("persisting session step: {e}"));
+    }
+    (200, "application/json", json_bytes(&workspace_payload(shared, &graph)))
+}
+
+/// `POST /api/session/finalize`: compile the requested format
+/// immediately. A `save_note` is recorded verbatim (revision-
+/// guarded, atomically persisted) BEFORE compiling so the note
+/// survives into the artifact; `polish: true` is best-effort — any
+/// provider failure falls back to the deterministic compile with a
+/// `polish_error` warning, so Finish never blocks the host.
+fn post_session_finalize(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    let body = match session_json_object(req) { Ok(b) => b, Err(e) => return e };
+    let format_raw = body_string(&body, "format")
+        .or_else(|| req.query.get("format").cloned().filter(|s| !s.trim().is_empty()))
+        .or_else(|| shared.default_format.lock().ok().and_then(|g| g.clone()))
+        .unwrap_or_else(|| "decision".to_string());
+    let _parsed_format = match OutputFormat::parse(&format_raw) { Ok(f) => f, Err(e) => return error_json(400, &e) };
+    let polish = body.get("polish").and_then(|v| v.as_bool()).unwrap_or(false);
+    let save_note = body.get("save_note").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(str::to_string);
+    let expected_revision = body.get("revision").and_then(|v| v.as_u64());
+    // Phase 1 (under lock): revision check + optional verbatim note.
+    let (snapshot, snapshot_revision, note_saved) = {
+        let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+        let current = workspace_revision(shared);
+        if let Some(exp) = expected_revision && exp != current {
+            return conflict_workspace_response(shared, &format!("stale revision {exp}: workspace is at revision {current} (re-load before finishing)"));
+        }
+        let mut sess_opt = session_snapshot_locked(shared);
+        let mut revision = current;
+        let mut note_saved = false;
+        if let Some(note) = &save_note {
+            // P2-1: even with NO live session (empty/raw-graph boot),
+            // a save_note initializes a minimal session around the
+            // current graph and records the note into it — persisted
+            // via `persist_session_locked` (which also stores it into
+            // `shared.session`) before `note_saved: true` is claimed.
+            let sess = sess_opt.get_or_insert_with(|| {
+                let graph = shared.graph.lock().map(|g| g.clone()).unwrap_or_else(|_| crate::sample_check_graph());
+                let mut s = ElicitationSessionState::new(graph, session_goal_of(shared));
+                s.revision = current;
+                s
+            });
+            sess.revision = current;
+            crate::record_host_note(sess, note);
+            match persist_session_locked(shared, sess) {
+                Ok(r) => { revision = r; note_saved = true; }
+                Err(e) => return error_json(500, &format!("persisting host note: {e}")),
+            }
+        }
+        let snapshot = match sess_opt {
+            Some(s) => s,
+            None => {
+                let graph = shared.graph.lock().map(|g| g.clone()).unwrap_or_else(|_| crate::sample_check_graph());
+                ElicitationSessionState::new(graph, String::new())
+            }
+        };
+        (snapshot, revision, note_saved)
+    };
+    // Phase 2 (no lock held): deterministic compile + optional polish.
+    let (compiled_format, deterministic) = match crate::compile_session_format(&snapshot, &format_raw) {
+        Ok(v) => v,
+        Err(e) => return error_json(400, &e),
+    };
+    let mut markdown = deterministic;
+    let mut polished = false;
+    let mut polish_error: Option<String> = None;
+    if polish && compiled_format != OutputFormat::AgentBundle {
+        match make_host_provider(&body, shared, Some(&snapshot), false) {
+            Ok(mut provider) => {
+                if provider.kind_name() == "mock" {
+                    polished = false;
+                } else {
+                    match crate::try_polish_report(&mut provider, &snapshot, &markdown) {
+                        Ok(body) => { markdown = body; polished = true; }
+                        Err(e) => polish_error = Some(e),
+                    }
+                }
+            }
+            Err(e) => polish_error = Some(format!("provider unavailable: {e}")),
+        }
+    }
+    if let Some(note) = &save_note
+        && compiled_format != OutputFormat::AgentBundle
+        && !markdown.contains(note.as_str())
+    {
+        markdown.push_str(&format!("\n\n## Host note (saved verbatim)\n\n{note}\n"));
+    }
+    let mut payload = serde_json::json!({
+        "format": compiled_format.slug(),
+        "markdown": markdown,
+        "output": markdown,
+        "polished": polished,
+        "note_saved": note_saved,
+        "revision": snapshot_revision,
+    });
+    if let Some(e) = polish_error
+        && let serde_json::Value::Object(map) = &mut payload
+    {
+        map.insert("polish_error".to_string(), serde_json::json!(e));
+    }
+    (200, "application/json", json_bytes(&payload))
 }
 
 /// PR #15 revisioned workspace write: `POST /api/workspace` with
@@ -1745,7 +2358,7 @@ fn apply_proposal_to_graph(graph: &mut ProspectGraph, proposal: &GuestProposal, 
         probe_id: probe.id.clone(),
         target_node_ids: probe.target_ids.clone(),
         choice,
-        strength: RelativeOddsBand::Noticeable3x,
+        strength: prospector_core::elicitation::strength_for_answer(choice, &proposal.answer),
         depends_condition: depends,
         spike_question: spike,
         bucket_allocation: None,
@@ -1818,9 +2431,17 @@ fn post_guest_proposal_decision(shared: &Shared, id: &str, accept: bool) -> (u16
         *slot = graph.clone();
     }
     let snapshot = proposals_snapshot(shared);
-    let revision = if shared.state_path.is_some() {
+    // P1-A deadlock fix: never call `persist_workspace` while holding
+    // the session guard — it re-locks `shared.session` internally.
+    // Session presence is stable here (this handler holds
+    // `mutation_lock` and every session-slot writer runs under it),
+    // so check presence guard-free, mutate under ONE guard when a
+    // session exists, drop that guard, and only then fall back to
+    // `persist_workspace` for the no-session arm.
+    let has_session = shared.session.lock().map(|g| g.is_some()).unwrap_or(false);
+    let revision = if shared.state_path.is_some() && has_session {
         let mut guard = match shared.session.lock() { Ok(g) => g, Err(_) => return error_json(500, "session lock poisoned") };
-        match guard.as_mut() {
+        let accepted: Option<u64> = match guard.as_mut() {
             Some(sess) => {
                 sess.graph = graph.clone();
                 sess.guest_proposals = snapshot;
@@ -1846,17 +2467,35 @@ fn post_guest_proposal_decision(shared: &Shared, id: &str, accept: bool) -> (u16
                     });
                     let _ = refresh_session(sess);
                 }
+                // P1-3: decision-targeted accepts skip refresh_session
+                // — recompute so the persisted cache matches the graph.
+                sess.diagnostics = Some(WorkspaceSolver::new().analyze(&graph));
                 sess.bump_revision();
                 let rev = sess.revision;
                 match write_session_file(shared.state_path.as_deref().expect("state_path checked"), sess) {
-                    Ok(()) => { shared.revision.store(rev, Ordering::SeqCst); rev }
+                    Ok(()) => { shared.revision.store(rev, Ordering::SeqCst); Some(rev) }
                     Err(e) => return error_json(500, &format!("persisting accepted proposal: {e}")),
                 }
             }
-            None => match persist_workspace(shared, &graph, proposals_snapshot(shared), true) {
-                Ok(r) => r,
-                Err(e) => return error_json(500, &e),
-            },
+            None => None,
+        };
+        match accepted {
+            Some(rev) => rev,
+            None => {
+                // Presence changed under us (defensive; mutation_lock
+                // makes this unreachable in practice) — the guard is
+                // DROPPED before persist_workspace re-locks it.
+                drop(guard);
+                match persist_workspace(shared, &graph, proposals_snapshot(shared), true) {
+                    Ok(r) => r,
+                    Err(e) => return error_json(500, &e),
+                }
+            }
+        }
+    } else if shared.state_path.is_some() {
+        match persist_workspace(shared, &graph, proposals_snapshot(shared), true) {
+            Ok(r) => r,
+            Err(e) => return error_json(500, &e),
         }
     } else {
         match persist_workspace(shared, &graph, snapshot, true) {
@@ -1976,7 +2615,7 @@ fn post_compile(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) 
             "grill-us guests may preview human formats but cannot export the agent bundle",
         );
     }
-    let graph = match graph_from_body(req, shared) {
+    let graph = match compile_graph_from_body(req, shared) {
         Ok(g) => g,
         Err(e) => return e,
     };
@@ -2127,6 +2766,7 @@ mod tests {
             graph: Mutex::new(graph.clone()), mode: ShareMode::GrillUs, token: None, bound_port: 7432,
             session: Mutex::new(Some(sess)), state_path: None, revision: AtomicU64::new(7),
             tunnel: None, proposal_counter: AtomicU64::new(0), guest_proposals: Mutex::new(vec![]), mutation_lock: Mutex::new(()), proposal_rate: Mutex::new(BTreeMap::new()),
+            has_user_session: AtomicBool::new(true), default_provider: "mock".to_string(), default_model: None, default_base_url: None, default_api_key: None, default_domain: "general".to_string(), default_format: Mutex::new(None),
         };
         let payload = workspace_payload(&shared, &graph);
         assert_eq!(payload["pending_probes"].as_array().map(|a| a.len()), Some(1), "{payload}");
@@ -2182,6 +2822,7 @@ mod tests {
             graph: Mutex::new(sess.graph.clone()), mode: ShareMode::Local, token: None, bound_port: 7432,
             session: Mutex::new(Some(sess.clone())), state_path: Some(path.clone()), revision: AtomicU64::new(rev),
             tunnel: None, proposal_counter: AtomicU64::new(0), guest_proposals: Mutex::new(sess.guest_proposals.clone()), mutation_lock: Mutex::new(()), proposal_rate: Mutex::new(BTreeMap::new()),
+            has_user_session: AtomicBool::new(true), default_provider: "mock".to_string(), default_model: None, default_base_url: None, default_api_key: None, default_domain: "general".to_string(), default_format: Mutex::new(None),
         };
         // External writer advanced disk to rev 9 with a new graph+proposal.
         let mut external = ElicitationSessionState::new(crate::sample_check_graph(), "external");

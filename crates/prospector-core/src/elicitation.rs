@@ -5040,6 +5040,49 @@ pub fn classify_answer_choice(answer: &str, probe: Option<&ProbeCard>) -> Expand
     derive_choice_with_probe(answer, probe).0
 }
 
+/// Explicit confidence-strength keyword in free text, when the user
+/// actually stated one (`strongly`, `10x`, `decisive`, `noticeable`,
+/// `3x`, `even odds`/`1x`). Plain prose with no such keyword yields
+/// `None` — freeform answers carry NO fabricated strength badge.
+///
+/// P1-B (Round 3): matching is on WHOLE ASCII words only, never
+/// substrings — `indecisive` must not match `decisive`, `Armstrong`
+/// must not match `strong` — and a keyword negated within the two
+/// preceding words (`not strong`, `not decisive`) does not count.
+pub fn explicit_strength_from_text(answer: &str) -> Option<RelativeOddsBand> {
+    let normalized = answer.replace('\u{00d7}', "x").to_ascii_lowercase();
+    let tokens: Vec<&str> = normalized.split(|c: char| !(c.is_ascii_alphanumeric() || c == '+')).filter(|t| !t.is_empty()).collect();
+    let negated = |idx: usize| -> bool {
+        tokens[idx.saturating_sub(2)..idx].iter().any(|t| matches!(*t, "not" | "no" | "never" | "isn" | "nt"))
+    };
+    let stated = |needles: &[&str]| -> bool {
+        tokens.iter().enumerate().any(|(i, t)| needles.contains(t) && !negated(i))
+    };
+    if stated(&["decisive", "decisively", "30x", "30+"]) {
+        Some(RelativeOddsBand::Decisive30xPlus)
+    } else if stated(&["strong", "strongly", "10x"]) {
+        Some(RelativeOddsBand::Strong10x)
+    } else if stated(&["noticeable", "noticeably", "3x"]) {
+        Some(RelativeOddsBand::Noticeable3x)
+    } else if stated(&["1x"]) || tokens.windows(2).enumerate().any(|(i, w)| w == ["even", "odds"] && !negated(i + 1)) {
+        Some(RelativeOddsBand::Even1x)
+    } else {
+        None
+    }
+}
+
+/// Strength to store for one answered probe: recognized expanded
+/// choices keep the default noticeable band; plain freeform prose
+/// carries `None` unless the user explicitly stated a strength
+/// keyword (never a fabricated `noticeable (3x)` on freeform text).
+pub fn strength_for_answer(choice: ExpandedChoice, answer: &str) -> Option<RelativeOddsBand> {
+    if choice == ExpandedChoice::FreeformResponse {
+        explicit_strength_from_text(answer)
+    } else {
+        Some(RelativeOddsBand::Noticeable3x)
+    }
+}
+
 fn probe_side_labels(label: &str) -> Vec<String> {
     label.split(" / ").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
@@ -5495,7 +5538,7 @@ pub fn apply_turn(state: &mut ElicitationSessionState, answer: &str, mut diff: G
     if let Some(p) = &pending {
         state.graph.probe_history.push(ProbeResponse {
             probe_id: p.id.clone(), target_node_ids: p.target_ids.clone(), choice,
-            strength: RelativeOddsBand::Noticeable3x, depends_condition: depends,
+            strength: strength_for_answer(choice, answer), depends_condition: depends,
             spike_question: spike, bucket_allocation: None, notes: answer.to_string(),
         });
     }
@@ -7460,5 +7503,60 @@ mod tests {
         assert!(facts.constraints_or_vetoes.is_empty(), "reasoning veto leaked: {:?}", facts.constraints_or_vetoes);
         assert!(facts.archetypes.is_empty(), "reasoning archetype leaked: {:?}", facts.archetypes);
         assert_eq!(facts.caps_or_borders.len(), 1);
+    }
+
+    #[test]
+    fn freeform_prose_carries_no_fabricated_strength_p1_1() {
+        // P1-1 (Task 2 Round 2): plain freeform prose must store NO
+        // strength band — never a fabricated noticeable (3x).
+        let card = base_probe("p1".to_string(), ElicitationMoveKind::SpaceSplitter, "Which tray method?".to_string(), "r".to_string(), "Alpha tray", "Beta tray", vec![], None, 1.0, vec![], BTreeMap::new());
+        let mut state = ElicitationSessionState::new(empty_graph(), "dinner");
+        state.pending_probe = Some(card.clone());
+        state.pending_probe_bundle = vec![card];
+        apply_turn(&mut state, "the kitchen light works best in the mornings", GraphDiff::default());
+        let last = state.graph.probe_history.last().expect("probe response recorded");
+        assert_eq!(last.choice, ExpandedChoice::FreeformResponse, "plain prose is freeform: {last:?}");
+        assert_eq!(last.strength, None, "freeform prose must not fabricate noticeable (3x): {last:?}");
+        // An explicitly stated strength keyword IS recorded.
+        let card2 = base_probe("p2".to_string(), ElicitationMoveKind::SpaceSplitter, "Which tray method?".to_string(), "r".to_string(), "Alpha tray", "Beta tray", vec![], None, 1.0, vec![], BTreeMap::new());
+        state.pending_probe = Some(card2.clone());
+        state.pending_probe_bundle = vec![card2];
+        apply_turn(&mut state, "I strongly feel the mornings matter most", GraphDiff::default());
+        let last2 = state.graph.probe_history.last().expect("second response");
+        assert_eq!(last2.choice, ExpandedChoice::FreeformResponse, "{last2:?}");
+        assert_eq!(last2.strength, Some(RelativeOddsBand::Strong10x), "explicit 'strongly' keyword recorded: {last2:?}");
+        // Recognized choices keep the default noticeable band.
+        assert_eq!(strength_for_answer(ExpandedChoice::PreferA, "Alpha tray"), Some(RelativeOddsBand::Noticeable3x));
+        assert_eq!(explicit_strength_from_text("nothing stated here"), None);
+        // P1-B (Round 3): substring lookalikes and negations must
+        // NEVER attach a strength — whole ASCII words only.
+        assert_eq!(explicit_strength_from_text("I feel indecisive about Armstrong"), None, "indecisive/Armstrong substrings must not match decisive/strong");
+        assert_eq!(explicit_strength_from_text("not strong at all"), None);
+        assert_eq!(explicit_strength_from_text("not decisive, barely"), None);
+        assert_eq!(explicit_strength_from_text("never noticeable, honestly"), None);
+        assert_eq!(explicit_strength_from_text("a strongly held view"), Some(RelativeOddsBand::Strong10x));
+        assert_eq!(explicit_strength_from_text("decisive, no question"), Some(RelativeOddsBand::Decisive30xPlus));
+        // End-to-end through apply_turn: the Astra repro sentence.
+        let card3 = base_probe("p3".to_string(), ElicitationMoveKind::SpaceSplitter, "Which tray method?".to_string(), "r".to_string(), "Alpha tray", "Beta tray", vec![], None, 1.0, vec![], BTreeMap::new());
+        state.pending_probe = Some(card3.clone());
+        state.pending_probe_bundle = vec![card3];
+        apply_turn(&mut state, "I feel indecisive about Armstrong", GraphDiff::default());
+        let last3 = state.graph.probe_history.last().expect("third response");
+        assert_eq!(last3.choice, ExpandedChoice::FreeformResponse, "{last3:?}");
+        assert_eq!(last3.strength, None, "indecisive/Armstrong prose carries no fabricated strength: {last3:?}");
+    }
+
+    #[test]
+    fn probe_response_strength_serde_backcompat_p1_1() {
+        // Legacy JSON WITH a strength field still loads as Some(..);
+        // a missing field loads as None (no fabricated default), and
+        // None serializes without the key at all (toml stands in for
+        // JSON here — prospector-core stays serde_json-free).
+        let legacy: ProbeResponse = toml::from_str("probe_id = \"p1\"\nchoice = \"prefer_a\"\nstrength = \"noticeable3x\"\n").expect("legacy strength loads");
+        assert_eq!(legacy.strength, Some(RelativeOddsBand::Noticeable3x));
+        let modern: ProbeResponse = toml::from_str("probe_id = \"p1\"\nchoice = \"freeform_response\"\n").expect("missing strength loads as None");
+        assert_eq!(modern.strength, None);
+        let text = toml::to_string(&modern).expect("serialize");
+        assert!(!text.contains("strength"), "None strength omitted on serialize: {text}");
     }
 }
