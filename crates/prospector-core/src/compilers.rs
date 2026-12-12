@@ -16,7 +16,7 @@ use crate::models::{
     ProspectGraph, ScenarioTest,
 };
 use crate::morphology::{MorphologicalField, MorphologicalPropagationResult, NaryIncompatibility};
-use crate::workspace_solver::{WorkspaceDiagnostics, board_conflict_descriptions};
+use crate::workspace_solver::WorkspaceDiagnostics;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentModuleTask {
@@ -1736,15 +1736,29 @@ fn board_check_state_by_label(view: &BoardView) -> BTreeMap<String, BoardNodeSta
 }
 
 fn board_title(graph: &ProspectGraph) -> String {
-    if graph.title.trim().is_empty() { "Untitled board".to_string() } else { graph.title.trim().to_string() }
+    // Gate 5 #10: one title policy shared with Studio's local report —
+    // a default "Prospector Session" title shows the stated goal.
+    let title = graph.title.trim();
+    let vision = graph.vision_statement.trim();
+    let raw = if title == "Prospector Session" && !vision.is_empty() {
+        vision
+    } else if title.is_empty() {
+        "Untitled board"
+    } else {
+        title
+    };
+    clean_text(raw)
 }
 
 fn board_node_line(node: &BoardNode) -> String {
     let text = node.text.trim();
-    if node.detail.trim().is_empty() || node.detail.trim() == text {
-        text.to_string()
+    let detail = node.detail.trim();
+    // Gate 5 #10: a detail that only repeats the note (or the
+    // synthesized "To verify: <note>" warrant detail) is suppressed.
+    if detail.is_empty() || detail == text || detail == format!("To verify: {text}") {
+        clean_text(text)
     } else {
-        format!("{text} \u{2014} {}", node.detail.trim())
+        format!("{} \u{2014} {}", clean_text(text), clean_text(detail))
     }
 }
 
@@ -1753,7 +1767,7 @@ fn board_items(view: &BoardView, pred: impl Fn(&BoardNode) -> bool) -> Vec<Strin
 }
 
 fn board_connections(view: &BoardView) -> Vec<String> {
-    let text_of = |id: &str| view.nodes.iter().find(|n| n.id == id).map(|n| n.text.trim().to_string());
+    let text_of = |id: &str| view.nodes.iter().find(|n| n.id == id).map(|n| clean_text(n.text.trim()));
     let mut out = Vec::new();
     for edge in &view.edges {
         if let (Some(a), Some(b)) = (text_of(&edge.a), text_of(&edge.b)) {
@@ -1763,14 +1777,376 @@ fn board_connections(view: &BoardView) -> Vec<String> {
     out
 }
 
+/// Gate 5 #9: the export's `Conflicts to resolve` covers board edge
+/// conflicts AND live solver conflicts (budget/limit overruns, schedule
+/// windows, rule/choice collisions) in plain language — the same set
+/// Studio shows on the board, so a Finish never hides an active overrun.
 fn board_conflicts_for(graph: &ProspectGraph, view: &BoardView) -> Vec<String> {
+    let mut tmp = graph.clone();
     if graph.board_nodes.is_empty() && !view.nodes.is_empty() {
-        let mut tmp = graph.clone();
         tmp.board_nodes = view.nodes.clone();
         tmp.board_edges = view.edges.clone();
-        board_conflict_descriptions(&tmp)
+    }
+    let diagnostics = crate::workspace_solver::WorkspaceSolver::new().analyze(&tmp);
+    plain_conflict_lines(&tmp, &diagnostics)
+}
+
+const TOKEN_WORDS: &[(&str, &str)] = &[
+    ("lora", "LoRa"), ("ble", "BLE"), ("wifi", "Wi-Fi"), ("lipo", "LiPo"), ("lifepo4", "LiFePO4"),
+    ("socl2", "Li-SOCl2"), ("lisocl2", "Li-SOCl2"), ("li", "Li"), ("cr2032", "CR2032"),
+    ("ip67", "IP67"), ("ip65", "IP65"), ("mah", "mAh"), ("ui", "UI"),
+];
+
+/// `premium_hall` -> `Premium hall` (mirrors Studio's `prettyPhrase`).
+pub fn pretty_phrase(s: &str) -> String {
+    s.split(['_', '-'])
+        .filter(|p| !p.is_empty())
+        .enumerate()
+        .map(|(i, p)| {
+            let low = p.to_lowercase();
+            if let Some((_, word)) = TOKEN_WORDS.iter().find(|(k, _)| *k == low) {
+                return (*word).to_string();
+            }
+            if p.chars().all(|c| c.is_ascii_digit()) {
+                return p.to_string();
+            }
+            if i == 0 {
+                let mut chars = low.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            } else {
+                low
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_class_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Humanize identifier-like tokens for people (mirrors Studio's
+/// `cleanText`): `dim=opt` pairs become `Dim = Opt`, and bare
+/// `snake_case` words become `Snake case`.
+pub fn clean_text(s: &str) -> String {
+    // Pass 1: ([A-Za-z][A-Za-z0-9_-]*)=([A-Za-z0-9][A-Za-z0-9_-]*)
+    let chars: Vec<char> = s.chars().collect();
+    let mut pass1 = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphabetic() {
+            let mut j = i;
+            while j < chars.len() && is_class_char(chars[j]) {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '=' && j + 1 < chars.len() && chars[j + 1].is_ascii_alphanumeric() {
+                let mut k = j + 1;
+                while k < chars.len() && is_class_char(chars[k]) {
+                    k += 1;
+                }
+                let lhs: String = chars[i..j].iter().collect();
+                let rhs: String = chars[j + 1..k].iter().collect();
+                pass1.push_str(&pretty_phrase(&lhs));
+                pass1.push_str(" = ");
+                pass1.push_str(&pretty_phrase(&rhs));
+                i = k;
+                continue;
+            }
+        }
+        pass1.push(chars[i]);
+        i += 1;
+    }
+    // Pass 2: whole ASCII words matching [a-z][a-z0-9]*(_[a-z0-9]+)+
+    let is_snake = |w: &str| {
+        let b = w.as_bytes();
+        if b.is_empty() || !b[0].is_ascii_lowercase() || !w.contains('_') || w.ends_with('_') || w.contains("__") {
+            return false;
+        }
+        w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    let mut out = String::with_capacity(pass1.len());
+    let mut word = String::new();
+    for c in pass1.chars() {
+        if is_word_char(c) {
+            word.push(c);
+        } else {
+            if !word.is_empty() {
+                out.push_str(&if is_snake(&word) { pretty_phrase(&word) } else { std::mem::take(&mut word) });
+                word.clear();
+            }
+            out.push(c);
+        }
+    }
+    if !word.is_empty() {
+        out.push_str(&if is_snake(&word) { pretty_phrase(&word) } else { word });
+    }
+    out
+}
+
+/// Plain-language text with solver jargon removed (Studio `sanitizePlain`).
+fn plain_text(s: &str) -> String {
+    let mut out = clean_text(s);
+    for w in ["ResourceBorder", "MorphologyLock", "QuickXplain", "STNU", "CrossConsistency"] {
+        out = out.replace(w, "");
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn group_thousands(int_part: &str) -> String {
+    let (sign, digits) = match int_part.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", int_part),
+    };
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{sign}{out}")
+}
+
+/// en-US number with grouping and at most two decimals (Studio `fmtNum`).
+pub fn fmt_num(v: f64) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    if v.fract() == 0.0 {
+        return group_thousands(&format!("{v:.0}"));
+    }
+    let fixed = format!("{v:.2}");
+    let trimmed = fixed.trim_end_matches('0').trim_end_matches('.');
+    match trimmed.split_once('.') {
+        Some((int_part, frac)) => format!("{}.{frac}", group_thousands(int_part)),
+        None => group_thousands(trimmed),
+    }
+}
+
+fn fmt_amount(v: f64, unit: &str) -> String {
+    let u = unit.trim();
+    let n = fmt_num(v);
+    if n.is_empty() {
+        return String::new();
+    }
+    let lower = u.to_ascii_lowercase();
+    if lower.contains("usd") || lower.contains("dollar") || u.contains('$') {
+        format!("${n}")
+    } else if u.is_empty() {
+        n
     } else {
-        board_conflict_descriptions(graph)
+        format!("{n} {}", clean_text(u))
+    }
+}
+
+fn border_haystack(b: &crate::workspace_solver::BorderStatus) -> String {
+    format!("{} {} {}", b.unit, b.label, b.id).to_ascii_lowercase()
+}
+
+fn border_is_money(b: &crate::workspace_solver::BorderStatus) -> bool {
+    let h = border_haystack(b);
+    ["usd", "dollar", "$", "budget", "cost", "bom"].iter().any(|k| h.contains(k))
+}
+
+fn border_is_time(b: &crate::workspace_solver::BorderStatus) -> bool {
+    let h = border_haystack(b);
+    ["week", "day", "month", "hour", "minute", "schedule", "deadline", "timeline", "horizon", "milestone"].iter().any(|k| h.contains(k))
+}
+
+fn border_pretty(b: &crate::workspace_solver::BorderStatus) -> String {
+    let cleaned = clean_text(&b.label);
+    let cut = cleaned.split_once("<=").map(|(head, _)| head).unwrap_or(&cleaned);
+    let t = cut.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.is_empty() { pretty_phrase(if b.id.is_empty() { "limit" } else { &b.id }) } else { t }
+}
+
+fn border_effective_limit(b: &crate::workspace_solver::BorderStatus) -> f64 {
+    if b.hard_limit { b.ceiling } else { b.stretch_ceiling.unwrap_or(b.ceiling) }
+}
+
+/// Plain-language conflicts for the board exports (Gate 5 #9/#14/#15).
+/// Mirrors Studio's `allConflicts` set so the board, the Finish draft
+/// status, the local report and the compiled Markdown always agree.
+pub fn plain_conflict_lines(graph: &ProspectGraph, diag: &WorkspaceDiagnostics) -> Vec<String> {
+    use crate::workspace_solver::BorderState;
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, line: String| {
+        if !line.trim().is_empty() && !out.contains(&line) {
+            out.push(line);
+        }
+    };
+    // 1. Board edge conflicts, keyed by relation + endpoint ids.
+    let mut seen_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for edge in &graph.board_edges {
+        let kind = format!("{:?}", edge.kind);
+        let key = if edge.kind == crate::models::BoardEdgeKind::Clash {
+            (kind, edge.a.clone().min(edge.b.clone()), edge.a.clone().max(edge.b.clone()))
+        } else {
+            (kind, edge.a.clone(), edge.b.clone())
+        };
+        if !seen_edges.insert(key) {
+            continue;
+        }
+        let (Some(a), Some(b)) = (graph.board_node(&edge.a), graph.board_node(&edge.b)) else { continue };
+        let active = crate::models::board_node_active;
+        match edge.kind {
+            crate::models::BoardEdgeKind::Clash if active(a) && active(b) => {
+                push(&mut out, format!("\u{201c}{}\u{201d} conflicts with \u{201c}{}\u{201d}", clean_text(a.text.trim()), clean_text(b.text.trim())));
+            }
+            crate::models::BoardEdgeKind::Need if active(a) && matches!(b.state, BoardNodeState::Park | BoardNodeState::Drop) && edge.a != edge.b => {
+                push(&mut out, format!("\u{201c}{}\u{201d} requires set-aside/ruled-out item \u{201c}{}\u{201d}", clean_text(a.text.trim()), clean_text(b.text.trim())));
+            }
+            _ => {}
+        }
+    }
+    // 2. Resource borders over their limit.
+    let mut over_ids: Vec<String> = Vec::new();
+    let mut has_time = false;
+    for b in &diag.resource_borders {
+        let limit0 = if b.state == BorderState::Stretch { b.ceiling } else { border_effective_limit(b) };
+        let mut total_draw = b.total_draw;
+        let mut state = b.state;
+        if !matches!(b.state, BorderState::Overrun | BorderState::TailRisk | BorderState::Stretch) {
+            if diag.feasible {
+                continue;
+            }
+            let locked_cost: f64 = graph
+                .morphology_commitments
+                .option_costs
+                .iter()
+                .filter(|c| c.border_id == b.id && graph.morphology_commitments.locked.get(&c.dimension) == Some(&c.option))
+                .map(|c| c.upper)
+                .sum();
+            let committed = if locked_cost > 0.0 { locked_cost + b.fixed_draw } else { 0.0 };
+            if committed <= limit0 {
+                continue;
+            }
+            total_draw = committed;
+            state = BorderState::Overrun;
+        }
+        over_ids.push(b.id.clone());
+        let limit = if state == BorderState::Stretch { b.ceiling } else { border_effective_limit(b) };
+        let committed = if total_draw > 0.0 {
+            total_draw
+        } else if b.total_lower > 0.0 {
+            b.total_lower
+        } else if b.state == state {
+            b.exact_minimum_ceiling.unwrap_or(limit)
+        } else {
+            total_draw
+        };
+        let time = border_is_time(b);
+        if time {
+            has_time = true;
+        }
+        let label_or_id = if b.label.is_empty() { b.id.to_ascii_lowercase() } else { b.label.to_ascii_lowercase() };
+        let noun = if border_is_money(b) && label_or_id.contains("budget") { "Budget".to_string() } else { border_pretty(b) };
+        let line = if time {
+            format!("Timeline exceeds deadline ({} committed vs {} limit)", fmt_amount(committed, &b.unit), fmt_amount(limit, &b.unit))
+        } else {
+            format!("{noun} limit exceeded ({} committed vs {} limit)", fmt_amount(committed, &b.unit), fmt_amount(limit, &b.unit))
+        };
+        push(&mut out, line);
+    }
+    // 3. Other solver conflicts (rules, locks, nogoods ...), keyed by members.
+    let mut seen_members: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut time_conflict = false;
+    if !diag.feasible {
+        for c in &diag.conflicts {
+            let ids: Vec<&str> = c.members.iter().map(|m| m.id.as_str()).collect();
+            if !ids.is_empty() && ids.iter().all(|id| id.starts_with("board:")) {
+                continue;
+            }
+            if !ids.is_empty() && ids.iter().all(|id| id.starts_with("time:")) {
+                time_conflict = true;
+                continue;
+            }
+            if ids.iter().any(|id| id.strip_prefix("cap:").is_some_and(|bid| over_ids.iter().any(|o| o == bid))) {
+                continue;
+            }
+            let mut key: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+            key.sort();
+            if !seen_members.insert(key) {
+                continue;
+            }
+            let labels: Vec<String> = c.members.iter().filter(|m| !m.id.0.starts_with("board:")).map(|m| plain_text(&m.label)).filter(|l| !l.is_empty()).collect();
+            if labels.is_empty() {
+                continue;
+            }
+            push(&mut out, format!("These cannot all hold together: {}", labels.join("; ")));
+        }
+    }
+    // 4. Contradictory schedule windows, in plain words.
+    let not_dc = diag.temporal.as_ref().is_some_and(|t| !t.dynamically_controllable);
+    if (not_dc || time_conflict) && !has_time {
+        push(&mut out, schedule_conflict_text(graph, diag));
+    }
+    if !diag.feasible && out.is_empty() {
+        push(&mut out, "This plan cannot work as drawn \u{2014} something needs to change.".to_string());
+    }
+    out
+}
+
+/// The schedule windows implicated in a temporal conflict (ids of
+/// `graph.temporal_links`, in a stable order).
+pub fn implicated_temporal_link_ids(graph: &ProspectGraph, diag: &WorkspaceDiagnostics) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut add = |id: &str| {
+        if graph.temporal_links.iter().any(|l| l.id == id) && !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+    };
+    if !diag.feasible {
+        for c in &diag.conflicts {
+            for m in &c.members {
+                if let Some(id) = m.id.0.strip_prefix("time:") {
+                    add(id);
+                }
+            }
+        }
+    }
+    if let Some(t) = &diag.temporal {
+        for s in &t.squeezed_contingencies {
+            add(&s.link_id);
+        }
+        if let Some(cycle) = &t.negative_cycle {
+            for l in &graph.temporal_links {
+                if cycle.contains(&l.source_event) && cycle.contains(&l.target_event) {
+                    add(&l.id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn schedule_conflict_text(graph: &ProspectGraph, diag: &WorkspaceDiagnostics) -> String {
+    let ids = implicated_temporal_link_ids(graph, diag);
+    let parts: Vec<String> = ids
+        .iter()
+        .filter_map(|id| graph.temporal_links.iter().find(|l| &l.id == id))
+        .map(|l| {
+            format!(
+                "\u{201c}{}\u{201d} ({} to {}: {}\u{2013}{})",
+                pretty_phrase(&l.id),
+                pretty_phrase(&l.source_event),
+                pretty_phrase(&l.target_event),
+                fmt_num(l.lower),
+                fmt_num(l.upper)
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        "The schedule windows on this board can\u{2019}t all be met.".to_string()
+    } else {
+        format!("Schedule windows can\u{2019}t all be met \u{2014} {}", parts.join(" vs "))
     }
 }
 
@@ -1799,9 +2175,9 @@ fn board_to_check_lines(graph: &ProspectGraph, view: &BoardView) -> Vec<String> 
             continue;
         }
         numbered += 1;
-        let mut line = format!("{numbered}. {}", check.label.trim());
+        let mut line = format!("{numbered}. {}", clean_text(check.label.trim()));
         if !check.rationale.trim().is_empty() && check.rationale.trim() != check.label.trim() {
-            line.push_str(&format!(" \u{2014} {}", check.rationale.trim()));
+            line.push_str(&format!(" \u{2014} {}", clean_text(check.rationale.trim())));
         }
         lines.push(line);
     }
@@ -1882,9 +2258,9 @@ fn render_checklist(graph: &ProspectGraph) -> String {
         if check_states.get(&norm_label(&check.label)).is_some_and(|st| *st != BoardNodeState::Open) {
             continue;
         }
-        let mut task = check.label.trim().to_string();
+        let mut task = clean_text(check.label.trim());
         if !check.rationale.trim().is_empty() && check.rationale.trim() != check.label.trim() {
-            task.push_str(&format!(" \u{2014} {}", check.rationale.trim()));
+            task.push_str(&format!(" \u{2014} {}", clean_text(check.rationale.trim())));
         }
         tasks.push(task);
     }
@@ -2678,6 +3054,47 @@ mod tests {
             let out = render_output_format(&g, &format);
             assert!(!out.contains("provisional compute_or_assay_cost_usd"), "{format:?} leaked provisional reject:\n{out}");
             assert!(!out.contains("compute_or_assay_cost_usd"), "{format:?} leaked raw border id:\n{out}");
+        }
+    }
+
+    #[test]
+    fn gate5_board_exports_include_solver_conflicts_and_humanize() {
+        use crate::models::{BoardNode, BoardNodeKind, BoardNodeState};
+        use crate::morphology::{MorphologicalDimension, OptionCost};
+        // #9: a chosen $165 hall over a $100 budget is listed in all layouts.
+        let mut g: ProspectGraph = toml::from_str("id = \"g5\"\ntitle = \"Prospector Session\"").expect("minimal graph");
+        g.vision_statement = "Choose a venue for the local fair".to_string();
+        g.resource_borders.push(ResourceBorder { provisional: false, id: "budget_usd".to_string(), label: "Budget <= 100 USD".to_string(), ceiling: 100.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None });
+        g.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "venue".to_string(), label: "Venue".to_string(), options: vec!["premium_hall".to_string(), "Library annex".to_string()] }], incompatibilities: vec![] });
+        g.morphology_commitments.locked.insert("venue".to_string(), "premium_hall".to_string());
+        for (o, c) in [("premium_hall", 165.0), ("Library annex", 40.0)] {
+            g.morphology_commitments.option_costs.push(OptionCost { dimension: "venue".to_string(), option: o.to_string(), border_id: "budget_usd".to_string(), lower: c, upper: c });
+        }
+        g.board_nodes.push(BoardNode { id: "q".to_string(), kind: BoardNodeKind::Check, state: BoardNodeState::Open, text: "Can the venue lend tables?".to_string(), detail: "To verify: Can the venue lend tables?".to_string(), x: 0.0, y: 0.0, source_ref: None });
+        for format in [OutputFormat::DecisionNote, OutputFormat::Outline, OutputFormat::Checklist] {
+            let out = render_output_format(&g, &format);
+            assert!(out.starts_with("# Choose a venue for the local fair\n"), "{format:?} title policy:\n{out}");
+            assert!(out.contains("## Conflicts to resolve") && out.contains("Budget limit exceeded ($165 committed vs $100 limit)"), "{format:?} omits overrun:\n{out}");
+            assert!(!out.contains("To verify"), "{format:?} repeats the check:\n{out}");
+            assert!(out.ends_with("\n") && !out.ends_with("\n\n"), "{format:?} newline policy");
+        }
+        assert_eq!(clean_text("Locked venue=premium_hall and wifi_link"), "Locked Venue = Premium hall and Wi-Fi link");
+        assert_eq!(fmt_num(1234.5), "1,234.5");
+        assert_eq!(fmt_num(165.0), "165");
+    }
+
+    #[test]
+    fn gate5_schedule_windows_export_in_plain_words() {
+        use crate::solvers::stnu::{LinkKind, TemporalLink};
+        let mut g: ProspectGraph = toml::from_str("id = \"g5t\"\ntitle = \"Reserve a venue\"").expect("minimal graph");
+        for (id, lo, hi) in [("allow_for_setup", 12.0, 20.0), ("opening_deadline", 1.0, 8.0)] {
+            g.temporal_links.push(TemporalLink { id: id.to_string(), source_event: "get_approval".to_string(), target_event: "event_opens".to_string(), lower: lo, upper: hi, kind: LinkKind::Requirement });
+        }
+        let out = render_output_format(&g, &OutputFormat::DecisionNote);
+        assert!(out.contains("Schedule windows can\u{2019}t all be met"), "{out}");
+        assert!(out.contains("\u{201c}Allow for setup\u{201d} (Get approval to Event opens: 12\u{2013}20)"), "{out}");
+        for jargon in ["negative cycle", "contingenc", "Requirement network"] {
+            assert!(!out.contains(jargon), "jargon {jargon}: {out}");
         }
     }
 }

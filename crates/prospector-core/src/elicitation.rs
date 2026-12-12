@@ -3322,17 +3322,32 @@ fn board_apply_text_edit(graph: &mut ProspectGraph, node: &BoardNode, derived_te
                 }
             }
         }
+        // Gate 5 #3/#4: a `border:<id>` sticky binds to exactly that
+        // border (never by a shared label or number). An updated text
+        // that states a number wins over a stale detail; a detail edit
+        // applies only when the text did not carry a new ceiling.
+        let bound_border_id = source.strip_prefix("border:").map(str::to_string);
+        let text_parsed = if text_changed { parse_number_unit(&text) } else { None };
         for border in &mut graph.resource_borders {
-            if board_norm_text(&border.label) == derived_norm {
-                if text_changed {
-                    border.label = text.clone();
-                }
-                if detail_changed
-                    && let Some(parsed) = parse_number_unit(&detail)
-                {
-                    border.ceiling = parsed.value;
-                    border.unit = parsed.unit.clone();
-                }
+            let bound = match &bound_border_id {
+                Some(id) => border.id == *id,
+                None => board_norm_text(&border.label) == derived_norm,
+            };
+            if !bound {
+                continue;
+            }
+            if text_changed {
+                border.label = text.clone();
+            }
+            if let Some(parsed) = &text_parsed
+                && parsed.unit.eq_ignore_ascii_case(&border.unit)
+            {
+                border.ceiling = parsed.value;
+            } else if detail_changed
+                && let Some(parsed) = parse_number_unit(&detail)
+            {
+                border.ceiling = parsed.value;
+                border.unit = parsed.unit.clone();
             }
         }
         if detail_changed {
@@ -6169,9 +6184,9 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
             format!("Boundary case: when {} \u{2014} must the outcome '{}' hold as a veto invariant?", stim_text, truncate(&expected_clean, 160))
         };
         let boundary_natural = if duplicates_stimulus {
-            format!("Edge case to settle: when {} \u{2014} must that always hold, or does it depend on the situation? If it depends, what context would change the answer?", truncate(&sc.stimulus, 160))
+            format!("Edge case to settle: when {} \u{2014} must that always hold, or would some situation change it (and which)?", truncate(&sc.stimulus, 160))
         } else {
-            format!("Edge case to settle: when {}, must we always follow through \u{2014} {} \u{2014} or does it depend on the situation? If it depends, what context would change the answer?", truncate(&sc.stimulus, 160), truncate(&expected_clean, 160))
+            format!("Edge case to settle: when {}, must we always follow through \u{2014} {} \u{2014} or would some situation change it (and which)?", truncate(&sc.stimulus, 160), truncate(&expected_clean, 160))
         };
         probes.push(with_natural(base_probe(
             base, ElicitationMoveKind::BoundaryScenario,

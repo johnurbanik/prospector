@@ -834,6 +834,9 @@ fn workspace_session_directive_replace_and_reset_task4() {
     let mut imported_graph = started["graph"].clone();
     imported_graph["title"] = serde_json::json!("Imported Session Board");
     imported_graph["vision_statement"] = serde_json::json!("Imported session goal");
+    // Gate 5 #11: a started session now persists its displayed
+    // transcript; an imported envelope brings its own (none here).
+    imported_graph["board_messages"] = serde_json::json!([]);
     let mut imported_session = started["session"].clone();
     imported_session["goal"] = serde_json::json!("Imported session goal");
     imported_session["turn_history"] = serde_json::json!([
@@ -1455,5 +1458,182 @@ fn raw_out_guest_proposal_accept_does_not_deadlock_task2r3() {
     assert!(on_disk.contains("\"selected\": \"Alpha\""), "accepted selection persisted to --out: {on_disk}");
     server.shutdown();
     let _ = std::fs::remove_file(&raw_path);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn messy_board_workspace_then_step_bootstraps_preserving_board_task5() {
+    // Task 5 (2a): a messy-list / blank board saved with
+    // `reset_session: true` promotes seamlessly into a live
+    // conversation: the following step bootstraps from the posted
+    // board (no 409 "no active session") and preserves the user's
+    // stickies at their exact coordinates.
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty"], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let mut graph = task2_json(&body)["graph"].clone();
+    graph["title"] = serde_json::json!("Messy board task5");
+    graph["vision_statement"] = serde_json::json!("Messy planning list");
+    graph["board_nodes"] = serde_json::json!([
+        {"id": "messy-alpha", "kind": "idea", "state": "open", "text": "Alpha riverside workshop", "detail": "", "x": 111, "y": 222},
+        {"id": "messy-beta", "kind": "idea", "state": "lead", "text": "Beta studio build", "detail": "", "x": 444, "y": 222},
+        {"id": "messy-check", "kind": "check", "state": "open", "text": "Verify river access", "detail": "", "x": 777, "y": 222},
+    ]);
+    // A fresh Studio board (`emptyGraph`) is not yet board-synced.
+    graph["board_initialized"] = serde_json::json!(false);
+    graph["board_edges"] = serde_json::json!([{"a": "messy-alpha", "b": "messy-check", "kind": "link"}]);
+    graph["board_messages"] = serde_json::json!([{"by": "me", "body": "Messy list"}]);
+    let payload = serde_json::json!({"graph": graph, "revision": 0, "reset_session": true}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "messy board save: {body}");
+    assert_eq!(task2_json(&body)["revision"], 1, "{body}");
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(br#"{"answer":"I prefer the riverside workshop","revision":1}"#));
+    assert_eq!(status, 200, "board-first step must not 409: {body}");
+    let stepped = task2_json(&body);
+    assert!(!stepped["session"].is_null(), "step bootstraps a live session: {stepped}");
+    assert_eq!(stepped["has_user_session"], true, "{stepped}");
+    assert_eq!(stepped["turn_history"].as_array().expect("turns").len(), 1, "{stepped}");
+    assert!(body.contains("Messy list"), "board messages preserved through the step: {body}");
+    let nodes = stepped["graph"]["board_nodes"].as_array().expect("board nodes").clone();
+    // Shut the server down BEFORE asserting on collected values: a
+    // panicking assert would otherwise orphan the child holding
+    // cargo's pipe open.
+    server.shutdown();
+    for (id, text, x, y) in [
+        ("messy-alpha", "Alpha riverside workshop", 111.0f64, 222.0f64),
+        ("messy-beta", "Beta studio build", 444.0, 222.0),
+        ("messy-check", "Verify river access", 777.0, 222.0),
+    ] {
+        let node = nodes.iter().find(|n| n["id"] == id).unwrap_or_else(|| panic!("sticky {id} lost in step: {stepped}"));
+        assert_eq!(node["text"], text, "{node}");
+        assert_eq!(node["x"].as_f64(), Some(x), "coordinates must survive the step: {node}");
+        assert_eq!(node["y"].as_f64(), Some(y), "coordinates must survive the step: {node}");
+    }
+}
+
+#[test]
+fn challenge_step_after_stopped_returns_probe_without_fake_turn_task5() {
+    // Task 5 (2b): `Challenge me` / `Ask about this` after the
+    // elicitation previously stopped still returns a real,
+    // focus-targeted challenge probe — without recording a fake
+    // user turn for the click itself.
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty"], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Plan a riverside workshop"}"#));
+    assert_eq!(status, 200, "{body}");
+    let started = task2_json(&body);
+    assert_eq!(started["revision"], 1, "{started}");
+    // Force the stopped state (as EIG convergence would leave it).
+    let mut stopped_session = started["session"].clone();
+    stopped_session["stopped"] = serde_json::json!(true);
+    stopped_session["pending_probe"] = serde_json::Value::Null;
+    stopped_session["pending_probe_bundle"] = serde_json::json!([]);
+    stopped_session["stop_reason"] = serde_json::json!("settled for now");
+    let payload = serde_json::json!({"graph": started["graph"], "revision": 1, "session": stopped_session}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["revision"], 2, "{body}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let turns_before = task2_json(&body)["turn_history"].as_array().expect("turns").len();
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(br#"{"challenge":true,"focus":["Alpha riverside workshop"],"revision":2}"#));
+    assert_eq!(status, 200, "challenge after stopped must step, not stall: {body}");
+    let challenged = task2_json(&body);
+    assert_eq!(challenged["session"]["stopped"], false, "challenge un-stops the session: {challenged}");
+    let pending = challenged["pending_probes"].as_array().expect("pending probes");
+    assert!(!pending.is_empty(), "challenge returns a probe: {challenged}");
+    let first = &pending[0];
+    let probe_text = format!("{}{}", first["question"].as_str().unwrap_or(""), first["natural_question"].as_str().unwrap_or(""));
+    assert!(probe_text.contains("Alpha riverside workshop"), "challenge probe targets the focus: {first}");
+    assert_eq!(challenged["turn_history"].as_array().expect("turns").len(), turns_before, "challenge clicks record no fake turn: {challenged}");
+    // A real reply to the challenge probe lands normally afterwards.
+    let rev = challenged["revision"].as_u64().expect("revision");
+    let answer_body = serde_json::json!({"answer": "A riverside venue would change my mind", "revision": rev}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(answer_body.as_bytes()));
+    assert_eq!(status, 200, "reply after challenge: {body}");
+    let final_turns = task2_json(&body)["turn_history"].as_array().expect("turns").len();
+    server.shutdown();
+    assert_eq!(final_turns, turns_before + 1);
+}
+
+#[test]
+fn accepted_freeform_guest_proposal_lands_on_board_task5() {
+    // Task 5 (4): a free-form Studio guest suggestion accepted by
+    // the host appears as a sticky on the host board.
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty"], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "POST", "/api/guest-proposals", &[], Some(br#"{"answer":"Riverside backup venue suggestion"}"#));
+    assert_eq!(status, 201, "{body}");
+    let proposal_id = task2_json(&body)["proposal"]["id"].as_str().expect("proposal id").to_string();
+    let accept_path = format!("/api/guest-proposals/{proposal_id}/accept");
+    let (status, _, body) = http(port, "POST", &accept_path, &[], Some(b"{}"));
+    assert_eq!(status, 200, "accept: {body}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    let texts: Vec<String> = ws["graph"]["board_nodes"].as_array().expect("board nodes").iter().filter_map(|n| n["text"].as_str().map(str::to_string)).collect();
+    server.shutdown();
+    assert!(texts.iter().any(|t| t == "Riverside backup venue suggestion"), "accepted guest suggestion on the board: {texts:?}");
+}
+
+#[test]
+fn guest_decisions_are_revision_guarded_bump_and_record_events_gate5() {
+    // Gate 5 #1/#12: a decision carrying a stale `revision` 409s with the
+    // winning workspace (graph + revision together); accept AND reject
+    // each advance the revision once, append a persisted transcript event
+    // and return the full workspace payload. Gate 5 #11: a started
+    // session persists its displayed transcript (goal + ONE prompt).
+    let out_path = task2_unique_state_path("gate5-decisions");
+    let out_str = out_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty", "--out", &out_str], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Choose a workshop venue"}"#));
+    assert_eq!(status, 200, "{body}");
+    let started = task2_json(&body);
+    let bm = started["graph"]["board_messages"].as_array().expect("start transcript persisted").clone();
+    assert_eq!(bm.len(), 2, "goal + exactly one prompt: {bm:?}");
+    assert_eq!(bm[0]["by"], "me");
+    assert_eq!(bm[1]["by"], "guide");
+    let rev0 = started["revision"].as_u64().expect("revision");
+    let mut ids = Vec::new();
+    for answer in ["Garden terrace as a backup", "Bring extra lanterns"] {
+        let body = format!(r#"{{"answer":"{answer}"}}"#);
+        let (status, _, resp) = http(port, "POST", "/api/guest-proposals", &[], Some(body.as_bytes()));
+        assert_eq!(status, 201, "{resp}");
+        ids.push(task2_json(&resp)["proposal"]["id"].as_str().expect("id").to_string());
+    }
+    // Stale decision: 409 with the current workspace, nothing decided.
+    let stale = format!(r#"{{"revision":{}}}"#, rev0 + 7);
+    let (status, _, body) = http(port, "POST", &format!("/api/guest-proposals/{}/reject", ids[1]), &[], Some(stale.as_bytes()));
+    assert_eq!(status, 409, "{body}");
+    let conflict = task2_json(&body);
+    assert_eq!(conflict["revision"].as_u64(), Some(rev0), "{conflict}");
+    assert!(conflict["graph"].is_object(), "conflict carries the winning graph: {conflict}");
+    assert!(conflict["guest_proposals"].as_array().expect("queue").iter().all(|p| p["status"] == "pending"), "{conflict}");
+    // Accept at the current revision.
+    let cur = format!(r#"{{"revision":{rev0}}}"#);
+    let (status, _, body) = http(port, "POST", &format!("/api/guest-proposals/{}/accept", ids[0]), &[], Some(cur.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let accepted = task2_json(&body);
+    assert_eq!(accepted["revision"].as_u64(), Some(rev0 + 1), "{accepted}");
+    assert!(accepted["diagnostics"].is_object() && accepted["guest_proposals"].is_array(), "full workspace payload: {accepted}");
+    let cards = accepted["graph"]["board_nodes"].as_array().expect("nodes").len();
+    // Reject (empty body stays compatible) still bumps once, adds no card.
+    let (status, _, body) = http(port, "POST", &format!("/api/guest-proposals/{}/reject", ids[1]), &[], Some(b"{}"));
+    assert_eq!(status, 200, "{body}");
+    let rejected = task2_json(&body);
+    assert_eq!(rejected["revision"].as_u64(), Some(rev0 + 2), "reject advances the revision: {rejected}");
+    assert_eq!(rejected["graph"]["board_nodes"].as_array().expect("nodes").len(), cards, "reject adds no card");
+    // Both decision events survive a reload from disk.
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    let events: Vec<String> = ws["graph"]["board_messages"].as_array().expect("messages").iter().filter(|m| m["by"] == "event").map(|m| m["body"].as_str().unwrap_or("").to_string()).collect();
+    assert!(events.iter().any(|e| e.starts_with("Added guest suggestion")), "{events:?}");
+    assert!(events.iter().any(|e| e.starts_with("Dismissed guest suggestion")), "{events:?}");
+    let disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out_path).expect("state file")).expect("json");
+    assert_eq!(disk["revision"].as_u64(), Some(rev0 + 2), "disk revision matches");
+    server.shutdown();
     let _ = std::fs::remove_file(&out_path);
 }

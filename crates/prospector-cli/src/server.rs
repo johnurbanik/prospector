@@ -37,11 +37,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prospector_core::compilers::{OutputFormat, compile_agent_bundle, render_output_format};
 use prospector_core::elicitation::{
-    ElicitationSessionState, GuestProposal, ProbeCard, SessionTurn, classify_answer_choice,
-    ensure_board_populated, refresh_session, sync_board_from_graph, sync_graph_from_board,
+    ElicitationMoveKind, ElicitationSessionState, GraphDiff, GuestProposal, ProbeCard, SessionTurn,
+    apply_diff, classify_answer_choice, ensure_board_populated, refresh_session,
+    sync_board_from_graph, sync_graph_from_board,
 };
 use prospector_core::epistemic::{ExpandedChoice, ProbeResponse};
-use prospector_core::models::{DecisionStatus, OrderedCheck, ProspectGraph};
+use prospector_core::models::{
+    BoardMessage, BoardNode, BoardNodeKind, BoardNodeState, DecisionStatus, OrderedCheck, ProspectGraph,
+};
 use prospector_core::workspace_solver::{WorkspaceSolver, refresh_border_label};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -1503,7 +1506,7 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
             return post_clear_decided_proposals(shared);
         }
         if parts.len() == 2 && matches!(parts[1], "accept" | "reject") {
-            return post_guest_proposal_decision(shared, parts[0], parts[1] == "accept");
+            return post_guest_proposal_decision(req, shared, parts[0], parts[1] == "accept");
         }
         return error_json(404, "not found");
     }
@@ -1872,7 +1875,9 @@ fn session_snapshot_locked(shared: &Shared) -> Option<ElicitationSessionState> {
 }
 
 fn session_goal_of(shared: &Shared) -> String {
-    shared.graph.lock().map(|g| g.vision_statement.clone()).unwrap_or_default()
+    shared.graph.lock().map(|g| {
+        if g.vision_statement.trim().is_empty() { g.title.clone() } else { g.vision_statement.clone() }
+    }).unwrap_or_default()
 }
 
 /// Persist a host session mutation. Caller MUST hold the mutation
@@ -1962,6 +1967,18 @@ fn post_session_start(req: &Request, shared: &Shared) -> (u16, &'static str, Vec
         return conflict_workspace_response(shared, &format!("workspace changed (revision {start_rev} -> {current}) while session start was running; the newer saved state was NOT overwritten — re-load and start again if intended"));
     }
     state.revision = current.saturating_add(1);
+    // Gate 5 #11: persist the transcript Studio displays (goal + ONE
+    // follow-up prompt) so initial adoption and reload render the same
+    // single prompt instead of falling back to every pending probe.
+    if state.graph.board_messages.is_empty() {
+        state.graph.board_messages.push(BoardMessage { by: "me".to_string(), body: goal.clone() });
+        if let Some(first) = state.pending_probes().first() {
+            let prompt = probe_prompt_text(first);
+            if !prompt.trim().is_empty() {
+                state.graph.board_messages.push(BoardMessage { by: "guide".to_string(), body: prompt });
+            }
+        }
+    }
     let graph = state.graph.clone();
     if let Err(e) = persist_session_locked(shared, &state) {
         return error_json(500, &format!("persisting session: {e}"));
@@ -1972,6 +1989,25 @@ fn post_session_start(req: &Request, shared: &Shared) -> (u16, &'static str, Vec
         *slot = Some(slug);
     }
     (200, "application/json", json_bytes(&workspace_payload(shared, &graph)))
+}
+
+/// Studio's displayed rendering of one probe (mirrors `probeText`):
+/// the natural question plus any concrete option labels it omits.
+fn probe_prompt_text(probe: &ProbeCard) -> String {
+    let natural = probe.natural_question.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let mut q = natural.unwrap_or(probe.question.trim()).to_string();
+    if q.is_empty() {
+        return q;
+    }
+    let a = probe.option_a_label.trim();
+    let b = probe.option_b_label.trim();
+    if !a.is_empty() && a != "Option A" && !q.contains(a) {
+        q.push_str(&format!("\nA \u{2014} {a}"));
+    }
+    if !b.is_empty() && b != "Option B" && !q.contains(b) {
+        q.push_str(&format!("\nB \u{2014} {b}"));
+    }
+    q
 }
 
 fn parse_ordered_check_extras(value: &serde_json::Value) -> Vec<OrderedCheck> {
@@ -1993,6 +2029,55 @@ fn parse_ordered_check_extras(value: &serde_json::Value) -> Vec<OrderedCheck> {
         out.push(OrderedCheck { id, label, rationale, requires_options: Vec::new(), incompatible_options: Vec::new() });
     }
     out
+}
+
+/// Deterministic challenge probe for `Challenge me` / `Ask about this`:
+/// focused on the selected board text when given, otherwise on the
+/// leading idea, otherwise on the plan's governing assumption.
+fn challenge_probe_for(sess: &ElicitationSessionState, focus: &[String], revision: u64) -> ProbeCard {
+    let focus_clean: Vec<String> = focus.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let lead_text = sess.graph.board_nodes.iter()
+        .find(|n| matches!(n.state, BoardNodeState::Lead) && !n.text.trim().is_empty())
+        .or_else(|| sess.graph.board_nodes.iter().find(|n| matches!(n.state, BoardNodeState::Open) && !n.text.trim().is_empty()))
+        .map(|n| n.text.trim().to_string());
+    let (question, target_text) = if focus_clean.len() >= 2 {
+        (format!("What would make you switch from \u{201c}{}\u{201d} to \u{201c}{}\u{201d} \u{2014} or prove both are still worth keeping?", focus_clean[0], focus_clean[1]), focus_clean[0].clone())
+    } else if let Some(target) = focus_clean.first().cloned().or(lead_text) {
+        (format!("What would have to be true for \u{201c}{target}\u{201d} to work \u{2014} and what would change your mind?"), target)
+    } else {
+        ("What assumption is this plan resting on \u{2014} and what would change your mind?".to_string(), String::new())
+    };
+    let slug = prospector_core::elicitation::slugify(&target_text);
+    let slug_short: String = slug.chars().take(32).collect();
+    let id = if slug_short.is_empty() {
+        format!("challenge-{}-{revision}", sess.turn_history.len())
+    } else {
+        format!("challenge-{}-{revision}-{slug_short}", sess.turn_history.len())
+    };
+    let target_ids = sess.graph.board_nodes.iter()
+        .find(|n| n.text.trim() == target_text)
+        .map(|n| vec![n.id.clone()])
+        .unwrap_or_default();
+    let mut probe = ProbeCard {
+        id,
+        kind: ElicitationMoveKind::HiddenWarrant,
+        question: question.clone(),
+        rationale: "Challenge this assumption".to_string(),
+        option_a_label: "Option A".to_string(),
+        option_b_label: "Option B".to_string(),
+        expanded_options: Vec::new(),
+        natural_question: Some(question),
+        target_ids,
+        target_dimension: None,
+        cognitive_cost: 1.0,
+        solver_evidence: Vec::new(),
+        eig_bits: None,
+        plan_eig_bits: None,
+        eig_per_cost: None,
+        predicted_answers: BTreeMap::new(),
+    };
+    probe.sanitize();
+    probe
 }
 
 /// `POST /api/session/step`: one host reply, applied immediately
@@ -2023,8 +2108,11 @@ fn post_session_step(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<
         ordered_checks: parse_ordered_check_extras(&body),
     };
     let has_extras = extras.combine_options.len() >= 2 || !extras.decline_borders.is_empty() || !extras.ordered_checks.is_empty();
-    if effective_answer.trim().is_empty() && !has_extras {
-        return error_json(400, "session step requires an 'answer' (or 'choice', or a structural combine/decline/ordered action)");
+    let is_challenge = body.get("challenge").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut focus = body_string_list(&body, "focus");
+    focus.extend(body_string_list(&body, "focus_texts"));
+    if effective_answer.trim().is_empty() && !has_extras && !is_challenge {
+        return error_json(400, "session step requires an 'answer' (or 'choice', a structural combine/decline/ordered action, or a challenge request)");
     }
     // Phase 1 (under lock): revision pre-check + snapshot.
     let (snapshot, snapshot_revision) = {
@@ -2033,28 +2121,46 @@ fn post_session_step(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<
         if let Some(exp) = expected_revision && exp != current {
             return conflict_workspace_response(shared, &format!("stale revision {exp}: workspace is at revision {current} (re-load before stepping)"));
         }
-        let Some(sess) = session_snapshot_locked(shared) else {
+        // Seamless board-first promotion: `session_snapshot_locked`
+        // bootstraps a session directly from the live `shared.graph`
+        // when `shared.session` is None but the user already created
+        // or imported a board (`has_user_session == true`), preserving
+        // every graph field (board nodes/edges/messages, modules,
+        // limits, ordered checks). The 409 below is kept only for a
+        // truly uninitialised server (`has_user_session == false`).
+        let Some(mut sess) = session_snapshot_locked(shared) else {
             return conflict_workspace_response(shared, "no active session: POST /api/session/start with a goal first");
         };
-        if sess.stopped {
-            let graph = sess.graph.clone();
-            return (200, "application/json", json_bytes(&workspace_payload(shared, &graph)));
+        if sess.stopped && (!effective_answer.trim().is_empty() || is_challenge) {
+            sess.stopped = false;
+            sess.stop_reason = None;
         }
         (sess, current)
     };
     // Phase 2 (no lock held): provider completion on the snapshot.
-    let provider = match make_host_provider(&body, shared, Some(&snapshot), final_turn) { Ok(p) => p, Err(e) => return error_json(400, &e) };
-    let prompt = crate::build_step_prompt_core(&snapshot, &effective_answer, final_turn);
-    let diff = match crate::complete_step_diff_core(&provider, &snapshot, &prompt) {
-        Ok(d) => d,
-        Err(e) => {
-            return (502, "application/json", json_bytes(&serde_json::json!({
-                "error": format!("provider '{}' failed; your reply was NOT applied and no saved turns were lost ({}) saved. Retry, or use Save reply and finish to keep your words verbatim. Details: {e}", provider.kind_name(), snapshot.turn_history.len()),
-                "saved_turns": snapshot.turn_history.len(),
-                "revision": snapshot_revision,
-                "retryable": true,
-            })));
-        }
+    // A pure challenge turn (`challenge: true`, optionally focused)
+    // is deterministic: it runs the solver-guided refresh in Phase 3
+    // and records NO fake user claim in `turn_history`, so it needs
+    // no LLM diff at all.
+    let mut provider_opt: Option<crate::llm_bridge::LlmProvider> = None;
+    let diff: Option<GraphDiff> = if is_challenge {
+        None
+    } else {
+        let provider = match make_host_provider(&body, shared, Some(&snapshot), final_turn) { Ok(p) => p, Err(e) => return error_json(400, &e) };
+        let prompt = crate::build_step_prompt_core(&snapshot, &effective_answer, final_turn);
+        let completed = match crate::complete_step_diff_core(&provider, &snapshot, &prompt) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                return (502, "application/json", json_bytes(&serde_json::json!({
+                    "error": format!("provider '{}' failed; your reply was NOT applied and no saved turns were lost ({}) saved. Retry, or use Save reply and finish to keep your words verbatim. Details: {e}", provider.kind_name(), snapshot.turn_history.len()),
+                    "saved_turns": snapshot.turn_history.len(),
+                    "revision": snapshot_revision,
+                    "retryable": true,
+                })));
+            }
+        };
+        provider_opt = Some(provider);
+        completed
     };
     // Phase 3 (under lock again): re-verify revision, apply, persist.
     let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
@@ -2071,8 +2177,35 @@ fn post_session_step(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<
     // below is what stores it into `shared.session`.
     let mut sess = session_snapshot_locked(shared).unwrap_or_else(|| snapshot.clone());
     sess.revision = snapshot_revision;
-    let _selection = crate::apply_step_core(&mut sess, &effective_answer, diff, &extras);
-    crate::stamp_provider(&mut sess, &provider);
+    if sess.stopped && (!effective_answer.trim().is_empty() || is_challenge) {
+        sess.stopped = false;
+        sess.stop_reason = None;
+    }
+    if is_challenge {
+        // Challenge turn: refresh solver/EIG selection, then surface
+        // one focused challenge probe. `turn_history` is untouched
+        // (no fabricated user answer) and the revision bumps once
+        // for the persisted challenge state.
+        if let Some(challenge_diff) = &diff {
+            let _ = apply_diff(&mut sess, challenge_diff);
+        }
+        sess.stopped = false;
+        sess.stop_reason = None;
+        sync_board_from_graph(&mut sess.graph);
+        let _ = refresh_session(&mut sess);
+        let probe = challenge_probe_for(&sess, &focus, snapshot_revision);
+        sess.pending_probe = Some(probe.clone());
+        sess.pending_probe_bundle = vec![probe];
+        sess.stopped = false;
+        sess.stop_reason = None;
+        sess.bump_revision();
+    } else {
+        let diff = diff.expect("normal step produces a provider diff");
+        let _selection = crate::apply_step_core(&mut sess, &effective_answer, diff, &extras);
+        if let Some(provider) = &provider_opt {
+            crate::stamp_provider(&mut sess, provider);
+        }
+    }
     let graph = sess.graph.clone();
     if let Err(e) = persist_session_locked(shared, &sess) {
         return error_json(500, &format!("persisting session step: {e}"));
@@ -2226,6 +2359,7 @@ fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>
         let exp = req.headers.get("x-prospector-revision").and_then(|v| v.trim().parse::<u64>().ok());
         (value.clone(), exp, SessionDirective::Keep)
     };
+    let keep_proposals = value.get("keep_proposals").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut graph: ProspectGraph = match serde_json::from_value(graph_value) {
         Ok(g) => g,
         Err(e) => return error_json(400, &format!("invalid ProspectGraph: {e}")),
@@ -2260,7 +2394,13 @@ fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>
     // session revision is floored at the current revision so the
     // persist bump can never move the shared revision backwards.
     match directive {
-        SessionDirective::Keep => {}
+        SessionDirective::Keep => {
+            // A board written through the workspace endpoint is a
+            // user board even without an explicit session directive:
+            // a later session step bootstraps from it (see
+            // `session_snapshot_locked`) instead of 409ing.
+            shared.has_user_session.store(true, Ordering::SeqCst);
+        }
         SessionDirective::Replace(boxed) => {
             let mut sess = *boxed;
             if sess.revision < current {
@@ -2283,7 +2423,12 @@ fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>
             };
             let mut sess = ElicitationSessionState::new(graph.clone(), goal);
             sess.revision = current;
-            if let Ok(mut slot) = shared.guest_proposals.lock() {
+            // Gate 5 #8: an Undo back to a session-less board keeps the
+            // live guest queue (`keep_proposals`); a brand-new board
+            // still starts with an empty queue.
+            if keep_proposals {
+                sess.guest_proposals = proposals_snapshot(shared);
+            } else if let Ok(mut slot) = shared.guest_proposals.lock() {
                 slot.clear();
             }
             if let Ok(mut slot) = shared.session.lock() {
@@ -2369,10 +2514,49 @@ fn post_guest_proposal(req: &Request, shared: &Shared) -> (u16, &'static str, Ve
     })))
 }
 
+/// Free-form guest suggestion with no decision/probe target: land
+/// it on the host board as a plain sticky so `Add to board` is
+/// visibly true in Studio (previously such accepts vanished).
+fn push_guest_proposal_board_node(graph: &mut ProspectGraph, proposal: &GuestProposal) {
+    let text = proposal.answer.trim().to_string();
+    if text.is_empty() { return; }
+    let id = format!("guest-{}", proposal.id);
+    if graph.board_nodes.iter().any(|n| n.id == id || n.text.trim().eq_ignore_ascii_case(&text)) { return; }
+    let lower = text.to_ascii_lowercase();
+    let kind = if text.ends_with('?') {
+        BoardNodeKind::Check
+    } else if lower.starts_with("must") || lower.starts_with("no ") || lower.starts_with("never") || lower.starts_with("limit") || lower.starts_with("under ") {
+        BoardNodeKind::Rule
+    } else {
+        BoardNodeKind::Idea
+    };
+    let idx = graph.board_nodes.len();
+    let x = (idx % 3) as f64 * 320.0;
+    let mut y = (idx / 3) as f64 * 214.0;
+    while graph.board_nodes.iter().any(|o| (o.x - x).abs() < 264.0 && (o.y - y).abs() < 180.0) {
+        y += 214.0;
+    }
+    let detail = match &proposal.proposer {
+        Some(who) if !who.trim().is_empty() => format!("Guest suggestion from {who}"),
+        _ => "Guest suggestion".to_string(),
+    };
+    graph.board_nodes.push(BoardNode {
+        id,
+        kind,
+        state: BoardNodeState::Open,
+        text,
+        detail,
+        x,
+        y,
+        source_ref: None,
+    });
+}
+
 fn apply_proposal_to_graph(graph: &mut ProspectGraph, proposal: &GuestProposal, pending: Option<&ProbeCard>) {
     // Decision-targeted proposals select the matched candidate.
     if let Some(decision_id) = &proposal.decision_id {
         let wanted: Vec<String> = [proposal.choice.clone(), Some(proposal.answer.clone())].into_iter().flatten().collect();
+        let mut matched = false;
         for module in &mut graph.modules {
             for dec in &mut module.decisions {
                 if &dec.id == decision_id
@@ -2380,10 +2564,14 @@ fn apply_proposal_to_graph(graph: &mut ProspectGraph, proposal: &GuestProposal, 
                 {
                     dec.selected = Some(cand);
                     dec.status = DecisionStatus::Tentative;
+                    matched = true;
                 }
             }
         }
-        return;
+        if matched {
+            sync_board_from_graph(graph);
+            return;
+        }
     }
     // `dim=opt` structured choices lock that literal when valid.
     if let Some(choice) = &proposal.choice
@@ -2394,7 +2582,10 @@ fn apply_proposal_to_graph(graph: &mut ProspectGraph, proposal: &GuestProposal, 
         return;
     }
     // Pending-probe proposals: classify against the probe's own sides.
-    let Some(probe) = pending else { return };
+    let Some(probe) = pending else {
+        push_guest_proposal_board_node(graph, proposal);
+        return;
+    };
     let classify_text = proposal.choice.clone().unwrap_or_else(|| proposal.answer.clone());
     let choice = classify_answer_choice(&classify_text, Some(probe));
     if matches!(choice, ExpandedChoice::PreferA | ExpandedChoice::PreferB)
@@ -2469,12 +2660,43 @@ fn post_clear_decided_proposals(shared: &Shared) -> (u16, &'static str, Vec<u8>)
     })))
 }
 
-fn post_guest_proposal_decision(shared: &Shared, id: &str, accept: bool) -> (u16, &'static str, Vec<u8>) {
+/// The transcript event recorded with a host decision on a guest
+/// proposal (mirrors Studio's `short(label, 48)` quoting).
+fn proposal_decision_event(proposal: &GuestProposal, accept: bool) -> String {
+    let head = if accept { "Added guest suggestion" } else { "Dismissed guest suggestion" };
+    let label = proposal.answer.trim();
+    if label.is_empty() {
+        return head.to_string();
+    }
+    let shown = if label.chars().count() > 48 {
+        format!("{}\u{2026}", label.chars().take(47).collect::<String>())
+    } else {
+        label.to_string()
+    };
+    format!("{head} \u{00b7} \u{201c}{shown}\u{201d}")
+}
+
+fn post_guest_proposal_decision(req: &Request, shared: &Shared, id: &str, accept: bool) -> (u16, &'static str, Vec<u8>) {
     if !matches!(shared.mode, ShareMode::Local | ShareMode::Canvas) {
         return error_json(403, "only the facilitator (local/canvas host) may accept or reject guest proposals");
     }
+    // Gate 5 #1: an optional `{"revision": n}` body guards the decision
+    // like every other host write (an empty body stays compatible).
+    let expected_revision = if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        let value: serde_json::Value = match std::str::from_utf8(&req.body).ok().and_then(|t| serde_json::from_str(t).ok()) {
+            Some(v) => v,
+            None => return error_json(400, "invalid JSON body"),
+        };
+        value.get("revision").and_then(|v| v.as_u64())
+    };
     // P0: reload + decide + apply + persist in the single critical section.
     let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+    let current = workspace_revision(shared);
+    if let Some(exp) = expected_revision && exp != current {
+        return conflict_workspace_response(shared, &format!("stale revision {exp}: workspace is at revision {current} (re-load before deciding)"));
+    }
     let proposal = {
         let mut queue = match shared.guest_proposals.lock() { Ok(q) => q, Err(_) => return error_json(500, "proposal queue lock poisoned") };
         let Some(p) = queue.iter_mut().find(|p| p.id == id) else {
@@ -2486,25 +2708,23 @@ fn post_guest_proposal_decision(shared: &Shared, id: &str, accept: bool) -> (u16
         p.status = if accept { "accepted".to_string() } else { "rejected".to_string() };
         p.clone()
     };
-    if !accept {
-        if shared.state_path.is_some()
-            && let Ok(g) = shared.graph.lock().map(|g| g.clone())
-        {
-            let _ = persist_workspace(shared, &g, proposals_snapshot(shared), false);
-        }
-        return (200, "application/json", json_bytes(&serde_json::json!({"proposal": proposal, "revision": workspace_revision(shared)})));
-    }
     // Accept: snapshot the pending probe (if this proposal answers it),
-    // apply deterministically, record the turn in the session, persist
-    // atomically with a revision bump.
-    let pending_snapshot: Option<ProbeCard> = {
+    // apply deterministically, record the turn in the session. Reject:
+    // the card set is untouched. Either way the decision event joins the
+    // saved transcript and persists atomically with ONE revision bump.
+    let pending_snapshot: Option<ProbeCard> = if accept {
         let guard = shared.session.lock().ok();
         guard.and_then(|g| g.as_ref().and_then(|s| {
             s.pending_probes().into_iter().find(|p| proposal.probe_id.as_deref() == Some(&p.id))
         }))
+    } else {
+        None
     };
     let mut graph = match shared.graph.lock() { Ok(g) => g.clone(), Err(_) => return error_json(500, "workspace lock poisoned") };
-    apply_proposal_to_graph(&mut graph, &proposal, pending_snapshot.as_ref());
+    if accept {
+        apply_proposal_to_graph(&mut graph, &proposal, pending_snapshot.as_ref());
+    }
+    graph.board_messages.push(BoardMessage { by: "event".to_string(), body: proposal_decision_event(&proposal, accept) });
     {
         let mut slot = match shared.graph.lock() { Ok(g) => g, Err(_) => return error_json(500, "workspace lock poisoned") };
         *slot = graph.clone();
@@ -2582,7 +2802,7 @@ fn post_guest_proposal_decision(shared: &Shared, id: &str, accept: bool) -> (u16
             Err(e) => return error_json(500, &e),
         }
     };
-    let mut payload = diagnostics_with_graph(&graph);
+    let mut payload = workspace_payload(shared, &graph);
     if let serde_json::Value::Object(map) = &mut payload {
         map.insert("proposal".to_string(), serde_json::json!(proposal));
         map.insert("revision".to_string(), serde_json::json!(revision));
@@ -2644,9 +2864,13 @@ fn post_analyze(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) 
         Ok(g) => g,
         Err(e) => return e,
     };
-    // Task 3: board gestures update graph semantics before analysis
-    // (idempotent for bodies already synced in `graph_from_value`).
+    // Task 3 + Gate 5 #5: normalize the candidate exactly like a real
+    // save (board -> graph -> board) on this private clone — stateless,
+    // nothing in `shared` or on disk changes — and return that graph
+    // with its diagnostics so previews count conflicts the way a commit
+    // will.
     sync_graph_from_board(&mut graph);
+    sync_board_from_graph(&mut graph);
     let mut value = diagnostics_with_graph(&graph);
     if matches!(shared.mode, ShareMode::GrillUs | ShareMode::Soka)
         && let serde_json::Value::Object(map) = &mut value

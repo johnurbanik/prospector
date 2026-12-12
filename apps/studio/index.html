@@ -61,6 +61,13 @@ aside{display:flex;flex-direction:column;border-left:1px solid var(--line);backg
 #talk small{font-size:12px;margin-top:8px}
 #conflict{padding:12px 23px;background:#ffeacb;color:#702e10;font-size:14px;overflow-wrap:anywhere;max-height:25%;overflow:auto}
 #conflict button{margin-left:8px;padding:4px 7px}
+#proposalBar{background:#e7f4ec;border-bottom:1px solid #9fc3ae;color:var(--ink);padding:7px 22px;font-size:14px;display:flex;flex-direction:column;align-items:stretch;gap:5px;max-height:112px;min-height:0;overflow:hidden;flex:none}
+#proposalBar .ptext{flex:1 1 auto;min-height:0;max-height:56px;overflow-y:auto;overflow-wrap:anywhere}
+#proposalBar .pacts{display:flex;gap:8px;flex:none;align-items:center}
+#proposalBar button{padding:4px 10px}
+#draftRecovery{background:#fff4e0;border:1px solid #d7b88c;color:#5b3a14;border-radius:10px;padding:10px 12px;margin-top:10px;font-size:14px;line-height:1.45}
+#draftRecovery button{padding:5px 10px;margin-left:6px}
+#draftRecovery span{display:block;margin-bottom:8px}
 #guestBanner{background:#e7f4ec;border-bottom:1px solid #9fc3ae;color:var(--ink);padding:10px 25px;font-size:14px;line-height:1.5}
 #guestBanner.soka{background:#f3e9e3;border-bottom-color:#c6957c;color:#5b2c18}
 #guestBanner b{color:var(--green)}#guestBanner.soka b{color:#7a3413}
@@ -97,11 +104,12 @@ dialog label{font-size:14px;margin:13px 0 6px;display:block;font-weight:600}dial
 <div class="tools"><button id="add">+ Idea</button><button id="limit">+ Rule</button><button id="unknown">+ To check</button><button id="arrange" class="clear">Arrange</button><div class="grow"></div><button id="undo" class="clear" disabled>Undo</button><button id="fit">Fit</button></div>
 <div id="freshBanner" hidden role="status"><button id="freshClose" aria-label="Dismiss">×</button><span id="freshText"></span></div>
 <div id="conflict" hidden></div>
+<div id="proposalBar" hidden role="region" aria-label="Guest proposals"></div>
 <div id="plane"><div id="paper"></div><div id="hint"><h2>There’s room for a few possibilities.</h2>Double-click anywhere to add a thought, or use chat to unpack the question.<div><button id="first">Add an idea</button><button id="askstart">Ask me a question</button></div></div>
 <div id="scale"><button data-zoom="-1" aria-label="Zoom out">−</button><small id="percent"></small><button data-zoom="1" aria-label="Zoom in">+</button></div><div id="selection" hidden></div></div>
 </section>
 <aside><div class="asidehead row"><h3 class="grow">Conversation</h3><button id="challenge" class="clear">Challenge me</button><button id="dismiss" aria-label="Close conversation">×</button></div><div id="thread" role="log" aria-label="Conversation"></div>
-<form id="talk"><textarea id="reply" aria-label="Chat reply" placeholder="Reply, push back, or add a few ideas…" required></textarea><div class="row"><select id="intent" aria-label="Add as"><option value="auto">Auto</option><option value="idea">Idea</option><option value="rule">Rule</option><option value="check">To check</option><option value="fact">Evidence</option><option value="text">Chat only</option></select><div class="grow"></div><button class="primary">Send ↑</button></div><small id="talkHint">Adds notes to this board · Shift + Enter for a new line.</small></form></aside></main>
+<form id="talk"><textarea id="reply" aria-label="Chat reply" placeholder="Reply, push back, or add a few ideas…" required></textarea><div class="row"><select id="intent" aria-label="Add as"><option value="auto">Auto</option><option value="idea">Idea</option><option value="rule">Rule</option><option value="check">To check</option><option value="fact">Evidence</option><option value="text">Chat only</option></select><div class="grow"></div><button class="primary">Send ↑</button></div><small id="talkHint">Adds notes to this board · Shift + Enter for a new line.</small><div id="draftRecovery" hidden role="alert"><span id="draftRecoveryText">Your reply was not applied.</span><button type="button" id="draftRetry">Retry</button><button type="button" id="draftAdd">Add directly to board</button><button type="button" id="draftDiscard" hidden>Discard draft and open saved board</button></div></form></aside></main>
 <dialog id="dialog"><button class="clear" id="quit">Close</button><div id="dialogbody"></div></dialog>
 <noscript><p style="padding:20px">Prospector needs JavaScript to show your board. Please enable it and reload.</p></noscript>
 <script>
@@ -110,6 +118,10 @@ const $=k=>document.getElementById(k)
 const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
 const clone=v=>window.structuredClone?structuredClone(v):JSON.parse(JSON.stringify(v))
 const short=(v,n=50)=>{v=String(v??'');return v.length>n?v.slice(0,n-1)+'…':v}
+// Board coordinates are display units: keep them at thousandth-of-a-unit
+// precision so a dragged position survives JSON round-trips through the
+// server bit-for-bit (long decimals can shift by an ulp when re-parsed).
+const roundCoord=v=>{const n=Number(v);return Number.isFinite(n)?Math.round(n*1000)/1000:0}
 function uuid(){if(crypto?.randomUUID)return crypto.randomUUID();const h=()=>Math.floor(Math.random()*65536).toString(16).padStart(4,'0');return h()+h()+'-'+h()+'-'+h()+'-'+h()+'-'+h()+h()+h()}
 const types={idea:'Idea',rule:'Rule',check:'To check',fact:'Evidence'}
 const states={open:'Exploring',lead:'Chosen',park:'Set aside',drop:'Ruled out'}
@@ -122,6 +134,16 @@ const shareToken=()=>window.PROSPECTOR_SHARE_TOKEN||pathToken||new URLSearchPara
 let mode=window.PROSPECTOR_SHARE_MODE||'local'
 let graph=null,messages=[],sel=[],undoStack=[],camera={x:32,y:35,z:1},gesture=null
 let revision=0,hasUserSession=false,hasSession=false,bootDomain='general',bootReady=false
+let diagnostics=null,guestProposals=[],pendingDraft=null
+// Gate 5: draftOnly = a failed single-line start whose new board lives only
+// in this tab (never autosaved over the previous saved session); inFlight =
+// a board request (step/start/decision) is pending, so autosaves wait and
+// edits made meanwhile are rebased onto the reply.
+let draftOnly=false,draftBase=null,draftStartText=null,inFlight=0,lastSession=null,submitting=false,deciding=false,undoBusy=false
+// boardGeneration increments on every board switch, so an in-flight start
+// can tell it is no longer the active board; pendingLaunchId is the
+// in-flight launch graph that must never be recorded in recents.
+let boardGeneration=0,pendingLaunchId=null
 let editVersion=0,savedVersion=0,saving=false,saveQueued=false,saveTimer=null,suppressSave=false
 let compileCache={layout:'decision-note',text:''}
 const media=matchMedia('(max-width:760px)')
@@ -146,14 +168,23 @@ const selected=()=>sel.map(get).filter(Boolean)
 const active=n=>n.state==='lead'||(n.kind==='rule'&&n.state==='open')
 const statusLabel=n=>n.state==='open'?types[n.kind]:states[n.state]
 const say=(body,by='guide')=>{if(body&&String(body).trim())messages.push({body:String(body),by})}
-function remember(){if(!graph)return;undoStack.push({graph:clone(graph),messages:clone(messages)});if(undoStack.length>35)undoStack.shift();if($('undo'))$('undo').disabled=false}
+function remember(){if(!graph)return;undoStack.push({graph:clone(graph),messages:clone(messages),diagnostics:diagnostics?clone(diagnostics):null});if(undoStack.length>35)undoStack.shift();if($('undo'))$('undo').disabled=false}
 function rememberLocal(){
-  if(!graph||storageOff())return
+  // A failed-start draft lives only in this tab: never record it in
+  // recents as if it were the saved board on the server. The same goes
+  // for a board whose start is still in flight (pendingLaunchId): it
+  // must not appear in My boards before the start succeeds.
+  if(!graph||storageOff()||draftOnly||(pendingLaunchId&&graph.id===pendingLaunchId))return
   try{
     const item={id:graph.id,title:graph.title,graph:clone(graph),messages:clone(messages),at:Date.now()}
     localRecents=[item,...localRecents.filter(b=>b.id!==graph.id)].slice(0,20)
     localStorage.setItem('prospector-studio-v3',JSON.stringify(localRecents))
   }catch{}
+}
+function forgetLocalRecent(id){
+  if(!id||storageOff())return
+  localRecents=localRecents.filter(b=>b.id!==id)
+  try{localStorage.setItem('prospector-studio-v3',JSON.stringify(localRecents))}catch{}
 }
 function validKind(v){v=String(v||'idea');if(v==='evidence')return 'fact';if(v==='unknown'||v==='to-check')return 'check';return types[v]?v:'idea'}
 function validState(v){return states[v]?v:'open'}
@@ -186,7 +217,7 @@ function normalizeGraph(g){
     let id=(isValidId(rawId)&&!seenIds.has(rawId))?rawId:uuid()
     seenIds.add(id)
     if(typeof rawId==='string'&&!idRemap.has(rawId))idRemap.set(rawId,id)
-    return {id,kind:validKind(n?.kind||n?.type),state:validState(n?.state),text:String(n?.text??n?.label??''),detail:String(n?.detail||''),x:Number.isFinite(+n?.x)?+n.x:0,y:Number.isFinite(+n?.y)?+n.y:0,...(n?.source_ref?{source_ref:String(n.source_ref)}:{})}
+    return {id,kind:validKind(n?.kind||n?.type),state:validState(n?.state),text:String(n?.text??n?.label??''),detail:String(n?.detail||''),x:roundCoord(n?.x),y:roundCoord(n?.y),...(n?.source_ref?{source_ref:String(n.source_ref)}:{})}
   }).filter(n=>n.text.trim())
   const ids=new Set(out.board_nodes.map(n=>n.id))
   out.board_edges=out.board_edges.map(e=>{const aRaw=String(e?.a??''),bRaw=String(e?.b??'');return {a:idRemap.get(aRaw)||aRaw,b:idRemap.get(bRaw)||bRaw,kind:validRel(e?.kind||e?.type)}}).filter(e=>ids.has(e.a)&&ids.has(e.b)&&e.a!==e.b)
@@ -203,7 +234,7 @@ function freeSpot(){
 }
 function makeNode(text,kind='idea',state='open',pos=null,detail=''){
   const spot=pos||freeSpot()
-  const n={id:uuid(),kind:validKind(kind),state:validState(state),text:String(text),detail:String(detail||''),x:spot.x,y:spot.y}
+  const n={id:uuid(),kind:validKind(kind),state:validState(state),text:String(text),detail:String(detail||''),x:roundCoord(spot.x),y:roundCoord(spot.y)}
   graph.board_nodes.push(n);return n
 }
 function parse(v){return String(v).split(/\n|\s+or\s+|\s+vs\.?\s+/i).map(s=>s.trim().replace(/^(?:[-*•]|\d+[.)])\s+/,'' )).filter(Boolean)}
@@ -220,8 +251,329 @@ function addText(v,kind='auto'){
   }
   return added
 }
-function conflictsList(){
-  return graph.board_edges.filter(e=>{const a=get(e.a),b=get(e.b);return a&&b&&((e.kind==='clash'&&active(a)&&active(b))||(e.kind==='need'&&active(a)&&['park','drop'].includes(b.state)))})
+function conflictsList(){return edgeConflictsFor(graph)}
+function edgeConflictsFor(g){
+  if(!g)return[]
+  const byId=id=>(g.board_nodes||[]).find(n=>n.id===id)
+  return (g.board_edges||[]).filter(e=>{const a=byId(e.a),b=byId(e.b);return a&&b&&((e.kind==='clash'&&active(a)&&active(b))||(e.kind==='need'&&active(a)&&['park','drop'].includes(b.state)))})
+}
+function slugSimple(s){return String(s??'').toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'')}
+function tokensOf(s){return slugSimple(s).split('_').filter(t=>t.length>=3)}
+function shortLabel(s){return short(cleanText(s),62)}
+function sanitizePlain(s){
+  let out=cleanText(String(s??''))
+  for(const w of ['Resource'+'Border','Morphology'+'Lock','Quick'+'Xplain','S'+'TNU','Cross'+'Consistency'])out=out.replaceAll(w,'')
+  return out.replace(/\s+/g,' ').trim()
+}
+function quotedTexts(s){return[...String(s||'').matchAll(/\u201c([^\u201d]+)\u201d/g)].map(m=>m[1])}
+function nodeMatchesToken(n,token){
+  if(!n||!token)return false
+  const t=String(token).trim();if(!t)return false
+  if(n.id===t)return true
+  if(n.source_ref&&(n.source_ref===t||n.source_ref.includes(t)||slugSimple(n.source_ref)===slugSimple(t)))return true
+  const ns=slugSimple(n.text),ts=slugSimple(t)
+  if(ts&&ns===ts)return true
+  if(ts&&ns.includes(ts))return true
+  const tt=tokensOf(t),nt=new Set(tokensOf(n.text))
+  if(tt.length&&tt.every(x=>nt.has(x)))return true
+  if(tt.length>=2){const covered=tt.filter(x=>nt.has(x)).length;if(covered>=2&&covered/tt.length>=0.6)return true}
+  return t.length>3&&n.text.toLowerCase().includes(t.toLowerCase())
+}
+function nodesForToken(token,g){return ((g||graph)?.board_nodes||[]).filter(n=>nodeMatchesToken(n,token))}
+function fmtNum(v){const n=Number(v);if(!Number.isFinite(n))return '';return new Intl.NumberFormat('en-US',{maximumFractionDigits:Number.isInteger(n)?0:2}).format(n)}
+function fmtAmount(v,unit){const u=String(unit||'').trim(),n=fmtNum(v);if(!n)return '';if(/usd|dollar|\$/i.test(u))return '$'+n;return u?n+' '+cleanText(u):n}
+function effectiveLimit(b){return b.hard_limit?b.ceiling:(b.stretch_ceiling??b.ceiling)}
+function borderPretty(b){let t=cleanText(String(b?.label||''));t=t.replace(/<=.*$/,'').replace(/\s+/g,' ').trim();return t||prettyPhrase(String(b?.id||'limit'))}
+function isMoneyBorder(b){return /usd|dollar|\$|budget|cost|bom/i.test([b?.unit,b?.label,b?.id].join(' '))}
+function isTimeBorder(b){return /week|day|month|hour|minute|schedule|deadline|timeline|horizon|milestone/i.test([b?.unit,b?.label,b?.id].join(' '))}
+const normText=s=>String(s??'').split(/\s+/).filter(Boolean).join(' ').toLowerCase()
+// Gate 5 #3: a Rule card binds to a limit ONLY through its exact source
+// (`border:<id>`) or an exact label match of a manual rule (whose minted
+// limit carries the card text as its label) — never a shared number or
+// substring, so "Must have 100 seats" can never stand in for a $100 budget.
+function borderRuleNodes(b,g){
+  if(!b)return[];const gg=g||graph,out=[]
+  const bid=String(b.id||''),lbl=normText(b.label)
+  for(const n of gg?.board_nodes||[]){
+    const src=String(n.source_ref||'')
+    if(bid&&(src==='border:'+bid||src==='rule:border:'+bid)){out.push(n);continue}
+    if(n.kind==='rule'&&!src.startsWith('border:')&&lbl&&normText(n.text)===lbl)out.push(n)
+  }
+  return out
+}
+function borderOptionNodes(b,g,diag){
+  const gg=g||graph,out=[]
+  for(const c of gg?.morphology_commitments?.option_costs||[]){
+    if(b?.id&&c.border_id!==b.id)continue
+    const picked=gg.morphology_commitments?.locked?.[c.dimension]===c.option||(diag?.witness&&diag.witness[c.dimension]===c.option&&Number(c.upper||0)>Number(b?.ceiling||0))
+    if(!picked)continue
+    out.push(...nodesForToken(c.option,gg))
+  }
+  for(const m of gg?.modules||[])if(b?.id&&m.resource_draws&&m.resource_draws[b.id])out.push(...nodesForToken(m.name,gg))
+  return[...new Set(out)]
+}
+function memberInfo(m,g,diag){
+  const gg=g||graph,id=String(m?.id||''),label=String(m?.label||'')
+  const ids=new Set(),addNodes=list=>(list||[]).forEach(n=>ids.add(n.id)),addTok=t=>addNodes(nodesForToken(t,gg))
+  if(id.startsWith('board:')){const qs=quotedTexts(label);qs.forEach(addTok);return{text:qs[0]?`\u201c${shortLabel(qs[0])}\u201d`:'two choices',nodeIds:[...ids]}}
+  if(id.startsWith('cap:')){
+    const bid=id.slice(4),b=(gg.resource_borders||[]).find(x=>x.id===bid)||(diag?.resource_borders||[]).find(x=>x.id===bid)||{id:bid,label:bid}
+    addNodes(borderRuleNodes(b,gg));return{text:`the ${borderPretty(b)} limit`,nodeIds:[...ids],border:b}
+  }
+  if(id.startsWith('cost:')){
+    const rest=id.slice(5),last=rest.lastIndexOf(':'),dimOpt=last>0?rest.slice(0,last):rest,eq=dimOpt.indexOf('=')
+    const opt=eq>=0?dimOpt.slice(eq+1):dimOpt;addTok(opt);const n=nodesForToken(opt,gg)[0]
+    return{text:`choosing \u201c${shortLabel(n?.text||prettyPhrase(opt))}\u201d`,nodeIds:[...ids]}
+  }
+  if(id.startsWith('lock:')){
+    const dim=id.slice(5),opt=gg.morphology_commitments?.locked?.[dim]||diag?.witness?.[dim]||''
+    if(opt)addTok(opt);const n=opt?nodesForToken(opt,gg)[0]:null
+    return{text:opt?`choosing \u201c${shortLabel(n?.text||prettyPhrase(opt))}\u201d`:'a locked choice',nodeIds:[...ids]}
+  }
+  if(id.startsWith('rule:')||id.startsWith('nogood:')){
+    const idx=parseInt(id.split(':').pop(),10),isRule=id.startsWith('rule:')
+    const rule=isRule?(gg.morphology?.incompatibilities||[])[idx]:null
+    const ng=!isRule?(gg.morphology_commitments?.nogoods||[])[idx]:null
+    if(rule){addTok(rule.opt_a);addTok(rule.opt_b);return{text:`\u201c${shortLabel(prettyPhrase(rule.opt_a))}\u201d conflicts with \u201c${shortLabel(prettyPhrase(rule.opt_b))}\u201d`,nodeIds:[...ids]}}
+    if(ng){const opts=ng.options||[];opts.forEach(o=>addTok(o.option));return{text:opts.length?`${opts.map(o=>'\u201c'+shortLabel(prettyPhrase(o.option))+'\u201d').join(' and ')} cannot all hold together`:'a rule',nodeIds:[...ids]}}
+    quotedTexts(label).forEach(addTok)
+    return{text:sanitizePlain(label.replace(/^(Logical|Empirical|Normative).*?:\s*/i,''))||'a rule conflicts with a choice',nodeIds:[...ids]}
+  }
+  if(id.startsWith('draw:')){
+    const mid=id.split(':')[1]||'',mod=(gg.modules||[]).find(x=>x.id===mid)
+    addTok(mod?.name||mid);const n=nodesForToken(mod?.name||mid,gg)[0]
+    return{text:`using \u201c${shortLabel(n?.text||mod?.name||prettyPhrase(mid))}\u201d`,nodeIds:[...ids]}
+  }
+  if(id.startsWith('justify:')){
+    const rest=id.slice(8),arrow=rest.indexOf('->'),tail=arrow>=0?rest.slice(arrow+2):rest,eq=tail.indexOf('=')
+    const opt=eq>=0?tail.slice(eq+1):tail;addTok(opt);const n=nodesForToken(opt,gg)[0]
+    return{text:`relying on \u201c${shortLabel(n?.text||prettyPhrase(opt))}\u201d`,nodeIds:[...ids]}
+  }
+  if(id.startsWith('time:'))return{text:'the timeline',nodeIds:[]}
+  if(id.startsWith('ordered_check:')){quotedTexts(label).forEach(addTok);return{text:sanitizePlain(label)||'an ordered check',nodeIds:[...ids]}}
+  quotedTexts(label).forEach(addTok)
+  let t=sanitizePlain(label)
+  t=t.replace(/^Locked\s+(.+?)\s*=\s*(.+)$/i,(mm,a,b)=>`choosing \u201c${shortLabel(b)}\u201d`)
+  return{text:t||'a conflicting choice',nodeIds:[...ids]}
+}
+function unifiedConflicts(g,diag){
+  const gg=g||graph,dd=diag===undefined?diagnostics:diag
+  if(!gg)return[]
+  const out=[],seen=new Set()
+  // Gate 5 #14: dedupe by structure (relation + endpoint ids, border id,
+  // solver member ids) — never by the shortened display text.
+  const push=c=>{if(seen.has(c.key))return;seen.add(c.key);out.push(c)}
+  const byId=id=>(gg.board_nodes||[]).find(n=>n.id===id)
+  for(const e of edgeConflictsFor(gg)){
+    const a=byId(e.a),b=byId(e.b);if(!a||!b)continue
+    const text=e.kind==='need'?`\u201c${shortLabel(a.text)}\u201d needs \u201c${shortLabel(b.text)}\u201d, but \u201c${shortLabel(b.text)}\u201d is ${b.state==='drop'?'ruled out':'set aside'}`:`Two choices collide: \u201c${shortLabel(a.text)}\u201d conflicts with \u201c${shortLabel(b.text)}\u201d`
+    push({key:edgeKey(e),text,nodeIds:[a.id,b.id],kind:'edge',edge:{a:e.a,b:e.b,kind:e.kind}})
+  }
+  let hasTime=false;const overBorders=[]
+  if(dd&&Array.isArray(dd.resource_borders))for(let rawB of dd.resource_borders){
+    const state=String(rawB.state||'')
+    let b=rawB
+    const limit0=state==='stretch'?b.ceiling:effectiveLimit(b)
+    if(!['overrun','tail_risk','stretch'].includes(state)){
+      // A co-occurring board clash can mask the booked border in the
+      // preferred-relaxation accounting (it prices the cheap
+      // unlocked option instead). The locked choice's own booked
+      // cost is still the honest committed figure for the user.
+      if(dd.feasible!==false)continue
+      const lockedCost=(gg.morphology_commitments?.option_costs||[]).filter(c=>c.border_id===b.id&&gg.morphology_commitments?.locked?.[c.dimension]===c.option).reduce((sum,c)=>sum+Number(c.upper||0),0)
+      const committedCandidate=lockedCost>0?lockedCost+Number(b.fixed_draw||0):0
+      if(!(committedCandidate>Number(limit0)))continue
+      b={...b,state:'overrun',total_draw:committedCandidate,exact_minimum_ceiling:committedCandidate}
+    }
+    overBorders.push(b)
+    const limit=String(b.state)==='stretch'?b.ceiling:effectiveLimit(b)
+    const committed=Number(b.total_draw)>0?b.total_draw:(Number(b.total_lower)>0?b.total_lower:(b.exact_minimum_ceiling??limit))
+    const time=isTimeBorder(b);if(time)hasTime=true
+    const noun=isMoneyBorder(b)&&/budget/i.test(String(b.label||b.id||''))?'Budget':borderPretty(b)
+    const text=time?`Timeline exceeds deadline (${fmtAmount(committed,b.unit)} committed vs ${fmtAmount(limit,b.unit)} limit)`:`${noun} limit exceeded (${fmtAmount(committed,b.unit)} committed vs ${fmtAmount(limit,b.unit)} limit)`
+    push({key:'border:'+b.id,text,nodeIds:[...new Set([...borderRuleNodes(b,gg),...borderOptionNodes(b,gg,dd)].map(n=>n.id))],kind:'border',border:b})
+  }
+  let timeConflict=false
+  if(dd&&dd.feasible===false&&Array.isArray(dd.conflicts))for(const c of dd.conflicts){
+    const members=c.members||[]
+    if(members.length&&members.every(m=>String(m.id||'').startsWith('board:')))continue
+    if(members.length&&members.every(m=>String(m.id||'').startsWith('time:'))){timeConflict=true;continue}
+    if(members.some(m=>String(m.id||'').startsWith('cap:')&&overBorders.some(b=>String(m.id)===('cap:'+b.id))))continue
+    const infos=members.map(m=>memberInfo(m,gg,dd))
+    const texts=[...new Set(infos.map(x=>x.text).filter(Boolean))]
+    if(!texts.length)continue
+    let text=texts.length===1?texts[0]:`${texts[0][0].toUpperCase()+texts[0].slice(1)} collides with ${texts.slice(1).join(', ')}`
+    push({key:'solver:'+membersKey(members),text:sanitizePlain(text),nodeIds:[...new Set(infos.flatMap(x=>x.nodeIds))],kind:'solver',members})
+  }
+  // Gate 5 #15: contradictory schedule windows in plain words, with the
+  // affected cards marked (never the raw network/cycle wording).
+  if(((dd?.temporal&&dd.temporal.dynamically_controllable===false)||timeConflict)&&!hasTime){
+    const links=implicatedTimeLinks(gg,dd),ids=new Set()
+    for(const l of links)for(const n of nodesForToken(prettyPhrase(l.id),gg))ids.add(n.id)
+    for(const s of dd?.temporal?.squeezed_contingencies||[])for(const n of nodesForToken(prettyPhrase(String(s.link_id||'')),gg))ids.add(n.id)
+    push({key:'temporal',text:scheduleConflictText(gg,dd),nodeIds:[...ids],kind:'temporal',links:links.map(l=>l.id)})
+  }
+  if(dd&&dd.feasible===false&&!out.length){
+    const ids=new Set()
+    for(const m of dd.preferred_relaxation||[])memberInfo(m,gg,dd).nodeIds.forEach(x=>ids.add(x))
+    push({key:'fallback',text:'This plan cannot work as drawn \u2014 something needs to change.',nodeIds:[...ids],kind:'solver'})
+  }
+  return out
+}
+const allConflicts=(g,diag)=>unifiedConflicts(g,diag)
+function edgeKey(e){const a=String(e.a),b=String(e.b);return 'edge:'+e.kind+':'+(e.kind==='clash'&&b<a?b+':'+a:a+':'+b)}
+function membersKey(members){return (members||[]).map(m=>String(m?.id||'')).sort().join('|')}
+function implicatedTimeLinks(g,dd){
+  const links=g?.temporal_links||[],ids=[]
+  const add=id=>{if(links.some(l=>l.id===id)&&!ids.includes(id))ids.push(id)}
+  if(dd&&dd.feasible===false)for(const c of dd.conflicts||[])for(const m of c.members||[]){const id=String(m?.id||'');if(id.startsWith('time:'))add(id.slice(5))}
+  for(const s of dd?.temporal?.squeezed_contingencies||[])add(String(s.link_id||''))
+  const cyc=dd?.temporal?.negative_cycle
+  if(Array.isArray(cyc))for(const l of links)if(cyc.includes(l.source_event)&&cyc.includes(l.target_event))add(l.id)
+  return ids.map(id=>links.find(l=>l.id===id))
+}
+function scheduleConflictText(g,dd){
+  const parts=implicatedTimeLinks(g,dd).map(l=>`\u201c${prettyPhrase(l.id)}\u201d (${prettyPhrase(l.source_event)} to ${prettyPhrase(l.target_event)}: ${fmtNum(l.lower)}\u2013${fmtNum(l.upper)})`)
+  return parts.length?'Schedule windows can\u2019t all be met \u2014 '+parts.join(' vs '):'The schedule windows on this board can\u2019t all be met.'
+}
+// Gate 5 #4: rewrite only the number that states the old limit (keeping
+// any "$" and unit words), and keep the "<= N unit" detail in step, so the
+// card text, its detail and the limit itself all agree after a raise.
+function raiseRuleText(text,needed,oldLimit){
+  let done=false
+  return String(text).replace(/(\$?)(\d[\d,]*(?:\.\d+)?)/g,(m,dollar,num)=>{
+    if(done||Number(num.replaceAll(',',''))!==Number(oldLimit))return m
+    done=true;return dollar+(dollar?fmtNum(needed):String(needed))
+  })
+}
+function raiseRuleDetail(n,needed,unit,oldLimit){
+  const d=String(n.detail||'').trim()
+  const bound=String(n.source_ref||'').startsWith('border:')
+  const hasOld=(d.match(/\d[\d,]*(?:\.\d+)?/g)||[]).some(x=>Number(x.replaceAll(',',''))===Number(oldLimit))
+  if(bound||/^<=/.test(d)||hasOld)return '<= '+String(needed)+' '+String(unit||'').trim()
+  if(!d&&!(String(n.text).match(/\d[\d,]*(?:\.\d+)?/g)||[]).some(x=>Number(x.replaceAll(',',''))===Number(needed)))return '<= '+String(needed)+' '+String(unit||'').trim()
+  return n.detail
+}
+function buildRepairs(conflicts){
+  const repairs=[],seen=new Set()
+  let target=null
+  const add=(label,key,apply,extra={})=>{if(seen.has(key))return;seen.add(key);repairs.push({label,apply,target,...extra})}
+  const park=(g,id)=>{const n=(g.board_nodes||[]).find(x=>x.id===id);if(n)n.state='park'}
+  const openNode=(g,id)=>{const n=(g.board_nodes||[]).find(x=>x.id===id);if(n)n.state='open'}
+  const nodeById=(g,id)=>(g.board_nodes||[]).find(x=>x.id===id)
+  for(const c of conflicts){
+    target=c.key
+    if(c.kind==='temporal'){
+      for(const lid of c.links||[]){
+        const l=(graph.temporal_links||[]).find(x=>x.id===lid);if(!l)continue
+        add(`Remove the \u201c${prettyPhrase(l.id)}\u201d schedule window (${fmtNum(l.lower)}\u2013${fmtNum(l.upper)})`,'time:'+l.id,g=>{g.temporal_links=(g.temporal_links||[]).filter(x=>x.id!==l.id)})
+      }
+      for(const nid of c.nodeIds){const n=nodeById(graph,nid);if(n)add(`Adjust timing on \u201c${shortLabel(n.text)}\u201d`,'edit:'+n.id,()=>{},{manual:()=>editNode(get(n.id))})}
+      continue
+    }
+    if(c.kind==='edge'&&c.edge){
+      const a=nodeById(graph,c.edge.a),b=nodeById(graph,c.edge.b);if(!a||!b)continue
+      add(`Set aside \u201c${shortLabel(a.text)}\u201d`,'park:'+a.id,g=>park(g,a.id))
+      if(c.edge.kind==='need')add(`Restore \u201c${shortLabel(b.text)}\u201d`,'open:'+b.id,g=>openNode(g,b.id))
+      else add(`Set aside \u201c${shortLabel(b.text)}\u201d`,'park:'+b.id,g=>park(g,b.id))
+      add('Remove the connection',`edge:${c.edge.a}:${c.edge.b}:${c.edge.kind}`,g=>{g.board_edges=(g.board_edges||[]).filter(x=>!((x.a===c.edge.a&&x.b===c.edge.b&&x.kind===c.edge.kind)||(c.edge.kind==='clash'&&x.a===c.edge.b&&x.b===c.edge.a&&x.kind===c.edge.kind)))})
+    }
+    if(c.kind==='border'&&c.border){
+      const b=c.border,needed=Number(b.exact_minimum_ceiling??b.total_draw??b.min_feasible_lower)
+      const limit=String(b.state)==='stretch'?b.ceiling:effectiveLimit(b)
+      if(Number.isFinite(needed)&&needed>Number(limit)){
+        const noun=isTimeBorder(b)?'timeline':(isMoneyBorder(b)&&/budget/i.test(borderPretty(b))?'budget':borderPretty(b))
+        add(`Raise ${noun} rule to ${fmtAmount(needed,b.unit)}`,`raise:${b.id}:${needed}`,g=>{
+          const old=Number(b.ceiling)
+          for(const rn of borderRuleNodes(b,g)){rn.text=raiseRuleText(rn.text,needed,old);rn.detail=raiseRuleDetail(rn,needed,b.unit,old)}
+          for(const rb of g.resource_borders||[])if(rb.id===b.id){rb.ceiling=needed;rb.label=raiseRuleText(rb.label,needed,old);if(rb.stretch_ceiling!=null)rb.stretch_ceiling=Math.max(Number(rb.stretch_ceiling),needed)}
+        })
+      }
+      for(const n of borderOptionNodes(b,graph,diagnostics))add(`Set aside \u201c${shortLabel(n.text)}\u201d`,'park:'+n.id,g=>park(g,n.id))
+      for(const rn of borderRuleNodes(b,graph))add(`Set aside rule \u201c${shortLabel(rn.text)}\u201d`,'parkrule:'+rn.id,g=>{
+        park(g,rn.id)
+        g.resource_borders=(g.resource_borders||[]).filter(x=>x.id!==b.id)
+        if(!Array.isArray(g.declined_border_ids))g.declined_border_ids=[]
+        if(b.id&&!g.declined_border_ids.includes(b.id))g.declined_border_ids.push(b.id)
+      })
+    }
+  }
+  target=null
+  const memberLists=[]
+  for(const c of conflicts)if(c.members)memberLists.push(c.members)
+  if(diagnostics?.preferred_relaxation?.length)memberLists.push(diagnostics.preferred_relaxation)
+  for(const alt of diagnostics?.alternative_relaxations||[])memberLists.push(alt)
+  for(const list of memberLists)for(const m of list){
+    const info=memberInfo(m,graph,diagnostics),id=String(m?.id||'')
+    const firstNode=info.nodeIds.map(x=>nodeById(graph,x)).find(Boolean)
+    if(id.startsWith('board:')){
+      const qs=quotedTexts(m.label||''),n=qs.length?nodesForToken(qs[0],graph)[0]:firstNode
+      if(n){if(/^restore/i.test(String(m.label||'')))add(`Restore \u201c${shortLabel(n.text)}\u201d`,'open:'+n.id,g=>openNode(g,n.id));else add(`Set aside \u201c${shortLabel(n.text)}\u201d`,'park:'+n.id,g=>park(g,n.id))}
+      continue
+    }
+    if(id.startsWith('cap:'))continue
+    if(id.startsWith('lock:')||id.startsWith('cost:')||id.startsWith('draw:')||id.startsWith('justify:')){
+      if(firstNode)add(`Set aside \u201c${shortLabel(firstNode.text)}\u201d`,'park:'+firstNode.id,g=>{park(g,firstNode.id);if(id.startsWith('lock:')&&g.morphology_commitments?.locked)delete g.morphology_commitments.locked[id.slice(5)]})
+      continue
+    }
+    if(id.startsWith('rule:')){
+      const idx=parseInt(id.split(':').pop(),10),rule=(graph.morphology?.incompatibilities||[])[idx]
+      const label=rule?`\u201c${prettyPhrase(rule.opt_a)}\u201d / \u201c${prettyPhrase(rule.opt_b)}\u201d`:sanitizePlain(m.label)
+      add(`Set aside rule ${label}`,'rule:'+idx,g=>{if(g.morphology?.incompatibilities)g.morphology.incompatibilities.splice(idx,1)})
+      continue
+    }
+    if(id.startsWith('nogood:')){
+      const idx=parseInt(id.split(':').pop(),10),ng=(graph.morphology_commitments?.nogoods||[])[idx]
+      const label=ng?.reason?shortLabel(cleanText(ng.reason)):sanitizePlain(m.label)
+      add(`Set aside rule \u201c${label}\u201d`,'nogood:'+idx,g=>{if(g.morphology_commitments?.nogoods)g.morphology_commitments.nogoods.splice(idx,1)})
+      continue
+    }
+    if(id.startsWith('ordered_check:')){
+      const qs=quotedTexts(m.label||'')
+      if(qs.length)add(`Set aside check \u201c${shortLabel(qs[0])}\u201d`,'oc:'+qs[0],g=>{for(const n of nodesForToken(qs[0],g))park(g,n.id);g.ordered_checks=(g.ordered_checks||[]).filter(x=>slugSimple(x.label)!==slugSimple(qs[0]))})
+      continue
+    }
+    if(firstNode)add(`Set aside \u201c${shortLabel(firstNode.text)}\u201d`,'park:'+firstNode.id,g=>park(g,firstNode.id))
+  }
+  if(!repairs.length)for(const c of conflicts)for(const nid of c.nodeIds){const n=nodeById(graph,nid);if(n){add(`Set aside \u201c${shortLabel(n.text)}\u201d`,'park:'+n.id,g=>park(g,n.id));break}}
+  return repairs.slice(0,10)
+}
+async function previewRepair(repair,badgeEl){
+  try{
+    if(repair.manual){badgeEl.textContent='Opens the note';return}
+    const candidate=clone(graph);repair.apply(candidate)
+    const res=await api('/api/analyze','POST',{graph:serverGraph(candidate)})
+    const diag=res.ok?diagFrom(res.data):null
+    if(!diag){badgeEl.textContent='Could not check';return}
+    // Gate 5 #5: count on the server-normalized candidate (the graph a real
+    // save would commit) with its diagnostics — the same allConflicts()
+    // used after a save, so the badge matches what Apply produces.
+    const normalized=res.data?.graph&&typeof res.data.graph==='object'?normalizeGraph(res.data.graph):candidate
+    const remaining=allConflicts(normalized,diag).length
+    repair.remaining=remaining
+    badgeEl.textContent=remaining===0?'Resolves all conflicts':`${remaining} conflict${remaining===1?'':'s'} remain${remaining===1?'s':''}`
+  }catch{badgeEl.textContent='Could not check'}
+}
+function openResolveDialog(){
+  const conflicts=allConflicts();if(!conflicts.length||!graph)return
+  const repairs=buildRepairs(conflicts)
+  dialog('Resolve conflicts','<p>'+conflicts.map(c=>esc(c.text)).join('<br>')+'</p><div class="actions" style="flex-direction:column;align-items:stretch">'+repairs.map((r,i)=>'<button type="button" data-repair="'+i+'"><span>'+esc(r.label)+'</span> <span class="muted" data-badge="'+i+'">Checking\u2026</span></button>').join('')+'</div>'+(repairs.length?'':'<p>Open the affected note to adjust it, or remove one of the conflicting items.</p>')+'<p class="muted">Each option is checked against the current plan before you choose. Nothing is saved until you pick one \u2014 Undo brings it back.</p>')
+  repairs.forEach((repair,i)=>{
+    const btnEl=$('dialogbody').querySelector('[data-repair="'+i+'"]'),badgeEl=$('dialogbody').querySelector('[data-badge="'+i+'"]')
+    if(btnEl)btnEl.onclick=async()=>{
+      if(repair.manual){closeBox();repair.manual();return}
+      const before=allConflicts().length
+      remember();repair.apply(graph);sel=[];closeBox();commit();fit(true)
+      // Only claim a resolution once the committed board's diagnostics
+      // confirm the targeted conflict is actually gone.
+      const saved=await flushPendingSave()
+      const after=allConflicts()
+      const gone=saved&&(repair.target?!after.some(c=>c.key===repair.target):after.length<before)
+      say((gone?'Resolved \u00b7 ':'Tried \u00b7 ')+repair.label+(gone?'':' \u2014 the conflict is still there'),'event')
+      render();queueSave()
+    }
+    if(badgeEl)previewRepair(repair,badgeEl)
+  })
 }
 function prompt(extra=false){
   const candidates=graph.board_nodes.filter(n=>n.kind==='idea'&&n.state==='open'),picked=graph.board_nodes.filter(n=>n.state==='lead'),rule=graph.board_nodes.find(n=>n.kind==='rule'&&active(n))
@@ -237,6 +589,7 @@ function prompt(extra=false){
   if(rule&&a)q.unshift('What part of '+who(a)+' might run up against '+who(rule)+'?')
   return q.find(t=>!messages.some(m=>m.body===t))||'What would change your mind? You can also leave this open and finish with the current notes.'
 }
+function sayPrompt(extra=false){const q=prompt(extra);if(q&&q!==messages[messages.length-1]?.body)say(q)}
 function probeText(p){
   let q=String(p?.natural_question||p?.question||p?.text||'').trim();if(!q)return ''
   const a=String(p?.option_a_label||'').trim(),b=String(p?.option_b_label||'').trim()
@@ -257,7 +610,8 @@ function deriveMessages(payload){
   if(goal&&!turns.some(t=>String(t.user_answer||'')===goal))out.push({by:'me',body:goal})
   for(const t of turns){const a=String(t?.user_answer||'').trim();if(a)out.push({by:'me',body:a})}
   const pending=payload?.pending_probes||sessionPending(sess)
-  for(const p of pending){const q=probeText(p);if(q)out.push({by:'guide',body:q})}
+  // Gate 5 #11: show ONE follow-up prompt, exactly as the live thread does.
+  for(const p of pending.slice(0,1)){const q=probeText(p);if(q)out.push({by:'guide',body:q})}
   if(isSoka()&&Array.isArray(payload?.mirror_prompts)){
     for(const mp of payload.mirror_prompts){
       let body=String(mp.title||'');const cands=(mp.candidates||[]).map(cleanText).filter(Boolean)
@@ -304,12 +658,30 @@ function updateTalkHint(){
   else if(hasSession)el.textContent='Replies update the board with your assistant · Shift + Enter for a new line.'
   else el.textContent='Adds notes to this board · Shift + Enter for a new line.'
 }
+function diagFrom(p){
+  if(!p||typeof p!=='object')return null
+  if(p.diagnostics&&typeof p.diagnostics==='object'&&typeof p.diagnostics.feasible==='boolean')return clone(p.diagnostics)
+  if(typeof p.feasible==='boolean'){const c=clone(p);delete c.graph;delete c.revision;return c}
+  if(p.session&&typeof p.session==='object'&&p.session.diagnostics&&typeof p.session.diagnostics.feasible==='boolean')return clone(p.session.diagnostics)
+  return null
+}
+function captureMeta(p){
+  if(!p||typeof p!=='object')return
+  if(p.mode)mode=String(p.mode)
+  if('has_user_session' in p)hasUserSession=!!p.has_user_session
+  if(typeof p.revision==='number')revision=p.revision
+  const d=diagFrom(p);if(d)diagnostics=d
+  if(Array.isArray(p.guest_proposals))guestProposals=p.guest_proposals.map(x=>({...x}))
+  if('session' in p)lastSession=p.session&&typeof p.session==='object'?clone(p.session):null
+}
 function adoptPayload(payload,opts={}){
   if(!payload||typeof payload!=='object')return
-  if(payload.mode)mode=String(payload.mode)
-  if('has_user_session' in payload)hasUserSession=!!payload.has_user_session
-  if('session' in payload)hasSession=!!payload.session
-  if(typeof payload.revision==='number')revision=payload.revision
+  captureMeta(payload)
+  if('session' in payload){
+    const s=payload.session
+    if(!s)hasSession=false
+    else{const turns=payload.turn_history||s.turn_history||[];const pend=payload.pending_probes||sessionPending(s);hasSession=!!((Array.isArray(turns)&&turns.length)||(Array.isArray(pend)&&pend.length))}
+  }
   bootDomain=String(payload.default_domain||payload.graph?.domain_id||payload.domain_id||bootDomain||'general')
   graph=graphFromPayload(payload)
   sel=sel.filter(get)
@@ -323,12 +695,60 @@ function queueSave(){
   if(!graph)return
   if(isPreview()){setStatus('Guest preview · changes stay in this tab');return}
   if(suppressSave)return
-  editVersion++;setStatus('Saving…')
+  // A board change makes a stale "reply not applied" banner obsolete.
+  if(pendingDraft&&pendingDraft.mode==='step'&&!submitting)hideDraftRecovery()
+  if(draftOnly){setStatus('Only in this tab · retry or save it as a new board');return}
+  editVersion++
+  if(inFlight){setStatus('Waiting for your assistant…');return}
+  setStatus('Saving…')
   clearTimeout(saveTimer);saveTimer=setTimeout(runSaveLoop,120)
 }
+function resumeSaves(){if(editVersion>savedVersion&&!isPreview()&&!draftOnly&&!inFlight){clearTimeout(saveTimer);saveTimer=setTimeout(runSaveLoop,60)}}
+// Gate 5 #6: every board request first lands pending local edits, so a
+// step/start/decision never runs against (and then replaces) a board that
+// is missing the user's newest card. Returns false if the save failed.
+async function flushPendingSave(){
+  if(isPreview()||draftOnly)return true
+  clearTimeout(saveTimer);saveTimer=null
+  for(let i=0;i<400;i++){
+    if(!saving&&editVersion<=savedVersion)return true
+    if(!saving){await runSaveLoop();clearTimeout(saveTimer);saveTimer=null;if(!saving&&editVersion>savedVersion)return false;continue}
+    await new Promise(r=>setTimeout(r,25))
+  }
+  return editVersion<=savedVersion
+}
+function isPrefixMsgs(a,b){return a.length<=b.length&&a.every((m,i)=>m.by===b[i].by&&m.body===b[i].body)}
+function beginRequest(){inFlight++;return{base:clone(graph),baseMessages:clone(messages),baseDiagnostics:diagnostics?clone(diagnostics):null,baseSession:lastSession?clone(lastSession):null,hadNoSession:!lastSession,baseVersion:editVersion}}
+function endRequest(ctx){inFlight=Math.max(0,inFlight-1);ctx.localGraph=clone(graph);ctx.localMessages=clone(messages);ctx.localVersion=editVersion}
+// Re-apply edits made while a request was in flight (node adds/edits/
+// moves/deletes, edge adds/removes, title) onto the adopted server board.
+function rebaseLocalEdits(base,local,target){
+  const byId=g=>new Map((g.board_nodes||[]).map(n=>[n.id,n]))
+  const B=byId(base),L=byId(local),T=byId(target)
+  for(const n of local.board_nodes||[]){
+    const b=B.get(n.id)
+    if(!b){if(!T.has(n.id))target.board_nodes.push(clone(n));continue}
+    const t=T.get(n.id);if(!t)continue
+    for(const k of ['x','y','text','detail','state','kind'])if(n[k]!==b[k])t[k]=n[k]
+  }
+  for(const b of base.board_nodes||[])if(!L.has(b.id)){target.board_nodes=target.board_nodes.filter(x=>x.id!==b.id);target.board_edges=target.board_edges.filter(e=>e.a!==b.id&&e.b!==b.id)}
+  const ek=e=>e.a+'|'+e.b+'|'+e.kind,BE=new Set((base.board_edges||[]).map(ek)),LE=new Set((local.board_edges||[]).map(ek))
+  const ids=new Set(target.board_nodes.map(n=>n.id))
+  for(const e of local.board_edges||[])if(!BE.has(ek(e))&&ids.has(e.a)&&ids.has(e.b)&&!target.board_edges.some(x=>ek(x)===ek(e)))target.board_edges.push(clone(e))
+  for(const e of base.board_edges||[])if(!LE.has(ek(e)))target.board_edges=target.board_edges.filter(x=>ek(x)!==ek(e))
+  for(const k of ['title','vision_statement'])if(local[k]!==base[k])target[k]=local[k]
+  return target
+}
+function rebaseAfter(ctx){
+  if(!ctx||ctx.localVersion===ctx.baseVersion)return false
+  rebaseLocalEdits(ctx.base,ctx.localGraph,graph)
+  if(isPrefixMsgs(ctx.baseMessages,ctx.localMessages))for(const m of ctx.localMessages.slice(ctx.baseMessages.length))if(!messages.some(x=>x.by===m.by&&x.body===m.body))messages.push(m)
+  editVersion=savedVersion+1
+  return true
+}
 function boardTitle(){return graph.title==='Prospector Session'&&graph.vision_statement?graph.vision_statement:graph.title}
-function serverGraph(){
-  const g=clone(graph)
+function serverGraph(sourceGraph){
+  const g=clone(sourceGraph||graph)
   g.board_messages=clone(messages||[]).map(m=>({by:String(m.by||'guide'),body:String(m.body??'')}))
   for(const n of g.board_nodes||[])if(n.kind==='check'&&!String(n.detail||'').trim()&&String(n.source_ref||'').startsWith('warrant:'))n.detail='To verify: '+n.text
   const hasManual=(g.board_nodes||[]).some(n=>!n.source_ref)
@@ -342,10 +762,13 @@ async function postGraphOnce(){
 // carry it, as session-endpoint conflicts do, or we fetch it). Any
 // 409 reload invalidates the local undo history: pre-conflict snapshots
 // belong to the losing board and must never overwrite the winner.
-async function adoptConflictWorkspace(data){
+async function adoptConflictWorkspace(data,gen=null){
   let payload=(data&&typeof data==='object'&&(data.graph||data.session||data.mirror_prompts||Array.isArray(data.modules)))?data:null
   if(!payload){try{const r=await api('/api/workspace');if(r.ok&&r.data)payload=r.data}catch{}}
   if(!payload)return false
+  // A caller that captured a board generation (an in-flight start) must
+  // not adopt over a board the user has since navigated to.
+  if(gen!==null&&gen!==boardGeneration)return false
   adoptPayload(payload,{rebuild:true})
   undoStack=[];sel=[];editVersion=0;savedVersion=0
   return true
@@ -361,6 +784,7 @@ async function handleSaveConflict(){
 }
 async function runSaveLoop(){
   if(saving){saveQueued=true;return}
+  if(draftOnly||inFlight)return
   saving=true
   try{
     while(editVersion>savedVersion||saveQueued){
@@ -370,7 +794,7 @@ async function runSaveLoop(){
       if(res.status===409){await handleSaveConflict();break}
       if(!res.ok||!res.data){setStatus('Save failed · kept in this tab');break}
       const haveNewer=editVersion!==v
-      if(typeof res.data.revision==='number')revision=res.data.revision
+      captureMeta(res.data)
       savedVersion=v
       if(res.data.graph&&!haveNewer&&!gesture){
         suppressSave=true
@@ -382,27 +806,43 @@ async function runSaveLoop(){
     }
   }finally{
     saving=false
-    if(editVersion>savedVersion&&!isPreview()){clearTimeout(saveTimer);saveTimer=setTimeout(runSaveLoop,60)}
+    if(editVersion>savedVersion&&!isPreview()&&!draftOnly&&!inFlight){clearTimeout(saveTimer);saveTimer=setTimeout(runSaveLoop,60)}
   }
 }
 // Single-attempt save for launch/import/recent-open. NEVER retries a
 // 409 with a fresh revision (that would silently overwrite a newer
 // board another client/CLI saved): on conflict the winning server
-// workspace is adopted instead. Returns 'saved' | 'adopted' | 'failed'.
+// workspace is adopted instead. Returns 'saved' | 'adopted' | 'failed' |
+// 'conflict'. A draft save never adopts the winner ('conflict'): the
+// local draft, its banner and the stale revision all stay put, so the
+// winner graph is never in this tab's graph variable and a repeat click
+// can never write someone else's board over it.
 // `directive` may carry {session} (replace) or {reset_session:true}
 // for the server-side P1-3 session handling.
 async function saveGraphOnce(directive={}){
   if(isPreview())return 'saved'
+  const keepDraftOnConflict=draftOnly||!!draftStartText
   let res
   try{res=await api('/api/workspace','POST',{graph:serverGraph(),revision,...directive})}catch{return 'failed'}
   if(res.ok&&res.data){
-    if(typeof res.data.revision==='number')revision=res.data.revision
+    captureMeta(res.data)
     editVersion=0;savedVersion=0
-    if(directive.session||directive.reset_session)hasSession=true
+    // A reset board has no live conversation yet: `hasSession` only
+    // becomes true once a session actually exists (turns/probes) or
+    // a step succeeds. The server bootstraps the step from the
+    // saved board either way.
+    if(directive.session)hasSession=true
+    else if(directive.reset_session)hasSession=false
+    draftOnly=false;draftBase=null;draftStartText=null
     if(res.data.graph){const keepSel=sel.slice();graph=normalizeGraph(res.data.graph);sel=keepSel.filter(get)}
     setStatus('Saved · rev '+revision);return 'saved'
   }
   if(res.status===409){
+    if(keepDraftOnConflict){
+      showFreshBanner('This board changed in another tab \u2014 your draft is still here. It has not replaced that board.')
+      setStatus('This board changed in another tab \u2014 your draft is still here')
+      return 'conflict'
+    }
     if(await adoptConflictWorkspace(res.data)){
       showFreshBanner('Loaded existing workspace updated on server (rev '+revision+')')
       return 'adopted'
@@ -442,16 +882,17 @@ function render(){
   const labels={guide:'Follow-up',me:'You',recorded:'Question',answer:'Reply'}
   $('thread').innerHTML=messages.map(m=>'<div class="msg '+esc(m.by)+'">'+(m.by==='event'?'':'<b>'+esc(labels[m.by]||'Note')+'</b>')+esc(cleanText(m.body))+'</div>').join('')
   alignThread()
-  const errors=conflictsList();$('conflict').hidden=!errors.length
-  if(errors.length){const e=errors[0],a=get(e.a),b=get(e.b);$('conflict').innerHTML='<strong>'+errors.length+' conflict'+(errors.length>1?'s':'')+'</strong> · '+esc(short(cleanText(a.text)))+' '+(e.kind==='need'?'requires a set-aside item':'conflicts with')+' “'+esc(short(cleanText(b.text)))+'” '+btn('resolve','Resolve')}
+  const uni=allConflicts();$('conflict').hidden=!uni.length
+  if(uni.length)$('conflict').innerHTML='<strong>'+uni.length+' conflict'+(uni.length>1?'s':'')+'</strong> · '+uni.map(c=>esc(c.text)).join(' · ')+' '+btn('resolve','Resolve')
+  renderProposalBar()
   drawBoard()
 }
 function btn(name,text,style=''){return '<button type="button" class="'+style+'" data-act="'+name+'">'+esc(text)+'</button>'}
 function drawBoard(){
-  const errors=conflictsList()
+  const alertIds=new Set(allConflicts().flatMap(c=>c.nodeIds))
   $('paper').innerHTML='<svg id="lines" width="1" height="1"></svg>'+graph.board_nodes.map(n=>{
     const rawDetail=String(n.detail||'');const detail=(isSoka()||rawDetail===n.text||rawDetail==='To verify: '+n.text)?'':cleanText(rawDetail)
-    return '<div tabindex="0" role="group" aria-label="'+esc(cleanText(n.text))+'" class="sticky '+n.kind+' '+n.state+(sel.includes(n.id)?' selected':'')+(errors.some(e=>e.a===n.id||e.b===n.id)?' alert':'')+'" style="left:'+n.x+'px;top:'+n.y+'px" data-id="'+esc(n.id)+'"><div class="row"><span class="type grow">'+esc(statusLabel(n))+'</span><span class="grip">⠿</span></div><div class="copy">'+esc(cleanText(n.text))+'</div><div class="row" style="margin-top:auto"><div class="grow meta">'+esc(detail)+'</div><button data-edit="'+esc(n.id)+'">Edit</button></div></div>'
+    return '<div tabindex="0" role="group" aria-label="'+esc(cleanText(n.text))+'" class="sticky '+n.kind+' '+n.state+(sel.includes(n.id)?' selected':'')+(alertIds.has(n.id)?' alert':'')+'" style="left:'+n.x+'px;top:'+n.y+'px" data-id="'+esc(n.id)+'"><div class="row"><span class="type grow">'+esc(statusLabel(n))+'</span><span class="grip">⠿</span></div><div class="copy">'+esc(cleanText(n.text))+'</div><div class="row" style="margin-top:auto"><div class="grow meta">'+esc(detail)+'</div><button data-edit="'+esc(n.id)+'">Edit</button></div></div>'
   }).join('')
   sel=sel.filter(get)
   $('selection').hidden=!sel.length
@@ -519,7 +960,7 @@ function editNode(n=null,type='idea',pos=null,merge=false){
     Object.assign(out,{text:value,detail:$('detail').value.trim(),kind:$('kind').value,state:$('stage').value})
     if(merge)for(const p of parents)if(!graph.board_edges.some(x=>x.a===p.id&&x.b===out.id&&x.kind==='join'))graph.board_edges.push({a:p.id,b:out.id,kind:'join'})
     say((merge?'Combined '+parents.map(p=>short(cleanText(p.text),35)).join(' + ')+' → ':n?'Edited · ':'Added · ')+value,'event')
-    sel=[out.id];say(prompt());closeBox();commit();if(!n&&!pos){fit();revealNote(out)}
+    sel=[out.id];closeBox();commit();if(!n&&!pos){fit();revealNote(out)}
   }
   if(n)$('item').querySelector('[data-act=remove]').onclick=()=>{remember();graph.board_nodes=graph.board_nodes.filter(o=>o!==n);graph.board_edges=graph.board_edges.filter(e=>e.a!==n.id&&e.b!==n.id);sel=[];say('Removed · '+cleanText(n.text),'event');closeBox();commit()}
 }
@@ -541,30 +982,117 @@ function connectDialog(){
 }
 function setState(ids,value){
   remember();for(const id of ids){const n=get(id);if(n){n.state=value;say(states[value]+' · '+cleanText(n.text),'event')}}
-  sel=[];say(prompt());commit()
+  sel=[];commit()
 }
-function shownDetail(n){const d=String(n.detail||'');return (d&&d!==n.text&&d!=='To verify: '+n.text)?cleanText(d):''}
+// Gate 5 #9/#10: the local report mirrors the Rust board exporters
+// line-for-line (title, detail suppression, humanized identifiers,
+// conflicts incl. solver/limit/schedule conflicts, trailing newline).
+function shownDetail(n){const t=String(n.text||'').trim(),d=String(n.detail||'').trim();return (d&&d!==t&&d!=='To verify: '+t)?cleanText(d):''}
+function reportLine(n){return cleanText(String(n.text||'').trim())+(shownDetail(n)?' — '+shownDetail(n):'')}
+function reportSection(lines,title,items){if(items.length)lines.push('','## '+title,'',...items.map(v=>'- '+v))}
+function exportConflicts(g=graph,dd=diagnostics){
+  const out=[],push=t=>{if(t&&t.trim()&&!out.includes(t))out.push(t)}
+  const byId=id=>(g.board_nodes||[]).find(n=>n.id===id),seenE=new Set(),txt=n=>cleanText(String(n.text||'').trim())
+  for(const e of g.board_edges||[]){
+    const k=edgeKey(e);if(seenE.has(k))continue;seenE.add(k)
+    const a=byId(e.a),b=byId(e.b);if(!a||!b)continue
+    if(e.kind==='clash'&&active(a)&&active(b))push(`“${txt(a)}” conflicts with “${txt(b)}”`)
+    else if(e.kind==='need'&&active(a)&&['park','drop'].includes(b.state)&&e.a!==e.b)push(`“${txt(a)}” requires set-aside/ruled-out item “${txt(b)}”`)
+  }
+  if(!dd)return out
+  const overIds=[];let hasTime=false
+  for(const b0 of dd.resource_borders||[]){
+    const st=String(b0.state||'');let b=b0
+    const limit0=st==='stretch'?b.ceiling:effectiveLimit(b)
+    if(!['overrun','tail_risk','stretch'].includes(st)){
+      if(dd.feasible!==false)continue
+      const lockedCost=(g.morphology_commitments?.option_costs||[]).filter(c=>c.border_id===b.id&&g.morphology_commitments?.locked?.[c.dimension]===c.option).reduce((s,c)=>s+Number(c.upper||0),0)
+      const committed=lockedCost>0?lockedCost+Number(b.fixed_draw||0):0
+      if(!(committed>Number(limit0)))continue
+      b={...b,state:'overrun',total_draw:committed,exact_minimum_ceiling:committed}
+    }
+    overIds.push(b.id)
+    const limit=String(b.state)==='stretch'?b.ceiling:effectiveLimit(b)
+    const committed=Number(b.total_draw)>0?b.total_draw:(Number(b.total_lower)>0?b.total_lower:(b.exact_minimum_ceiling??limit))
+    const time=isTimeBorder(b);if(time)hasTime=true
+    const noun=isMoneyBorder(b)&&/budget/i.test(String(b.label||b.id||''))?'Budget':borderPretty(b)
+    push(time?`Timeline exceeds deadline (${fmtAmount(committed,b.unit)} committed vs ${fmtAmount(limit,b.unit)} limit)`:`${noun} limit exceeded (${fmtAmount(committed,b.unit)} committed vs ${fmtAmount(limit,b.unit)} limit)`)
+  }
+  let timeConflict=false;const seenM=new Set()
+  if(dd.feasible===false)for(const c of dd.conflicts||[]){
+    const ids=(c.members||[]).map(m=>String(m?.id||''))
+    if(ids.length&&ids.every(x=>x.startsWith('board:')))continue
+    if(ids.length&&ids.every(x=>x.startsWith('time:'))){timeConflict=true;continue}
+    if(ids.some(x=>x.startsWith('cap:')&&overIds.includes(x.slice(4))))continue
+    const key=membersKey(c.members);if(seenM.has(key))continue;seenM.add(key)
+    const labels=(c.members||[]).filter(m=>!String(m?.id||'').startsWith('board:')).map(m=>sanitizePlain(m.label)).filter(Boolean)
+    if(labels.length)push('These cannot all hold together: '+labels.join('; '))
+  }
+  if(((dd.temporal&&dd.temporal.dynamically_controllable===false)||timeConflict)&&!hasTime)push(scheduleConflictText(g,dd))
+  if(dd.feasible===false&&!out.length)push('This plan cannot work as drawn — something needs to change.')
+  return out
+}
+const normLabel=s=>String(s??'').split(/\s+/).filter(Boolean).join(' ').toLowerCase()
+function orderedLine(c){return cleanText(String(c.label||'').trim())+(String(c.rationale||'').trim()&&String(c.rationale).trim()!==String(c.label||'').trim()?' — '+cleanText(String(c.rationale).trim()):'')}
+function exportOrdered(){
+  const ordered=Array.isArray(graph.ordered_checks)?graph.ordered_checks:[]
+  const stateByLabel=new Map(graph.board_nodes.filter(n=>n.kind==='check').map(n=>[normLabel(n.text),n.state]))
+  return ordered.filter(c=>!stateByLabel.has(normLabel(c.label))||stateByLabel.get(normLabel(c.label))==='open')
+}
+function toCheckLines(){
+  const ordered=Array.isArray(graph.ordered_checks)?graph.ordered_checks:[]
+  const orderedLabels=new Set(ordered.map(c=>normLabel(c.label)))
+  const lines=graph.board_nodes.filter(n=>n.kind==='check'&&n.state==='open'&&!orderedLabels.has(normLabel(n.text))).map(n=>'- '+reportLine(n))
+  exportOrdered().forEach((c,i)=>lines.push((i+1)+'. '+orderedLine(c)))
+  return lines
+}
+function reportTitle(){const t=String(graph.title||'').trim(),v=String(graph.vision_statement||'').trim();return cleanText(t==='Prospector Session'&&v?v:(t||'Untitled board'))}
 function localReport(layout='decision-note'){
-  const lines=['# '+cleanText(boardTitle())]
+  const lines=['# '+reportTitle()]
+  const conf=exportConflicts()
+  const finishText=()=>lines.join('\n').trim()+'\n'
+  const byPred=pred=>graph.board_nodes.filter(pred).map(reportLine)
+  const connections=graph.board_edges.map(e=>{const a=get(e.a),b=get(e.b);return a&&b?cleanText(String(a.text).trim())+' → '+rel[e.kind]+' → '+cleanText(String(b.text).trim()):null}).filter(Boolean)
+  const pushToCheck=()=>{const tc=toCheckLines();if(tc.length)lines.push('','## To check','',...tc)}
   if(layout==='outline'){
+    lines.push('','## Outline in board order','')
     const sorted=graph.board_nodes.filter(n=>n.state!=='drop'&&n.state!=='park'&&n.kind==='idea').sort((a,b)=>Math.round(a.y/90)-Math.round(b.y/90)||a.x-b.x)
-    lines.push('','## Outline in board order','',...(sorted.length?sorted.map((n,i)=>(i+1)+'. '+cleanText(n.text)+(shownDetail(n)?' — '+shownDetail(n):'')):['No ideas recorded.']))
-    return lines.join('\n')
+    lines.push(...sorted.map((n,i)=>(i+1)+'. '+reportLine(n)))
+    reportSection(lines,'Conflicts to resolve',conf)
+    reportSection(lines,'Rules',byPred(n=>n.kind==='rule'&&n.state==='open'))
+    reportSection(lines,'Evidence',byPred(n=>n.kind==='fact'&&n.state==='open'))
+    pushToCheck()
+    reportSection(lines,'Set aside',byPred(n=>n.state==='park'))
+    reportSection(lines,'Ruled out',byPred(n=>n.state==='drop'))
+    reportSection(lines,'Connections',connections)
+    return finishText()
   }
   if(layout==='checklist'){
-    const tasks=graph.board_nodes.filter(n=>n.kind==='check'&&n.state==='open')
-    lines.push('','## Work to verify','',...(tasks.length?tasks.map(n=>'- [ ] '+cleanText(n.text)+(shownDetail(n)?' — '+shownDetail(n):'')):['No checks recorded.']))
-    return lines.join('\n')
+    lines.push('','## Work to verify','')
+    const orderedLabels=new Set((Array.isArray(graph.ordered_checks)?graph.ordered_checks:[]).map(c=>normLabel(c.label)))
+    const tasks=exportOrdered().map(orderedLine)
+    for(const n of graph.board_nodes.filter(n=>n.kind==='check'&&n.state==='open'&&!orderedLabels.has(normLabel(n.text))))tasks.push(reportLine(n))
+    if(tasks.length)lines.push(...tasks.map(t=>'- [ ] '+t));else lines.push('No checks recorded.')
+    reportSection(lines,'Conflicts to resolve',conf)
+    reportSection(lines,'Chosen',byPred(n=>n.state==='lead'))
+    reportSection(lines,'Rules',byPred(n=>n.kind==='rule'&&n.state==='open'))
+    reportSection(lines,'Open ideas',byPred(n=>n.kind==='idea'&&n.state==='open'))
+    reportSection(lines,'Evidence',byPred(n=>n.kind==='fact'&&n.state==='open'))
+    reportSection(lines,'Set aside',byPred(n=>n.state==='park'))
+    reportSection(lines,'Ruled out',byPred(n=>n.state==='drop'))
+    reportSection(lines,'Connections',connections)
+    return finishText()
   }
-  const sections=[['Chosen',n=>n.state==='lead'],['Rules',n=>n.kind==='rule'&&n.state==='open'],['Open ideas',n=>n.kind==='idea'&&n.state==='open'],['Evidence',n=>n.kind==='fact'&&n.state==='open'],['To check',n=>n.kind==='check'&&n.state==='open'],['Set aside',n=>n.state==='park'],['Ruled out',n=>n.state==='drop']]
-  for(const [title,pred] of sections){
-    const items=graph.board_nodes.filter(pred).map(n=>cleanText(n.text)+(shownDetail(n)?' — '+shownDetail(n):''))
-    if(items.length)lines.push('','## '+title,'',...items.map(v=>'- '+v))
-  }
-  const conf=conflictsList()
-  if(conf.length)lines.push('','## Conflicts to resolve','',...conf.map(e=>'- '+cleanText(get(e.a).text)+' · '+rel[e.kind]+' · '+cleanText(get(e.b).text)))
-  if(graph.board_edges.length)lines.push('','## Connections','',...graph.board_edges.map(e=>'- '+cleanText(get(e.a)?.text||'')+' → '+rel[e.kind]+' → '+cleanText(get(e.b)?.text||'')))
-  return lines.join('\n')
+  reportSection(lines,'Conflicts to resolve',conf)
+  reportSection(lines,'Chosen',byPred(n=>n.state==='lead'))
+  reportSection(lines,'Rules',byPred(n=>n.kind==='rule'&&n.state==='open'))
+  reportSection(lines,'Open ideas',byPred(n=>n.kind==='idea'&&n.state==='open'))
+  reportSection(lines,'Evidence',byPred(n=>n.kind==='fact'&&n.state==='open'))
+  pushToCheck()
+  reportSection(lines,'Set aside',byPred(n=>n.state==='park'))
+  reportSection(lines,'Ruled out',byPred(n=>n.state==='drop'))
+  reportSection(lines,'Connections',connections)
+  return finishText()
 }
 function saveDownload(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2500)}
 function boardExport(){
@@ -585,8 +1113,9 @@ async function loadCompile(layout){
   if(pre)pre.textContent=compileCache.text
 }
 function finishDialog(){
-  const draft=conflictsList().length||!graph.board_nodes.some(n=>n.state==='lead')
-  dialog(draft?'Working notes':'Decision note','<p id="finishNote">'+(conflictsList().length?'This draft includes unresolved conflicts.':draft?'Keep the possibilities open.':'Your choices, checks and alternatives are included.')+'</p><label for="layout">Read this board as</label><select id="layout"><option value="decision-note">Decisions and alternatives</option><option value="outline">Outline in board order</option><option value="checklist">Checklist with supporting notes</option></select><div class="actions">'+btn('md','Download Markdown','primary')+btn('json','Save editable board')+btn('log','Save conversation')+'</div><pre id="finishPre">Preparing your notes…</pre>')
+  const open=allConflicts().length
+  const draft=open||!graph.board_nodes.some(n=>n.state==='lead')
+  dialog(draft?'Working notes':'Decision note','<p id="finishNote">'+(open?'This draft includes '+open+' unresolved conflict'+(open===1?'':'s')+' \u2014 see \u201cConflicts to resolve\u201d.':draft?'Keep the possibilities open.':'Your choices, checks and alternatives are included.')+'</p><label for="layout">Read this board as</label><select id="layout"><option value="decision-note">Decisions and alternatives</option><option value="outline">Outline in board order</option><option value="checklist">Checklist with supporting notes</option></select><div class="actions">'+btn('md','Download Markdown','primary')+btn('json','Save editable board')+btn('log','Save conversation')+'</div><pre id="finishPre">Preparing your notes…</pre>')
   const selEl=$('layout')
   selEl.onchange=()=>loadCompile(selEl.value)
   $('dialogbody').querySelector('[data-act=md]').onclick=()=>saveDownload('prospector.md',compileCache.text||localReport(selEl.value),'text/markdown')
@@ -600,13 +1129,287 @@ function renameDialog(){
   $('nameform').onsubmit=e=>{
     e.preventDefault();const v=$('newname').value.trim();if(!v)return
     remember();const old=graph.title;graph.title=v;if(!graph.vision_statement||graph.vision_statement===old)graph.vision_statement=v
-    say(v,'me');say(prompt());closeBox();commit()
+    say(v,'me');closeBox();commit()
   }
 }
 function helpDialog(){
   dialog('Think on the board','<p>Start with any question or paste several lines. Each line after the first becomes a note. Select two notes to combine them, connect them or explore a tradeoff.</p><h3>Make the relationships explicit</h3><p>Choose two connected ideas that conflict, or set aside something a chosen idea requires. You’ll see what changed and ways to fix it.</p><h3>Take the conversation anywhere</h3><p>Chat adds notes and, when your assistant is connected, updates the board from its replies. Mark unknowns as “To check.” Select a note first to attach a reply. Finish whenever the plan is useful. Save the editable board to reopen it via Open file.</p><h3>Saving</h3><p>Drag notes or the background, scroll to pan and use Ctrl + wheel to zoom. Your board saves to the local server as you work; if it changes elsewhere, the board refreshes and tells you. Double-click the empty board to add a note right there.</p>')
 }
 function selectToggle(id){sel=sel.includes(id)?sel.filter(i=>i!==id):[...sel,id];drawBoard()}
+function isNoActiveSession(res){return res?.status===409&&/no active session/i.test(String(res.data?.error||''))}
+function boardDiffText(beforeNodes,afterNodes){
+  const before=new Map((beforeNodes||[]).map(n=>[n.id,n])),added=(afterNodes||[]).filter(n=>!before.has(n.id)),parts=[]
+  const counts={};for(const n of added)counts[n.kind]=(counts[n.kind]||0)+1
+  if(counts.idea)parts.push('+'+counts.idea+(counts.idea===1?' idea':' ideas'))
+  if(counts.check)parts.push('+'+counts.check+' to check')
+  if(counts.rule)parts.push('+'+counts.rule+(counts.rule===1?' rule':' rules'))
+  if(counts.fact)parts.push('+'+counts.fact+' evidence')
+  for(const n of afterNodes||[]){
+    const prev=before.get(n.id);if(!prev||prev.state===n.state)continue
+    const label='\u201c'+short(cleanText(n.text),42)+'\u201d'
+    if(n.state==='lead')parts.push('Marked '+label+' as Chosen')
+    else if(n.state==='park')parts.push('Set aside '+label)
+    else if(n.state==='drop')parts.push('Ruled out '+label)
+    else if(prev.state!=='open')parts.push('Reopened '+label)
+  }
+  return parts.length?'Updated board \u00b7 '+parts.join(', '):''
+}
+function adoptStepPayload(payload,{userText=null,challenge=false,prevGraph=null,prevMessages=null,prevDiagnostics=null,prevSession,fromStart=false}={}){
+  captureMeta(payload)
+  if(payload.session)hasSession=true
+  const beforeNodes=prevGraph?.board_nodes||[]
+  graph=graphFromPayload(payload);sel=sel.filter(get)
+  const serverBM=payload.graph?.board_messages||payload.session?.graph?.board_messages||payload.board_messages
+  const prev=clone(prevMessages||messages)
+  let base
+  if(Array.isArray(serverBM)&&serverBM.length){
+    const bm=serverBM.map(m=>({by:String(m?.by||'guide'),body:String(m?.body??'')})).filter(m=>m.body.trim())
+    const isPrefix=(a,b)=>a.length<=b.length&&a.every((m,i)=>m.by===b[i].by&&m.body===b[i].body)
+    base=isPrefix(prev,bm)?bm:(isPrefix(bm,prev)?prev:bm)
+  }else base=prev
+  messages=base
+  // A new session's saved transcript IS the displayed one (goal + one
+  // prompt), so initial adoption and reload render identically.
+  if(!(fromStart&&Array.isArray(serverBM)&&serverBM.length)){
+    if(userText&&!challenge)messages.push({by:'me',body:userText})
+    const diff=boardDiffText(beforeNodes,graph.board_nodes)||'Updated board'
+    if(diff)messages.push({by:'event',body:diff})
+    const sess=payload.session&&typeof payload.session==='object'?payload.session:null
+    const pending=Array.isArray(payload.pending_probes)&&payload.pending_probes.length?payload.pending_probes:sessionPending(sess)
+    if(sess&&sess.stopped===false&&pending.length){const q=probeText(pending[0]);if(q&&messages[messages.length-1]?.body!==q)messages.push({by:'guide',body:q})}
+  }
+  editVersion=0;savedVersion=0
+  // Gate 5 #8: an assistant step's Undo entry carries the session it
+  // replaced, so Undo rolls turn history + pending probes back with it.
+  if(prevGraph){undoStack.push({graph:clone(prevGraph),messages:clone(prevMessages||[]),diagnostics:prevDiagnostics?clone(prevDiagnostics):null,crossesSession:prevSession!==undefined,session:prevSession?clone(prevSession):null});if(undoStack.length>35)undoStack.shift();$('undo').disabled=false}
+  updateGuestBanner()
+}
+function showDraftRecovery(text,mode='step'){
+  // Keep the failed-start text apart from step drafts: a step draft must
+  // never clobber the text Retry needs to start the board again. While a
+  // failed start is unresolved the banner always shows start recovery.
+  if(mode==='start'){draftStartText=text;pendingDraft={text,mode:'start'}}
+  else if(draftOnly&&draftStartText){pendingDraft={text:draftStartText,mode:'start'}}
+  else pendingDraft={text,mode:'step'}
+  mode=pendingDraft.mode
+  const bar=$('draftRecovery');if(!bar)return
+  $('draftRecoveryText').textContent=mode==='start'?'Your assistant could not start this board. Your previously saved board is untouched \u2014 this new board is only in this tab until you retry, save it as a new board, or discard it and open your saved board.':'Your reply was not applied and nothing saved was changed. Retry, or add it directly to this board.'
+  $('draftAdd').textContent=mode==='start'?'Save as new local board':'Add directly to board'
+  const discard=$('draftDiscard');if(discard)discard.hidden=mode!=='start'
+  bar.hidden=false
+}
+function hideDraftRecovery(){
+  // While a failed start is unresolved the recovery banner must stay
+  // visible (with the retained start text) whatever local send or board
+  // change asked to dismiss a draft. Callers that truly resolve the
+  // draft clear draftOnly/draftStartText first, so this only re-shows
+  // the start recovery instead of stranding it hidden.
+  if(draftOnly&&draftStartText){showDraftRecovery(draftStartText,'start');return}
+  pendingDraft=null;draftStartText=null
+  const bar=$('draftRecovery');if(bar)bar.hidden=true
+  const discard=$('draftDiscard');if(discard)discard.hidden=true
+}
+function setBusy(on){
+  const send=$('talk').querySelector('button.primary');if(send)send.disabled=on
+  for(const id of ['draftRetry','draftAdd','draftDiscard'])if($(id))$(id).disabled=on
+}
+// Clear exactly the text that was sent, keeping anything typed meanwhile.
+function clearSentReply(v){
+  const cur=$('reply').value
+  if(cur.trim()===v)$('reply').value=''
+  else if(cur.trimStart().startsWith(v))$('reply').value=cur.trimStart().slice(v.length).trimStart()
+}
+async function startSession(goal,ctxBase){
+  if(submitting)return 'busy'
+  submitting=true;setBusy(true)
+  const startGeneration=boardGeneration
+  try{
+    const ctx=beginRequest();if(ctxBase){ctx.base=clone(ctxBase);ctx.baseVersion=-1}
+    setStatus('Starting\u2026')
+    let res=null;try{res=await api('/api/session/start','POST',{goal,revision})}catch{}
+    endRequest(ctx)
+    // The user navigated to another board while this start was in
+    // flight: adopt nothing and stamp no draft/banner state onto the
+    // board now open. Callers treat 'stale' as a no-op.
+    if(boardGeneration!==startGeneration){pendingLaunchId=null;return 'stale'}
+    if(res?.ok&&res.data){
+      pendingLaunchId=null;draftOnly=false;draftBase=null;draftStartText=null;hideDraftRecovery()
+      adoptStepPayload(res.data,{prevGraph:null,prevMessages:ctx.baseMessages,fromStart:true});hasSession=true
+      let rebased=false
+      if(ctxBase){rebaseLocalEdits(ctx.base,ctx.localGraph,graph);editVersion=1;rebased=true}else rebased=rebaseAfter(ctx)
+      render();fit();setStatus('Saved \u00b7 rev '+revision);if(rebased)queueSave();return 'ok'
+    }
+    if(res?.status===409&&await adoptConflictWorkspace(res.data,startGeneration)){
+      if(boardGeneration!==startGeneration)return 'stale'
+      pendingLaunchId=null;draftOnly=false;draftBase=null;draftStartText=null;hideDraftRecovery()
+      showFreshBanner('Loaded existing workspace updated on server (rev '+revision+')');render();fit();setStatus('Saved \u00b7 rev '+revision);return 'adopted'
+    }
+    if(boardGeneration!==startGeneration)return 'stale'
+    return 'failed'
+  }finally{submitting=false;setBusy(false)}
+}
+async function retryDraft(){
+  if(submitting)return
+  if(draftOnly&&draftStartText){
+    const retryGeneration=boardGeneration,retryGraphId=graph?.id
+    const r=await startSession(draftStartText,draftBase)
+    if(r==='failed'&&boardGeneration===retryGeneration&&graph&&graph.id===retryGraphId){showDraftRecovery(draftStartText,'start');setStatus('Only in this tab · not saved');render()}
+    return
+  }
+  const d=pendingDraft;if(!d)return
+  if(d.mode==='start'){
+    const retryGeneration=boardGeneration,retryGraphId=graph?.id
+    const r=await startSession(d.text,draftBase)
+    if(r==='failed'&&boardGeneration===retryGeneration&&graph&&graph.id===retryGraphId){showDraftRecovery(d.text,'start');setStatus('Only in this tab \u00b7 not saved');render()}
+    return
+  }
+  // The visible draft is authoritative: retry what the reply box says now.
+  const v=$('reply').value.trim()||d.text
+  await submitStepText(v)
+}
+async function addDraftDirectly(){
+  if(submitting)return
+  const d=(draftOnly&&draftStartText)?{text:draftStartText,mode:'start'}:pendingDraft;if(!d)return
+  if(d.mode==='start'){
+    // Explicit user choice: only now does the new board replace the saved one.
+    submitting=true;setBusy(true)
+    try{
+      setStatus('Saving\u2026')
+      const before=messages.length
+      say('Saved as a new local board.','event')
+      const r=await saveGraphOnce({reset_session:true})
+      if(r==='conflict'){
+        // Another tab saved first. The winner was NOT adopted over this
+        // draft: keep the draft, banner and stale revision, roll back
+        // the premature confirmation line, and say so plainly. A repeat
+        // click retries the same draft against the same stale revision
+        // and conflicts again \u2014 it can never post the winner graph.
+        messages=messages.slice(0,before)
+        showDraftRecovery(draftStartText||d.text,'start')
+        render()
+        setStatus('This board changed in another tab \u2014 your draft is still here and has not replaced it')
+        return
+      }
+      if(r==='adopted'){
+        // Defensive: a winner adopted wholesale must fully resolve the
+        // draft so no recovery button can ever re-save that graph.
+        pendingLaunchId=null;draftOnly=false;draftBase=null;draftStartText=null
+        hideDraftRecovery();render();fit();setStatus('Saved \u00b7 rev '+revision);return
+      }
+      if(r==='failed'){messages=messages.slice(0,before);render();setStatus('Only in this tab \u00b7 could not save yet');return}
+      hideDraftRecovery();render();fit()
+    }finally{submitting=false;setBusy(false)}
+    return
+  }
+  const v=$('reply').value.trim()
+  hideDraftRecovery()
+  if(!v){render();return}
+  remember();say(v,'me');const before=graph.board_nodes.length;addText(v,'auto');const added=graph.board_nodes.slice(before)
+  if(added.length)say('Added '+added.map(n=>types[n.kind].toLowerCase()+' \u201c'+short(cleanText(n.text),36)+'\u201d').join(', '),'event')
+  clearSentReply(v)
+  $('intent').value='auto';commit();fit()
+}
+async function submitStepText(v){
+  if(submitting)return false
+  submitting=true;setBusy(true)
+  try{
+    if(!await flushPendingSave()){setStatus('Could not save your latest change \u00b7 try again');return false}
+    const ctx=beginRequest()
+    setStatus('Sending\u2026')
+    let res=null;try{res=await api('/api/session/step','POST',{answer:v,revision})}catch{}
+    endRequest(ctx)
+    if(res?.ok&&res.data){
+      adoptStepPayload(res.data,{userText:v,prevGraph:ctx.base,prevMessages:ctx.baseMessages,prevDiagnostics:ctx.baseDiagnostics,prevSession:ctx.baseSession})
+      rebaseAfter(ctx);hideDraftRecovery()
+      $('intent').value='auto';clearSentReply(v);render();fit();queueSave();return true
+    }
+    if(isNoActiveSession(res)){
+      remember();say(v,'me');const before=graph.board_nodes.length;addText(v,'auto');const added=graph.board_nodes.slice(before)
+      say('No assistant session is active yet, so this was added to the board here.','event')
+      if(added.length)say('Added '+added.map(n=>types[n.kind].toLowerCase()+' \u201c'+short(cleanText(n.text),36)+'\u201d').join(', '),'event')
+      $('intent').value='auto';clearSentReply(v);hideDraftRecovery();commit();fit();return true
+    }
+    if(res?.status===409){
+      if(await adoptConflictWorkspace(res.data)){if(rebaseAfter(ctx))queueSave()}
+      showFreshBanner('Updated from disk/CLI \u2014 board refreshed to rev '+revision)
+      if(!$('reply').value.trim())$('reply').value=v
+      showDraftRecovery(v,'step');setStatus('Not applied \u00b7 draft kept here');render();return false
+    }
+    if(!$('reply').value.trim())$('reply').value=v
+    showDraftRecovery(v,'step');setStatus('Not applied \u00b7 draft kept here');render();resumeSaves();return false
+  }finally{submitting=false;setBusy(false)}
+}
+async function challengeMe(focusTexts){
+  const focus=(focusTexts&&focusTexts.length?focusTexts:selected().map(n=>n.text)).map(t=>String(t).trim()).filter(Boolean)
+  chat(true)
+  if(isPreview()||draftOnly||!(hasSession||hasUserSession)){remember();sayPrompt(true);render();$('reply').focus();return}
+  if(submitting)return
+  submitting=true;setBusy(true)
+  try{
+    if(!await flushPendingSave()){setStatus('Could not save your latest change \u00b7 try again');return}
+    const ctx=beginRequest()
+    setStatus('Sending\u2026')
+    let res=null;try{res=await api('/api/session/step','POST',{challenge:true,focus,revision})}catch{}
+    endRequest(ctx)
+    if(res?.ok&&res.data){adoptStepPayload(res.data,{challenge:true,prevGraph:ctx.base,prevMessages:ctx.baseMessages,prevDiagnostics:ctx.baseDiagnostics,prevSession:ctx.baseSession});rebaseAfter(ctx);render();fit();queueSave();$('reply').focus();return}
+    if(res?.status===409&&!isNoActiveSession(res)){
+      if(await adoptConflictWorkspace(res.data)){if(rebaseAfter(ctx))queueSave()}
+      showFreshBanner('Updated from disk/CLI \u2014 board refreshed to rev '+revision)
+    }
+    resumeSaves();sayPrompt(true);render();$('reply').focus()
+  }finally{submitting=false;setBusy(false)}
+}
+function renderProposalBar(){
+  const bar=$('proposalBar');if(!bar)return
+  if(isPreview()||draftOnly){bar.hidden=true;bar.innerHTML='';return}
+  const pending=(guestProposals||[]).filter(p=>p.status==='pending')
+  if(!pending.length){bar.hidden=true;bar.innerHTML='';return}
+  const p=pending[0]
+  bar.hidden=false
+  bar.innerHTML='<div class="ptext"><b>Guest suggestion:</b> \u201c'+esc(cleanText(p.answer||''))+'\u201d</div><div class="pacts">'+btn('proposal-accept','Add to board','primary')+btn('proposal-dismiss','Dismiss')+(pending.length>1?'<small>+'+(pending.length-1)+' more pending</small>':'')+'</div>'
+  const acceptBtn=bar.querySelector('[data-act=proposal-accept]'),dismissBtn=bar.querySelector('[data-act=proposal-dismiss]')
+  if(acceptBtn)acceptBtn.onclick=()=>decideProposal(p.id,true)
+  if(dismissBtn)dismissBtn.onclick=()=>decideProposal(p.id,false)
+}
+async function decideProposal(id,accept){
+  if(deciding||submitting)return
+  deciding=true
+  try{
+    // Land pending edits first so the decision is checked against (and
+    // never replaces) the board this tab actually shows.
+    if(!await flushPendingSave()){setStatus('Could not save your latest change \u00b7 try again');return}
+    setStatus(accept?'Adding\u2026':'Dismissing\u2026')
+    const ctx=beginRequest()
+    let res=null;try{res=await api('/api/guest-proposals/'+encodeURIComponent(id)+'/'+(accept?'accept':'reject'),'POST',{revision})}catch{}
+    endRequest(ctx)
+    if(res?.status===409&&res.data&&(res.data.graph||res.data.session)){
+      // Another tab/CLI saved first: adopt that board WITH its revision,
+      // then re-apply this tab's in-flight edits. Nothing was decided.
+      if(await adoptConflictWorkspace(res.data)){
+        if(rebaseAfter(ctx))queueSave()
+        showFreshBanner('This board changed elsewhere \u2014 refreshed to rev '+revision+'. Review the suggestion again.')
+        render();fit();setStatus('Saved \u00b7 rev '+revision);return
+      }
+    }
+    if(!res?.ok||!res.data||!res.data.graph){setStatus('Could not update that suggestion');resumeSaves();pollGuestProposals();return}
+    // Adopt the full returned workspace: graph + diagnostics + proposals +
+    // revision together (never a revision without its graph).
+    const keepSel=sel.slice()
+    adoptPayload(res.data,{rebuild:true})
+    sel=keepSel.filter(get)
+    const bm=messages.slice()
+    if(!isPrefixMsgs(ctx.baseMessages,bm)){const ev=bm[bm.length-1];messages=ctx.baseMessages.concat(ev&&ev.by==='event'?[ev]:[])}
+    editVersion=0;savedVersion=0
+    const rebased=rebaseAfter(ctx)
+    render();fit();setStatus('Saved \u00b7 rev '+revision)
+    if(rebased||!isPrefixMsgs(messages,deriveMessages(res.data)))queueSave()
+  }finally{deciding=false}
+}
+async function pollGuestProposals(){
+  if(isPreview())return
+  try{const r=await api('/api/guest-proposals');if(r.ok&&r.data&&Array.isArray(r.data.guest_proposals)){guestProposals=r.data.guest_proposals;renderProposalBar()}}catch{}
+}
+setInterval(pollGuestProposals,3000)
 async function conversationSubmit(e){
   e.preventDefault()
   const v=$('reply').value.trim();if(!v)return
@@ -621,51 +1424,47 @@ async function conversationSubmit(e){
     }else say('Your guess stays in this tab.','event')
     $('intent').value='auto';$('reply').value='';render();return
   }
+  if(submitting)return
   if(kind==='text'){
-    say(v,'me');say(prompt());$('intent').value='auto';$('reply').value='';render();return
+    if(draftOnly&&draftStartText)showDraftRecovery(draftStartText,'start');else hideDraftRecovery()
+    say(v,'me');sayPrompt();$('intent').value='auto';$('reply').value=''
+    if(draftOnly)setStatus('Only in this tab · retry or save it as a new board')
+    render();return
   }
   if(kind!=='auto'){
     remember();say(v,'me');const before=graph.board_nodes.length;const hadSelection=sel.length===1?sel[0]:null
     addText(v,kind);const added=graph.board_nodes.slice(before)
     if(added.length)say('Added '+added.map(n=>types[n.kind].toLowerCase()+' “'+short(cleanText(n.text),36)+'”').join(', '),'event')
     if(added.length===1&&hadSelection)graph.board_edges.push({a:hadSelection,b:added[0].id,kind:'link'})
-    say(prompt());$('intent').value='auto';$('reply').value='';commit();fit();return
+    if(draftOnly&&draftStartText)showDraftRecovery(draftStartText,'start');else hideDraftRecovery()
+    sayPrompt();$('intent').value='auto';$('reply').value='';commit();fit();return
   }
-  if(hasSession||hasUserSession){
-    say(v,'me');render();setStatus('Sending…');$('reply').value=''
-    let res=null
-    try{res=await api('/api/session/step','POST',{answer:v,revision})}catch{}
-    if(res?.ok&&res.data){
-      adoptPayload(res.data,{rebuild:false});editVersion=0;savedVersion=0
-      render();fit();queueSave();return
-    }
-    if(res?.status===409){
-      try{const latest=await api('/api/workspace');if(latest.ok&&latest.data){adoptPayload(latest.data,{rebuild:true});undoStack=[]}}catch{}
-      showFreshBanner('Updated from disk/CLI — board refreshed to rev '+revision)
-    }
-    remember();say(v,'me')
-    const before=graph.board_nodes.length;addText(v,'auto');const added=graph.board_nodes.slice(before)
-    say('Your assistant is unavailable right now, so this was added to the board here.','event')
-    if(added.length)say('Added '+added.map(n=>types[n.kind].toLowerCase()+' “'+short(cleanText(n.text),36)+'”').join(', '),'event')
-    say(prompt());$('intent').value='auto';$('reply').value='';commit();fit();return
+  if((hasSession||hasUserSession)&&!draftOnly){
+    await submitStepText(v);return
   }
+  if(pendingDraft?.mode==='step')hideDraftRecovery()
   remember();say(v,'me');const before=graph.board_nodes.length;const hadSelection=sel.length===1?sel[0]:null
   addText(v,'auto');const added=graph.board_nodes.slice(before)
   if(added.length)say('Added '+added.map(n=>types[n.kind].toLowerCase()+' “'+short(cleanText(n.text),36)+'”').join(', '),'event')
   if(added.length===1&&hadSelection)graph.board_edges.push({a:hadSelection,b:added[0].id,kind:'link'})
   if(/^(both|keep both|roughly equal|either|unsure|i don.t know|not sure)[.!]?$/i.test(v)&&!added.length)say(graph.board_nodes.filter(n=>n.kind==='idea').length>=2?'Both paths stay open. What would you need to learn before choosing?':'Try the opposite. What would make this a complete waste of time? Capture that as a rule, or leave it open.')
-  say(prompt());$('intent').value='auto';$('reply').value='';commit();fit()
+  sayPrompt();$('intent').value='auto';$('reply').value='';commit();fit()
 }
 async function launchSubmit(){
-  const raw=$('seed').value.trim();if(!raw)return
+  const raw=$('seed').value.trim();if(!raw||submitting)return
   const lines=raw.split('\n').map(s=>s.trim()).filter(Boolean)
   if(!lines.length)return
+  // Land the previous board's pending edits before this tab moves on.
+  if(!draftOnly)await flushPendingSave()
+  if(submitting)return
+  draftOnly=false;draftBase=null;hideDraftRecovery()
   $('seed').value=''
   undoStack=[];sel=[];editVersion=0;savedVersion=0
   if(lines.length>=2){
     const title=lines[0]
     graph=emptyGraph(title);graph.vision_statement=title
-    messages=[{by:'me',body:raw}];addText(lines.slice(1).join('\n'),'auto');say(prompt())
+    messages=[{by:'me',body:raw}];addText(lines.slice(1).join('\n'),'auto');sayPrompt()
+    pendingLaunchId=null;boardGeneration++
     openBoard()
     if(isPreview()){setStatus('Guest preview · changes stay in this tab');return}
     setStatus('Saving…')
@@ -678,27 +1477,38 @@ async function launchSubmit(){
   graph=emptyGraph(goal);graph.vision_statement=goal
   messages=[{by:'me',body:goal}]
   if(/\s+(?:or|vs\.?)\s+/i.test(goal))addText(goal.replace(/^(should (?:we|i) |either |choose between )/i,'').replace(/\?$/,''),'auto')
-  if(isPreview()){say(prompt());openBoard();setStatus('Guest preview · changes stay in this tab');return}
-  say('Starting your board…','event');openBoard();setStatus('Starting…')
-  let res=null
-  try{res=await api('/api/session/start','POST',{goal,revision})}catch{}
-  if(res?.ok&&res.data){
-    adoptPayload(res.data,{rebuild:true});editVersion=0;savedVersion=0;hasSession=true
-    render();fit();setStatus('Saved · rev '+revision);return
-  }
-  if(res?.status===409){
-    if(await adoptConflictWorkspace(res.data)){
-      showFreshBanner('Loaded existing workspace updated on server (rev '+revision+')')
-      render();fit();setStatus('Saved · rev '+revision);return
-    }
-  }
-  say('Your assistant is unavailable right now — this board is saved here and you can keep adding ideas.','event')
-  say(prompt());render();setStatus('Saving…')
-  const saveResult=await saveGraphOnce({reset_session:true})
-  render();fit()
-  if(saveResult==='failed')setStatus('Only in this tab · could not save yet')
+  if(isPreview()){sayPrompt();openBoard();setStatus('Guest preview · changes stay in this tab');return}
+  const launchGraph=clone(graph),launchMessages=clone(messages)
+  // Mark the tentative board pending BEFORE its first render, so it
+  // cannot enter My boards recents while the start is still in flight
+  // (rememberLocal suppresses pendingLaunchId; inFlight already blocks
+  // autosaves, and mid-flight edits still rebase onto a successful
+  // start). The failure continuation below stamps draftOnly/banner.
+  const launchGeneration=++boardGeneration
+  pendingLaunchId=graph.id;draftBase=clone(launchGraph);draftStartText=goal
+  say('Starting your board\u2026','event');openBoard()
+  const r=await startSession(goal,null)
+  if(r==='ok'||r==='adopted'||r==='stale')return
+  // Still the active board? If the user navigated away during the
+  // start, never stamp draftOnly/banner onto the board now open.
+  if(boardGeneration!==launchGeneration||!graph||graph.id!==launchGraph.id)return
+  pendingLaunchId=null
+  // Gate 5 #2: a failed start NEVER writes. The previous saved board,
+  // its turns, pending questions and revision stay exactly as they were;
+  // this new board stays in this tab until Retry succeeds or the user
+  // explicitly saves it as a new local board.
+  draftOnly=true;draftBase=clone(launchGraph);draftStartText=goal;editVersion=0;savedVersion=0
+  forgetLocalRecent(launchGraph.id)
+  if(isPrefixMsgs(launchMessages,messages))messages=launchMessages.concat(messages.slice(launchMessages.length+1))
+  say('Your assistant is unavailable right now \u2014 this new board is only in this tab. Your saved board is unchanged.','event')
+  sayPrompt();showDraftRecovery(goal,'start');render();fit();setStatus('Only in this tab \u00b7 not saved')
 }
 async function blankBoard(){
+  if(submitting)return
+  if(!draftOnly)await flushPendingSave()
+  if(submitting)return
+  boardGeneration++;pendingLaunchId=null
+  draftOnly=false;draftBase=null;hideDraftRecovery()
   graph=emptyGraph('');graph.vision_statement='';messages=[];sel=[];undoStack=[];editVersion=0;savedVersion=0
   openBoard()
   if(!isPreview()){
@@ -737,8 +1547,12 @@ async function importFile(file){
   try{
     const data=JSON.parse(await file.text())
     const imported=graphFromImport(data)
+    if(!draftOnly)await flushPendingSave()
+    if(submitting)return
+    boardGeneration++;pendingLaunchId=null
+    draftOnly=false;draftBase=null;hideDraftRecovery()
     graph=imported.graph;messages=imported.messages;sel=[];undoStack=[];editVersion=0;savedVersion=0
-    if(!messages.length)say(prompt())
+    if(!messages.length)sayPrompt()
     openBoard()
     if(!isPreview()){
       setStatus('Saving…')
@@ -751,14 +1565,71 @@ async function importFile(file){
     dialog('Unable to open file','<p>'+esc(cleanText(error?.message||'That file could not be read.'))+'</p><p>Try a board saved from Finish, a workspace graph, or a session file.</p>')
   }
 }
+async function discardDraftAndOpenSaved(){
+  if(submitting)return
+  submitting=true;setBusy(true)
+  try{
+    let res=null;try{res=await api('/api/workspace')}catch{}
+    if(res?.ok&&res.data&&res.data.graph){
+      boardGeneration++;pendingLaunchId=null
+      adoptPayload(res.data,{rebuild:true})
+      draftOnly=false;draftBase=null;draftStartText=null;hideDraftRecovery()
+      sel=[];undoStack=[];editVersion=0;savedVersion=0
+      if(!messages.length)sayPrompt()
+      openBoard();fit();setStatus('Saved · rev '+revision)
+      return
+    }
+    if(draftStartText)showDraftRecovery(draftStartText,'start')
+    setStatus('Only in this tab · could not open your saved board');render()
+  }finally{submitting=false;setBusy(false)}
+}
 async function openRecent(i){
   const item=localRecents[i];if(!item)return
+  if(isPreview()){
+    try{
+      const imported=item.graph?{graph:normalizeGraph(clone(item.graph)),messages:clone(item.messages||[])}:graphFromImport(item)
+      boardGeneration++;pendingLaunchId=null
+      draftOnly=false;draftBase=null;draftStartText=null;hideDraftRecovery()
+      graph=imported.graph;messages=imported.messages||[];sel=[];undoStack=[];editVersion=0;savedVersion=0
+      if(!messages.length)sayPrompt()
+      openBoard();setStatus('Guest preview · changes stay in this tab')
+    }catch(error){
+      dialog('Unable to open file','<p>'+esc(cleanText(error?.message||'That saved board could not be opened.'))+'</p>')
+    }
+    return
+  }
+  // Continue a saved board through the normal workspace load (server
+  // graph + revision + session). Never save anything here: a Continue
+  // must not write over the saved board or clear its saved turns, and
+  // a failed-start draft must never be written over it either. The
+  // draft is discarded only after the saved board has loaded.
+  if(!draftOnly)await flushPendingSave()
+  let res=null;try{res=await api('/api/workspace')}catch{}
+  if(res?.ok&&res.data&&res.data.graph){
+    // Switching boards supersedes any in-flight start: bumping the
+    // generation makes its continuation a no-op instead of stamping
+    // draft state onto this saved board when it resolves.
+    boardGeneration++;pendingLaunchId=null
+    adoptPayload(res.data,{rebuild:true})
+    draftOnly=false;draftBase=null;draftStartText=null;hideDraftRecovery()
+    sel=[];undoStack=[];editVersion=0;savedVersion=0
+    if(!messages.length)sayPrompt()
+    openBoard();fit();setStatus('Saved · rev '+revision)
+    return
+  }
+  if(draftOnly){
+    openBoard()
+    // Mid-start the board is only tentative: do not flash the failure
+    // banner before the start has actually resolved.
+    if(draftStartText&&!submitting)showDraftRecovery(draftStartText,'start')
+    setStatus('Only in this tab · could not open your saved board');render();fit();return
+  }
   try{
     const imported=item.graph?{graph:normalizeGraph(clone(item.graph)),messages:clone(item.messages||[])}:graphFromImport(item)
+    boardGeneration++;pendingLaunchId=null
     graph=imported.graph;messages=imported.messages||[];sel=[];undoStack=[];editVersion=0;savedVersion=0
-    if(!messages.length)say(prompt())
-    openBoard()
-    if(!isPreview()){setStatus('Saving…');const saveResult=await saveGraphOnce(imported.directive||{reset_session:true});render();fit();if(saveResult==='failed')setStatus('Only in this tab · could not save yet')}
+    if(!messages.length)sayPrompt()
+    openBoard();fit();setStatus('Only in this tab · could not load your saved board')
   }catch(error){
     dialog('Unable to open file','<p>'+esc(cleanText(error?.message||'That saved board could not be opened.'))+'</p>')
   }
@@ -776,7 +1647,7 @@ $('plane').onpointermove=e=>{
   if(!g.moved&&Math.hypot(x,y)<5)return
   if(!g.moved&&g.n)remember()
   g.moved=true
-  if(g.n){g.n.x=g.base.x+x/camera.z;g.n.y=g.base.y+y/camera.z;if(g.card){g.card.style.left=g.n.x+'px';g.card.style.top=g.n.y+'px'}wires()}
+  if(g.n){g.n.x=roundCoord(g.base.x+x/camera.z);g.n.y=roundCoord(g.base.y+y/camera.z);if(g.card){g.card.style.left=g.n.x+'px';g.card.style.top=g.n.y+'px'}wires()}
   else{camera.x=g.base.x+x;camera.y=g.base.y+y;transform()}
 }
 $('plane').onpointerup=e=>{
@@ -802,7 +1673,7 @@ $('plane').onkeydown=e=>{
 $('plane').onclick=e=>{
   const b=e.target.closest('button');if(!b)return
   if(b.id==='first')return editNode()
-  if(b.id==='askstart'){$('challenge').click();return}
+  if(b.id==='askstart'){challengeMe([]);return}
   if(b.dataset.zoom)return zoom(+b.dataset.zoom)
   if(b.dataset.edit)return editNode(get(b.dataset.edit))
   const k=b.dataset.act
@@ -814,16 +1685,11 @@ $('plane').onclick=e=>{
   if(k==='park')setState(sel,'park')
   if(k==='drop')setState(sel,'drop')
   if(k==='restore')setState(sel,'open')
-  if(k==='focus')$('challenge').click()
+  if(k==='focus')challengeMe(selected().map(n=>n.text))
 }
 $('conflict').onclick=e=>{
   if(!e.target.closest('button'))return
-  const edge=conflictsList()[0];if(!edge)return
-  const a=get(edge.a),b=get(edge.b);if(!a||!b)return
-  dialog('Resolve one conflict','<p>'+esc(cleanText(a.text))+' · '+rel[edge.kind]+' · '+esc(cleanText(b.text))+'</p><div class="actions">'+btn('first','Set aside “'+short(cleanText(a.text),35)+'”')+btn('second',(edge.kind==='need'?'Restore':'Set aside')+' “'+short(cleanText(b.text),35)+'”')+btn('edge','Remove the connection')+'</div>')
-  $('dialogbody').querySelector('[data-act=first]').onclick=()=>{closeBox();setState([a.id],'park')}
-  $('dialogbody').querySelector('[data-act=second]').onclick=()=>{closeBox();setState([b.id],edge.kind==='need'?'open':'park')}
-  $('dialogbody').querySelector('[data-act=edge]').onclick=()=>{remember();graph.board_edges=graph.board_edges.filter(x=>x!==edge);closeBox();commit()}
+  openResolveDialog()
 }
 $('home').onclick=()=>workspace(false)
 $('launch').onsubmit=e=>{e.preventDefault();launchSubmit()}
@@ -838,13 +1704,41 @@ $('arrange').onclick=()=>{remember();arrangeLayout();commit();fit()}
 $('add').onclick=()=>editNode()
 $('limit').onclick=()=>editNode(null,'rule')
 $('unknown').onclick=()=>editNode(null,'check')
-$('undo').onclick=()=>{
-  if(!undoStack.length)return
-  const prev=undoStack.pop();graph=prev.graph;messages=prev.messages;sel=[];render();queueSave();fit()
+$('undo').onclick=async()=>{
+  if(!undoStack.length||undoBusy||submitting)return
+  const top=undoStack[undoStack.length-1]
+  if(top.crossesSession&&!isPreview()&&!draftOnly){
+    // Undo of an assistant step: restore board AND session (turn history,
+    // pending questions) together, under the revision guard.
+    undoBusy=true
+    try{
+      if(!await flushPendingSave()){setStatus('Could not save your latest change \u00b7 try again');return}
+      const cur={graph,messages,diagnostics}
+      const prev=undoStack.pop()
+      graph=prev.graph;messages=prev.messages
+      const directive=prev.session?{session:{...clone(prev.session),guest_proposals:clone(guestProposals)}}:{reset_session:true,keep_proposals:true}
+      setStatus('Undoing\u2026')
+      let res=null;try{res=await api('/api/workspace','POST',{graph:serverGraph(),revision,...directive})}catch{}
+      if(res?.ok&&res.data){
+        captureMeta(res.data)
+        hasSession=!!prev.session&&!!((prev.session.turn_history||[]).length||sessionPending(prev.session).length)
+        graph=normalizeGraph(res.data.graph||prev.graph);editVersion=0;savedVersion=0;sel=[]
+        render();fit();setStatus('Saved \u00b7 rev '+revision);updateTalkHint();return
+      }
+      if(res?.status===409){await handleSaveConflict();return}
+      graph=cur.graph;messages=cur.messages;diagnostics=cur.diagnostics;undoStack.push(prev)
+      setStatus('Could not undo that reply \u00b7 try again');render()
+    }finally{undoBusy=false}
+    return
+  }
+  const prev=undoStack.pop();graph=prev.graph;messages=prev.messages;if('diagnostics' in prev)diagnostics=prev.diagnostics;sel=[];render();queueSave();fit()
 }
 $('toggle').onclick=()=>{chat($('space').classList.contains('wide'));fit()}
 $('dismiss').onclick=()=>{chat(false);fit()}
-$('challenge').onclick=()=>{remember();say(prompt(true));chat(true);render();$('reply').focus()}
+$('challenge').onclick=()=>{challengeMe(selected().map(n=>n.text))}
+$('draftRetry').onclick=()=>{retryDraft()}
+$('draftAdd').onclick=()=>{addDraftDirectly()}
+$('draftDiscard').onclick=()=>{discardDraftAndOpenSaved()}
 $('talk').onsubmit=e=>{conversationSubmit(e)}
 for(const id of ['seed','reply']){
   $(id).onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();const f=$(id).form;if(f)f.requestSubmit()}}
@@ -862,7 +1756,7 @@ async function init(){
     const guest=isPreview()
     const returningBoard=!guest&&!hasUserSession&&!!localRecents[0]?.id&&!!res.data.graph?.id&&localRecents[0].id===res.data.graph.id
     if(guest||hasUserSession||returningBoard){
-      if(!messages.length&&graph)say(prompt())
+      if(!messages.length&&graph)sayPrompt()
       openBoard()
       if(guest)setStatus('Guest preview · changes stay in this tab')
       else setStatus('Saved · rev '+revision)
