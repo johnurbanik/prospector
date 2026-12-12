@@ -101,7 +101,11 @@ fn mock_session_init_step_finalize_both_flow() {
     assert!(out.status.success(), "finalize stderr: {}", stderr(&out));
     let fin: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("finalize both is JSON");
     assert!(fin["human_report"].as_str().unwrap().contains("Li-SOCl2"), "{fin}");
-    assert_eq!(fin["agent_bundle"]["workspace_id"], "session-hardware_design");
+    // Task 6 N1: `session init` mints a unique durable board id
+    // instead of reusing the domain-shared core session id.
+    let workspace_id = fin["agent_bundle"]["workspace_id"].as_str().expect("workspace id");
+    assert_ne!(workspace_id, "session-hardware_design");
+    assert_eq!(workspace_id, state2["graph"]["id"].as_str().unwrap());
     assert!(!fin["agent_bundle"]["module_tasks"].as_array().unwrap().is_empty());
 
     // finalize --target human is plain text; --target agent is a bundle.

@@ -121,6 +121,29 @@ struct Shared {
     mutation_lock: Mutex<()>,
     /// Per-token/IP proposal submission timestamps for rate limiting.
     proposal_rate: Mutex<BTreeMap<String, Vec<Instant>>>,
+    /// Archived boards when there is no backing state file to write a
+    /// sibling `<stem>.boards/` directory next to (board id -> session
+    /// envelope JSON). File-backed servers archive to disk instead.
+    memory_boards: Mutex<BTreeMap<String, String>>,
+    /// Task 6 N4: the board id a scoped guest link (`grill-us`/`soka`)
+    /// was shared for, captured when this share server started. Guest
+    /// reads/submissions are suspended once the live board (reloaded
+    /// from disk, so a host running a separate local server counts)
+    /// is a different board; they resume only if that board is live
+    /// again. `None` outside scoped guest modes.
+    guest_board_id: Option<String>,
+    /// Task 6 R2: the persistent, server-minted board identity this
+    /// guest link was bound to when the share server started. Unlike
+    /// the file-supplied graph id, an import can never inherit it:
+    /// importing/replacing/switching boards rotates the live
+    /// identity (persisted in a `<state>.board-identity` sidecar so a
+    /// host running a separate local server on the same file counts),
+    /// and a stale link then reads/submits 403. `None` outside scoped
+    /// guest modes.
+    guest_board_identity: Option<String>,
+    /// Live board identity cache for servers without a state file
+    /// (the sidecar is authoritative whenever one exists).
+    board_identity: Mutex<Option<String>>,
     /// True when the workspace came from a user
     /// `state.json`/`graph.json` (or a host `POST /api/session/start`
     /// created it); false on the built-in demo placeholder / `--empty`
@@ -678,6 +701,24 @@ fn run_server(config: &ServerConfig) -> Result<(), String> {
         tunnel: config.tunnel.clone(),
         proposal_counter: AtomicU64::new(0),
         guest_proposals: Mutex::new(initial_proposals),
+        memory_boards: Mutex::new(BTreeMap::new()),
+        guest_board_id: match config.mode {
+            ShareMode::GrillUs | ShareMode::Soka => Some(config.graph.id.clone()),
+            _ => None,
+        },
+        guest_board_identity: match config.mode {
+            ShareMode::GrillUs | ShareMode::Soka => {
+                ensure_live_board_identity_for(&config.state_path)
+                    .or_else(|| Some(mint_board_id()))
+            }
+            _ => None,
+        },
+        board_identity: Mutex::new(match &config.state_path {
+            Some(p) if matches!(config.mode, ShareMode::GrillUs | ShareMode::Soka) => {
+                read_board_identity_at(&board_identity_path_for(p))
+            }
+            _ => None,
+        }),
         mutation_lock: Mutex::new(()),
         proposal_rate: Mutex::new(BTreeMap::new()),
         has_user_session: AtomicBool::new(config.has_user_session),
@@ -1178,6 +1219,156 @@ fn workspace_revision(shared: &Shared) -> u64 {
     shared.revision.load(Ordering::SeqCst)
 }
 
+/// Task 6 R2: persistent board identity sidecar. The identity is a
+/// server-minted token stored next to the state file
+/// (`<state>.board-identity`), never inside the session envelope
+/// (whose exact bytes other tools compare) and never derived from
+/// the file-supplied graph id, so an imported file cannot inherit
+/// the identity a guest link was shared for. Board-replacing
+/// writes rotate it; scoped guests bound to the previous value
+/// are suspended (403) from then on.
+fn board_identity_path_for(state_path: &std::path::Path) -> PathBuf {
+    PathBuf::from(format!("{}.board-identity", state_path.display()))
+}
+
+fn read_board_identity_at(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let token = text.trim().to_string();
+    (!token.is_empty()).then_some(token)
+}
+
+fn ensure_board_identity_at(path: &std::path::Path) -> Option<String> {
+    if let Some(existing) = read_board_identity_at(path) {
+        return Some(existing);
+    }
+    let token = mint_board_id();
+    if write_atomic_text(path, &format!("{token}\n")).is_ok() {
+        // A simultaneously starting process may have won; prefer
+        // whatever the file now holds.
+        return read_board_identity_at(path).or(Some(token));
+    }
+    None
+}
+
+/// Rotate a state file's board identity (CLI `session init`): the
+/// next minted session graph id is a brand-new board, so any guest
+/// link shared for the previous board must stop matching.
+pub(crate) fn rotate_board_identity_file(state_path: &std::path::Path) -> Option<String> {
+    let token = mint_board_id();
+    let path = board_identity_path_for(state_path);
+    if write_atomic_text(&path, &format!("{token}\n")).is_ok() {
+        return read_board_identity_at(&path).or(Some(token));
+    }
+    None
+}
+
+fn ensure_live_board_identity_for(state_path: &Option<PathBuf>) -> Option<String> {
+    match state_path {
+        Some(p) => ensure_board_identity_at(&board_identity_path_for(p)),
+        None => None,
+    }
+}
+
+/// The identity of the board currently live on this server. With a
+/// state file the sidecar is read fresh on every call (a host
+/// process rotating it is visible immediately, no reload needed)
+/// and a missing/empty/invalid sidecar yields `None` — file-backed
+/// callers must NOT fall back to the cached identity, or a stale
+/// guest would match its own cached token after the sidecar was
+/// removed. Without a state file the in-memory cache is
+/// authoritative.
+fn live_board_identity(shared: &Shared) -> Option<String> {
+    if let Some(p) = &shared.state_path {
+        return read_board_identity_at(&board_identity_path_for(p));
+    }
+    shared.board_identity.lock().ok().and_then(|g| g.clone())
+}
+
+/// Mint and publish a fresh live board identity. Callers must hold
+/// the workspace lock so the rotation is atomic with the board
+/// replacement it belongs to.
+fn rotate_board_identity(shared: &Shared) -> Result<String, String> {
+    let token = mint_board_id();
+    let mut published = None;
+    if let Some(p) = &shared.state_path {
+        let path = board_identity_path_for(p);
+        // Surface a failure to persist the rotation: callers abort
+        // the board replacement with a 500 instead of silently
+        // continuing under the previous identity.
+        write_atomic_text(&path, &format!("{token}\n"))?;
+        published = read_board_identity_at(&path).or_else(|| Some(token.clone()));
+    }
+    let stored = published.clone().unwrap_or_else(|| token.clone());
+    if let Ok(mut slot) = shared.board_identity.lock() {
+        *slot = Some(stored);
+    }
+    Ok(published.unwrap_or(token))
+}
+
+/// Task 6 N4/R2: a scoped guest link is bound to the persistent
+/// board identity it was shared for. Returns the bound board id
+/// when this guest link must be suspended because that identity
+/// has been replaced. Callers must hold the workspace lock
+/// (`lock_workspace`, which reloads the state file) so a host
+/// switch made by another server process on the same file is
+/// visible here. The graph-id comparison remains only as a
+/// fallback for hand-built boards with no identity on record.
+fn guest_suspended_board_id(shared: &Shared) -> Option<String> {
+    if !matches!(shared.mode, ShareMode::GrillUs | ShareMode::Soka) {
+        return None;
+    }
+    let bound_id = shared.guest_board_id.clone().unwrap_or_default();
+    // File-backed guests require BOTH a valid live on-disk identity
+    // matching the identity this link was shared for AND the bound
+    // board id still live. A missing, empty or unreadable sidecar
+    // suspends the link (never falls back to this process's cached
+    // identity, which is the stale link's own token), and a
+    // replaced board that keeps the same graph id still suspends
+    // via the identity mismatch, while a restored sidecar cannot
+    // revive a link for a different live graph.
+    if shared.state_path.is_some() {
+        let Some(live_identity) = live_board_identity(shared) else {
+            return Some(bound_id);
+        };
+        if let Some(bound_identity) = shared.guest_board_identity.as_ref()
+            && !bound_identity.is_empty()
+            && live_identity != *bound_identity
+        {
+            return Some(bound_id);
+        }
+        if !bound_id.is_empty() {
+            let live_id = shared.graph.lock().map(|g| g.id.clone()).unwrap_or_default();
+            if live_id != bound_id {
+                return Some(bound_id);
+            }
+        }
+        return None;
+    }
+    if let Some(bound_identity) = shared.guest_board_identity.as_ref()
+        && let Some(live_identity) = live_board_identity(shared)
+    {
+        return (!bound_identity.is_empty() && live_identity != *bound_identity)
+            .then(|| shared.guest_board_id.clone().unwrap_or_default());
+    }
+    let bound = shared.guest_board_id.as_ref()?;
+    let live = shared.graph.lock().map(|g| g.id.clone()).unwrap_or_default();
+    (!bound.is_empty() && live != *bound).then(|| bound.clone())
+}
+
+fn guest_suspended_response(shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    let bound = guest_suspended_board_id(shared).unwrap_or_default();
+    (
+        403,
+        "application/json",
+        json_bytes(&serde_json::json!({
+            "error": "This shared board is no longer the open board. Ask the host to share the current board again if you should see it.",
+            "suspended": true,
+            "board_id": bound,
+            "revision": workspace_revision(shared),
+        })),
+    )
+}
+
 fn tunnel_info(shared: &Shared) -> serde_json::Value {
     let active = shared.tunnel.is_some();
     serde_json::json!({
@@ -1363,6 +1554,7 @@ fn workspace_payload(shared: &Shared, graph: &ProspectGraph) -> serde_json::Valu
             if let serde_json::Value::Object(map) = &mut v {
                 map.insert("revision".to_string(), serde_json::json!(revision));
                 map.insert("tunnel".to_string(), tunnel);
+                map.insert("board_id".to_string(), serde_json::json!(graph.id));
             }
             v
         }
@@ -1377,6 +1569,7 @@ fn workspace_payload(shared: &Shared, graph: &ProspectGraph) -> serde_json::Valu
                 map.insert("turn_history".to_string(), serde_json::json!(turns_public));
                 map.insert("revision".to_string(), serde_json::json!(revision));
                 map.insert("tunnel".to_string(), tunnel);
+                map.insert("board_id".to_string(), serde_json::json!(graph.id));
             }
             v
         }
@@ -1391,6 +1584,7 @@ fn workspace_payload(shared: &Shared, graph: &ProspectGraph) -> serde_json::Valu
             let diagnostics = serde_json::to_value(WorkspaceSolver::new().analyze(graph)).unwrap_or(serde_json::Value::Null);
             let default_format = shared.default_format.lock().map(|g| g.clone()).unwrap_or_default();
             serde_json::json!({
+                "board_id": graph.id,
                 "graph": graph_value,
                 "session": session_value,
                 "diagnostics": diagnostics,
@@ -1488,7 +1682,7 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
     // CSRF / media-type guards on every POST route: JSON Content-Type is
     // required in all modes; in Local mode a present Origin must also be
     // this server's own origin (cross-origin browser POSTs get 403).
-    if method == "POST" && (matches!(path, "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals") || path.starts_with("/api/guest-proposals/") || path.starts_with("/api/session/")) {
+    if method == "POST" && (matches!(path, "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals" | "/api/boards/open") || path.starts_with("/api/guest-proposals/") || path.starts_with("/api/session/")) {
         if shared.mode == ShareMode::Local && !origin_allowed(req, shared) {
             return error_json(403, "cross-origin POST rejected in local mode");
         }
@@ -1524,6 +1718,19 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
     match path {
         "/" if is_get => (200, "text/html; charset=utf-8", studio_html(shared.mode, shared.token.as_deref(), shared.tunnel.as_deref())),
         "/api/health" if is_get => {
+            // Task 6 N4: scoped guests must not learn/read the new
+            // board's id after the host switched away from theirs.
+            let _guest_guard = if matches!(shared.mode, ShareMode::GrillUs | ShareMode::Soka) {
+                match lock_workspace(shared) {
+                    Ok(g) => Some(g),
+                    Err(e) => return error_json(500, &e),
+                }
+            } else {
+                None
+            };
+            if guest_suspended_board_id(shared).is_some() {
+                return guest_suspended_response(shared);
+            }
             let graph = shared.graph.lock().map(|g| g.id.clone()).unwrap_or_default();
             (
                 200,
@@ -1549,6 +1756,9 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
         "/api/graph" if is_get => {
             // P0: disk-synced read (external CLI/server writes visible now).
             let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+            if guest_suspended_board_id(shared).is_some() {
+                return guest_suspended_response(shared);
+            }
             let graph = shared.graph.lock().map(|g| g.clone());
             match graph {
                 Ok(g) => {
@@ -1569,6 +1779,9 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
         }
         "/api/workspace" if is_get => {
             let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+            if guest_suspended_board_id(shared).is_some() {
+                return guest_suspended_response(shared);
+            }
             let graph = shared.graph.lock().map(|g| g.clone());
             match graph {
                 Ok(g) => (200, "application/json", json_bytes(&workspace_payload(shared, &g))),
@@ -1576,6 +1789,8 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
             }
         }
         "/api/workspace" if method == "POST" => post_workspace(req, shared),
+        "/api/boards" if is_get => get_boards(shared),
+        "/api/boards/open" if method == "POST" => post_board_open(req, shared),
         "/api/guest-proposals" if is_get => {
             if matches!(shared.mode, ShareMode::Local | ShareMode::Canvas) {
                 let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
@@ -1588,7 +1803,7 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
         "/api/graph" if method == "POST" => post_graph(req, shared),
         "/api/analyze" if method == "POST" => post_analyze(req, shared),
         "/api/compile" if method == "POST" => post_compile(req, shared),
-        "/api/health" | "/api/domains" | "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals" => {
+        "/api/health" | "/api/domains" | "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals" | "/api/boards" | "/api/boards/open" => {
             error_json(405, "method not allowed")
         }
         _ => error_json(404, "not found"),
@@ -1902,6 +2117,462 @@ fn persist_session_locked(shared: &Shared, sess: &ElicitationSessionState) -> Re
     Ok(sess.revision)
 }
 
+// ---------------------------------------------------------------------------
+// Board archive (Task 6 #1): a new-board start/reset must never destroy
+// the previous board. Before any session reset/replace or successful
+// session start, the current workspace (graph + full session: turns,
+// pending probes, proposals) is archived under its stable board id in
+// a sibling `<workspace-stem>.boards/<board-id>.json` directory (or an
+// in-memory map when the server has no backing state file), so
+// `GET /api/boards` can list every board and `POST /api/boards/open`
+// can swap a chosen one back in. The global revision stays monotonic
+// across swaps, so a stale writer still 409s instead of silently
+// overwriting the board that replaced its own.
+// ---------------------------------------------------------------------------
+
+fn boards_dir_for(state_path: &std::path::Path) -> PathBuf {
+    let stem = state_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("workspace");
+    let parent = state_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    parent.join(format!("{stem}.boards"))
+}
+
+fn sanitize_board_id(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
+        .collect();
+    let cleaned = cleaned.trim_matches('-');
+    let cleaned: String = cleaned.chars().take(120).collect();
+    if cleaned.is_empty() { "board".to_string() } else { cleaned }
+}
+
+/// FNV-1a 64-bit over the exact board id bytes (deterministic across
+/// processes/restarts, unlike a randomized hasher).
+fn board_id_hash(id: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Task 6 N3: injective, case-insensitive-safe archive filename.
+/// The readable base is lowercased and truncated, and a hash of the
+/// FULL exact id is appended, so case-distinct boards (`MapWest` vs
+/// `mapwest`) and ids differing only past the truncation point can
+/// never overwrite each other on a case-insensitive filesystem.
+fn board_filename(id: &str) -> String {
+    let base: String = sanitize_board_id(id).to_ascii_lowercase().chars().take(80).collect();
+    let base = base.trim_matches('-');
+    format!("{}-{}.json", if base.is_empty() { "board" } else { base }, board_id_hash(id))
+}
+
+fn board_file_for(state_path: &std::path::Path, id: &str) -> PathBuf {
+    boards_dir_for(state_path).join(board_filename(id))
+}
+
+/// Remove stale duplicate archive files for the same board id (e.g.
+/// a pre-fix `<sanitized>.json` file) so the boards list can never
+/// resurrect an older copy of a board under a second filename.
+fn remove_duplicate_board_files(dir: &std::path::Path, keep_file: &std::path::Path, id: &str) {
+    let keep_name = keep_file.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+        if name == keep_name {
+            continue;
+        }
+        if let Ok((graph, _, _)) = load_workspace_file(&path)
+            && graph.id == id
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn board_id_stored_in_dir(dir: &std::path::Path, id: &str) -> bool {
+    let Ok(read) = std::fs::read_dir(dir) else { return false };
+    read.flatten().any(|entry| {
+        let path = entry.path();
+        path.extension().and_then(|e| e.to_str()) == Some("json")
+            && load_workspace_file(&path).is_ok_and(|(graph, _, _)| graph.id == id)
+    })
+}
+
+/// Mint a fresh board id that is neither the live board nor any
+/// archived board (Task 6 N1/N3).
+fn mint_unique_board_id(shared: &Shared) -> String {
+    let live = shared.graph.lock().map(|g| g.id.clone()).unwrap_or_default();
+    for _ in 0..16 {
+        let candidate = mint_board_id();
+        if candidate == live {
+            continue;
+        }
+        if load_archived_board(shared, &candidate).is_none() {
+            return candidate;
+        }
+    }
+    mint_board_id()
+}
+
+/// Mint a fresh board id for a CLI `session init` target file,
+/// unique against that file's sibling boards archive.
+pub(crate) fn mint_unique_board_id_for_file(path: &std::path::Path) -> String {
+    let dir = boards_dir_for(path);
+    for _ in 0..16 {
+        let candidate = mint_board_id();
+        if !dir.join(board_filename(&candidate)).exists() && !board_id_stored_in_dir(&dir, &candidate) {
+            return candidate;
+        }
+    }
+    mint_board_id()
+}
+
+fn mint_board_id() -> String {
+    let token = mint_capability_token();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &token[0..8],
+        &token[8..12],
+        &token[12..16],
+        &token[16..20],
+        &token[20..32]
+    )
+}
+
+fn board_title_of(graph: &ProspectGraph) -> String {
+    let title = graph.title.trim();
+    if title == "Prospector Session" && !graph.vision_statement.trim().is_empty() {
+        graph.vision_statement.trim().to_string()
+    } else if title.is_empty() {
+        "Untitled board".to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+fn file_updated_secs(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The live workspace as an archivable session snapshot, when it is a
+/// real user board (a stored session, or a user-loaded/saved graph).
+/// The built-in demo placeholder and a fresh `--empty` boot archiving
+/// nothing keeps the boards list free of phantom boards; callers hold
+/// the mutation guard.
+fn archivable_snapshot(shared: &Shared) -> Option<ElicitationSessionState> {
+    if let Ok(guard) = shared.session.lock()
+        && let Some(sess) = guard.as_ref()
+    {
+        return Some(sess.clone());
+    }
+    if !shared.has_user_session.load(Ordering::SeqCst) {
+        return None;
+    }
+    let graph = shared.graph.lock().ok()?.clone();
+    let mut sess = ElicitationSessionState::new(graph, session_goal_of(shared));
+    sess.revision = workspace_revision(shared);
+    sess.guest_proposals = proposals_snapshot(shared);
+    Some(sess)
+}
+
+/// Archive the current workspace under its stable board id. Caller
+/// MUST hold the mutation guard (disk state is already reloaded).
+fn archive_current_board_locked(shared: &Shared) -> Result<bool, String> {
+    let Some(mut sess) = archivable_snapshot(shared) else {
+        return Ok(false);
+    };
+    sess.graph = shared.graph.lock().map(|g| g.clone()).unwrap_or_else(|_| sess.graph.clone());
+    sess.guest_proposals = proposals_snapshot(shared);
+    sess.diagnostics = Some(WorkspaceSolver::new().analyze(&sess.graph));
+    let text = serde_json::to_string_pretty(&sess).map_err(|e| format!("serializing board archive: {e}"))?;
+    if let Some(state_path) = &shared.state_path {
+        let dir = boards_dir_for(state_path);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("creating boards directory '{}': {e}", dir.display()))?;
+        let file = board_file_for(state_path, &sess.graph.id);
+        write_atomic_text(&file, &text)?;
+        remove_duplicate_board_files(&dir, &file, &sess.graph.id);
+    } else {
+        let mut mem = shared.memory_boards.lock().map_err(|_| "boards lock poisoned".to_string())?;
+        mem.insert(sess.graph.id.clone(), text);
+    }
+    Ok(true)
+}
+
+/// Archive an existing workspace file before a CLI overwrite replaces
+/// it (`session init --out <existing>`), into the same sibling boards
+/// directory server restarts read. No file -> nothing to preserve.
+pub(crate) fn archive_workspace_file(path: &std::path::Path) -> Result<bool, String> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let (graph, session, _) = load_workspace_file(path)?;
+    let goal = if graph.vision_statement.trim().is_empty() { graph.title.clone() } else { graph.vision_statement.clone() };
+    let mut sess = session.unwrap_or_else(|| ElicitationSessionState::new(graph.clone(), goal));
+    sess.graph = graph.clone();
+    sess.diagnostics = Some(WorkspaceSolver::new().analyze(&sess.graph));
+    let text = serde_json::to_string_pretty(&sess).map_err(|e| format!("serializing board archive: {e}"))?;
+    let dir = boards_dir_for(path);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating boards directory '{}': {e}", dir.display()))?;
+    let file = board_file_for(path, &graph.id);
+    write_atomic_text(&file, &text)?;
+    remove_duplicate_board_files(&dir, &file, &graph.id);
+    Ok(true)
+}
+
+struct BoardListEntry {
+    id: String,
+    title: String,
+    updated: u64,
+    turns: usize,
+    revision: u64,
+    current: bool,
+}
+
+fn board_list_entries(shared: &Shared) -> Vec<BoardListEntry> {
+    let mut entries: Vec<BoardListEntry> = Vec::new();
+    let mut push = |graph: &ProspectGraph, session: Option<&ElicitationSessionState>, updated: u64| {
+        if graph.id.trim().is_empty() {
+            return;
+        }
+        entries.push(BoardListEntry {
+            id: graph.id.clone(),
+            title: board_title_of(graph),
+            updated,
+            turns: session.map_or(0, |s| s.turn_history.len()),
+            revision: session.map_or(0, |s| s.revision),
+            current: false,
+        });
+    };
+    if let Some(state_path) = &shared.state_path {
+        let dir = boards_dir_for(state_path);
+        if let Ok(read) = std::fs::read_dir(&dir) {
+            for entry in read.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok((graph, session, _)) = load_workspace_file(&path) {
+                    push(&graph, session.as_ref(), file_updated_secs(&path));
+                }
+            }
+        }
+    } else if let Ok(mem) = shared.memory_boards.lock() {
+        for text in mem.values() {
+            if let Ok(sess) = serde_json::from_str::<ElicitationSessionState>(text) {
+                push(&sess.graph, Some(&sess), 0);
+            } else if let Ok(graph) = serde_json::from_str::<ProspectGraph>(text) {
+                push(&graph, None, 0);
+            }
+        }
+    }
+    // Legacy archives can hold the same board under two filenames;
+    // keep only the newest copy per exact board id (case-distinct
+    // ids stay distinct boards).
+    {
+        entries.sort_by_key(|a| std::cmp::Reverse(a.updated));
+        let mut seen: Vec<String> = Vec::new();
+        entries.retain(|e| {
+            if seen.contains(&e.id) {
+                false
+            } else {
+                seen.push(e.id.clone());
+                true
+            }
+        });
+    }
+    // The live board is listed too (it is not archived until the next
+    // switch), replacing any archived copy of itself.
+    if let Some(sess) = archivable_snapshot(shared) {
+        let updated = shared
+            .state_path
+            .as_ref()
+            .map(|p| file_updated_secs(p))
+            .filter(|s| *s > 0)
+            .unwrap_or_else(now_secs);
+        entries.retain(|e| e.id != sess.graph.id);
+        entries.push(BoardListEntry {
+            id: sess.graph.id.clone(),
+            title: board_title_of(&sess.graph),
+            updated,
+            turns: sess.turn_history.len(),
+            revision: workspace_revision(shared),
+            current: true,
+        });
+    }
+    entries.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.title.cmp(&b.title)).then_with(|| a.id.cmp(&b.id)));
+    entries
+}
+
+fn boards_payload(shared: &Shared) -> serde_json::Value {
+    let boards: Vec<serde_json::Value> = board_list_entries(shared)
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "id": e.id,
+                "title": e.title,
+                "updated": e.updated,
+                "turns": e.turns,
+                "revision": e.revision,
+                "current": e.current,
+            })
+        })
+        .collect();
+    let board_id = shared.graph.lock().map(|g| g.id.clone()).unwrap_or_default();
+    serde_json::json!({
+        "boards": boards,
+        "revision": workspace_revision(shared),
+        "board_id": board_id,
+    })
+}
+
+fn load_archived_board(shared: &Shared, id: &str) -> Option<(ProspectGraph, Option<ElicitationSessionState>)> {
+    if let Some(state_path) = &shared.state_path {
+        let dir = boards_dir_for(state_path);
+        let direct = board_file_for(state_path, id);
+        if direct.exists()
+            && let Ok((graph, session, _)) = load_workspace_file(&direct)
+            && graph.id == id
+        {
+            return Some((graph, session));
+        }
+        // Sanitized filenames can collide for exotic ids: fall back to
+        // matching the archived board's own stored id.
+        let read = std::fs::read_dir(&dir).ok()?;
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok((graph, session, _)) = load_workspace_file(&path)
+                && graph.id == id
+            {
+                return Some((graph, session));
+            }
+        }
+        return None;
+    }
+    let mem = shared.memory_boards.lock().ok()?;
+    let parse = |text: &str| -> Option<(ProspectGraph, Option<ElicitationSessionState>)> {
+        if let Ok(sess) = serde_json::from_str::<ElicitationSessionState>(text) {
+            let graph = sess.graph.clone();
+            return Some((graph, Some(sess)));
+        }
+        serde_json::from_str::<ProspectGraph>(text).ok().map(|g| (g, None))
+    };
+    if let Some(text) = mem.get(id)
+        && let Some(found) = parse(text)
+        && found.0.id == id
+    {
+        return Some(found);
+    }
+    mem.values().find_map(|text| parse(text).filter(|(g, _)| g.id == id))
+}
+
+/// `GET /api/boards`: every preserved board (id/title/updated/turns),
+/// newest first, with the live board flagged `current`. Host/canvas
+/// only — scoped guests never learn about other boards.
+fn get_boards(shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    if matches!(shared.mode, ShareMode::GrillUs | ShareMode::Soka) {
+        return error_json(403, "boards are host-only: guest capability tokens cannot list the host's boards");
+    }
+    let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+    (200, "application/json", json_bytes(&boards_payload(shared)))
+}
+
+/// `POST /api/boards/open {id, revision}`: archive the live board,
+/// then swap the chosen archived board into the workspace slot
+/// (persisted, revision bumped monotonically). A stale `revision`
+/// 409s with the live revision and board list so the caller can
+/// retry against fresh state; nothing is swapped on a mismatch.
+fn post_board_open(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    if !shared.mode.allows_graph_mutation() {
+        return error_json(403, &format!("mode '{}' is read-only: guests cannot open boards", shared.mode.name()));
+    }
+    let body = match session_json_object(req) { Ok(b) => b, Err(e) => return e };
+    let Some(id) = body_string(&body, "id").or_else(|| body_string(&body, "board_id")) else {
+        return error_json(400, "board open requires a non-empty 'id'");
+    };
+    let expected_revision = body
+        .get("revision")
+        .or_else(|| body.get("expected_revision"))
+        .and_then(|v| v.as_u64());
+    let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+    let current = workspace_revision(shared);
+    if let Some(exp) = expected_revision
+        && exp != current
+    {
+        let mut payload = boards_payload(shared);
+        if let serde_json::Value::Object(map) = &mut payload {
+            map.insert("error".to_string(), serde_json::json!(format!("stale revision {exp}: workspace is at revision {current} (re-load before opening a board)")));
+        }
+        return (409, "application/json", json_bytes(&payload));
+    }
+    let current_id = shared.graph.lock().map(|g| g.id.clone()).unwrap_or_default();
+    let graph = shared.graph.lock().map(|g| g.clone());
+    if id == current_id {
+        return match graph {
+            Ok(g) => {
+                let mut payload = workspace_payload(shared, &g);
+                if let serde_json::Value::Object(map) = &mut payload {
+                    map.insert("board_id".to_string(), serde_json::json!(id));
+                }
+                (200, "application/json", json_bytes(&payload))
+            }
+            Err(_) => error_json(500, "workspace lock poisoned"),
+        };
+    }
+    let Some((board_graph, board_session)) = load_archived_board(shared, &id) else {
+        return error_json(404, "board not found (it may have been archived by an older server without a boards directory)");
+    };
+    if let Err(e) = archive_current_board_locked(shared) {
+        return error_json(500, &format!("archiving current board: {e}"));
+    }
+    let goal = if board_graph.vision_statement.trim().is_empty() { board_graph.title.clone() } else { board_graph.vision_statement.clone() };
+    let mut sess = board_session.unwrap_or_else(|| ElicitationSessionState::new(board_graph.clone(), goal));
+    sess.graph = board_graph;
+    sess.revision = current.saturating_add(1);
+    let graph = sess.graph.clone();
+    // Task 6 R2: opening a different board replaces the live board
+    // identity, so guest links shared for the previous board stop
+    // matching (the early return above keeps the identity when the
+    // already-live board is re-opened). Rotate BEFORE persisting
+    // the opened board and surface a persistence failure instead
+    // of silently continuing under the old identity.
+    if let Err(e) = rotate_board_identity(shared) {
+        return error_json(500, &format!("updating board identity: {e}"));
+    }
+    if let Err(e) = persist_session_locked(shared, &sess) {
+        return error_json(500, &format!("persisting opened board: {e}"));
+    }
+    let mut payload = workspace_payload(shared, &graph);
+    if let serde_json::Value::Object(map) = &mut payload {
+        map.insert("board_id".to_string(), serde_json::json!(id));
+    }
+    (200, "application/json", json_bytes(&payload))
+}
+
 fn post_session_endpoint(req: &Request, shared: &Shared, path: &str) -> (u16, &'static str, Vec<u8>) {
     if let Err(resp) = session_host_guard(req, shared) {
         return resp;
@@ -1966,6 +2637,18 @@ fn post_session_start(req: &Request, shared: &Shared) -> (u16, &'static str, Vec
     if current != start_rev {
         return conflict_workspace_response(shared, &format!("workspace changed (revision {start_rev} -> {current}) while session start was running; the newer saved state was NOT overwritten — re-load and start again if intended"));
     }
+    // Task 6 #1: a successful start is a new-board switch — preserve
+    // the board it replaces (graph + turns) in the boards archive
+    // before installing the new session, so Continue can reopen it.
+    if let Err(e) = archive_current_board_locked(shared) {
+        return error_json(500, &format!("archiving current board: {e}"));
+    }
+    // Task 6 N1 (P0): the core session id is shared by every start in
+    // a domain (`session-general`), so it must never be the board
+    // key. Mint a unique durable board id for this new board (the
+    // persisted graph id, stable through edits/resume/reopen) —
+    // Retry-after-failure reaches this same path and also mints.
+    state.graph.id = mint_unique_board_id(shared);
     state.revision = current.saturating_add(1);
     // Gate 5 #11: persist the transcript Studio displays (goal + ONE
     // follow-up prompt) so initial adoption and reload render the same
@@ -1980,6 +2663,13 @@ fn post_session_start(req: &Request, shared: &Shared) -> (u16, &'static str, Vec
         }
     }
     let graph = state.graph.clone();
+    // Task 6 R2: a successful start mints a brand-new board id, so
+    // it always replaces the live board identity as well. Rotate
+    // BEFORE persisting the new session and surface a persistence
+    // failure instead of silently continuing under the old identity.
+    if let Err(e) = rotate_board_identity(shared) {
+        return error_json(500, &format!("updating board identity: {e}"));
+    }
     if let Err(e) = persist_session_locked(shared, &state) {
         return error_json(500, &format!("persisting session: {e}"));
     }
@@ -2343,7 +3033,7 @@ fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>
         Replace(Box<ElicitationSessionState>),
         Reset,
     }
-    let (graph_value, expected, directive): (serde_json::Value, Option<u64>, SessionDirective) = if value.get("graph").is_some() && value.get("modules").is_none() {
+    let (graph_value, expected, mut directive): (serde_json::Value, Option<u64>, SessionDirective) = if value.get("graph").is_some() && value.get("modules").is_none() {
         let exp = value.get("revision").or_else(|| value.get("expected_revision")).or_else(|| value.get("base_revision")).and_then(|v| v.as_u64());
         let directive = match value.get("session") {
             Some(serde_json::Value::Null) => SessionDirective::Reset,
@@ -2360,6 +3050,31 @@ fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>
         (value.clone(), exp, SessionDirective::Keep)
     };
     let keep_proposals = value.get("keep_proposals").and_then(|v| v.as_bool()).unwrap_or(false);
+    // Task 6 #1/#3: an explicit Save-as-new writes the posted graph as
+    // a NEW board. It may carry a stale revision (another tab saved
+    // first): instead of 409ing forever, the live board (reloaded
+    // from disk under the lock, so it includes that other tab's work)
+    // is archived to the boards directory and the draft takes the
+    // slot as a fresh board at the next monotonic revision. Both
+    // versions survive; neither is silently overwritten.
+    let save_as_new_board = value.get("save_as_new_board").and_then(|v| v.as_bool()).unwrap_or(false)
+        || value.get("save_as_new").and_then(|v| v.as_bool()).unwrap_or(false);
+    // Task 6 N3: explicit replacement is the ONLY way a board-
+    // replacing write may overwrite an archived board that happens
+    // to share its id; without it, collisions mint a fresh board id.
+    let replace_board = value.get("replace_board").and_then(|v| v.as_bool()).unwrap_or(false)
+        || value.get("replace_existing_board").and_then(|v| v.as_bool()).unwrap_or(false);
+    // Task 6 R1: Studio marks a genuine file import with
+    // `import_board` (same-board undo/session restore never sends
+    // it). An import is always a different board instance from any
+    // live/archived board sharing its file-supplied id, so a
+    // collision mints a fresh id below instead of letting the next
+    // switch overwrite the saved board under the same filename.
+    let import_board = value.get("import_board").and_then(|v| v.as_bool()).unwrap_or(false)
+        || value.get("board_import").and_then(|v| v.as_bool()).unwrap_or(false);
+    if save_as_new_board && matches!(directive, SessionDirective::Keep) {
+        directive = SessionDirective::Reset;
+    }
     let mut graph: ProspectGraph = match serde_json::from_value(graph_value) {
         Ok(g) => g,
         Err(e) => return error_json(400, &format!("invalid ProspectGraph: {e}")),
@@ -2375,11 +3090,70 @@ fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>
     // -> persist. The guard lives until this handler returns.
     let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
     let current = workspace_revision(shared);
-    if let Some(exp) = expected && exp != current {
+    if let Some(exp) = expected && exp != current && !save_as_new_board {
         return (409, "application/json", json_bytes(&serde_json::json!({
             "error": format!("stale revision {exp}: workspace is at revision {current} (re-load before writing)"),
             "revision": current,
         })));
+    }
+    let current_id = shared.graph.lock().map(|g| g.id.clone()).unwrap_or_default();
+    // Task 6 N2: an ordinary save (no replace/reset/save-as-new
+    // directive) whose board id is not the live board's id is a
+    // different board entirely (e.g. a cached copy shown after a
+    // failed open). Reject it instead of overwriting the live
+    // board; the caller must explicitly open that board or save
+    // the copy as a new board. A placeholder/demo boot has no live
+    // user board yet, so its first ordinary save still bootstraps.
+    if !save_as_new_board
+        && !replace_board
+        && matches!(directive, SessionDirective::Keep)
+        && archivable_snapshot(shared).is_some()
+        && graph.id != current_id
+    {
+        let live_graph = match shared.graph.lock() {
+            Ok(g) => serde_json::to_value(&*g).unwrap_or(serde_json::Value::Null),
+            Err(_) => serde_json::Value::Null,
+        };
+        return (409, "application/json", json_bytes(&serde_json::json!({
+            "error": format!("this save is for a different board than the one open on the server (revision {current}). Open that board from My boards first, or save this copy as a new board."),
+            "revision": current,
+            "board_id": current_id,
+            "graph": live_graph,
+        })));
+    }
+    // Task 6 N1/N3/R1: a board-replacing write (import, fresh board,
+    // Save as new) must never overwrite a DIFFERENT saved board
+    // sharing its id. Save-as-new and genuine file imports mint on
+    // ANY collision (live board included: the live board archives
+    // under its own id first, so reuse would let the next switch
+    // overwrite that saved copy). Same-board undo/session restore
+    // carries no import marker and keeps its id. Without an
+    // explicit replacement choice, mint a fresh durable board id on
+    // collision; a non-colliding id is preserved.
+    let replacing_board = save_as_new_board || matches!(directive, SessionDirective::Replace(_) | SessionDirective::Reset);
+    if replacing_board && !replace_board && !graph.id.is_empty() {
+        let collides_live = graph.id == current_id;
+        let collides_archived = graph.id != current_id && load_archived_board(shared, &graph.id).is_some();
+        if collides_archived || (collides_live && (save_as_new_board || import_board)) {
+            graph.id = mint_unique_board_id(shared);
+        }
+    }
+    // Task 6 R2: replacing the board identity invalidates guest
+    // links shared for the previous board. Rotation happens when
+    // the durable id changes, and always for imports, explicit
+    // replacements, and Save-as-new (even when an explicit
+    // replacement reuses the same graph id). Same-board undo and
+    // ordinary edits keep the identity, so their guests stay bound.
+    let identity_replaced = graph.id != current_id || import_board || replace_board || save_as_new_board;
+    if replacing_board
+        && let Err(e) = archive_current_board_locked(shared)
+    {
+        return error_json(500, &format!("archiving current board: {e}"));
+    }
+    if identity_replaced
+        && let Err(e) = rotate_board_identity(shared)
+    {
+        return error_json(500, &format!("updating board identity: {e}"));
     }
     {
         let mut slot = match shared.graph.lock() { Ok(g) => g, Err(_) => return error_json(500, "workspace lock poisoned") };
@@ -2478,6 +3252,13 @@ fn post_guest_proposal(req: &Request, shared: &Shared) -> (u16, &'static str, Ve
     // and preserved), then rate-limit, then pending/total caps with
     // decided-eviction — all inside the single critical section.
     let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+    // Task 6 N4: a stale guest tab (loaded before the host switched
+    // boards, never reloaded) must not land its submission on the
+    // new board — the disk reload above happens under this same
+    // lock, so the check and the queue write are one atomic step.
+    if guest_suspended_board_id(shared).is_some() {
+        return guest_suspended_response(shared);
+    }
     let rate_key = presented_token(req).unwrap_or_else(|| "local-host".to_string());
     {
         let mut rates = match shared.proposal_rate.lock() { Ok(r) => r, Err(_) => return error_json(500, "rate limiter lock poisoned") };
@@ -2823,10 +3604,32 @@ fn post_graph(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
     // P0: legacy writes also run reload+mutate+persist in the single
     // critical section (disk revision is re-read before overwriting).
     let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
-    let graph = match graph_from_body(req, shared) {
+    let mut graph = match graph_from_body(req, shared) {
         Ok(g) => g,
         Err(e) => return e,
     };
+    // Task 6 #1/N3: replacing the workspace with a different board id
+    // via the legacy endpoint preserves the previous board first,
+    // and a posted id owned by a different archived board mints a
+    // fresh id instead of overwriting that archived board.
+    {
+        let current_id = shared.graph.lock().map(|g| g.id.clone()).unwrap_or_default();
+        if !current_id.is_empty() && graph.id != current_id {
+            let collides_archived = !graph.id.is_empty() && load_archived_board(shared, &graph.id).is_some();
+            if let Err(e) = archive_current_board_locked(shared) {
+                return error_json(500, &format!("archiving current board: {e}"));
+            }
+            if collides_archived {
+                graph.id = mint_unique_board_id(shared);
+            }
+            // Task 6 R2: a legacy write carrying a different board
+            // replaces the live identity too. Surface a failure to
+            // persist the rotation instead of continuing silently.
+            if let Err(e) = rotate_board_identity(shared) {
+                return error_json(500, &format!("updating board identity: {e}"));
+            }
+        }
+    }
     {
         let mut slot = match shared.graph.lock() {
             Ok(g) => g,
@@ -3074,7 +3877,7 @@ mod tests {
         let mut shared = Shared {
             graph: Mutex::new(graph.clone()), mode: ShareMode::GrillUs, token: None, bound_port: 7432,
             session: Mutex::new(Some(sess)), state_path: None, revision: AtomicU64::new(7),
-            tunnel: None, proposal_counter: AtomicU64::new(0), guest_proposals: Mutex::new(vec![]), mutation_lock: Mutex::new(()), proposal_rate: Mutex::new(BTreeMap::new()),
+            tunnel: None, proposal_counter: AtomicU64::new(0), guest_proposals: Mutex::new(vec![]), mutation_lock: Mutex::new(()), proposal_rate: Mutex::new(BTreeMap::new()), memory_boards: Mutex::new(BTreeMap::new()), guest_board_id: None, guest_board_identity: None, board_identity: Mutex::new(None),
             has_user_session: AtomicBool::new(true), default_provider: "mock".to_string(), default_model: None, default_base_url: None, default_api_key: None, default_domain: "general".to_string(), default_format: Mutex::new(None),
         };
         let payload = workspace_payload(&shared, &graph);
@@ -3130,7 +3933,7 @@ mod tests {
         let mk_shared = |sess: ElicitationSessionState, rev: u64| Shared {
             graph: Mutex::new(sess.graph.clone()), mode: ShareMode::Local, token: None, bound_port: 7432,
             session: Mutex::new(Some(sess.clone())), state_path: Some(path.clone()), revision: AtomicU64::new(rev),
-            tunnel: None, proposal_counter: AtomicU64::new(0), guest_proposals: Mutex::new(sess.guest_proposals.clone()), mutation_lock: Mutex::new(()), proposal_rate: Mutex::new(BTreeMap::new()),
+            tunnel: None, proposal_counter: AtomicU64::new(0), guest_proposals: Mutex::new(sess.guest_proposals.clone()), mutation_lock: Mutex::new(()), proposal_rate: Mutex::new(BTreeMap::new()), memory_boards: Mutex::new(BTreeMap::new()), guest_board_id: None, guest_board_identity: None, board_identity: Mutex::new(None),
             has_user_session: AtomicBool::new(true), default_provider: "mock".to_string(), default_model: None, default_base_url: None, default_api_key: None, default_domain: "general".to_string(), default_format: Mutex::new(None),
         };
         // External writer advanced disk to rev 9 with a new graph+proposal.

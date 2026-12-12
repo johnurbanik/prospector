@@ -770,7 +770,14 @@ pub fn conflict_ledger_lines_with_survival(graph: &ProspectGraph, survival: Opti
         let wait_by_event: BTreeMap<&str, &str> = diag.as_ref().and_then(|d| d.temporal.as_ref()).map(|t| t.wait_rules.iter().map(|w| (w.event.as_str(), w.description.as_str())).collect()).unwrap_or_default();
         if let Some(t) = diag.as_ref().and_then(|d| d.temporal.as_ref()) {
             for s in &t.squeezed_contingencies {
-                out.push(format!("- Squeezed contingent `{}`: declared contingent window [{:.1},{:.1}] narrowed to allowed [{:.1},{:.1}] by the deadline/requirement window \u{2014} the full contingent range cannot fit. Fallback/parallelisation: parallelise independent work, WAIT to observe the contingent event (or its expiry) before the dependent step, and if the allowed window cannot hold, relax the deadline or switch to the parallel fallback; never proceed blind on the nominal date.", s.link_id, s.declared.0, s.declared.1, s.allowed.0, s.allowed.1));
+                let label_part = if s.source_text.trim().is_empty() {
+                    String::new()
+                } else if s.unit.trim().is_empty() {
+                    format!(" \u{201c}{}\u{201d}", clean_text(s.source_text.trim()))
+                } else {
+                    format!(" \u{201c}{}\u{201d} ({}\u{2013}{} {})", clean_text(s.source_text.trim()), fmt_num(s.declared.0), fmt_num(s.declared.1), clean_text(s.unit.trim()))
+                };
+                out.push(format!("- Squeezed contingent `{}`{}: declared contingent window [{:.1},{:.1}] narrowed to allowed [{:.1},{:.1}] by the deadline/requirement window \u{2014} the full contingent range cannot fit. Fallback/parallelisation: parallelise independent work, WAIT to observe the contingent event (or its expiry) before the dependent step, and if the allowed window cannot hold, relax the deadline or switch to the parallel fallback; never proceed blind on the nominal date.", s.link_id, label_part, s.declared.0, s.declared.1, s.allowed.0, s.allowed.1));
             }
             for w in &t.wait_rules {
                 out.push(format!("- Conditional WAIT gate at `{}`: {}. Fallback/parallelisation: parallelise independent work while waiting; do not start the dependent step before the contingent event or its expiry.", w.event, w.description));
@@ -780,19 +787,32 @@ pub fn conflict_ledger_lines_with_survival(graph: &ProspectGraph, survival: Opti
             let deadline_ids: Vec<String> = graph.temporal_links.iter()
                 .filter(|other| other.kind == crate::solvers::stnu::LinkKind::Requirement && (other.target_event == link.target_event || other.source_event == link.source_event))
                 .map(|other| other.id.clone()).collect();
-            let deadline_suffix = if deadline_ids.is_empty() { String::new() } else { format!(" Requirement/deadline windows it must fit inside: [{}].", deadline_ids.join(", ")) };
+            let deadline_parts: Vec<String> = deadline_ids.iter().map(|oid| {
+                match graph.temporal_links.iter().find(|o| &o.id == oid) {
+                    Some(other) => {
+                        let label = crate::workspace_solver::temporal_link_source_text(graph, other).map(|t| clean_text(t.trim())).filter(|t| !t.is_empty()).unwrap_or_else(|| pretty_phrase(&other.id));
+                        let unit = crate::workspace_solver::temporal_link_unit(graph, other).map(|u| format!(" {}", clean_text(&u))).unwrap_or_default();
+                        format!("\"{label}\" ({:.1}\u{2013}{:.1}{unit}; `{oid}`)", other.lower, other.upper)
+                    }
+                    None => format!("`{oid}`"),
+                }
+            }).collect();
+            let deadline_suffix = if deadline_parts.is_empty() { String::new() } else { format!(" Requirement/deadline windows it must fit inside: [{}].", deadline_parts.join(", ")) };
+            let src_label = crate::workspace_solver::temporal_link_source_text(graph, link).map(|t| clean_text(t.trim())).filter(|t| !t.is_empty());
+            let label_part = src_label.as_ref().map(|t| format!("\"{t}\" ")).unwrap_or_default();
+            let unit_part = crate::workspace_solver::temporal_link_unit(graph, link).map(|u| format!(" {}", clean_text(&u))).unwrap_or_default();
             match link.kind {
                 crate::solvers::stnu::LinkKind::Contingent => {
                     if squeezed_full.contains_key(link.id.as_str()) {
-                        out.push(format!("- Contingent `{}`: {} -> {} declared [{:.1},{:.1}] (squeezed; see above).{deadline_suffix}", link.id, link.source_event, link.target_event, link.lower, link.upper));
+                        out.push(format!("- Contingent `{}`: {label_part}{} -> {} declared [{:.1},{:.1}{unit_part}] (squeezed; see above).{deadline_suffix}", link.id, link.source_event, link.target_event, link.lower, link.upper));
                     } else if let Some(desc) = wait_by_event.get(link.target_event.as_str()) {
-                        out.push(format!("- Contingent `{}`: {} -> {} in [{:.1},{:.1}] \u{2014} WAIT: {desc}.{deadline_suffix}", link.id, link.source_event, link.target_event, link.lower, link.upper));
+                        out.push(format!("- Contingent `{}`: {label_part}{} -> {} in [{:.1},{:.1}{unit_part}] \u{2014} WAIT: {desc}.{deadline_suffix}", link.id, link.source_event, link.target_event, link.lower, link.upper));
                     } else {
-                        out.push(format!("- Contingent `{}`: {} -> {} in [{:.1},{:.1}] \u{2014} conditional WAIT: observe completion before the dependent step (or its expiry); parallelise independent work meanwhile.{deadline_suffix}", link.id, link.source_event, link.target_event, link.lower, link.upper));
+                        out.push(format!("- Contingent `{}`: {label_part}{} -> {} in [{:.1},{:.1}{unit_part}] \u{2014} conditional WAIT: observe completion before the dependent step (or its expiry); parallelise independent work meanwhile.{deadline_suffix}", link.id, link.source_event, link.target_event, link.lower, link.upper));
                     }
                 }
                 crate::solvers::stnu::LinkKind::Requirement => {
-                    out.push(format!("- Requirement (deadline-side) `{}`: {} -> {} in [{:.1},{:.1}] \u{2014} the window contingent windows must fit inside; if a contingent window cannot fit, relax this deadline or parallelise.", link.id, link.source_event, link.target_event, link.lower, link.upper));
+                    out.push(format!("- Requirement (deadline-side) `{}`: {label_part}{} -> {} in [{:.1},{:.1}{unit_part}] \u{2014} the window contingent windows must fit inside; if a contingent window cannot fit, relax this deadline or parallelise.", link.id, link.source_event, link.target_event, link.lower, link.upper));
                 }
             }
         }
@@ -892,7 +912,7 @@ pub fn synthesis_lines_with_survival(
     if let Some(morph) = &graph.morphology
         && let Some(dim) = morph.dimensions.iter().find(|d| d.id == "archetype")
     {
-        archetype_lines.push(format!("- Archetype dimension options considered: [{}]", dim.options.join("; ")));
+        archetype_lines.push(format!("- Option dimension options considered: [{}]", dim.options.join("; ")));
     }
     for module in graph.modules.iter().filter(|m| m.id.starts_with("arch-")) {
         let lineage = if module.parent_ideas.is_empty() {
@@ -903,7 +923,7 @@ pub fn synthesis_lines_with_survival(
         archetype_lines.push(format!("- **{}**{}: {}", module.name, lineage, truncate_words(&module.purpose, 300)));
     }
     if !archetype_lines.is_empty() {
-        out.push("### Archetypes Considered".to_string());
+        out.push("### Options Considered".to_string());
         out.push(String::new());
         out.extend(archetype_lines);
         out.push(String::new());
@@ -947,7 +967,7 @@ pub fn synthesis_lines_with_survival(
                 .unwrap_or_default();
             for opt in &viable {
                 if locked_arch.as_deref() == Some(opt.as_str()) { continue; }
-                retained.push(format!("- Retained viable alternative `{opt}` \u{2014} switch trigger: adopt it if the primary's named spike/undercutter fails, a hard border above is overrun by the primary, or the primary's worst-moment proves unacceptable; otherwise keep it alive, do not discard it."));
+                retained.push(format!("- Retained viable alternative `{opt}` \u{2014} switch trigger: adopt it if the primary's named quick check fails, a limit above is overrun by the primary, or the primary's worst-moment proves unacceptable; otherwise keep it alive, do not discard it."));
             }
         }
         out.push("### Retained Viable Alternatives & Switch Triggers".to_string());
@@ -960,7 +980,7 @@ pub fn synthesis_lines_with_survival(
                 if let Some(text) = arg.claim.strip_prefix("Foil:") {
                     let foil_name = text.trim().split(" \u{2014} ").next().unwrap_or(text.trim()).trim();
                     if !is_provisional_border_reject(graph, foil_name) {
-                        foil_lines.push(format!("- Tempting foil \u{2014} {}", text.trim()));
+                        foil_lines.push(format!("- Tempting foil \u{2014} {}", trim_legacy_fragment(&clean_text(text.trim()))));
                     }
                 }
             }
@@ -1030,9 +1050,9 @@ pub fn synthesis_lines_with_survival(
     for module in &graph.modules {
         for arg in &module.arguments {
             if !arg.warrant.trim().is_empty() {
-                warrant_lines.push(format!("- Warrant for '{}': {}", truncate_words(&arg.claim, 140), arg.warrant.trim()));
+                warrant_lines.push(format!("- Warrant for '{}': {}", truncate_words(&arg.claim, 140), clean_text(arg.warrant.trim())));
                 for u in &arg.undercutters {
-                    warrant_lines.push(format!("  - Spike / verify: {u}"));
+                    warrant_lines.push(format!("  - Quick check: {}", clean_text(u.trim())));
                 }
             }
         }
@@ -1064,13 +1084,21 @@ pub fn synthesis_lines_with_survival(
             crate::solvers::stnu::LinkKind::Requirement => "Requirement gate",
             crate::solvers::stnu::LinkKind::Contingent => "WAIT / observe before proceeding",
         };
+        let label = crate::workspace_solver::temporal_link_source_text(graph, link)
+            .map(|t| clean_text(t.trim()))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| pretty_phrase(&link.id));
+        let range = match crate::workspace_solver::temporal_link_unit(graph, link) {
+            Some(unit) => format!("{:.1}, {:.1} {}", link.lower, link.upper, clean_text(&unit)),
+            None => format!("{:.1}, {:.1}", link.lower, link.upper),
+        };
         gates.push(format!(
-            "- {kind}: `{}` {} -> {} in [{:.1}, {:.1}]",
-            link.id, link.source_event, link.target_event, link.lower, link.upper
+            "- {kind}: \u{201c}{label}\u{201d} ({} -> {} in [{range}]) (`{}`)",
+            link.source_event, link.target_event, link.id
         ));
     }
     for sc in graph.scenarios.iter().filter(|s| s.is_veto_invariant) {
-        gates.push(format!("- Veto invariant `{}`: when *{}* -> **{}**", sc.id, sc.stimulus, sc.expected_outcome));
+        gates.push(format!("- Veto invariant `{}`: when *{}* -> **{}**", sc.id, trim_legacy_fragment(&clean_text(&sc.stimulus)), trim_legacy_fragment(&clean_text(&sc.expected_outcome))));
     }
     out.extend(none_or(gates));
     out.push(String::new());
@@ -1110,7 +1138,7 @@ pub fn synthesis_lines_with_survival(
     for module in &graph.modules {
         for arg in &module.arguments {
             for u in arg.undercutters.iter().chain(arg.rebutters.iter()) {
-                open.push(format!("- Undercutter on '{}' [{}]: {}", truncate_words(&arg.claim, 90), module.id, u));
+                open.push(format!("- Undercutter on '{}' [{}]: {}", truncate_words(&arg.claim, 90), module.id, clean_text(u.trim())));
             }
         }
         for dec in &module.decisions {
@@ -1125,7 +1153,7 @@ pub fn synthesis_lines_with_survival(
         }
     }
     for sc in graph.scenarios.iter().filter(|s| !s.is_veto_invariant && s.context != "Explicitly rejected candidate") {
-        open.push(format!("- Open boundary scenario `{}`: when *{}* -> **{}**", sc.id, sc.stimulus, sc.expected_outcome));
+        open.push(format!("- Open boundary scenario `{}`: when *{}* -> **{}**", sc.id, trim_legacy_fragment(&clean_text(&sc.stimulus)), trim_legacy_fragment(&clean_text(&sc.expected_outcome))));
     }
     out.extend(none_or(open));
     out.push(String::new());
@@ -1150,7 +1178,7 @@ pub fn synthesis_lines_with_survival(
         for module in &graph.modules {
             for arg in &module.arguments {
                 for u in &arg.undercutters {
-                    spikes.push(format!("- Verify (undercutter on '{}'): {}", truncate_words(&arg.claim, 90), u));
+                    spikes.push(format!("- Verify (undercutter on '{}'): {}", truncate_words(&arg.claim, 90), clean_text(u.trim())));
                 }
             }
         }
@@ -1160,8 +1188,16 @@ pub fn synthesis_lines_with_survival(
 }
 
 fn truncate_words(s: &str, max: usize) -> String {
-    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= max { flat } else { format!("{}…", flat.chars().take(max.saturating_sub(1)).collect::<String>()) }
+    let flat = scrub_internal_terms(&s.split_whitespace().collect::<Vec<_>>().join(" "));
+    if flat.chars().count() <= max {
+        // Legacy stored text already cut mid-word: end at a word
+        // boundary instead of leaking the partial word + marker.
+        return trim_legacy_fragment(&flat);
+    }
+    // Never cut mid-word: cut at the last whitespace inside the budget.
+    let prefix: String = flat.chars().take(max.saturating_sub(1)).collect();
+    let cut = prefix.rfind(|c: char| c.is_whitespace()).unwrap_or(prefix.len());
+    format!("{}…", prefix[..cut].trim_end())
 }
 
 fn dimension_lines(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> Vec<String> {
@@ -1305,7 +1341,7 @@ fn top_configuration_lines(graph: &ProspectGraph, limit: usize, survival: Option
             line.push_str(&format!(" — border draws: {}", draws.join("; ")));
         }
         if !c.border_violations.is_empty() {
-            line.push_str(&format!(" — VETO CHECK FAILED on hard border(s): {}", c.border_violations.join(", ")));
+            line.push_str(&format!(" — VETO CHECK FAILED on limit(s): {}", c.border_violations.join(", ")));
         }
         line
     }).collect()
@@ -1450,7 +1486,7 @@ fn render_gdd(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationR
     lines.push(String::new());
     let mut step = 1usize;
     if graph.modules.is_empty() && graph.temporal_links.is_empty() {
-        lines.push("- No core-loop steps recorded yet — concrete contrasting archetypes and a short completable loop should be playtested before locking genre labels.".to_string());
+        lines.push("- No core-loop steps recorded yet — concrete contrasting options and a short completable loop should be playtested before locking genre labels.".to_string());
     }
     for module in &graph.modules {
         lines.push(format!("{step}. **{}** (`{}`): {}", module.name, module.id, module.purpose));
@@ -1473,7 +1509,7 @@ fn render_gdd(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationR
     let tops = top_configuration_lines(graph, 3, survival);
     if !tops.is_empty() {
         lines.push(String::new());
-        lines.push("## Leading Archetype Configurations".to_string());
+        lines.push("## Leading Option Configurations".to_string());
         lines.push(String::new());
         lines.extend(tops);
     }
@@ -1707,6 +1743,134 @@ struct BoardView {
     edges: Vec<BoardEdge>,
 }
 
+/// Full source texts on the graph that a legacy truncated board
+/// detail may be a cut-down form of (reaudit #7): scenario stimuli /
+/// outcomes, argument claims, grounds, warrants and undercutters,
+/// module purposes and aggregate summaries, border labels, non-goals
+/// and ordered-check text.
+fn fuller_source_candidates(graph: &ProspectGraph) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |t: &str| {
+        let t = t.trim();
+        if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    };
+    for sc in &graph.scenarios {
+        push(&sc.stimulus);
+        push(sc.expected_outcome.strip_prefix("Do not use: ").unwrap_or(&sc.expected_outcome));
+        push(sc.expected_outcome.strip_prefix("Veto \u{2014} must hold:").unwrap_or(&sc.expected_outcome).trim());
+    }
+    for module in &graph.modules {
+        let purpose = module.purpose.trim();
+        push(purpose.strip_prefix(&format!("{} :: ", module.name.trim())).unwrap_or(purpose));
+        push(&module.aggregate_summary);
+        for arg in &module.arguments {
+            push(&arg.claim);
+            for ground in &arg.grounds {
+                push(ground);
+            }
+            push(&arg.warrant);
+            for undercutter in &arg.undercutters {
+                push(undercutter);
+            }
+        }
+        for dec in &module.decisions {
+            push(&dec.title);
+            push(&dec.rationale);
+            if let Some(veto) = &dec.veto_condition {
+                push(veto);
+            }
+        }
+    }
+    for border in &graph.resource_borders {
+        push(&border.label);
+    }
+    for non_goal in &graph.non_goals {
+        push(non_goal);
+    }
+    for check in &graph.ordered_checks {
+        push(&check.label);
+        push(&check.rationale);
+    }
+    out
+}
+
+/// The fuller source text a marker-truncated fragment was cut from,
+/// when the graph still carries one: a candidate whose text extends
+/// the fragment's final partial word. Candidates that are themselves
+/// the same (or a shorter) truncation never win.
+fn find_fuller_source<'a>(candidates: &'a [(String, String)], truncated: &str) -> Option<&'a str> {
+    if !has_truncation_marker(truncated) {
+        return None;
+    }
+    fn norm(s: &str) -> String {
+        clean_text(s).split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    }
+    let core = norm(truncation_core(truncated));
+    let i = core.rfind(' ')?;
+    let (core_no_last, partial) = (&core[..i], &core[i + 1..]);
+    if partial.is_empty() {
+        return None;
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for (raw, cand_norm) in candidates {
+        let cand_core = norm(truncation_core(cand_norm));
+        if !cand_core.starts_with(core_no_last) {
+            continue;
+        }
+        let rest = cand_core[core_no_last.len()..].trim_start();
+        if !rest.starts_with(partial) {
+            continue;
+        }
+        let score = if cand_core.len() > core.len() || (!has_truncation_marker(cand_norm) && cand_core == core) {
+            cand_core.len()
+        } else {
+            continue;
+        };
+        if best.is_none_or(|(_, s)| score > s) {
+            best = Some((raw.as_str(), score));
+        }
+    }
+    best.map(|(raw, _)| raw)
+}
+
+/// Fuller source candidates with their normalized forms, for
+/// [`enrich_legacy_text`] (shared by the export board view and by
+/// board sync, which must recover fuller sources before it trims
+/// legacy fragments — reaudit R5).
+pub(crate) fn fuller_source_candidates_normalized(graph: &ProspectGraph) -> Vec<(String, String)> {
+    fuller_source_candidates(graph)
+        .into_iter()
+        .map(|raw| {
+            let norm = clean_text(&raw).split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+            (raw, norm)
+        })
+        .collect()
+}
+
+/// Prefer the graph's full source text over a legacy mid-word
+/// truncation, segment by segment. Segments without an explicit
+/// truncation marker (authored text) are never touched.
+pub(crate) fn enrich_legacy_text(text: &str, candidates: &[(String, String)]) -> String {
+    if let Some(full) = find_fuller_source(candidates, text) {
+        return full.trim().to_string();
+    }
+    let parts: Vec<String> = text
+        .split(" \u{2014} ")
+        .map(|part| {
+            part.split(';')
+                .map(|seg| match find_fuller_source(candidates, seg) {
+                    Some(full) => full.trim().to_string(),
+                    None => seg.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(";")
+        })
+        .collect();
+    parts.join(" \u{2014} ")
+}
+
 fn board_view(graph: &ProspectGraph) -> BoardView {
     let mut view = if !graph.board_nodes.is_empty() {
         BoardView { nodes: graph.board_nodes.clone(), edges: graph.board_edges.clone() }
@@ -1720,6 +1884,34 @@ fn board_view(graph: &ProspectGraph) -> BoardView {
     // synced before the fix.
     let border_ids: BTreeSet<String> = graph.resource_borders.iter().map(|b| b.id.clone()).chain(graph.declined_border_ids.iter().cloned()).collect();
     view.nodes.retain(|n| !(n.kind == BoardNodeKind::Idea && crate::elicitation::board_is_provisional_border_reject(&n.text, &border_ids)));
+    // T6 audit finding 7: probe-sourced check stickies minted from
+    // answered replies (before the sync fix) must not render as open
+    // tasks in exports. Eligibility is recomputed from the recorded
+    // probe response, so stored boards clean up at export time.
+    view.nodes.retain(|n| {
+        if n.kind != BoardNodeKind::Check {
+            return true;
+        }
+        let Some(source) = n.source_ref.as_deref() else { return true };
+        let Some(rest) = source.strip_prefix("probe:") else { return true };
+        let Some(idx) = rest.rsplit(':').next().and_then(|s| s.parse::<usize>().ok()) else { return true };
+        graph.probe_history.get(idx).is_none_or(crate::elicitation::probe_response_is_open_check)
+    });
+    // Reaudit #7: legacy stored board text cut mid-word by older
+    // truncation paths prefers the graph's full source text when one
+    // survives; otherwise the export trims at a word boundary.
+    {
+        let candidates = fuller_source_candidates_normalized(graph);
+        for node in &mut view.nodes {
+            // Only derived notes carry legacy truncations; authored
+            // (manual / source-less) details are never rewritten.
+            if !node.source_ref.as_deref().is_some_and(|s| !s.starts_with("manual:")) {
+                continue;
+            }
+            node.text = enrich_legacy_text(&node.text, &candidates);
+            node.detail = enrich_legacy_text(&node.detail, &candidates);
+        }
+    }
     let live: BTreeSet<&str> = view.nodes.iter().map(|n| n.id.as_str()).collect();
     view.edges.retain(|e| live.contains(e.a.as_str()) && live.contains(e.b.as_str()));
     view
@@ -1750,15 +1942,260 @@ fn board_title(graph: &ProspectGraph) -> String {
     clean_text(raw)
 }
 
+/// Whether a text/segment ends with an explicit truncation marker
+/// (`\u{2026}` or `...`). Only marker-carrying segments may be treated
+/// as truncated forms of a fuller segment (reaudit N6): a complete
+/// authored instruction that happens to be a prefix of another
+/// (`Call Jo` vs `Call Jordan`) is NOT a truncation.
+pub(crate) fn has_truncation_marker(s: &str) -> bool {
+    let t = s.trim_end();
+    t.ends_with('\u{2026}') || t.ends_with("...")
+}
+
+/// The segment text without its trailing truncation marker.
+pub(crate) fn truncation_core(s: &str) -> &str {
+    let mut t = s.trim_end();
+    loop {
+        if let Some(rest) = t.strip_suffix('\u{2026}') {
+            t = rest.trim_end();
+        } else if let Some(rest) = t.strip_suffix("...") {
+            t = rest.trim_end();
+        } else {
+            return t;
+        }
+    }
+}
+
+/// End a legacy fragment (already cut mid-word and marked with `\u{2026}`
+/// by an older stored-truncation path) at a word boundary: drop the
+/// marker and the partial final word. A marker separated from the last
+/// word by whitespace already sits at a boundary, so only the marker
+/// is dropped. Text without a marker is returned verbatim.
+pub(crate) fn trim_legacy_fragment(s: &str) -> String {
+    let t = s.trim();
+    if !has_truncation_marker(t) {
+        return t.to_string();
+    }
+    if t.ends_with(" \u{2026}") || t.ends_with(" ...") {
+        return truncation_core(t).trim().to_string();
+    }
+    let core = truncation_core(t);
+    match core.rfind(|c: char| c.is_whitespace()) {
+        Some(i) => core[..i].trim_end_matches([';', ':', ',', '\u{2014}', '\u{2013}', '-']).trim().to_string(),
+        None => String::new(),
+    }
+}
+
+/// Apply [`trim_legacy_fragment`] to every `;` / ` \u{2014} ` segment of a
+/// stored detail, dropping segments that become empty.
+pub(crate) fn clean_legacy_fragments(s: &str) -> String {
+    let parts: Vec<String> = s
+        .split(" \u{2014} ")
+        .map(|part| {
+            part.split(';')
+                .map(trim_legacy_fragment)
+                .filter(|seg| !seg.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.join(" \u{2014} ")
+}
+
+/// Scrub solver-internal terms from user-facing text (reaudit #7):
+/// whole-word, case-preserving replacements only.
+pub(crate) fn scrub_internal_terms(s: &str) -> String {
+    const REPLACEMENTS: &[(&str, &str)] = &[
+        ("hard border(s)", "limit(s)"),
+        ("hard borders", "limits"),
+        ("hard border", "limit"),
+        ("archetypes", "options"),
+        ("archetype", "option"),
+    ];
+    let mut out = s.to_string();
+    for (pattern, replacement) in REPLACEMENTS {
+        let lower = out.to_ascii_lowercase();
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut cursor = 0usize;
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(pattern) {
+            let start = search_from + rel;
+            let end = start + pattern.len();
+            let boundary = |b: Option<u8>| b.is_none_or(|c| !(c as char).is_ascii_alphabetic());
+            if boundary(out.as_bytes()[..start].last().copied()) && boundary(out.as_bytes().get(end).copied()) {
+                rebuilt.push_str(&out[cursor..start]);
+                let matched = &out[start..end];
+                let cased = if matched.chars().all(|c| !c.is_ascii_lowercase()) && matched.chars().any(|c| c.is_ascii_alphabetic()) {
+                    replacement.to_ascii_uppercase()
+                } else if matched.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    let mut chars = replacement.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
+                    }
+                } else {
+                    replacement.to_string()
+                };
+                rebuilt.push_str(&cased);
+                cursor = end;
+            }
+            search_from = end;
+        }
+        rebuilt.push_str(&out[cursor..]);
+        out = rebuilt;
+    }
+    out
+}
+
+/// Deduped detail body for export: segments split on ` \u{2014} ` and
+/// `;`, dropping any segment that repeats the note text or another
+/// segment, and keeping only the fullest form when one segment is the
+/// explicitly truncated (`\u{2026}`-marked) form of another. Stored
+/// board notes synced before the elicitation-side fix repeat the
+/// assumption (the note text) at the head of the detail and repeat the
+/// action once truncated and once full (audit finding 7). A plain
+/// prefix relationship WITHOUT a truncation marker is never treated
+/// as duplication (reaudit N6): authored details survive verbatim.
+pub(crate) fn dedupe_detail_body(text: &str, body: &str) -> String {
+    fn norm(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    }
+    fn core(s: &str) -> &str {
+        truncation_core(s)
+    }
+    let text_norm = norm(text);
+    let mut parts: Vec<Vec<String>> = body
+        .split(" \u{2014} ")
+        .map(|p| p.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .collect();
+    let norms: Vec<Vec<String>> = parts.iter().map(|p| p.iter().map(|s| norm(s)).collect()).collect();
+    let mut drop_sub: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (pi, part_norms) in norms.iter().enumerate() {
+        for (si, sn) in part_norms.iter().enumerate() {
+            let sc = core(sn);
+            if sn.is_empty() || *sn == text_norm || (has_truncation_marker(sn) && text_norm.starts_with(sc) && sc.chars().count() >= 12) {
+                drop_sub.insert((pi, si));
+                continue;
+            }
+            for (pj, other_norms) in norms.iter().enumerate() {
+                for (sj, on) in other_norms.iter().enumerate() {
+                    if (pj, sj) <= (pi, si) {
+                        continue;
+                    }
+                    let oc = core(on);
+                    let dup = *on == *sn;
+                    let truncated_of_other = has_truncation_marker(sn) && !sc.is_empty() && oc.len() > sc.len() && oc.starts_with(sc);
+                    let other_truncated_of_this = has_truncation_marker(on) && !oc.is_empty() && sc.len() > oc.len() && sc.starts_with(oc);
+                    if dup || truncated_of_other {
+                        drop_sub.insert((pi, si));
+                    } else if other_truncated_of_this {
+                        drop_sub.insert((pj, sj));
+                    }
+                }
+            }
+        }
+    }
+    let mut kept_parts: Vec<String> = Vec::new();
+    for (pi, part) in parts.iter_mut().enumerate() {
+        let subs: Vec<String> = part
+            .iter()
+            .enumerate()
+            .filter(|(si, _)| !drop_sub.contains(&(pi, *si)))
+            .map(|(_, s)| s.clone())
+            .collect();
+        if !subs.is_empty() {
+            kept_parts.push(subs.join("; "));
+        }
+    }
+    kept_parts.join(" \u{2014} ")
+}
+
+/// Byte length of the case-insensitive `text` prefix of `detail`,
+/// when `detail` starts with `text` (per-character lowercase, so a
+/// character whose lowercase expands cannot shift the boundary).
+fn case_insensitive_prefix_len(detail: &str, text: &str) -> Option<usize> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut len = 0usize;
+    let mut chars = detail.chars();
+    for tc in text.chars() {
+        let dc = chars.next()?;
+        if !dc.to_lowercase().eq(tc.to_lowercase()) {
+            return None;
+        }
+        len += dc.len_utf8();
+    }
+    Some(len)
+}
+
+/// Whether the text following a repeated title is a complete
+/// delimiter (`:` / `;` / ` \u{2014} `, allowing the spaces around
+/// `::`/`:`/`;`/`\u{2014}` that generated repetitions carry) or the
+/// end of the detail. A title that is merely the first letters of a
+/// longer authored word (`Call Jo` of `Call Jordan`, `Book` of
+/// `Bookkeeping`, `Water` of `Waterproof`) is followed by a letter,
+/// never a delimiter — reaudit R4.
+pub(crate) fn has_complete_title_delimiter(rest: &str) -> bool {
+    if rest.is_empty() {
+        return true;
+    }
+    let after = rest.trim_start_matches([' ', '\t']);
+    if after.is_empty() {
+        return true;
+    }
+    if after.starts_with(':') || after.starts_with(';') {
+        return true;
+    }
+    if let Some(em_rest) = after.strip_prefix('\u{2014}') {
+        return em_rest.is_empty() || em_rest.starts_with([' ', '\t']);
+    }
+    false
+}
+
 fn board_node_line(node: &BoardNode) -> String {
-    let text = node.text.trim();
-    let detail = node.detail.trim();
+    // Legacy mid-word fragments only exist on derived notes; authored
+    // details export verbatim (reaudit N6).
+    let derived = node.source_ref.as_deref().is_some_and(|s| !s.starts_with("manual:"));
+    let text = if derived { trim_legacy_fragment(&clean_text(node.text.trim())) } else { clean_text(node.text.trim()) };
+    let detail_raw = node.detail.trim();
     // Gate 5 #10: a detail that only repeats the note (or the
     // synthesized "To verify: <note>" warrant detail) is suppressed.
+    if detail_raw.is_empty() {
+        return text;
+    }
+    let detail = clean_text(detail_raw);
     if detail.is_empty() || detail == text || detail == format!("To verify: {text}") {
-        clean_text(text)
+        return text;
+    }
+    // The detail of a pre-fix synced warrant note restates the whole
+    // note text at its head; strip that repetition (case-insensitive)
+    // before deduping the remaining segments — but only when the
+    // title is followed by a complete delimiter (`:` / ` \u{2014} ` /
+    // `;` / end of text), i.e. a known generated repetition. An
+    // authored detail that merely starts with the title's letters
+    // (`Call Jordan` for title `Call Jo`) survives verbatim (reaudit
+    // R4; the N6 `Call Jo; Call Jordan; order labels` instruction).
+    let mut body: &str = &detail;
+    if let Some(prefix_len) = case_insensitive_prefix_len(&detail, &text) {
+        let rest = &detail[prefix_len..];
+        if has_complete_title_delimiter(rest) {
+            body = rest;
+        }
+    }
+    let body = body.trim_start_matches(|c: char| matches!(c, ';' | '\u{2014}' | '\u{2013}' | '-' | ':') || c.is_whitespace());
+    if body.is_empty() {
+        return text;
+    }
+    // Legacy stored fragments that survived dedupe (no fuller form
+    // anywhere on the graph) end at a word boundary, never mid-word.
+    let deduped = dedupe_detail_body(&text, body);
+    let deduped = if derived { clean_legacy_fragments(&deduped) } else { deduped };
+    if deduped.is_empty() {
+        text
     } else {
-        format!("{} \u{2014} {}", clean_text(text), clean_text(detail))
+        format!("{text} \u{2014} {deduped}")
     }
 }
 
@@ -1832,10 +2269,54 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// Strip internal micro-DSL segment markers (`spike:`/`verify:`/
+/// `mitigation:`) at segment starts (start of text, or after `;`/`\u{2014}`/
+/// `\u{2013}`), keeping the action text that follows them. Board notes
+/// synced before the elicitation-side fix can still carry these markers
+/// in their stored text/detail (audit finding 7).
+pub(crate) fn strip_internal_markers(s: &str) -> String {
+    const MARKERS: &[&str] = &["spike:", "verify:", "mitigation:"];
+    let lower = s.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < s.len() {
+        let matched = MARKERS.iter().find(|m| bytes[i..].starts_with(m.as_bytes())).map(|m| m.len());
+        if let Some(mlen) = matched {
+            // "Empirical spike: ..." (a generated undercutter prefix)
+            // loses both the adjective and the marker.
+            let trimmed_end = out.trim_end();
+            if trimmed_end.len() >= 9 && trimmed_end[trimmed_end.len() - 9..].eq_ignore_ascii_case("empirical") {
+                let cut = trimmed_end.len() - 9;
+                out.truncate(cut);
+                i += mlen;
+                while i < s.len() && s.as_bytes()[i] == b' ' {
+                    i += 1;
+                }
+                continue;
+            }
+            let prev = out.chars().rev().find(|c| !c.is_whitespace());
+            if matches!(prev, None | Some(';') | Some('\u{2014}') | Some('\u{2013}')) {
+                i += mlen;
+                while i < s.len() && s.as_bytes()[i] == b' ' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch_len = s[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 /// Humanize identifier-like tokens for people (mirrors Studio's
 /// `cleanText`): `dim=opt` pairs become `Dim = Opt`, and bare
 /// `snake_case` words become `Snake case`.
 pub fn clean_text(s: &str) -> String {
+    let stripped = strip_internal_markers(s);
+    let s: &str = &stripped;
     // Pass 1: ([A-Za-z][A-Za-z0-9_-]*)=([A-Za-z0-9][A-Za-z0-9_-]*)
     let chars: Vec<char> = s.chars().collect();
     let mut pass1 = String::with_capacity(s.len());
@@ -1887,7 +2368,7 @@ pub fn clean_text(s: &str) -> String {
     if !word.is_empty() {
         out.push_str(&if is_snake(&word) { pretty_phrase(&word) } else { word });
     }
-    out
+    scrub_internal_terms(&out)
 }
 
 /// Plain-language text with solver jargon removed (Studio `sanitizePlain`).
@@ -2129,20 +2610,99 @@ pub fn implicated_temporal_link_ids(graph: &ProspectGraph, diag: &WorkspaceDiagn
 
 fn schedule_conflict_text(graph: &ProspectGraph, diag: &WorkspaceDiagnostics) -> String {
     let ids = implicated_temporal_link_ids(graph, diag);
-    let parts: Vec<String> = ids
+    // Both sides in full: the stated window with its full source label
+    // and explicit unit (link ids are slug-truncated at parse time and
+    // can end mid-word), versus the deadline border it misses, also
+    // with its full label and unit (audit finding 4).
+    let mut parts: Vec<String> = ids
         .iter()
         .filter_map(|id| graph.temporal_links.iter().find(|l| &l.id == id))
         .map(|l| {
+            // Diagnostics carry the full label + unit (member labels /
+            // squeezed contingencies) even when the graph source text
+            // is no longer reachable from this graph (reaudit #4):
+            // prefer graph source, then the diagnostic member label,
+            // then the `__<unit>` id suffix, and only then the slug.
+            let member_label = diag.conflicts.iter().flat_map(|c| &c.members).find(|m| m.id.0 == format!("time:{}", l.id)).map(|m| m.label.clone());
+            let quoted_label = member_label.as_deref().and_then(|t| {
+                let start = t.find('"')?;
+                let rest = &t[start + 1..];
+                rest.split('"').next().filter(|q| !q.trim().is_empty())
+            }).map(str::to_string);
+            let label = crate::workspace_solver::temporal_link_source_text(graph, l)
+                .map(|t| clean_text(t.trim()))
+                .filter(|t| !t.is_empty())
+                .or_else(|| quoted_label.map(|t| clean_text(t.trim())))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| pretty_phrase(&l.id));
+            let unit_from_label = member_label.as_deref().and_then(|t| {
+                let after = t.split("] ").nth(1)?;
+                let word: String = after.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+                (!word.is_empty()).then_some(word)
+            });
+            let unit_from_id = l.id.rsplit("__").next().filter(|suffix| {
+                matches!(*suffix, "minutes" | "minute" | "mins" | "min" | "hours" | "hour" | "hrs" | "hr" | "days" | "day" | "weeks" | "week" | "wks" | "wk" | "months" | "month" | "mo" | "years" | "year" | "yrs" | "yr")
+            }).map(str::to_string);
+            let range = match crate::workspace_solver::temporal_link_unit(graph, l).or(unit_from_label).or(unit_from_id) {
+                Some(unit) => format!("{}\u{2013}{} {}", fmt_num(l.lower), fmt_num(l.upper), clean_text(&unit)),
+                None => format!("{}\u{2013}{}", fmt_num(l.lower), fmt_num(l.upper)),
+            };
             format!(
-                "\u{201c}{}\u{201d} ({} to {}: {}\u{2013}{})",
-                pretty_phrase(&l.id),
+                "\u{201c}{}\u{201d} ({} to {}: {})",
+                label,
                 pretty_phrase(&l.source_event),
                 pretty_phrase(&l.target_event),
-                fmt_num(l.lower),
-                fmt_num(l.upper)
+                range
             )
         })
         .collect();
+    let mut seen_borders: BTreeSet<String> = BTreeSet::new();
+    for c in &diag.conflicts {
+        for m in &c.members {
+            let rest = m.id.0
+                .strip_prefix("time:deadline_bind:")
+                .or_else(|| m.id.0.strip_prefix("time:deadline:"));
+            let Some(rest) = rest else { continue };
+            let border_id = rest.split(':').next().unwrap_or(rest);
+            if !seen_borders.insert(border_id.to_string()) {
+                continue;
+            }
+            if let Some(b) = graph.resource_borders.iter().find(|b| b.id == border_id) {
+                let label = clean_text(b.label.trim());
+                let label = if label.is_empty() { pretty_phrase(&b.id) } else { label };
+                let unit = b.unit.trim();
+                if unit.is_empty() {
+                    parts.push(format!("\u{201c}{}\u{201d} (0\u{2013}{})", label, fmt_num(b.ceiling)));
+                } else {
+                    parts.push(format!("\u{201c}{}\u{201d} (0\u{2013}{} {})", label, fmt_num(b.ceiling), clean_text(unit)));
+                }
+            } else if let Some(label) = m.label.split("; deadline ").nth(1).map(str::trim).filter(|t| !t.is_empty()) {
+                parts.push(format!("\u{201c}{}\u{201d}", clean_text(label)));
+            }
+        }
+    }
+    // No deadline member in the conflict set (e.g. only a board clash
+    // plus a squeezed contingency): the synthesized deadline border
+    // still names the opposing side in full.
+    if seen_borders.is_empty() {
+        for synth in crate::workspace_solver::synthesized_deadline_links(graph) {
+            let rest = synth.id.strip_prefix("deadline_bind:").or_else(|| synth.id.strip_prefix("deadline:")).unwrap_or(&synth.id);
+            let border_id = rest.split(':').next().unwrap_or(rest);
+            if !seen_borders.insert(border_id.to_string()) {
+                continue;
+            }
+            if let Some(b) = graph.resource_borders.iter().find(|b| b.id == border_id) {
+                let label = clean_text(b.label.trim());
+                let label = if label.is_empty() { pretty_phrase(&b.id) } else { label };
+                let unit = b.unit.trim();
+                if unit.is_empty() {
+                    parts.push(format!("\u{201c}{}\u{201d} (0\u{2013}{})", label, fmt_num(b.ceiling)));
+                } else {
+                    parts.push(format!("\u{201c}{}\u{201d} (0\u{2013}{} {})", label, fmt_num(b.ceiling), clean_text(unit)));
+                }
+            }
+        }
+    }
     if parts.is_empty() {
         "The schedule windows on this board can\u{2019}t all be met.".to_string()
     } else {
@@ -3096,5 +3656,285 @@ mod tests {
         for jargon in ["negative cycle", "contingenc", "Requirement network"] {
             assert!(!out.contains(jargon), "jargon {jargon}: {out}");
         }
+    }
+
+    #[test]
+    fn t6_genuine_schedule_conflict_shows_both_sides_with_units() {
+        // Audit finding 4 companion: a genuine missed deadline still
+        // conflicts, and the diagnostic carries BOTH sides' full labels
+        // with units -- never a mid-word-truncated slug or bare numbers.
+        use crate::models::{ResourceBorder, ScenarioTest};
+        use crate::solvers::stnu::{LinkKind, TemporalLink};
+        let mut g: ProspectGraph = toml::from_str("id = \"g6t\"\ntitle = \"Grow out\"\n").expect("minimal graph");
+        g.resource_borders.push(ResourceBorder {
+            provisional: false,
+            id: "schedule_weeks".to_string(),
+            label: "Deployment deadline <= 4 weeks".to_string(),
+            ceiling: 4.0,
+            unit: "weeks".to_string(),
+            hard_limit: true,
+            stretch_ceiling: None,
+        });
+        g.temporal_links.push(TemporalLink {
+            id: "grow_out_cycle_before_first_returned_seed_le".to_string(),
+            source_event: "start".to_string(),
+            target_event: "grow_out_cycle".to_string(),
+            lower: 5.0,
+            upper: 8.0,
+            kind: LinkKind::Contingent,
+        });
+        g.scenarios.push(ScenarioTest {
+            id: "grow_out_cycle_before_first_returned_seed_lead_t".to_string(),
+            module_id: None,
+            stimulus: "Grow-out cycle before first returned seed lead time is 5-8 months".to_string(),
+            context: "AtomicFacts constraint/veto".to_string(),
+            expected_outcome: "Grow-out cycle before first returned seed lead time is 5-8 months".to_string(),
+            is_veto_invariant: false,
+        });
+        let out = render_output_format(&g, &OutputFormat::DecisionNote);
+        assert!(out.contains("Schedule windows can\u{2019}t all be met"), "{out}");
+        assert!(out.contains("Grow-out cycle before first returned seed lead time is 5-8 months"), "full window label missing: {out}");
+        assert!(out.contains("5\u{2013}8 months"), "window units missing: {out}");
+        assert!(out.contains("Deployment deadline <= 4 weeks"), "deadline label missing: {out}");
+        assert!(out.contains("0\u{2013}4 weeks"), "deadline range with units missing: {out}");
+        assert!(!out.contains("seed le\u{201d}"), "mid-word truncated slug leaked: {out}");
+    }
+
+    #[test]
+    fn t6_mycelium_session_exports_clean_once_and_answered_omitted() {
+        // Audit finding 7 regression on the recorded from-scratch
+        // session graph: all three Markdown layouts must render each
+        // check action once, with no internal markers or snake_case,
+        // no mid-word truncation, and no answered prior replies
+        // masquerading as open tasks.
+        let g: ProspectGraph = toml::from_str(include_str!("../tests/fixtures/mycelium-session-graph.toml"))
+            .expect("mycelium fixture loads");
+        let snake_tokens = |out: &str| -> Vec<String> {
+            let mut bad = Vec::new();
+            for tok in out.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                if tok.contains('_')
+                    && tok.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                    && tok.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                {
+                    bad.push(tok.to_string());
+                }
+            }
+            bad
+        };
+        for format in [OutputFormat::DecisionNote, OutputFormat::Outline, OutputFormat::Checklist] {
+            let out = render_output_format(&g, &format);
+            assert!(!out.contains("spike:"), "{format:?} leaked spike marker:\n{out}");
+            assert!(!out.contains('\u{2026}'), "{format:?} truncated mid-word:\n{out}");
+            assert!(snake_tokens(&out).is_empty(), "{format:?} leaked snake_case {:?}:\n{out}", snake_tokens(&out));
+            // No bullet repeats a segment of itself (the old warrant
+            // lines restated the assumption and the action twice).
+            for line in out.lines() {
+                let Some(content) = line.strip_prefix("- [ ] ").or_else(|| line.strip_prefix("- ")) else { continue };
+                let segs: Vec<String> = content
+                    .split(" \u{2014} ")
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())
+                    .collect();
+                for (i, a) in segs.iter().enumerate() {
+                    for b in segs.iter().skip(i + 1) {
+                        assert!(a != b && !a.is_empty(), "{format:?} duplicate segment in line: {line}");
+                        let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                        assert!(
+                            !(long.starts_with(short.trim_end_matches('\u{2026}')) && short.len() >= 12),
+                            "{format:?} repeated/truncated segment in line: {line}"
+                        );
+                    }
+                }
+            }
+            // Answered prior replies are not open tasks.
+            assert!(!out.contains("- [ ] Try twins first"), "{format:?} answered reply as task:\n{out}");
+            assert!(!out.contains("- [ ] Yes, I would keep"), "{format:?} answered reply as task:\n{out}");
+        }
+        // A genuine warrant action survives, exactly once per layout.
+        for format in [OutputFormat::DecisionNote, OutputFormat::Outline, OutputFormat::Checklist] {
+            let out = render_output_format(&g, &format);
+            assert_eq!(
+                out.matches("construct a small network where their predictions diverge").count(),
+                1,
+                "{format:?} action must appear once:\n{out}"
+            );
+        }
+        let checklist = render_output_format(&g, &OutputFormat::Checklist);
+        assert!(!checklist.contains("Yes, I would keep a real history effect"), "answered reply in checklist:\n{checklist}");
+        assert!(!checklist.contains("Permute matched junctions first, then shuffle"), "answered reply in checklist:\n{checklist}");
+    }
+
+    #[test]
+    fn t6_seed390_stored_board_exports_dedupe_warrant_actions() {
+        // The captured seed graph carries pre-fix synced board notes
+        // whose details restate the claim and repeat the action
+        // (truncated inside the warrant, full in the undercutter).
+        // Exports must still show each action once, in full, with no
+        // internal marker -- even without a re-sync.
+        let g: ProspectGraph = toml::from_str(include_str!("../tests/fixtures/seed390-graph.toml"))
+            .expect("seed390 fixture loads");
+        for format in [OutputFormat::DecisionNote, OutputFormat::Outline, OutputFormat::Checklist] {
+            let out = render_output_format(&g, &format);
+            assert!(!out.contains("spike:"), "{format:?} leaked spike marker:\n{out}");
+            assert_eq!(out.matches("survey 20 households").count(), 1, "{format:?} action repeated:\n{out}");
+            assert!(out.contains("already garden and how many have saved seed before"), "{format:?} full action missing:\n{out}");
+            assert!(!out.contains("alre\u{2026}"), "{format:?} truncated action kept:\n{out}");
+            assert_eq!(out.matches("Neighbors will return seed, or at least keep the box").count(), 1, "{format:?} assumption repeated:\n{out}");
+            // Reaudit #7: legacy purposes/details already cut mid-word
+            // ("worst mo\u{2026}", "crop t\u{2026}", "and lo\u{2026}") must
+            // never export that way — the full source text wins when
+            // the graph carries it (the foil scenario outcome), and
+            // otherwise the fragment ends at a word boundary.
+            assert!(!out.contains('\u{2026}'), "{format:?} leaked a legacy mid-word fragment:\n{out}");
+            assert!(!out.contains("worst mo\u{2026}") && !out.contains("crop t\u{2026}"), "{format:?} leaked fragment:\n{out}");
+            assert!(out.contains("loses trust within one season"), "{format:?} fuller foil reason missing:\n{out}");
+        }
+    }
+
+    #[test]
+    fn reaudit_r5_seed390_sync_before_export_matches_enrich_first_offline() {
+        // Reaudit R5: the server syncs the board before rendering,
+        // and sync used to strip truncation markers (trimming the
+        // final partial word) before the exporters could recover
+        // fuller sources or dedupe marked segments. The captured
+        // phone seed then repeated "survey 20 households" twice in
+        // one check and ended a rejected idea at "dead seed and".
+        // Sync must recover + dedupe BEFORE trimming, so
+        // sync+export equals the enrich-first offline output.
+        let offline: ProspectGraph = toml::from_str(include_str!("../tests/fixtures/seed390-graph.toml")).expect("seed390 fixture loads");
+        let mut synced = offline.clone();
+        crate::elicitation::sync_board_from_graph(&mut synced);
+        for format in [OutputFormat::DecisionNote, OutputFormat::Outline, OutputFormat::Checklist] {
+            let expected = render_output_format(&offline, &format);
+            let out = render_output_format(&synced, &format);
+            assert_eq!(out.matches("survey 20 households").count(), 1, "{format:?} check segment duplicated after sync:\n{out}");
+            assert_eq!(
+                out.matches("survey 20 households or the neighborhood group this week, counting how many").count(),
+                1,
+                "{format:?} check segment duplicated after sync:\n{out}"
+            );
+            assert!(out.contains("already garden and how many have saved seed before"), "{format:?} full check action missing after sync:\n{out}");
+            assert!(out.contains("loses trust within one season"), "{format:?} rejected idea cut at 'dead seed and' after sync:\n{out}");
+            assert!(!out.contains('\u{2026}'), "{format:?} truncated fragment leaked after sync:\n{out}");
+            assert_eq!(out, expected, "{format:?} sync+export differs from enrich-first offline output:\n{out}\n--- enrich-first offline ---\n{expected}");
+        }
+    }
+
+    #[test]
+    fn reaudit_r4_title_prefix_of_authored_detail_survives_verbatim_all_layouts() {
+        // Reaudit R4: a title that is the first letters of a longer
+        // authored word must not be stripped from the start of the
+        // detail. `Call Jo` + `Call Jordan; order labels` used to
+        // export as `Call Jo \u{2014} rdan; order labels`, `Book` +
+        // `Bookkeeping due Friday` as `Book \u{2014} keeping due
+        // Friday`, and `Water` + `Waterproof the shed ...` as
+        // `Water \u{2014} proof the shed ...`. Only a title followed
+        // by a complete delimiter (`:` / ` \u{2014} ` / `;` / end of
+        // text) is a known generated repetition eligible for
+        // stripping; authored details otherwise export verbatim.
+        // The earlier N6 instruction (`Call Jo; Call Jordan; ...`
+        // under `Calendar`) is covered alongside them.
+        use crate::models::{BoardNode, BoardNodeKind, BoardNodeState};
+        let mut g: ProspectGraph = toml::from_str("id = \"g6r4\"\ntitle = \"Spring work\"\n").expect("minimal graph");
+        let node = |id: &str, text: &str, detail: &str, source: Option<&str>, y: f64| BoardNode {
+            id: id.to_string(), kind: BoardNodeKind::Idea, state: BoardNodeState::Open, text: text.to_string(), detail: detail.to_string(), x: 0.0, y, source_ref: source.map(str::to_string),
+        };
+        g.board_nodes = vec![
+            node("n1", "Call Jo", "Call Jordan; order labels", Some("module:arch-call_jo"), 0.0),
+            node("n2", "Book", "Bookkeeping due Friday", Some("module:arch-book"), 100.0),
+            node("n3", "Water", "Waterproof the shed before stocking seeds", Some("module:arch-water"), 200.0),
+            node("n4", "Calendar", "Call Jo; Call Jordan; order labels", None, 300.0),
+            // Known generated repetitions: title + complete delimiter.
+            node("n5", "Paint", "Paint: mix the colours", None, 400.0),
+            node("n6", "Brush", "Brush \u{2014} buy new brushes", None, 500.0),
+            node("n7", "Glue", "Glue; order more glue", None, 600.0),
+            node("n8", "Labels", "labels", None, 700.0),
+        ];
+        for format in [OutputFormat::DecisionNote, OutputFormat::Outline, OutputFormat::Checklist] {
+            let out = render_output_format(&g, &format);
+            assert!(out.contains("Call Jo \u{2014} Call Jordan; order labels"), "{format:?} R4 Call Jo instruction corrupted:\n{out}");
+            assert!(out.contains("Book \u{2014} Bookkeeping due Friday"), "{format:?} R4 Book instruction corrupted:\n{out}");
+            assert!(out.contains("Water \u{2014} Waterproof the shed before stocking seeds"), "{format:?} R4 Water instruction corrupted:\n{out}");
+            assert!(out.contains("Calendar \u{2014} Call Jo; Call Jordan; order labels"), "{format:?} N6 instruction lost or altered:\n{out}");
+            assert!(!out.contains("Call Jo \u{2014} rdan"), "{format:?} R4 corruption leaked:\n{out}");
+            assert!(!out.contains("Book \u{2014} keeping"), "{format:?} R4 corruption leaked:\n{out}");
+            assert!(!out.contains("Water \u{2014} proof"), "{format:?} R4 corruption leaked:\n{out}");
+            // Generated repetitions with a complete delimiter still strip.
+            assert!(out.contains("Paint \u{2014} mix the colours"), "{format:?} colon repetition not stripped:\n{out}");
+            assert!(!out.contains("Paint \u{2014} Paint:"), "{format:?} colon repetition kept:\n{out}");
+            assert!(out.contains("Brush \u{2014} buy new brushes"), "{format:?} em-dash repetition not stripped:\n{out}");
+            assert!(!out.contains("Brush \u{2014} Brush"), "{format:?} em-dash repetition kept:\n{out}");
+            assert!(out.contains("Glue \u{2014} order more glue"), "{format:?} semicolon repetition not stripped:\n{out}");
+            assert!(!out.contains("Glue \u{2014} Glue;"), "{format:?} semicolon repetition kept:\n{out}");
+            assert!(!out.contains("Labels \u{2014} labels"), "{format:?} end-of-text repetition kept:\n{out}");
+        }
+    }
+
+    #[test]
+    fn reaudit_n6_authored_detail_survives_verbatim_all_layouts() {
+        // Reaudit N6: a complete authored instruction that is a plain
+        // prefix of another segment (`Call Jo` of `Call Jordan`) is
+        // NOT a truncated duplicate and must export verbatim in all
+        // three layouts.
+        use crate::models::{BoardNode, BoardNodeKind, BoardNodeState};
+        let mut g: ProspectGraph = toml::from_str("id = \"g6n6\"\ntitle = \"Spring work\"\n").expect("minimal graph");
+        let node = |id: &str, kind: BoardNodeKind, text: &str, detail: &str, y: f64| BoardNode {
+            id: id.to_string(), kind, state: BoardNodeState::Open, text: text.to_string(), detail: detail.to_string(), x: 0.0, y, source_ref: None,
+        };
+        g.board_nodes = vec![
+            node("n1", BoardNodeKind::Idea, "New project", "", 0.0),
+            node("n2", BoardNodeKind::Idea, "Old project", "", 100.0),
+            node("n3", BoardNodeKind::Idea, "Calendar", "Call Jo; Call Jordan; order labels", 200.0),
+            node("n4", BoardNodeKind::Rule, "Stay within budget, because budget is a hard border", "archetypes must fit the cap", 300.0),
+        ];
+        for format in [OutputFormat::DecisionNote, OutputFormat::Outline, OutputFormat::Checklist] {
+            let out = render_output_format(&g, &format);
+            assert!(out.contains("Calendar \u{2014} Call Jo; Call Jordan; order labels"), "{format:?} authored detail lost or altered:\n{out}");
+            assert!(!out.contains("hard border"), "{format:?} leaked internal term:\n{out}");
+            assert!(!out.contains("archetypes"), "{format:?} leaked internal term:\n{out}");
+            assert!(out.contains("limit") && out.contains("options must fit the cap"), "{format:?} scrubbed wording missing:\n{out}");
+        }
+    }
+
+    #[test]
+    fn reaudit_4_schedule_labels_survive_manual_clash_nodes() {
+        // Reaudit #4 long case: an extra board clash with manually
+        // supplied nodes replaces the synced board, so board sync
+        // deletes the grow-out rule's backing scenario/argument.
+        // Diagnostics and exports must still carry BOTH sides' full
+        // labels + units + the synthesized deadline.
+        use crate::models::{BoardEdge, BoardEdgeKind, BoardNode, BoardNodeKind, BoardNodeState};
+        let mut g: ProspectGraph = toml::from_str(include_str!("../tests/fixtures/seed390-graph.toml")).expect("seed390 fixture loads");
+        g.resource_borders[1] = ResourceBorder {
+            provisional: false,
+            id: "schedule_weeks".to_string(),
+            label: "Deployment deadline <= 4 weeks".to_string(),
+            ceiling: 4.0,
+            unit: "weeks".to_string(),
+            hard_limit: true,
+            stretch_ceiling: None,
+        };
+        g.board_nodes = vec![
+            BoardNode { id: "first".to_string(), kind: BoardNodeKind::Rule, state: BoardNodeState::Open, text: "Invite a live band".to_string(), detail: String::new(), x: 0.0, y: 240.0, source_ref: None },
+            BoardNode { id: "second".to_string(), kind: BoardNodeKind::Rule, state: BoardNodeState::Open, text: "Keep the room quiet".to_string(), detail: String::new(), x: 320.0, y: 240.0, source_ref: None },
+        ];
+        g.board_edges = vec![BoardEdge { a: "first".to_string(), b: "second".to_string(), kind: BoardEdgeKind::Clash }];
+        crate::elicitation::sync_graph_from_board(&mut g);
+        let grow = g.temporal_links.iter().find(|l| l.lower == 5.0 && l.upper == 8.0).expect("grow-out link");
+        assert_eq!(crate::workspace_solver::temporal_link_unit(&g, grow).as_deref(), Some("months"), "unit lost after sync");
+        let d = crate::workspace_solver::WorkspaceSolver::new().analyze(&g);
+        assert!(!d.feasible, "{d:?}");
+        let member_labels: Vec<String> = d.conflicts.iter().flat_map(|c| c.members.iter().map(|m| m.label.clone())).collect();
+        assert!(member_labels.iter().any(|t| t.contains("Grow-out cycle before first returned seed lead time is 5-8 months")), "member labels: {member_labels:?}");
+        assert!(member_labels.iter().any(|t| t.contains("months")), "member labels: {member_labels:?}");
+        assert!(member_labels.iter().any(|t| t.contains("Deployment deadline <= 4 weeks")), "member labels: {member_labels:?}");
+        for s in d.temporal.as_ref().map(|t| &t.squeezed_contingencies).into_iter().flatten() {
+            assert!(!s.source_text.is_empty() && !s.unit.is_empty(), "squeezed entry not enriched: {s:?}");
+        }
+        let out = render_output_format(&g, &OutputFormat::DecisionNote);
+        assert!(out.contains("Invite a live band") && out.contains("Keep the room quiet"), "clash missing:\n{out}");
+        assert!(out.contains("Grow-out cycle before first returned seed lead time is 5-8 months"), "full window label missing:\n{out}");
+        assert!(out.contains("5\u{2013}8 months"), "window unit missing:\n{out}");
+        assert!(out.contains("Deployment deadline <= 4 weeks") && out.contains("0\u{2013}4 weeks"), "deadline side missing:\n{out}");
+        assert!(!out.contains("seed le\u{201d}"), "shortened slug leaked:\n{out}");
     }
 }

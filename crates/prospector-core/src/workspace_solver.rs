@@ -672,7 +672,23 @@ impl WorkspaceSolver {
             None
         } else {
             match check_dynamic_controllability(&effective_temporal_links(graph)) {
-                Ok(r) => {
+                Ok(mut r) => {
+                    // Diagnostics carry both sides in full (reaudit #4):
+                    // each squeezed window names its full source label
+                    // and explicit unit, not only its (possibly
+                    // slug-truncated) link id.
+                    for s in &mut r.squeezed_contingencies {
+                        if let Some(orig) = graph.temporal_links.iter().find(|o| o.id == s.link_id) {
+                            if let Some(source) = temporal_link_source_text(graph, orig) {
+                                s.source_text = crate::compilers::clean_text(source.trim());
+                            }
+                            if let Some(unit) = temporal_link_unit(graph, orig) {
+                                s.unit = unit;
+                            } else if let Some(unit) = orig.id.rsplit("__").next().filter(|suffix| DURATION_UNIT_WORDS.contains(suffix)) {
+                                s.unit = unit.to_string();
+                            }
+                        }
+                    }
                     if !r.dynamically_controllable {
                         issues.push(format!(
                             "Schedule is not dynamically controllable: {}",
@@ -788,6 +804,7 @@ fn time_unit_days_factor(unit: &str) -> Option<f64> {
         "days" | "day" | "d" => Some(1.0),
         "weeks" | "week" | "wks" | "wk" => Some(7.0),
         "months" | "month" | "mo" => Some(30.0),
+        "years" | "year" | "yrs" | "yr" => Some(365.0),
         _ => None,
     }
 }
@@ -802,10 +819,207 @@ fn infer_link_days_factor(link: &crate::solvers::stnu::TemporalLink) -> Option<f
     None
 }
 
+/// A recurring capacity allowance (volunteer hours per week, hours/day,
+/// a staffing allowance) is a *rate*, never an elapsed deadline: its
+/// ceiling bounds how much may be spent inside each period, not how long
+/// the whole plan may take. Audit finding 4: a soft `4 hours` weekly
+/// volunteer allowance was bound as a 0-4 deadline against a 5-8 month
+/// grow-out window, manufacturing an impossible schedule. Rate units
+/// (`hours/week`) and weekly/daily/per-period wording in the id, label
+/// or unit all mark a border as recurring capacity.
+fn is_recurring_capacity_border(b: &crate::models::ResourceBorder) -> bool {
+    let unit = b.unit.trim().to_ascii_lowercase();
+    if unit.contains('/') {
+        return true;
+    }
+    let hay = format!("{} {} {}", b.id, b.label, b.unit).to_ascii_lowercase();
+    const RATE_MARKERS: &[&str] = &[
+        "weekly", "daily", "hourly", "monthly", "per_week", "per_day", "per_month", "per_year",
+        "per-week", "per-day", "per-month", "per week", "per day", "per month", "per year",
+        "each week", "each day", "every week", "every day", "/week", "/day", "/month", "/year",
+    ];
+    if RATE_MARKERS.iter().any(|m| hay.contains(m)) {
+        return true;
+    }
+    // Allowance/capacity wording on an hours-scale border, or with
+    // labor context, is a recurring labor allowance, never an
+    // end-to-end deadline.
+    if time_unit_days_factor(&b.unit).is_some()
+        && ["allowance", "capacity"].iter().any(|m| hay.contains(m))
+    {
+        let labor_context = ["volunteer", "staff", "labor", "labour", "workforce"]
+            .iter()
+            .any(|m| hay.contains(m));
+        let hours_scale = unit.contains("hour") || unit.contains("hr") || unit.contains("min");
+        return labor_context || hours_scale;
+    }
+    false
+}
+
 fn looks_like_deadline_border(b: &crate::models::ResourceBorder) -> bool {
+    if is_recurring_capacity_border(b) {
+        return false;
+    }
     let hay = format!("{} {}", b.id, b.label).to_ascii_lowercase();
-    ["schedule", "deadline", "timeline", "pilot", "horizon", "milestone", "checkpoint", "delivery", "bring", "ship", "go_live", "go-live"]
+    ["schedule", "deadline", "timeline", "pilot", "horizon", "milestone", "checkpoint", "delivery", "bring", "ship", "go_live", "go-live", "window", "launch", "release", "completion", "due"]
         .iter().any(|k| hay.contains(k))
+}
+
+const DURATION_UNIT_WORDS: &[&str] = &[
+    "minutes", "minute", "mins", "min", "hours", "hour", "hrs", "hr", "days", "day", "weeks",
+    "week", "wks", "wk", "months", "month", "mo", "years", "year", "yrs", "yr",
+];
+
+fn duration_number_token(tok: &str) -> Option<f64> {
+    let t = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'));
+    let v: f64 = t.parse().ok()?;
+    v.is_finite().then_some(v)
+}
+
+fn duration_unit_token(tok: &str) -> Option<String> {
+    let w = tok.trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_lowercase();
+    DURATION_UNIT_WORDS.contains(&w.as_str()).then_some(w)
+}
+
+/// Every explicit `<lo>-<hi> <unit>` / `<lo>..<hi> <unit>` duration range
+/// stated in `text` (the unit word is carried by the source constraint
+/// text on the graph: scenario, argument claim/grounds, board rule).
+pub(crate) fn parse_duration_ranges(text: &str) -> Vec<(f64, f64, String)> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        if toks[i].eq_ignore_ascii_case("between")
+            && toks.get(i + 2).is_some_and(|t| t.eq_ignore_ascii_case("and"))
+        {
+            if let (Some(lo), Some(hi), Some(unit)) = (
+                toks.get(i + 1).and_then(|t| duration_number_token(t)),
+                toks.get(i + 3).and_then(|t| duration_number_token(t)),
+                toks.get(i + 4).and_then(|t| duration_unit_token(t)),
+            ) {
+                out.push((lo.min(hi), lo.max(hi), unit));
+            }
+            continue;
+        }
+        let t = toks[i].trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'));
+        let pair = t.split_once("..").and_then(|(a, b)| {
+            Some((duration_number_token(a)?, duration_number_token(b)?))
+        }).or_else(|| {
+            let (a, b) = t.split_once(['-', '\u{2013}'])?;
+            Some((duration_number_token(a)?, duration_number_token(b)?))
+        });
+        if let Some((lo, hi)) = pair
+            && let Some(unit) = toks.get(i + 1).and_then(|t| duration_unit_token(t))
+        {
+            out.push((lo.min(hi), lo.max(hi), unit));
+        }
+    }
+    out
+}
+
+fn graph_duration_texts(graph: &ProspectGraph) -> Vec<String> {
+    let mut texts = Vec::new();
+    for sc in &graph.scenarios {
+        texts.push(sc.stimulus.clone());
+        if sc.expected_outcome != sc.stimulus {
+            texts.push(sc.expected_outcome.clone());
+        }
+    }
+    for module in &graph.modules {
+        for arg in &module.arguments {
+            texts.push(arg.claim.clone());
+            for ground in &arg.grounds {
+                texts.push(ground.clone());
+            }
+            if !arg.warrant.trim().is_empty() {
+                texts.push(arg.warrant.clone());
+            }
+        }
+    }
+    for node in &graph.board_nodes {
+        texts.push(node.text.clone());
+        if !node.detail.trim().is_empty() {
+            texts.push(node.detail.clone());
+        }
+    }
+    texts.extend(graph.non_goals.iter().cloned());
+    texts
+}
+
+fn link_slug_for_unit_match(id: &str) -> String {
+    let slug = slug_text_generic(id);
+    match slug.rsplit_once("__") {
+        Some((head, unit)) if DURATION_UNIT_WORDS.contains(&unit) => head.to_string(),
+        _ => slug,
+    }
+}
+
+fn link_text_matches(link_slug: &str, text_slug: &str) -> bool {
+    if link_slug.is_empty() {
+        return false;
+    }
+    if text_slug.contains(link_slug) {
+        return true;
+    }
+    let link_tokens: Vec<&str> = link_slug
+        .split('_')
+        .filter(|t| t.len() >= 3 && !t.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    if link_tokens.len() < 2 {
+        return false;
+    }
+    let text_tokens: BTreeSet<&str> = text_slug.split('_').collect();
+    link_tokens.iter().all(|t| text_tokens.contains(t))
+}
+
+/// The full source text on the graph that states this link's window
+/// (e.g. "Grow-out cycle before first returned seed lead time is 5-8
+/// months"), preferring a text whose stated range matches the link's
+/// bounds. Link ids are slug-truncated at parse time and can end
+/// mid-word (`..._seed_le`); the graph text carries the full label.
+pub(crate) fn temporal_link_source_text(
+    graph: &ProspectGraph,
+    link: &crate::solvers::stnu::TemporalLink,
+) -> Option<String> {
+    let link_slug = link_slug_for_unit_match(&link.id);
+    let texts = graph_duration_texts(graph);
+    let mut slug_only: Option<String> = None;
+    for text in &texts {
+        if !link_text_matches(&link_slug, &slug_text_generic(text)) {
+            continue;
+        }
+        if parse_duration_ranges(text).iter().any(|(lo, hi, _)| {
+            (lo - link.lower).abs() < 1e-9 && (hi - link.upper).abs() < 1e-9
+        }) {
+            return Some(text.trim().to_string());
+        }
+        if slug_only.is_none() {
+            slug_only = Some(text.trim().to_string());
+        }
+    }
+    slug_only
+}
+
+/// The explicit duration unit stated for this link on the graph
+/// (`months` for a 5-8 grow-out), when one is stated. Units are carried
+/// through parsing in the source constraint text (and, for newly parsed
+/// links, a `__<unit>` suffix on the link id); token inference from the
+/// id/events remains as a fallback in [`effective_temporal_links`].
+pub(crate) fn temporal_link_unit(
+    graph: &ProspectGraph,
+    link: &crate::solvers::stnu::TemporalLink,
+) -> Option<String> {
+    if let Some(text) = temporal_link_source_text(graph, link) {
+        let ranges = parse_duration_ranges(&text);
+        if let Some((_, _, unit)) = ranges.iter().find(|(lo, hi, _)| {
+            (lo - link.lower).abs() < 1e-9 && (hi - link.upper).abs() < 1e-9
+        }) {
+            return Some(unit.clone());
+        }
+        if let Some((_, _, unit)) = ranges.first() {
+            return Some(unit.clone());
+        }
+    }
+    None
 }
 
 /// The temporal links the solver actually reasons over: the graph's links
@@ -817,11 +1031,16 @@ fn looks_like_deadline_border(b: &crate::models::ResourceBorder) -> bool {
 /// contingent lead (skipped when an existing requirement already bounds
 /// that window at or below the ceiling) — so a lead window that cannot
 /// finish inside the deadline shows up as an STNU squeeze instead of a
-/// green "dynamically controllable". Units are normalized: links whose
-/// unit can be inferred (id/event tokens) and whose factor differs from
-/// the border's force a conversion of the whole network (and the ceiling)
-/// into days; otherwise everything stays in the border's native unit.
-/// Links without any unit token assume the border's unit.
+/// green "dynamically controllable". Only borders that actually state
+/// an elapsed deadline are bound this way: recurring capacity (rates
+/// per week/day, weekly allowances) is never a deadline, and with no
+/// schedule-like border no deadline is synthesized at all. Units are
+/// normalized: links whose unit is explicit on the graph (source
+/// constraint text, see `temporal_link_unit`) or inferable (id/event
+/// tokens) and whose factor differs from the border's force a
+/// conversion of the whole network (and the ceiling) into days;
+/// otherwise everything stays in the border's native unit. Links
+/// without any unit assume the border's unit.
 fn slug_text_generic(text: &str) -> String {
     let mut out = String::new();
     let mut last_us = true;
@@ -919,39 +1138,46 @@ pub fn effective_temporal_links(graph: &ProspectGraph) -> Vec<crate::solvers::st
     if !active_links.iter().any(|l| l.kind == LK::Contingent) {
         return active_links;
     }
-    let time_borders: Vec<&crate::models::ResourceBorder> = graph
+    // Only a border that actually states an elapsed deadline may be
+    // bound as one. Recurring capacity (per-week/per-day rates, weekly
+    // allowances) is excluded, and when no schedule-like deadline
+    // border exists NO deadline is synthesized: the old fallback picked
+    // the largest duration ceiling (a 4-hours/week allowance) as a 0-4
+    // deadline and manufactured a false conflict (audit finding 4).
+    let schedule_like: Vec<&crate::models::ResourceBorder> = graph
         .resource_borders
         .iter()
-        .filter(|b| b.ceiling.is_finite() && b.ceiling > 0.0 && time_unit_days_factor(&b.unit).is_some())
+        .filter(|b| {
+            b.ceiling.is_finite()
+                && b.ceiling > 0.0
+                && time_unit_days_factor(&b.unit).is_some()
+                && looks_like_deadline_border(b)
+        })
         .collect();
-    if time_borders.is_empty() { return active_links; }
-    // Primary end-to-end deadline: a schedule-like border when one exists
-    // (the latest such ceiling, so an early checkpoint never masquerades
-    // as the project deadline), else the largest duration ceiling.
-    let schedule_like: Vec<&&crate::models::ResourceBorder> =
-        time_borders.iter().filter(|b| looks_like_deadline_border(b)).collect();
-    let border: &crate::models::ResourceBorder = if !schedule_like.is_empty() {
-        schedule_like.iter().max_by(|a, b| {
-            let da = a.ceiling * time_unit_days_factor(&a.unit).unwrap_or(1.0);
-            let db = b.ceiling * time_unit_days_factor(&b.unit).unwrap_or(1.0);
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        }).expect("non-empty schedule-like borders")
-    } else {
-        time_borders.iter().max_by(|a, b| {
-            let da = a.ceiling * time_unit_days_factor(&a.unit).unwrap_or(1.0);
-            let db = b.ceiling * time_unit_days_factor(&b.unit).unwrap_or(1.0);
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        }).expect("non-empty time borders")
-    };
+    if schedule_like.is_empty() { return active_links; }
+    // Primary end-to-end deadline: the latest schedule-like ceiling, so
+    // an early checkpoint never masquerades as the project deadline.
+    let border: &crate::models::ResourceBorder = schedule_like.iter().max_by(|a, b| {
+        let da = a.ceiling * time_unit_days_factor(&a.unit).unwrap_or(1.0);
+        let db = b.ceiling * time_unit_days_factor(&b.unit).unwrap_or(1.0);
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    }).expect("non-empty schedule-like borders");
     let border_factor = time_unit_days_factor(&border.unit).unwrap_or(1.0);
-    let factor_of = |l: &TemporalLink| infer_link_days_factor(l).unwrap_or(border_factor);
-    let native = active_links.iter().all(|l| (factor_of(l) - border_factor).abs() < 1e-12);
+    // Explicit units stated on the graph for each link win; id/event
+    // token inference is the fallback; only then assume the border unit.
+    let factors: Vec<f64> = active_links.iter().map(|l| {
+        temporal_link_unit(graph, l)
+            .and_then(|u| time_unit_days_factor(&u))
+            .or_else(|| infer_link_days_factor(l))
+            .unwrap_or(border_factor)
+    }).collect();
+    let native = factors.iter().all(|f| (f - border_factor).abs() < 1e-12);
     let mut links: Vec<TemporalLink> = if native {
         active_links.clone()
     } else {
-        active_links.iter().map(|l| TemporalLink {
-            lower: l.lower * factor_of(l),
-            upper: l.upper * factor_of(l),
+        active_links.iter().zip(&factors).map(|(l, f)| TemporalLink {
+            lower: l.lower * f,
+            upper: l.upper * f,
             ..l.clone()
         }).collect()
     };
@@ -1410,14 +1636,89 @@ pub fn compile_workspace(graph: &ProspectGraph) -> CompiledWorkspace {
             ));
             continue;
         }
+        // Synthesized deadline bindings name the deadline border in
+        // full (label + amount + unit) so a conflict member never shows
+        // a bare number or a truncated slug on one side only.
+        let mut time_label = format!(
+            "{} -> {} in [{}, {}] ({:?})",
+            l.source_event, l.target_event, l.lower, l.upper, l.kind
+        );
+        if l.id.starts_with("deadline:") || l.id.starts_with("deadline_bind:") {
+            let rest = l.id.strip_prefix("deadline_bind:").unwrap_or_else(|| l.id.strip_prefix("deadline:").unwrap_or(&l.id));
+            let border_id = rest.split(':').next().unwrap_or(rest);
+            if let Some(b) = graph.resource_borders.iter().find(|b| b.id == border_id) {
+                let blabel = crate::compilers::clean_text(b.label.trim());
+                let binfo = if blabel.contains("<=") || blabel.chars().any(|c| c.is_ascii_digit()) {
+                    let unit = b.unit.trim();
+                    if !unit.is_empty() && !blabel.to_ascii_lowercase().ends_with(&unit.to_ascii_lowercase()) {
+                        format!("{blabel} {}", crate::compilers::clean_text(unit))
+                    } else {
+                        blabel
+                    }
+                } else {
+                    let unit_word = if (l.upper - b.ceiling).abs() < 1e-9 { b.unit.trim() } else { "days" };
+                    format!("{} <= {} {}", blabel, crate::compilers::fmt_num(l.upper), unit_word).trim().to_string()
+                };
+                if !binfo.is_empty() {
+                    // A deadline_bind member is usually the ONLY member
+                    // of its conflict (the contingent window sits in
+                    // the hard background), so its label must carry
+                    // BOTH sides: the window's full source label with
+                    // its stated range+unit, and the deadline border.
+                    let bind_link_id = rest.split_once(':').map(|(_, tail)| tail);
+                    let window = bind_link_id.and_then(|lid| graph.temporal_links.iter().find(|o| o.id == lid)).and_then(|orig| {
+                        temporal_link_source_text(graph, orig).map(|source| (orig, source))
+                    });
+                    time_label = match window {
+                        Some((orig, source)) => {
+                            let unit_part = temporal_link_unit(graph, orig).map(|u| format!(" {}", crate::compilers::clean_text(&u))).unwrap_or_default();
+                            format!(
+                                "\"{}\" ({} -> {} in [{}, {}]{}; deadline {})",
+                                crate::compilers::clean_text(source.trim()),
+                                crate::compilers::pretty_phrase(&orig.source_event),
+                                crate::compilers::pretty_phrase(&orig.target_event),
+                                crate::compilers::fmt_num(orig.lower),
+                                crate::compilers::fmt_num(orig.upper),
+                                unit_part,
+                                binfo
+                            )
+                        }
+                        None => format!(
+                            "{} -> {} in [{}, {}] ({:?}; deadline {})",
+                            l.source_event, l.target_event, l.lower, l.upper, l.kind, binfo
+                        ),
+                    };
+                }
+            }
+        } else if let Some(orig) = graph.temporal_links.iter().find(|o| o.id == l.id) {
+            // Ordinary windows too: the conflict member carries the
+            // full stated label with its range and unit (reaudit #4),
+            // in the window's own stated bounds/unit — never a
+            // slug-truncated id or a bare converted number.
+            if let Some(source) = temporal_link_source_text(graph, orig) {
+                let unit_part = temporal_link_unit(graph, orig).map(|u| format!(" {}", crate::compilers::clean_text(&u))).unwrap_or_default();
+                time_label = format!(
+                    "\"{}\" ({} -> {} in [{}, {}]{}; {:?})",
+                    crate::compilers::clean_text(source.trim()),
+                    crate::compilers::pretty_phrase(&orig.source_event),
+                    crate::compilers::pretty_phrase(&orig.target_event),
+                    crate::compilers::fmt_num(orig.lower),
+                    crate::compilers::fmt_num(orig.upper),
+                    unit_part,
+                    orig.kind
+                );
+            } else if let Some(unit) = orig.id.rsplit("__").next().filter(|suffix| DURATION_UNIT_WORDS.contains(suffix)) {
+                time_label = format!(
+                    "{} -> {} in [{}, {} {}] ({:?})",
+                    orig.source_event, orig.target_event, crate::compilers::fmt_num(orig.lower), crate::compilers::fmt_num(orig.upper), crate::compilers::clean_text(unit), orig.kind
+                );
+            }
+        }
         if let Some(id) = add(
             &mut store,
             &mut warnings,
             format!("time:{}", l.id),
-            format!(
-                "{} -> {} in [{}, {}] ({:?})",
-                l.source_event, l.target_event, l.lower, l.upper, l.kind
-            ),
+            time_label,
             ConstraintKind::Difference {
                 from: l.source_event.clone(),
                 to: l.target_event.clone(),
@@ -1729,10 +2030,17 @@ pub fn render_diagnostics(d: &WorkspaceDiagnostics) -> String {
             let _ = writeln!(out, "  negative cycle: {}", c.join(" -> "));
         }
         for s in &t.squeezed_contingencies {
+            let squeezed_label = if s.source_text.trim().is_empty() {
+                s.link_id.clone()
+            } else if s.unit.trim().is_empty() {
+                format!("{} ({})", s.source_text.trim(), s.link_id)
+            } else {
+                format!("{} ({}; {})", s.source_text.trim(), s.link_id, s.unit.trim())
+            };
             let _ = writeln!(
                 out,
                 "  squeezed '{}': declared [{}, {}] but only [{}, {}] tolerated",
-                s.link_id, s.declared.0, s.declared.1, s.allowed.0, s.allowed.1
+                squeezed_label, s.declared.0, s.declared.1, s.allowed.0, s.allowed.1
             );
         }
         for w in &t.wait_rules {
@@ -2151,6 +2459,88 @@ mod tests {
         assert!(!eff3.iter().any(|l| l.id == "full_rollout_lead"), "nogood-eliminated lead must be skipped: {eff3:?}");
         let d3 = WorkspaceSolver::new().analyze(&nogood);
         assert!(d3.temporal.as_ref().is_some_and(|t| t.dynamically_controllable));
+    }
+
+    #[test]
+    fn seed390_captured_graph_weekly_allowance_is_not_a_deadline_t6() {
+        // Audit finding 4 regression: the captured seed-library graph has
+        // a provisional soft border "core_volunteers_weekly_hours <= 4
+        // hours" and a contingent grow-out window of 5-8 (months, per
+        // the source constraint text). The weekly allowance is recurring
+        // labor capacity, never an elapsed deadline, so no 0-4 binding
+        // is synthesized and the captured schedule is feasible.
+        let g: ProspectGraph = toml::from_str(include_str!("../tests/fixtures/seed390-graph.toml"))
+            .expect("seed390 fixture loads");
+        let weekly = g
+            .resource_borders
+            .iter()
+            .find(|b| b.id == "time_hours")
+            .expect("weekly volunteer border");
+        assert!(weekly.label.contains("weekly"), "{weekly:?}");
+        assert!(is_recurring_capacity_border(weekly), "{weekly:?}");
+        assert!(!looks_like_deadline_border(weekly), "{weekly:?}");
+        let grow = g
+            .temporal_links
+            .iter()
+            .find(|l| l.lower == 5.0 && l.upper == 8.0)
+            .expect("grow-out link");
+        assert_eq!(temporal_link_unit(&g, grow).as_deref(), Some("months"));
+        let source = temporal_link_source_text(&g, grow).expect("full grow-out label");
+        assert!(source.contains("first returned seed lead time is 5-8 months"), "{source}");
+        assert!(synthesized_deadline_links(&g).is_empty(), "{:?}", synthesized_deadline_links(&g));
+        let d = WorkspaceSolver::new().analyze(&g);
+        assert!(d.feasible, "{:?} conflicts={:?}", d.issues, d.conflicts);
+        let t = d.temporal.as_ref().expect("temporal diagnostics");
+        assert!(t.dynamically_controllable, "{t:?}");
+        assert!(t.squeezed_contingencies.is_empty(), "{t:?}");
+    }
+
+    #[test]
+    fn genuine_missed_deadline_still_squeezes_t6() {
+        // Companion to the seed390 regression: a border that really
+        // states an elapsed deadline (4 weeks) still binds, and a
+        // 5-8 month grow-out (explicit unit from the constraint text)
+        // genuinely misses it.
+        let mut g: ProspectGraph = toml::from_str("id = \"g6t\"\ntitle = \"Grow out\"\n").expect("minimal graph");
+        g.resource_borders.push(ResourceBorder {
+            provisional: false,
+            id: "schedule_weeks".to_string(),
+            label: "Deployment deadline <= 4 weeks".to_string(),
+            ceiling: 4.0,
+            unit: "weeks".to_string(),
+            hard_limit: true,
+            stretch_ceiling: None,
+        });
+        g.temporal_links.push(TemporalLink {
+            id: "grow_out_cycle_before_first_returned_seed_le".to_string(),
+            source_event: "start".to_string(),
+            target_event: "grow_out_cycle".to_string(),
+            lower: 5.0,
+            upper: 8.0,
+            kind: LinkKind::Contingent,
+        });
+        g.scenarios.push(crate::models::ScenarioTest {
+            id: "grow_out_cycle_before_first_returned_seed_lead_t".to_string(),
+            module_id: None,
+            stimulus: "Grow-out cycle before first returned seed lead time is 5-8 months".to_string(),
+            context: "AtomicFacts constraint/veto".to_string(),
+            expected_outcome: "Grow-out cycle before first returned seed lead time is 5-8 months".to_string(),
+            is_veto_invariant: false,
+        });
+        let synth = synthesized_deadline_links(&g);
+        assert!(synth.iter().any(|l| l.id == "deadline:schedule_weeks"), "{synth:?}");
+        let d = WorkspaceSolver::new().analyze(&g);
+        assert!(!d.feasible, "{:?}", d.issues);
+        let t = d.temporal.as_ref().expect("temporal diagnostics");
+        assert!(!t.dynamically_controllable, "{t:?}");
+        // The impossible window surfaces as a negative cycle (the
+        // converted 150-240 day grow-out cannot fit the 28-day
+        // deadline) and/or a squeezed contingency.
+        assert!(
+            t.negative_cycle.is_some()
+                || t.squeezed_contingencies.iter().any(|s| s.link_id == "grow_out_cycle_before_first_returned_seed_le"),
+            "temporal={t:?}"
+        );
     }
 
     #[test]

@@ -217,7 +217,16 @@ fn one_line(s: &str) -> String { s.split_whitespace().collect::<Vec<_>>().join("
 
 fn truncate(s: &str, max: usize) -> String {
     let flat = one_line(s);
-    if flat.chars().count() <= max { flat } else { format!("{}…", flat.chars().take(max.saturating_sub(1)).collect::<String>()) }
+    if flat.chars().count() <= max {
+        // Legacy stored text already cut mid-word (marker included):
+        // end it at a word boundary instead of passing the fragment
+        // through verbatim (reaudit #7).
+        return crate::compilers::trim_legacy_fragment(&flat);
+    }
+    // Never cut mid-word: cut at the last whitespace inside the budget.
+    let prefix: String = flat.chars().take(max.saturating_sub(1)).collect();
+    let cut = prefix.rfind(|c: char| c.is_whitespace()).unwrap_or(prefix.len());
+    format!("{}…", prefix[..cut].trim_end())
 }
 
 // ---------------------------------------------------------------------------
@@ -2093,7 +2102,7 @@ pub fn combine_ideas(graph: &mut ProspectGraph, parents: &[&str], merged_label: 
         .collect();
     let module_id = format!("arch-{}", slug_truncate(&merged_canonical, 44));
     let purpose = if !merged_desc.trim().is_empty() {
-        truncate(&clean_fact(merged_desc), 400)
+        truncate(&clean_fact(merged_desc), 1600)
     } else {
         format!("{} -> {}", lineage.join(" + "), merged_canonical)
     };
@@ -2271,6 +2280,156 @@ fn board_text_has_uncertainty(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// Internal micro-DSL segment markers (`spike:`/`verify:`/`mitigation:`)
+/// must never reach board notes or exports: stripping the marker keeps
+/// the action text itself, which is the part worth showing.
+fn strip_segment_marker(seg: &str) -> String {
+    let mut t = seg.trim();
+    loop {
+        let lower = t.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("empirical ") {
+            t = t[t.len() - rest.len()..].trim_start();
+            continue;
+        }
+        match ["spike:", "verify:", "mitigation:"].iter().find(|m| lower.starts_with(**m)) {
+            Some(marker) => t = t[marker.len()..].trim_start(),
+            None => break,
+        }
+    }
+    t.trim().to_string()
+}
+
+/// Split a note source into assumption/action segments on `;`, starting
+/// a new segment at each internal marker segment and re-joining plain
+/// continuations to the previous segment. Markers are stripped.
+fn split_marker_segments(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in s.split(';') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let lower = p.to_ascii_lowercase();
+        let is_marker = ["spike:", "verify:", "mitigation:"].iter().any(|m| lower.starts_with(m));
+        let cleaned = strip_segment_marker(p);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if is_marker || out.is_empty() {
+            out.push(cleaned);
+        } else if let Some(last) = out.last_mut() {
+            last.push_str("; ");
+            last.push_str(&cleaned);
+        }
+    }
+    out
+}
+
+fn strip_marker_segments(s: &str) -> String {
+    split_marker_segments(s).join("; ")
+}
+
+/// Deduped note detail segments: drops segments repeating the note text
+/// and keeps only the fullest version when one segment is the explicitly
+/// truncated (`…`-marked) form of another (audit finding 7: the same
+/// spike action used to render twice, once truncated inside the
+/// warrant, once full). A plain prefix relationship without a
+/// truncation marker is never duplication (reaudit N6).
+fn dedupe_note_segments(text: &str, parts: Vec<String>) -> Vec<String> {
+    fn norm(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    }
+    fn core(s: &str) -> &str {
+        crate::compilers::truncation_core(s)
+    }
+    let text_norm = norm(text);
+    let mut kept: Vec<String> = Vec::new();
+    let mut kept_norms: Vec<String> = Vec::new();
+    for part in parts {
+        let p = part.trim().to_string();
+        if p.is_empty() {
+            continue;
+        }
+        let n = norm(&p);
+        if n.is_empty() || n == text_norm {
+            continue;
+        }
+        if crate::compilers::has_truncation_marker(&n) && text_norm.starts_with(core(&n)) && core(&n).chars().count() >= 12 {
+            continue;
+        }
+        let c = core(&n);
+        let this_marked = crate::compilers::has_truncation_marker(&n);
+        if !c.is_empty() && kept_norms.iter().any(|k| { let kc = core(k); kc == c || (this_marked && kc.starts_with(c)) }) {
+            continue;
+        }
+        if !c.is_empty()
+            && let Some(pos) = kept_norms.iter().position(|k| {
+                let kc = core(k);
+                crate::compilers::has_truncation_marker(k) && !kc.is_empty() && kc.len() < n.len() && n.starts_with(kc)
+            })
+        {
+            kept[pos] = p;
+            kept_norms[pos] = n;
+            continue;
+        }
+        kept.push(p);
+        kept_norms.push(n);
+    }
+    kept
+}
+
+fn probe_response_candidate(resp: &ProbeResponse) -> Option<&str> {
+    resp.depends_condition
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let notes = resp.notes.trim();
+            (!notes.is_empty()).then_some(notes)
+        })
+}
+
+/// Whether a recorded probe response is a genuinely open check. An
+/// answered question is NOT an open task (audit finding 7): substantive
+/// free-form replies (and plain choices) were being copied verbatim
+/// into unchecked checklist boxes. Only an explicit deferral/spike, or
+/// a short statement of uncertainty with no substantive answer, stays
+/// open.
+pub(crate) fn probe_response_is_open_check(resp: &ProbeResponse) -> bool {
+    if resp.choice == ExpandedChoice::DeferToSpike
+        || resp.spike_question.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    matches!(resp.choice, ExpandedChoice::FreeformResponse | ExpandedChoice::DependsOn)
+        && probe_response_candidate(resp).is_some_and(|c| {
+            c.chars().count() <= 180 && board_text_has_uncertainty(c)
+        })
+}
+
+/// (text, detail) for an open probe check: the spike/uncertainty text
+/// as the note, the source reply as detail only when it adds something
+/// (never the raw enum name a deferred click records as its notes).
+pub(crate) fn probe_response_check_parts(resp: &ProbeResponse) -> (String, String) {
+    let spike = resp
+        .spike_question
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let text_raw = spike.or_else(|| probe_response_candidate(resp)).unwrap_or("");
+    let text = strip_marker_segments(text_raw);
+    let mut detail = String::new();
+    let notes = resp.notes.trim();
+    let notes_norm: String = notes.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(|c| c.to_lowercase()).collect();
+    let choice_norm: String = format!("{:?}", resp.choice).chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(|c| c.to_lowercase()).collect();
+    let is_junk = notes.is_empty() || notes_norm == choice_norm || strip_marker_segments(notes) == text;
+    let is_deferred = resp.choice == ExpandedChoice::DeferToSpike || spike.is_some();
+    if !is_junk && (is_deferred || resp.depends_condition.as_deref().is_some_and(|d| d.trim() != text_raw)) {
+        detail = strip_marker_segments(notes);
+    }
+    (text, detail)
+}
+
 fn board_norm_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
 }
@@ -2393,6 +2552,27 @@ pub fn sync_board_from_graph(graph: &mut ProspectGraph) {
         } else {
             ""
         };
+        // Legacy stored purposes cut mid-word: prefer a fuller
+        // aggregate summary when one survives (reaudit #7). Any
+        // remaining marker-truncated fragment is trimmed only in
+        // the final cleanup pass below, after fuller-source
+        // recovery and marked-segment dedupe (reaudit R5).
+        let detail = if crate::compilers::has_truncation_marker(detail) {
+            let agg = module.aggregate_summary.trim();
+            let core = crate::compilers::truncation_core(detail);
+            let core_no_last = core.rsplit_once(' ').map(|(head, _)| head).unwrap_or(core);
+            if !agg.is_empty()
+                && !crate::compilers::has_truncation_marker(agg)
+                && agg.len() > core.len()
+                && crate::compilers::clean_text(agg).to_lowercase().starts_with(&crate::compilers::clean_text(core_no_last).to_lowercase())
+            {
+                agg
+            } else {
+                detail
+            }
+        } else {
+            detail
+        };
         let source_ref = format!("module:{}", module.id);
         let id = board_upsert_node(graph, &mut expected_sources, &source_ref, BoardNodeKind::Idea, idea_state(name), name, detail);
         idea_id_by_name.insert(slugify(name), id.clone());
@@ -2491,25 +2671,17 @@ pub fn sync_board_from_graph(graph: &mut ProspectGraph) {
         board_upsert_edge(graph, &pair[0], &pair[1], BoardEdgeKind::Need);
     }
     for (idx, resp) in probe_history.iter().enumerate() {
-        let uncertain = resp.choice == ExpandedChoice::DeferToSpike
-            || resp.depends_condition.is_some()
-            || resp.spike_question.is_some()
-            || board_text_has_uncertainty(&resp.notes);
-        if !uncertain {
+        // Answered questions are not open tasks: only explicit
+        // deferrals/spikes and short uncertainty statements become
+        // checks (see `probe_response_is_open_check`).
+        if !probe_response_is_open_check(resp) {
             continue;
         }
-        let text = resp
-            .spike_question
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| resp.depends_condition.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-            .unwrap_or(resp.notes.trim());
+        let (text, detail) = probe_response_check_parts(resp);
         if text.is_empty() {
             continue;
         }
-        let detail = if resp.notes.trim() != text { resp.notes.trim() } else { "" };
-        board_upsert_node(graph, &mut expected_sources, &format!("probe:{}:{idx}", resp.probe_id), BoardNodeKind::Check, BoardNodeState::Open, text, detail);
+        board_upsert_node(graph, &mut expected_sources, &format!("probe:{}:{idx}", resp.probe_id), BoardNodeKind::Check, BoardNodeState::Open, &text, &detail);
     }
     let known_arg_ids: BTreeSet<String> = modules.iter().flat_map(|m| &m.arguments).map(|a| a.id.clone()).collect();
     for module in &modules {
@@ -2526,13 +2698,47 @@ pub fn sync_board_from_graph(graph: &mut ProspectGraph) {
             if arg.claim.starts_with("Rejected:") || arg.claim.starts_with("Foil:") {
                 continue;
             }
-            let text = if !arg.claim.trim().is_empty() { arg.claim.trim() } else { arg.warrant.trim() };
-            let mut parts: Vec<&str> = Vec::new();
-            if !arg.warrant.trim().is_empty() {
-                parts.push(arg.warrant.trim());
+            // Separate assumption (the claim), failure/condition text
+            // (the warrant remainder) and action (spike undercutters):
+            // the warrant repeats the claim verbatim and carries the
+            // action in truncated form, so strip the claim prefix,
+            // strip internal markers, and keep each action once, in
+            // its fullest stated form (audit finding 7).
+            let claim_raw = arg.claim.trim();
+            let text = if !claim_raw.is_empty() {
+                strip_marker_segments(claim_raw)
+            } else {
+                strip_marker_segments(arg.warrant.trim())
+            };
+            let mut parts: Vec<String> = Vec::new();
+            let warrant_raw = arg.warrant.trim();
+            if !warrant_raw.is_empty() {
+                // Strip the claim restated at the warrant head only
+                // when a complete delimiter follows it (reaudit R4
+                // principle): a claim that is merely the first
+                // letters of a longer word must never be sliced out.
+                let remainder = if !claim_raw.is_empty()
+                    && warrant_raw.starts_with(claim_raw)
+                    && crate::compilers::has_complete_title_delimiter(&warrant_raw[claim_raw.len()..])
+                {
+                    warrant_raw[claim_raw.len()..].trim_start_matches([';', ' ', '\t', '\u{2014}', '\u{2013}', '-'])
+                } else {
+                    warrant_raw
+                };
+                parts.extend(split_marker_segments(remainder));
             }
-            parts.extend(arg.undercutters.iter().map(|u| u.trim()).filter(|u| !u.is_empty()));
-            board_upsert_node(graph, &mut expected_sources, &format!("warrant:{}", arg.id), BoardNodeKind::Check, BoardNodeState::Open, text, &parts.join(" \u{2014} "));
+            for u in &arg.undercutters {
+                if !u.trim().is_empty() {
+                    parts.extend(split_marker_segments(u));
+                }
+            }
+            // Marker-truncated segments keep their markers here so
+            // the final cleanup pass can recover fuller sources and
+            // dedupe marked segments before any destructive trim
+            // (reaudit R5); `dedupe_note_segments` above already
+            // dropped truncated forms duplicated within `parts`.
+            let detail = dedupe_note_segments(&text, parts).join(" \u{2014} ");
+            board_upsert_node(graph, &mut expected_sources, &format!("warrant:{}", arg.id), BoardNodeKind::Check, BoardNodeState::Open, &text, &detail);
         }
         for dec in &module.decisions {
             if dec.status == DecisionStatus::DeferredToSpike {
@@ -2625,6 +2831,41 @@ pub fn sync_board_from_graph(graph: &mut ProspectGraph) {
                 board_upsert_edge(graph, &a, &b, BoardEdgeKind::Clash);
             }
         }
+    }
+
+    // Reaudit #7: derived notes synced before the marker/fragment
+    // fixes still carry `spike:` markers, mid-word legacy fragments
+    // and internal terms in stored text/detail. Clean derived notes
+    // in place at sync time; manual/authored notes are untouched.
+    // Reaudit R5: recovery must precede the destructive trim. The
+    // exporters enrich marker-truncated segments from fuller graph
+    // sources and dedupe marked segments while the marker still
+    // survives; trimming first (dropping the marker and the final
+    // partial word) made that recovery impossible on the server
+    // path (sync runs before render), duplicating check segments
+    // and cutting rejected ideas at `dead seed and`. So: enrich
+    // from fuller sources, dedupe marked segments, and only then
+    // strip markers / trim / scrub — sync+export then equals the
+    // enrich-first offline output.
+    let fuller_candidates = crate::compilers::fuller_source_candidates_normalized(graph);
+    for node in &mut graph.board_nodes {
+        let derived = node.source_ref.as_ref().is_some_and(|s| !s.starts_with("manual:"));
+        if !derived {
+            continue;
+        }
+        let enriched_text = crate::compilers::enrich_legacy_text(&node.text, &fuller_candidates);
+        let enriched_detail = crate::compilers::enrich_legacy_text(&node.detail, &fuller_candidates);
+        let deduped_detail = if enriched_detail.trim().is_empty() {
+            enriched_detail
+        } else {
+            crate::compilers::dedupe_detail_body(enriched_text.trim(), &enriched_detail)
+        };
+        let clean = |t: &str| crate::compilers::clean_legacy_fragments(&crate::compilers::scrub_internal_terms(&crate::compilers::strip_internal_markers(t)));
+        let text = clean(&enriched_text);
+        if !text.is_empty() {
+            node.text = text;
+        }
+        node.detail = clean(&deduped_detail);
     }
 
     // --- prune derived notes whose graph source vanished ---------------------------
@@ -3486,6 +3727,16 @@ fn board_unlock_if_linked(graph: &mut ProspectGraph, dim: &str, opt: &str) {
 ///   `Clash`/`Need` edges need no materialization: the solver enforces
 ///   them directly from `board_edges`.
 pub fn sync_graph_from_board(graph: &mut ProspectGraph) {
+    // Reaudit #4: capture each temporal window's full source label
+    // BEFORE board-authoritative deletions below can remove its
+    // backing scenario/argument (manual replacement nodes + an extra
+    // clash otherwise orphan the link, and diagnostics fall back to
+    // the slug-truncated id with no unit).
+    let preserved_windows: Vec<(String, String)> = graph
+        .temporal_links
+        .iter()
+        .filter_map(|l| crate::workspace_solver::temporal_link_source_text(graph, l).map(|t| (l.id.clone(), t)))
+        .collect();
     let nodes = graph.board_nodes.clone();
     let edges = graph.board_edges.clone();
 
@@ -3742,6 +3993,34 @@ pub fn sync_graph_from_board(graph: &mut ProspectGraph) {
             module.parent_ideas.push(parent_label);
         }
     }
+    // Restore any window label whose backing text was deleted above
+    // as a non-veto scenario (never board-derived, so the deletion
+    // itself stands) so diagnostics and exports always carry both
+    // sides' full labels + units.
+    for (link_id, source_text) in &preserved_windows {
+        let Some(link) = graph.temporal_links.iter().find(|l| &l.id == link_id) else { continue };
+        if crate::workspace_solver::temporal_link_source_text(graph, link).is_some() {
+            continue;
+        }
+        if graph.scenarios.iter().any(|s| board_norm_text(&s.stimulus) == board_norm_text(source_text)) {
+            continue;
+        }
+        let mut id = slug_truncate(source_text, 48);
+        let mut suffix = 2usize;
+        while graph.scenarios.iter().any(|s| s.id == id) {
+            id = format!("{}-{suffix}", slug_truncate(source_text, 44));
+            suffix += 1;
+        }
+        graph.scenarios.push(ScenarioTest {
+            id,
+            module_id: None,
+            stimulus: source_text.clone(),
+            context: "AtomicFacts constraint/veto".to_string(),
+            expected_outcome: source_text.clone(),
+            is_veto_invariant: false,
+        });
+    }
+
     // Record the just-applied board states so a repeated sync (e.g.
     // graph_from_value followed by post_analyze) is not mistaken for
     // a fresh gesture, while the next real gesture still registers.
@@ -3852,7 +4131,7 @@ pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
         if !is_valid_archetype_name(&name) { continue; }
         let option_label = archetype_option_label(&name);
         if parsed_arch.iter().any(|p| p.option_label.eq_ignore_ascii_case(&option_label)) { continue; }
-        parsed_arch.push(ParsedArchetype { name: truncate(&name, 90), option_label, full: truncate(raw, 400), desc: truncate(&desc, 300), literals: parse_dim_literals(raw) });
+        parsed_arch.push(ParsedArchetype { name: truncate(&name, 90), option_label, full: truncate(raw, 1600), desc: truncate(&desc, 800), literals: parse_dim_literals(raw) });
     }
     if !parsed_arch.is_empty() {
         diff.dimensions_add.push(MorphologicalDimension {
@@ -4043,11 +4322,22 @@ pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
         }
         if let Some((lo, hi, unit)) = parse_temporal_window(c) {
             let kind = if ["lead", "vendor", "supplier", "external", "deliver", "fab", "wait"].iter().any(|k| lower.contains(k)) { LinkKind::Contingent } else { LinkKind::Requirement };
+            // Carry the explicit duration unit through parsing: the
+            // 44-char slug can truncate the unit phrase away, so suffix
+            // it when the slug does not already name the unit. The full
+            // unit also remains stated in the constraint text stored on
+            // the graph (scenario/argument), which the solver resolves
+            // explicitly (`temporal_link_unit`).
+            let base_id = slug_truncate(c, 44);
+            let id = if unit.is_empty() || base_id.split('_').any(|t| t == unit) {
+                base_id
+            } else {
+                format!("{base_id}__{unit}")
+            };
             diff.temporal_links_add.push(TemporalLink {
-                id: slug_truncate(c, 44), source_event: "start".to_string(),
+                id, source_event: "start".to_string(),
                 target_event: compact_event_name(c), lower: lo, upper: hi, kind,
             });
-            let _ = unit;
         }
         push_stub(&mut diff, &mut stub_ids, "design_constraints", "Design Constraints", "Constraints and vetoes stated during elicitation.");
         let arg_id = unique_fact_id(&slug_truncate(c, 48), &mut arg_ids);
@@ -4189,11 +4479,11 @@ pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
             }
         }
         let arg_id = unique_fact_id(&slug_truncate(&claim_part, 48), &mut arg_ids);
-        let undercutter = spike.unwrap_or_else(|| format!("Empirical spike: verify this warrant before locking \u{2014} {}", truncate(w, 180)));
+        let undercutter = spike.unwrap_or_else(|| format!("Quick check before locking \u{2014} {}", truncate(w, 180)));
         diff.arguments_add.push(ArgumentAddition {
             module_id: "warrants_and_spikes".to_string(),
             argument: ArgumentNode {
-                id: arg_id, claim: truncate(&claim_part, 220), grounds: vec![], warrant: truncate(w, 340),
+                id: arg_id, claim: truncate(&claim_part, 600), grounds: vec![], warrant: truncate(w, 1200),
                 rebutters: vec![], undercutters: vec![undercutter], supports: vec![],
             },
         });
@@ -4349,7 +4639,7 @@ fn atomic_question_probe(question: &str, idx: usize, graph: &ProspectGraph, new_
             let b = mentioned_opts.get(1).cloned().or_else(|| arch_labels.get(1).cloned()).unwrap_or_else(|| "Option described second in the question".to_string());
             (a, b)
         }
-        ElicitationMoveKind::HiddenWarrant => ("Warrant holds; proceed on this claim".to_string(), "Warrant fails; add a spike or fallback".to_string()),
+        ElicitationMoveKind::HiddenWarrant => ("Warrant holds; proceed on this claim".to_string(), "Warrant fails; add a quick test or fallback".to_string()),
         ElicitationMoveKind::TensionCloud => ("Relax the first-named assumption in the question".to_string(), "Relax the alternative (budget, schedule, or scope)".to_string()),
         ElicitationMoveKind::ExpandedTradeoff => ("Keep the current cap / first option".to_string(), "Move the cap / pick the alternative".to_string()),
         ElicitationMoveKind::BoundaryScenario => ("Must hold (veto invariant); redesign around it".to_string(), "Depends on context (name the context)".to_string()),
@@ -4421,7 +4711,7 @@ fn archetype_coverage_block(state: &ElicitationSessionState) -> Option<String> {
     let locked_after_alternatives = state.graph.morphology_commitments.locked.contains_key("archetype") && explored.len() >= 2;
     if locked_after_alternatives { return None; }
     Some(format!(
-        "only {} distinct archetypes explored [{}]; need at least 3 (or an explicit lock after seeing alternatives)",
+        "only {} distinct options explored [{}]; need at least 3 (or an explicit lock after seeing alternatives)",
         explored.len(), explored.join(", ")
     ))
 }
@@ -4640,7 +4930,7 @@ pub fn build_solver_brief(state: &ElicitationSessionState, diag: &WorkspaceDiagn
         // unaddressed domain checklist item surface on line 5 so tiny
         // models confirm/probe them instead of inventing off-target cruxes.
         if let Some(block) = archetype_coverage_block(state) {
-            unprobed.push(format!("archetype coverage: {}", truncate(&block, 160)));
+            unprobed.push(format!("option coverage: {}", truncate(&block, 160)));
         }
         let surfacing = surfacing_checklist_items(state);
         if let Some(first) = unaddressed_checklist_items(state, &surfacing).first() {
@@ -5429,7 +5719,7 @@ pub fn init_session(goal: impl Into<String>, pack: Option<DomainPack>, turn0: Gr
     state.domain_pack = pack;
     let mut summary = apply_diff(&mut state, &turn0);
     if ensure_possibility_space(&mut state) { summary.push("fallback: seeded morphological dimensions (Turn-0 diff had none)".to_string()); }
-    if ensure_hypotheses(&mut state) { summary.push(format!("fallback: synthesised {} archetype hypotheses", state.hypotheses.len())); }
+    if ensure_hypotheses(&mut state) { summary.push(format!("fallback: synthesised {} option hypotheses", state.hypotheses.len())); }
     state.turn_history.push(SessionTurn {
         turn: 0, user_answer: String::new(), probe_id: None, probe_ids: vec![], probe_kind: None,
         observation_answer: None, diff_summary: summary, diagnostics_summary: vec![], recommended_probe_id: None,
@@ -6080,7 +6370,7 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
             ElicitationMoveKind::HiddenWarrant,
             format!("What must be true for '{claim}' to hold — what breaks if this warrant fails: {warrant_text}?"),
             "Surfaces an unspoken Toulmin warrant / open Pollock undercutter before it silently invalidates the plan.".to_string(),
-            "Warrant holds; proceed on this claim", "Warrant fails; add a spike or fallback",
+            "Warrant holds; proceed on this claim", "Warrant fails; add a quick test or fallback",
             vec![arg_id.clone()], None, 1.05, evidence, assign_warrant_answers(graph, hyps, &arg_id),
         ), format!("There's an assumption underneath this plan that might not hold: {warrant_text}. If that turned out to be wrong, would you still pick this approach, or would we need a fallback? And how could we check it early, before it matters?")));
     }
@@ -6227,7 +6517,7 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
                     .find(|m| m.id.starts_with("arch-") && (m.name == opt || m.purpose.starts_with(opt)))
                     .map(|m| truncate(&m.purpose, 180));
                 match (side_a.first().and_then(|o| detail(o)), side_b.first().and_then(|o| detail(o))) {
-                    (Some(a_text), Some(b_text)) => format!("Which side of 'Archetype' (archetype) should we explore: A = {} \u{2014} or B = {}? (A side also includes: {}; B side also includes: {})", a_text, b_text, side_a.join(" / "), side_b.join(" / ")),
+                    (Some(a_text), Some(b_text)) => format!("Which option group should we explore: A = {} \u{2014} or B = {}? (A side also includes: {}; B side also includes: {})", a_text, b_text, side_a.join(" / "), side_b.join(" / ")),
                     _ => format!("Which side of '{}' ({}) should we explore: {} \u{2014} or {}?", d.label, d.id, side_a.join(" / "), side_b.join(" / ")),
                 }
             } else {
@@ -6305,7 +6595,7 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
                     "boundary_scenario-concrete-archetype-clash".to_string(),
                     ElicitationMoveKind::BoundaryScenario,
                     format!("Concrete situation (you were unsure about the abstract labels): imagine the worst realistic moment with A \u{2014} {} \u{2014} versus the same moment with B \u{2014} {}. Which would you rather live with, what would make you quit or switch, and what must never happen in either?", full(&arch_opts[0]), full(&arch_opts[1])),
-                    "Unsure/roughly-equal answer: latent preferences surface through concrete contrasting archetypes, not abstract labels.".to_string(),
+                    "Unsure/roughly-equal answer: latent preferences surface through concrete contrasting options, not abstract labels.".to_string(),
                     &arch_opts[0], &arch_opts[1], vec!["archetype".to_string()], None, 1.0,
                     vec![format!("last user answer: {}", truncate(last_answer, 200))],
                     BTreeMap::new(),
@@ -6323,10 +6613,10 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
             probes.push(with_natural(base_probe(
                 probe_id,
                 ElicitationMoveKind::HiddenWarrant,
-                format!("Domain checklist crux: {item}. Is this settled as a veto, cap, or warrant \u{2014} or still an open spike? What would change the leading archetype?"),
+                format!("Domain checklist crux: {item}. Is this settled as a veto, cap, or warrant \u{2014} or still an open question to check? What would change the leading option?"),
                 "Coverage gate: unaddressed general domain checklist item from Solver Brief line 5 \u{2014} confirm or probe it instead of inventing an off-target crux.".to_string(),
                 "Settled \u{2014} record it as a veto, cap, or warrant",
-                "Still open \u{2014} add a spike or fallback",
+                "Still open \u{2014} add a quick test or fallback",
                 vec![], None, 1.05, vec![format!("checklist: {item}")], BTreeMap::new(),
             ), format!("One blind spot we haven't covered yet: {item}. Is that settled \u{2014} or should we keep it as an open risk to check early? What would it change about the leading plan?")));
         }
@@ -6341,17 +6631,17 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
             .map_or_else(|| opt.to_string(), |m| truncate(&m.purpose, 200));
         let contrast = explored.iter().take(2).map(|o| full(o)).collect::<Vec<_>>().join(" \u{2014} versus \u{2014} ");
         let question = if contrast.is_empty() {
-            format!("Coverage gate: {block}. Name a genuinely contrasting concrete archetype we have not tried, at its worst realistic moment.")
+            format!("Coverage gate: {block}. Name a genuinely contrasting concrete option we have not tried, at its worst realistic moment.")
         } else {
-            format!("Coverage gate: {block}. Confront {contrast} at their worst realistic moment \u{2014} and name a genuinely contrasting concrete archetype we have not tried, or confirm none beats these.")
+            format!("Coverage gate: {block}. Confront {contrast} at their worst realistic moment \u{2014} and name a genuinely contrasting concrete option we have not tried, or confirm none beats these.")
         };
         probes.push(with_natural(base_probe(
             "space_splitter-coverage-archetypes".to_string(),
             ElicitationMoveKind::SpaceSplitter,
             question,
-            "Coverage-gated stopping: at least 3 distinct archetypes must be explored (or one explicitly locked after seeing alternatives) before EIG may halt.".to_string(),
-            explored.first().map(String::as_str).unwrap_or("Propose a new concrete archetype"),
-            explored.get(1).map(String::as_str).unwrap_or("Confirm no better contrasting archetype exists"),
+            "Coverage-gated stopping: at least 3 distinct options must be explored (or one explicitly locked after seeing alternatives) before EIG may halt.".to_string(),
+            explored.first().map(String::as_str).unwrap_or("Propose a new concrete option"),
+            explored.get(1).map(String::as_str).unwrap_or("Confirm no better contrasting option exists"),
             vec!["archetype".to_string()],
             has_arch_dim.then_some("archetype".to_string()),
             1.0, vec![block], BTreeMap::new(),
@@ -6505,10 +6795,10 @@ fn emergency_coverage_probe(state: &ElicitationSessionState, reason: &str) -> Pr
     let mut probe = base_probe(
         id,
         ElicitationMoveKind::HiddenWarrant,
-        format!("Coverage gate before stopping: {reason}. What concrete archetype, veto, cap, or warrant are we still missing \u{2014} and what would change the leading plan?"),
+        format!("Coverage gate before stopping: {reason}. What concrete option, veto, cap, or warrant are we still missing \u{2014} and what would change the leading plan?"),
         "Coverage-gated stopping (Iteration 4): EIG must not halt on an impoverished graph; surface the missing crux before converging.".to_string(),
         "Settled \u{2014} record the missing fact as a veto, cap, or warrant",
-        "Still open \u{2014} add a spike or a contrasting archetype",
+        "Still open \u{2014} add a quick test or a contrasting option",
         vec![], None, 1.0, vec![reason.to_string()], BTreeMap::new(),
     );
     probe.sanitize();
@@ -7814,7 +8104,7 @@ mod tests {
         diag.temporal = Some(crate::solvers::stnu::StnuDcResult {
             dynamically_controllable: false,
             negative_cycle: None,
-            squeezed_contingencies: vec![crate::solvers::stnu::SqueezedContingency { link_id: "fab".to_string(), declared: (10.0, 24.0), allowed: (10.0, 17.0) }],
+            squeezed_contingencies: vec![crate::solvers::stnu::SqueezedContingency { link_id: "fab".to_string(), declared: (10.0, 24.0), allowed: (10.0, 17.0), source_text: String::new(), unit: String::new() }],
             wait_rules: vec![],
             tightened_bounds: vec![],
             propagation_rounds: 0,
@@ -9298,6 +9588,136 @@ mod tests {
         sync_board_from_graph(&mut g);
         assert!(g.board_nodes.iter().any(|n| n.kind == BoardNodeKind::Check && n.text.contains("archives exist")), "uncertain answer must become a Check: {:?}", g.board_nodes);
         assert!(g.board_nodes.iter().any(|n| n.kind == BoardNodeKind::Check && n.text.contains("archive holdings")), "DeferToSpike must become a Check: {:?}", g.board_nodes);
+    }
+
+    #[test]
+    fn t6_warrant_note_separates_assumption_and_action_once() {
+        // Audit finding 7 (captured seed graph shape): claim repeats
+        // inside the warrant, and the spike action appears truncated
+        // in the warrant and full in the undercutter. The board note
+        // must show the assumption once and the full action once,
+        // with no internal marker.
+        let mut g = board_test_graph();
+        g.modules.push(crate::models::Module {
+            id: "warrants_and_spikes".to_string(),
+            name: "Warrants & Spikes".to_string(),
+            purpose: "Unspoken bridge assumptions and the spikes that verify them.".to_string(),
+            aggregate_summary: String::new(),
+            phase: WorkspacePhase::PossibilitySpace,
+            decisions: vec![],
+            arguments: vec![ArgumentNode {
+                id: "neighbors_will_return".to_string(),
+                claim: "Neighbors will return seed :: assumes enough experienced gardeners live nearby".to_string(),
+                grounds: vec![],
+                warrant: "Neighbors will return seed :: assumes enough experienced gardeners live nearby; one person taking everything empties the stock after year one ; spike: survey 20 households this week, counting how many alre\u{2026}".to_string(),
+                rebutters: vec![],
+                undercutters: vec!["spike: survey 20 households this week, counting how many already garden and how many have saved seed before".to_string()],
+                supports: vec![],
+            }],
+            resource_draws: BTreeMap::new(),
+            parent_ideas: vec![],
+        });
+        sync_board_from_graph(&mut g);
+        let node = g
+            .board_nodes
+            .iter()
+            .find(|n| n.kind == BoardNodeKind::Check && n.text.contains("Neighbors will return"))
+            .expect("warrant check note");
+        let joined = format!("{} \u{2014} {}", node.text, node.detail);
+        assert!(!joined.contains("spike:"), "internal marker leaked: {joined}");
+        assert!(!joined.contains("alre\u{2026}"), "truncated action kept: {joined}");
+        assert_eq!(joined.matches("Neighbors will return").count(), 1, "assumption repeated: {joined}");
+        assert_eq!(joined.matches("survey 20 households").count(), 1, "action repeated: {joined}");
+        assert!(joined.contains("already garden and how many have saved seed before"), "full action missing: {joined}");
+        assert!(joined.contains("one person taking everything"), "failure condition missing: {joined}");
+    }
+
+    #[test]
+    fn reaudit_n6_note_dedupe_keeps_authored_prefix_segments() {
+        // Reaudit N6 (sync-side mirror): `Call Jo` is a plain prefix
+        // of `Call Jordan` with no truncation marker, so it is a
+        // complete instruction, not a truncated duplicate. An
+        // explicitly marker-truncated segment still yields to its
+        // fuller form.
+        let kept = dedupe_note_segments(
+            "Calendar",
+            vec!["Call Jo".to_string(), "Call Jordan".to_string(), "order labels".to_string()],
+        );
+        assert_eq!(kept, vec!["Call Jo", "Call Jordan", "order labels"]);
+        let deduped = dedupe_note_segments(
+            "Calendar",
+            vec![
+                "survey households, counting how many alre\u{2026}".to_string(),
+                "survey households, counting how many already garden".to_string(),
+            ],
+        );
+        assert_eq!(deduped, vec!["survey households, counting how many already garden"]);
+    }
+
+    #[test]
+    fn reaudit_7_sync_cleans_stored_derived_node_markers_and_terms() {
+        // A derived note stored before the marker/fragment fixes is
+        // cleaned in place by the next graph->board sync; the same
+        // legacy text on a manual note is authored and untouched by
+        // the cleanup pass (exports still scrub it).
+        let mut g = board_test_graph();
+        sync_board_from_graph(&mut g);
+        let idea = g.board_nodes.iter_mut().find(|n| n.text == "Alpha idea").expect("alpha idea");
+        assert!(idea.source_ref.as_deref().is_some_and(|s| s.starts_with("module:")));
+        idea.detail = "spike: survey households this week \u{2014} spike: survey households this week; budget is a hard border for archetypes".to_string();
+        sync_board_from_graph(&mut g);
+        let idea = g.board_nodes.iter().find(|n| n.text == "Alpha idea").expect("alpha idea after sync");
+        assert!(!idea.detail.contains("spike:"), "marker leaked: {}", idea.detail);
+        assert!(!idea.detail.contains("hard border"), "internal term leaked: {}", idea.detail);
+        assert!(!idea.detail.contains("archetypes"), "internal term leaked: {}", idea.detail);
+        assert!(idea.detail.contains("survey households this week"), "action lost: {}", idea.detail);
+    }
+
+    #[test]
+    fn t6_answered_probe_replies_do_not_become_open_checks() {
+        // Audit finding 7 (recorded session shape): a substantive
+        // free-form reply recorded as depends_condition/notes is an
+        // answered question, not an open task -- even when the prose
+        // happens to contain uncertainty vocabulary. A plain choice
+        // is likewise answered. Short uncertainty and explicit
+        // deferral remain open checks (covered above).
+        let mut g = board_test_graph();
+        let long_answer = "Yes, I would keep a real history effect even if ordinary graphs suffice. But then I would drop the category theory headline. Until we find usable records I cannot tell you the cost, timing or sample size. What is the smallest decisive test and how should we verify it on held-out colonies?".to_string();
+        g.probe_history.push(ProbeResponse {
+            probe_id: "p_answered".to_string(),
+            target_node_ids: vec![],
+            choice: ExpandedChoice::FreeformResponse,
+            strength: None,
+            depends_condition: Some(long_answer.clone()),
+            spike_question: None,
+            bucket_allocation: None,
+            notes: long_answer.clone(),
+        });
+        g.probe_history.push(ProbeResponse {
+            probe_id: "p_try".to_string(),
+            target_node_ids: vec![],
+            choice: ExpandedChoice::FreeformResponse,
+            strength: None,
+            depends_condition: Some("Try twins first.".to_string()),
+            spike_question: None,
+            bucket_allocation: None,
+            notes: "Try twins first.".to_string(),
+        });
+        g.probe_history.push(ProbeResponse {
+            probe_id: "p_chosen".to_string(),
+            target_node_ids: vec!["archetype".to_string()],
+            choice: ExpandedChoice::PreferA,
+            strength: None,
+            depends_condition: None,
+            spike_question: None,
+            bucket_allocation: None,
+            notes: "A, specifically the combined forecast. A faint cord we cannot see should count as unknown.".to_string(),
+        });
+        sync_board_from_graph(&mut g);
+        let check_texts: Vec<&str> = g.board_nodes.iter().filter(|n| n.kind == BoardNodeKind::Check).map(|n| n.text.as_str()).collect();
+        assert!(!check_texts.iter().any(|t| t.contains("real history effect")), "answered reply became a check: {check_texts:?}");
+        assert!(!check_texts.iter().any(|t| t.contains("Try twins first")), "answered reply became a check: {check_texts:?}");
+        assert!(!check_texts.iter().any(|t| t.contains("count as unknown")), "answered choice became a check: {check_texts:?}");
     }
 
     #[test]

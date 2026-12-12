@@ -1637,3 +1637,453 @@ fn guest_decisions_are_revision_guarded_bump_and_record_events_gate5() {
     server.shutdown();
     let _ = std::fs::remove_file(&out_path);
 }
+
+fn boards_dir_of(state_path: &std::path::Path) -> std::path::PathBuf {
+    let stem = state_path.file_stem().and_then(|s| s.to_str()).unwrap_or("state");
+    state_path.parent().unwrap_or(std::path::Path::new("")).join(format!("{stem}.boards"))
+}
+
+fn get_boards(port: u16) -> serde_json::Value {
+    let (status, _, body) = http(port, "GET", "/api/boards", &[], None);
+    assert_eq!(status, 200, "{body}");
+    task2_json(&body)
+}
+
+fn board_entry<'a>(boards: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    boards["boards"]
+        .as_array()
+        .expect("boards array")
+        .iter()
+        .find(|b| b["id"] == id)
+        .unwrap_or_else(|| panic!("board {id} missing from list: {boards}"))
+}
+
+#[test]
+fn boards_archive_on_reset_list_open_save_as_new_and_restart_task6() {
+    // Task 6 #1/#3: starting/resetting to a new board archives the
+    // previous board (graph + turns) to `<stem>.boards/<id>.json`;
+    // GET /api/boards lists it with its turn count; POST
+    // /api/boards/open swaps it back in (archiving the board it
+    // replaces) under a monotonic revision, 409s on a stale revision
+    // without swapping, and everything survives a server restart.
+    // A stale Save-as-new (save_as_new_board) succeeds by archiving
+    // the newer live board instead of 409ing forever.
+    let state_path = task2_unique_state_path("task6-boards");
+    let boards_dir = boards_dir_of(&state_path);
+    let _ = std::fs::remove_dir_all(&boards_dir);
+    let state_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty", "--out", &state_str], &[]);
+    let port = server.port;
+
+    // Board A: start + two turns.
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Start a neighborhood seed library","revision":0}"#));
+    assert_eq!(status, 200, "{body}");
+    let started = task2_json(&body);
+    let board_a = started["graph"]["id"].as_str().expect("board A id").to_string();
+    let mut rev = started["revision"].as_u64().expect("revision");
+    for answer in ["Run a trial for one month", "Ask the librarian to keep a daily count"] {
+        let payload = serde_json::json!({"answer": answer, "revision": rev}).to_string();
+        let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(payload.as_bytes()));
+        assert_eq!(status, 200, "{body}");
+        rev = task2_json(&body)["revision"].as_u64().expect("revision");
+    }
+    let listed = get_boards(port);
+    assert_eq!(listed["boards"].as_array().map(|a| a.len()), Some(1), "{listed}");
+    let entry = board_entry(&listed, &board_a);
+    assert_eq!(entry["turns"], 3, "init turn + two steps: {listed}");
+    assert_eq!(entry["current"], true, "{listed}");
+    assert!(entry["title"].as_str().is_some_and(|t| !t.is_empty()), "{listed}");
+    assert!(entry["updated"].as_u64().is_some_and(|u| u > 0), "{listed}");
+
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let mut graph_b = task2_json(&body)["graph"].clone();
+    graph_b["id"] = serde_json::json!("board-b-task6");
+    graph_b["title"] = serde_json::json!("Tool lending board");
+    graph_b["vision_statement"] = serde_json::json!("Tool lending board");
+    graph_b["board_nodes"] = serde_json::json!([]);
+    graph_b["board_messages"] = serde_json::json!([{"by": "me", "body": "How can we lend garden tools?"}]);
+    let payload = serde_json::json!({"graph": graph_b, "revision": rev, "reset_session": true}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    rev = task2_json(&body)["revision"].as_u64().expect("revision");
+
+    // Archive-on-reset: board A's full session is on disk, turns intact.
+    let archived_files: Vec<std::path::PathBuf> = std::fs::read_dir(&boards_dir)
+        .expect("boards dir created")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    assert_eq!(archived_files.len(), 1, "{archived_files:?}");
+    let archived_text = std::fs::read_to_string(&archived_files[0]).expect("archive readable");
+    assert!(archived_text.contains("Ask the librarian to keep a daily count"), "archived turns lost: {archived_text}");
+    assert!(archived_text.contains(&board_a), "archive keyed by board id: {archived_text}");
+
+    let listed = get_boards(port);
+    assert_eq!(listed["boards"].as_array().map(|a| a.len()), Some(2), "{listed}");
+    assert_eq!(board_entry(&listed, &board_a)["turns"], 3, "{listed}");
+    assert_eq!(board_entry(&listed, &board_a)["current"], false, "{listed}");
+    assert_eq!(board_entry(&listed, "board-b-task6")["current"], true, "{listed}");
+
+    // Stale open: 409, live board untouched.
+    let payload = serde_json::json!({"id": board_a, "revision": rev - 1}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/boards/open", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(task2_json(&body)["revision"].as_u64(), Some(rev), "{body}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["graph"]["id"], "board-b-task6", "stale open must not swap: {body}");
+
+    // Unknown board: clean 404.
+    let payload = serde_json::json!({"id": "no-such-board", "revision": rev}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/boards/open", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 404, "{body}");
+
+    // Open A at the live revision: A (with both turns) is live again.
+    let payload = serde_json::json!({"id": board_a, "revision": rev}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/boards/open", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let opened = task2_json(&body);
+    assert_eq!(opened["graph"]["id"], board_a, "{opened}");
+    assert_eq!(opened["turn_history"].as_array().map(|a| a.len()), Some(3), "{opened}");
+    rev = opened["revision"].as_u64().expect("revision");
+    assert!(rev > 0);
+
+    // Edit the reopened board: a third turn lands.
+    let payload = serde_json::json!({"answer": "Only stock donated seeds", "revision": rev}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/session/step", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    rev = task2_json(&body)["revision"].as_u64().expect("revision");
+
+    // Save-as-new from a stale revision: the draft becomes a new
+    // board and board A (now 3 turns) is archived, not destroyed.
+    let mut graph_c = opened["graph"].clone();
+    graph_c["id"] = serde_json::json!("board-c-task6");
+    graph_c["title"] = serde_json::json!("Garden tool draft");
+    graph_c["vision_statement"] = serde_json::json!("Garden tool draft");
+    let payload = serde_json::json!({"graph": graph_c, "revision": 1, "reset_session": true, "save_as_new_board": true}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "stale save-as-new must succeed: {body}");
+    let saved_c = task2_json(&body);
+    assert_eq!(saved_c["graph"]["id"], "board-c-task6", "{saved_c}");
+    assert!(saved_c["revision"].as_u64().expect("revision") > rev, "save-as-new revision must advance: {saved_c}");
+    let listed = get_boards(port);
+    assert_eq!(board_entry(&listed, &board_a)["turns"], 4, "A preserved with its new turn: {listed}");
+    assert_eq!(board_entry(&listed, "board-b-task6")["turns"], 0, "{listed}");
+    assert_eq!(board_entry(&listed, "board-c-task6")["current"], true, "{listed}");
+
+    // Save-as-new reusing the live board id mints a fresh id instead
+    // of clobbering the live board's archive identity.
+    let mut graph_d = saved_c["graph"].clone();
+    graph_d["title"] = serde_json::json!("Garden tool draft copy");
+    let payload = serde_json::json!({"graph": graph_d, "revision": 1, "reset_session": true, "save_as_new_board": true}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let saved_d = task2_json(&body);
+    let board_d = saved_d["graph"]["id"].as_str().expect("minted id").to_string();
+    assert_ne!(board_d, "board-c-task6", "{saved_d}");
+    assert!(saved_d["revision"].as_u64().expect("revision") > rev, "{saved_d}");
+    server.shutdown();
+
+    // Restart persistence: the slot and every archived board survive.
+    let mut server = Server::spawn(&["serve", &state_str, "--port", "0", "--provider", "mock"], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["graph"]["id"], board_d, "restart loads the last live board: {ws}");
+    rev = ws["revision"].as_u64().expect("revision");
+    let listed = get_boards(port);
+    for id in [&board_a, "board-b-task6", "board-c-task6", &board_d] {
+        assert!(listed["boards"].as_array().is_some_and(|a| a.iter().any(|b| b["id"] == *id)), "{id} missing after restart: {listed}");
+    }
+    assert_eq!(board_entry(&listed, &board_a)["turns"], 4, "{listed}");
+    // And board A still opens after the restart with all 3 turns.
+    let payload = serde_json::json!({"id": board_a, "revision": rev}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/boards/open", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let opened = task2_json(&body);
+    assert_eq!(opened["turn_history"].as_array().map(|a| a.len()), Some(4), "{opened}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&state_path);
+    let _ = std::fs::remove_dir_all(&boards_dir);
+}
+
+fn task6_add_marker(graph: &mut serde_json::Value, node_id: &str, marker: &str) {
+    let nodes = graph["board_nodes"].as_array_mut().expect("board nodes array");
+    nodes.push(serde_json::json!({
+        "id": node_id, "kind": "idea", "state": "open",
+        "text": marker, "detail": "", "x": 0, "y": 0,
+    }));
+}
+
+fn task6_archive_texts(state_path: &std::path::Path, boards_dir: &std::path::Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(state_path) {
+        out.push(("state".to_string(), text));
+    }
+    if let Ok(read) = std::fs::read_dir(boards_dir) {
+        for entry in read.flatten() {
+            let path = entry.path();
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                out.push((path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string(), text));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn three_same_domain_single_line_starts_survive_restart_task6_n1() {
+    // P0 regression: three ordinary single-line starts in the same
+    // domain must mint three distinct durable board ids (never the
+    // shared core session id), and every board + its marker must
+    // survive across the live file, the archives and a restart.
+    let state_path = task2_unique_state_path("task6-n1");
+    let boards_dir = boards_dir_of(&state_path);
+    let _ = std::fs::remove_dir_all(&boards_dir);
+    let state_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty", "--out", &state_str], &[]);
+    let port = server.port;
+    let mut ids: Vec<String> = Vec::new();
+    let mut rev: u64 = 0;
+    let mut statuses: Vec<u16> = Vec::new();
+    for (i, goal) in ["Plan orchard planting", "Plan garden fencing", "Plan kitchen shelves"].iter().enumerate() {
+        let payload = serde_json::json!({"goal": goal, "revision": rev}).to_string();
+        let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(payload.as_bytes()));
+        statuses.push(status);
+        let started = task2_json(&body);
+        let mut graph = started["graph"].clone();
+        ids.push(graph["id"].as_str().expect("board id").to_string());
+        rev = started["revision"].as_u64().expect("revision");
+        task6_add_marker(&mut graph, &format!("marker-{i}"), &format!("UNIQUE {i} marker"));
+        let payload = serde_json::json!({"graph": graph, "revision": rev}).to_string();
+        let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+        statuses.push(status);
+        rev = task2_json(&body)["revision"].as_u64().expect("revision");
+    }
+    server.shutdown();
+    assert_eq!(statuses, vec![200; 6], "starts and marker saves: {statuses:?}");
+    assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 3, "board ids must be distinct: {ids:?}");
+    assert!(ids.iter().all(|id| id != "session-general"), "core session id reused as board key: {ids:?}");
+    let texts = task6_archive_texts(&state_path, &boards_dir);
+    for i in 0..3 {
+        assert!(texts.iter().any(|(_, t)| t.contains(&format!("UNIQUE {i} marker"))), "UNIQUE {i} marker lost: {texts:?}");
+    }
+
+    // Restart: all three boards listed, each opens with its marker.
+    let mut server = Server::spawn(&["serve", &state_str, "--port", "0", "--provider", "mock"], &[]);
+    let port = server.port;
+    let listed = get_boards(port);
+    let mut rev = listed["revision"].as_u64().expect("revision");
+    let mut opened_markers: Vec<bool> = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let payload = serde_json::json!({"id": id, "revision": rev}).to_string();
+        let (status, _, body) = http(port, "POST", "/api/boards/open", &[], Some(payload.as_bytes()));
+        assert_eq!(status, 200, "reopen {id}: {body}");
+        let opened = task2_json(&body);
+        rev = opened["revision"].as_u64().expect("revision");
+        let nodes_text = opened["graph"]["board_nodes"].to_string();
+        opened_markers.push(nodes_text.contains(&format!("UNIQUE {i} marker")));
+    }
+    let listed_after = get_boards(port);
+    server.shutdown();
+    assert_eq!(listed["boards"].as_array().map(|a| a.len()), Some(3), "three boards after restart: {listed}");
+    assert_eq!(opened_markers, vec![true; 3], "every marker survives reopen");
+    assert_eq!(listed_after["boards"].as_array().map(|a| a.len()), Some(3), "{listed_after}");
+    let _ = std::fs::remove_file(&state_path);
+    let _ = std::fs::remove_dir_all(&boards_dir);
+}
+
+#[test]
+fn ordinary_save_other_board_rejected_and_import_collision_mints_task6_n2_n3() {
+    // N2: an ordinary workspace save for a different board id than
+    // the live board 409s and overwrites nothing. N3: importing a
+    // board whose id is owned by a different archived board mints a
+    // fresh id (the archived edit survives); only an explicit
+    // replace_board write may reuse the archived board's id.
+    let state_path = task2_unique_state_path("task6-n2n3");
+    let boards_dir = boards_dir_of(&state_path);
+    let _ = std::fs::remove_dir_all(&boards_dir);
+    let state_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty", "--out", &state_str], &[]);
+    let port = server.port;
+
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Alpha board goal","revision":0}"#));
+    assert_eq!(status, 200, "{body}");
+    let started = task2_json(&body);
+    let board_a = started["graph"]["id"].as_str().unwrap().to_string();
+    let graph_a0 = started["graph"].clone();
+    let mut rev = started["revision"].as_u64().unwrap();
+    let mut graph_a = graph_a0.clone();
+    task6_add_marker(&mut graph_a, "alpha-edit", "ALPHA-EDIT marker");
+    let payload = serde_json::json!({"graph": graph_a, "revision": rev}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    rev = task2_json(&body)["revision"].as_u64().unwrap();
+
+    let payload = serde_json::json!({"goal": "Bravo board goal", "revision": rev}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let started_b = task2_json(&body);
+    let board_b = started_b["graph"]["id"].as_str().unwrap().to_string();
+    rev = started_b["revision"].as_u64().unwrap();
+    assert_ne!(board_a, board_b);
+
+    // N2: ordinary Keep save carrying board A's graph while B is live.
+    let mut evil = graph_a.clone();
+    task6_add_marker(&mut evil, "evil", "EVIL-OVERWRITE marker");
+    let payload = serde_json::json!({"graph": evil, "revision": rev}).to_string();
+    let (status, _, conflict_body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    let (live_status, _, live_body) = http(port, "GET", "/api/workspace", &[], None);
+    let listed = get_boards(port);
+
+    // N3: re-import the pre-edit copy of A while B is live.
+    let payload = serde_json::json!({"graph": graph_a0, "revision": rev, "reset_session": true}).to_string();
+    let (import_status, _, import_body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    let imported = task2_json(&import_body);
+    let minted_id = imported["graph"]["id"].as_str().unwrap_or("").to_string();
+    rev = imported["revision"].as_u64().unwrap_or(rev);
+
+    // The archived edited A still opens with its edit intact.
+    let payload = serde_json::json!({"id": board_a, "revision": rev}).to_string();
+    let (open_status, _, open_body) = http(port, "POST", "/api/boards/open", &[], Some(payload.as_bytes()));
+    let opened = task2_json(&open_body);
+    rev = opened["revision"].as_u64().unwrap_or(rev);
+    let opened_nodes = opened["graph"]["board_nodes"].to_string();
+
+    // Explicit replacement may reuse A's id over the archived board.
+    let payload = serde_json::json!({"id": board_b, "revision": rev}).to_string();
+    let (_s, _, body) = http(port, "POST", "/api/boards/open", &[], Some(payload.as_bytes()));
+    rev = task2_json(&body)["revision"].as_u64().unwrap_or(rev);
+    let payload = serde_json::json!({"graph": graph_a0, "revision": rev, "reset_session": true, "replace_board": true}).to_string();
+    let (replace_status, _, replace_body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    let replaced_id = task2_json(&replace_body)["graph"]["id"].as_str().unwrap_or("").to_string();
+    server.shutdown();
+
+    assert_eq!(status, 409, "ordinary other-board save must conflict: {conflict_body}");
+    assert!(conflict_body.contains("different board"), "{conflict_body}");
+    assert_eq!(live_status, 200);
+    assert!(live_body.contains(&board_b), "live board changed by rejected save: {live_body}");
+    assert!(!live_body.contains("EVIL-OVERWRITE"), "{live_body}");
+    assert_eq!(listed["boards"].as_array().map(|a| a.len()), Some(2), "{listed}");
+    assert_eq!(import_status, 200, "{import_body}");
+    assert_ne!(minted_id, board_a, "import on collision must mint a fresh id: {import_body}");
+    assert_eq!(open_status, 200, "{open_body}");
+    assert!(opened_nodes.contains("ALPHA-EDIT marker"), "archived edit overwritten by import: {opened_nodes}");
+    assert!(!opened_nodes.contains("EVIL-OVERWRITE"), "{opened_nodes}");
+    assert_eq!(replace_status, 200, "{replace_body}");
+    assert_eq!(replaced_id, board_a, "explicit replacement keeps the board id: {replace_body}");
+    let texts = task6_archive_texts(&state_path, &boards_dir);
+    assert!(texts.iter().all(|(_, t)| !t.contains("EVIL-OVERWRITE")), "rejected save reached disk: {texts:?}");
+    let _ = std::fs::remove_file(&state_path);
+    let _ = std::fs::remove_dir_all(&boards_dir);
+}
+
+#[test]
+fn case_distinct_boards_survive_task6_n3() {
+    // N3: `MapWest` and `mapwest` are distinct boards; their
+    // archives must not overwrite each other on a case-insensitive
+    // filesystem (hashed lowercase filenames).
+    let state_path = task2_unique_state_path("task6-case");
+    let boards_dir = boards_dir_of(&state_path);
+    let _ = std::fs::remove_dir_all(&boards_dir);
+    let state_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty", "--out", &state_str], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Case board base","revision":0}"#));
+    assert_eq!(status, 200, "{body}");
+    let template = task2_json(&body)["graph"].clone();
+    let mut rev = task2_json(&body)["revision"].as_u64().unwrap();
+    let post_named = |port: u16, id: &str, title: &str, marker: &str, rev: &mut u64| {
+        let mut graph = template.clone();
+        graph["id"] = serde_json::json!(id);
+        graph["title"] = serde_json::json!(title);
+        graph["vision_statement"] = serde_json::json!(title);
+        graph["board_nodes"] = serde_json::json!([]);
+        graph["board_messages"] = serde_json::json!([{"by": "me", "body": title}]);
+        task6_add_marker(&mut graph, &format!("marker-{id}"), marker);
+        let payload = serde_json::json!({"graph": graph, "revision": *rev, "reset_session": true}).to_string();
+        let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+        assert_eq!(status, 200, "post {id}: {body}");
+        *rev = task2_json(&body)["revision"].as_u64().unwrap();
+    };
+    post_named(port, "MapWest", "Map West Upper", "WEST-UPPER-MARKER", &mut rev);
+    post_named(port, "mapwest", "Map West Lower", "west-lower-marker", &mut rev);
+    post_named(port, "case-third", "Third Board", "THIRD-MARKER", &mut rev);
+    let listed = get_boards(port);
+    let mut opened: Vec<String> = Vec::new();
+    for id in ["MapWest", "mapwest"] {
+        let payload = serde_json::json!({"id": id, "revision": rev}).to_string();
+        let (status, _, body) = http(port, "POST", "/api/boards/open", &[], Some(payload.as_bytes()));
+        assert_eq!(status, 200, "open {id}: {body}");
+        rev = task2_json(&body)["revision"].as_u64().unwrap();
+        opened.push(task2_json(&body)["graph"]["board_nodes"].to_string());
+    }
+    server.shutdown();
+    let ids: Vec<&str> = listed["boards"].as_array().expect("boards").iter().filter_map(|b| b["id"].as_str()).collect();
+    assert!(ids.contains(&"MapWest") && ids.contains(&"mapwest"), "case-distinct boards listed: {listed}");
+    assert!(opened[0].contains("WEST-UPPER-MARKER") && !opened[0].contains("west-lower-marker"), "MapWest content: {}", opened[0]);
+    assert!(opened[1].contains("west-lower-marker") && !opened[1].contains("WEST-UPPER-MARKER"), "mapwest content: {}", opened[1]);
+    let texts = task6_archive_texts(&state_path, &boards_dir);
+    assert!(texts.iter().any(|(_, t)| t.contains("WEST-UPPER-MARKER")), "upper marker lost: {texts:?}");
+    assert!(texts.iter().any(|(_, t)| t.contains("west-lower-marker")), "lower marker lost: {texts:?}");
+    let _ = std::fs::remove_file(&state_path);
+    let _ = std::fs::remove_dir_all(&boards_dir);
+}
+
+#[test]
+fn guest_link_suspended_after_host_switch_task6_n4() {
+    // N4: a grill-us link bound to the board live when the share
+    // server started is suspended after the host (a separate local
+    // server on the same state file) switches boards: guest reads
+    // 403 with a plain message, and a stale guest submission made
+    // without reloading never lands on the new board.
+    let state_path = task2_unique_state_path("task6-guest");
+    let boards_dir = boards_dir_of(&state_path);
+    let _ = std::fs::remove_dir_all(&boards_dir);
+    let state_str = state_path.to_string_lossy().into_owned();
+    let mut host = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty", "--out", &state_str], &[]);
+    let host_port = host.port;
+    let (status, _, body) = http(host_port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Public garden","revision":0}"#));
+    assert_eq!(status, 200, "{body}");
+    let started = task2_json(&body);
+    let garden_id = started["graph"]["id"].as_str().unwrap().to_string();
+    let rev = started["revision"].as_u64().unwrap();
+
+    let mut guest_server = Server::spawn(&["share", &state_str, "--mode", "grill-us", "--tunnel", "none", "--port", "0", "--provider", "mock"], &[]);
+    let guest_port = guest_server.port;
+    let token = guest_server.token();
+    let auth = [("X-Prospector-Token", token.as_str())];
+    let (before_status, _, before_body) = http(guest_port, "GET", "/api/workspace", &auth, None);
+    let (proposal_status, _, _) = http(guest_port, "POST", "/api/guest-proposals", &auth, Some(br#"{"answer":"Use our public garden"}"#));
+
+    // Host switches to a different board on the local server.
+    let payload = serde_json::json!({"goal": "Orchard private", "revision": rev}).to_string();
+    let (switch_status, _, switch_body) = http(host_port, "POST", "/api/session/start", &[], Some(payload.as_bytes()));
+    let orchard_id = task2_json(&switch_body)["graph"]["id"].as_str().unwrap_or("").to_string();
+
+    // Stale guest tab: reads + a submission attempt without reload.
+    let (read_status, _, read_body) = http(guest_port, "GET", "/api/workspace", &auth, None);
+    let (graph_status, _, graph_body) = http(guest_port, "GET", "/api/graph", &auth, None);
+    let (stale_status, _, stale_body) = http(guest_port, "POST", "/api/guest-proposals", &auth, Some(br#"{"answer":"Stale guest sentence"}"#));
+    let (host_status, _, host_body) = http(host_port, "GET", "/api/workspace", &[], None);
+    guest_server.shutdown();
+    host.shutdown();
+
+    assert_eq!(before_status, 200, "guest read before switch: {before_body}");
+    assert_eq!(proposal_status, 201, "guest proposal before switch must queue");
+    assert_eq!(switch_status, 200, "{switch_body}");
+    assert_ne!(garden_id, orchard_id);
+    assert_eq!(read_status, 403, "guest read after switch: {read_body}");
+    assert!(read_body.contains("no longer the open board"), "{read_body}");
+    assert!(!read_body.contains("Orchard private"), "guest must not read the new board: {read_body}");
+    assert_eq!(graph_status, 403, "{graph_body}");
+    assert_eq!(stale_status, 403, "stale submission must be rejected: {stale_body}");
+    assert!(stale_body.contains("no longer the open board"), "{stale_body}");
+    assert_eq!(host_status, 200, "{host_body}");
+    assert!(!host_body.contains("Stale guest sentence"), "stale submission landed on the new board: {host_body}");
+    let _ = std::fs::remove_file(&state_path);
+    let _ = std::fs::remove_dir_all(&boards_dir);
+}
