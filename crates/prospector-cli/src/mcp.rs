@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use prospector_core::brain::{BrainStore, validate_scope};
 use prospector_core::compilers::{OutputFormat, compile_agent_bundle, compile_human_report, render_output_format};
 use prospector_core::elicitation::{
-    ElicitationSessionState, apply_turn, build_turn0_prompt_with_priors,
+    ElicitationSessionState, apply_turn, build_final_turn_prompt, build_turn0_prompt_with_priors,
     build_turn_prompt, init_session, seed_session_graph,
 };
 use prospector_core::models::ProspectGraph;
@@ -263,7 +263,7 @@ impl McpServer {
             brain_entries = entries;
         }
 
-        let provider = make_mcp_provider(args, None, false, false).map_err(|e| (-32602, e))?;
+        let provider = make_mcp_provider(args, None, false, false, None).map_err(|e| (-32602, e))?;
         let model = provider.model.clone();
         let prompt = build_turn0_prompt_with_priors(&goal, &canonical, pack.as_ref(), &brain_entries);
         let seed_graph = seed_session_graph(pack.as_ref(), &canonical, &goal);
@@ -285,6 +285,7 @@ impl McpServer {
         state.base_url = provider.base_url();
         state.tool_calling = provider.tool_calling;
         state.pointwise = provider.pointwise;
+        state.thinking = provider.thinking.clone();
 
         let session_id = format!("sess-{}", self.next_session_id);
         self.next_session_id += 1;
@@ -312,7 +313,7 @@ impl McpServer {
         // The session was removed from the store by `take_session`; every
         // fallible step below must put it back on error, or a single bad
         // provider/bundle/LLM call would silently destroy the session.
-        let provider = match make_mcp_provider(args, fallback.as_deref(), state.tool_calling, state.pointwise) {
+        let provider = match make_mcp_provider(args, fallback.as_deref(), state.tool_calling, state.pointwise, state.thinking.clone()) {
             Ok(p) => p,
             Err(e) => {
                 self.sessions.insert(session_id, state);
@@ -330,7 +331,12 @@ impl McpServer {
         if let Some(n) = bundle_size {
             state.probe_bundle_size = n;
         }
-        let prompt = build_turn_prompt(&state, &answer);
+        // Iteration 6: MCP `final_turn`/`no_questions` extracts only the
+        // final facts (no ASK generation, no pointwise Call 2).
+        let final_turn = args.get("final_turn").or_else(|| args.get("no_questions")).and_then(|v| v.as_bool()).unwrap_or(false)
+            || args.get("finalTurn").and_then(|v| v.as_bool()).unwrap_or(false);
+        let provider = provider.with_no_questions(final_turn);
+        let prompt = if final_turn { build_final_turn_prompt(&state, &answer) } else { build_turn_prompt(&state, &answer) };
         let diff = match provider.complete_atomic_or_diff_with_state(&prompt, &state.graph, Some(&state)) {
             Ok(d) => d,
             Err(e) => {
@@ -344,6 +350,7 @@ impl McpServer {
         state.base_url = provider.base_url().or_else(|| state.base_url.clone());
         state.tool_calling = provider.tool_calling;
         state.pointwise = provider.pointwise;
+        state.thinking = provider.thinking.clone();
         let payload = session_payload(session_id.clone(), &state);
         self.sessions.insert(session_id, state);
         Self::tool_ok(payload)
@@ -520,7 +527,7 @@ fn state_arg(args: &Value) -> Result<ElicitationSessionState, (i64, String)> {
     Err((-32602, "invalid or missing 'state' (expected ElicitationSessionState JSON)".to_string()))
 }
 
-fn make_mcp_provider(args: &Value, fallback_provider: Option<&str>, fallback_tool_calling: bool, fallback_pointwise: bool) -> Result<LlmProvider, String> {
+fn make_mcp_provider(args: &Value, fallback_provider: Option<&str>, fallback_tool_calling: bool, fallback_pointwise: bool, fallback_thinking: Option<String>) -> Result<LlmProvider, String> {
     // MCP defaults to the offline `mock` provider so a bare tools/call never
     // hangs waiting on an external subscription CLI; pass provider="pi" etc.
     // to drive a real subscription, mirroring the session CLI flags.
@@ -539,6 +546,11 @@ fn make_mcp_provider(args: &Value, fallback_provider: Option<&str>, fallback_too
         LlmProvider::new_with(&provider_raw, model, base_url, api_key)?
     };
     provider.tool_calling = provider.tool_calling || tool_calling;
+    // Explicit MCP `thinking` overrides env/state; invalid values are
+    // ignored by the bridge (per-phase defaults then apply).
+    let thinking_arg = str_arg(args, &["thinking"]);
+    let thinking = thinking_arg.or_else(|| provider.thinking.clone()).or(fallback_thinking);
+    provider = provider.with_thinking(thinking);
     // Explicit MCP `pointwise` (including false) overrides auto-detection.
     provider.pointwise = match args.get("pointwise") {
         Some(v) => v.as_bool().or_else(|| v.as_str().map(|sv| matches!(sv.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))).unwrap_or(false),

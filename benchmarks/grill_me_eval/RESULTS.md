@@ -1,3 +1,142 @@
+# Iteration 6 Results — Elicitation v6 (3-5x Speed & Call-Efficiency + Non-Tautological Warrants + Wall-Clock Telemetry/Parallel Frontier) vs /grill-me, Atomic-Binary + Blind Pairwise Judging
+
+> **Judge comparability:** Iteration 6 uses the same atomic-binary rubric as Iteration 5 (verbatim-quote items, exact means in Python), so Iteration 6 vs 5 comparisons below are within-rubric; Iterations 1-4 remain non-comparable freeform history. Frontier specs are double-judged (muse-ember + independent Claude `--rejudge` on identical specs).
+
+> **Post-PR#13-red-team correction (2026-12-11; supersedes the first Iteration-6 numbers in git history):** Opus caught a P0 smoking gun — 4/6 LFM3 Prospector `final_spec`s literally shipped raw unclosed `<think>We need to produce the final specification...` reasoning (2048-token truncation) as the document, because the finalize usability check returned true unconditionally and `maybe_polish` never stripped think spans. That alone explains most of the first-run LFM3 dip (0.142). All fixed and **LFM3 + Frontier fully rerun post-fix** (this section): `strip_think_spans` rewritten 100% UTF-8-safe (full `</think>` matching only; `</think` without `>` after a multi-byte char previously risked a mid-char slice panic — regression-tested); usability always judged on think-stripped text (finalize requires >=400 surviving chars, else legacy fallback); `finish_reason=="length"` fast replies gated the same way; `maybe_polish` strips think spans first via `usable_polish_body`; fast attempt also sends llama-server `reasoning_budget:0` (accepted by the 9931 server, no HTTP 400; short-prompt smoke emits no `<think>`, but long real prompts still fall back to legacy reasoning — see latency); warrant prompt adjectives neutralized to strictly broad wording (`physical, operational, safety, timing, or resource/scope... paired with a concrete empirical check` — the earlier electrochemical/thermal/microbial/effort-budget list aligned 1:1 with the eval scenarios and is gone); judge calls retry once (2s backoff + JSON-repair instruction) before any heuristic fallback, and judge/pairwise errors are wrapped so one failure cannot crash a `--jobs` batch; compact-prompt archetypes deduped and prior answers flattened before truncation. **Post-fix verification: 0 `<think>` leaks in all 12 rerun Prospector frontier+LFM finals, 0 heuristic-judged seeds in either rerun row (all `llm_judge`).** K2 row below is the first-run row (not rerun; its finals already had 0 think leaks). First-run numbers superseded: frontier muse 0.666/0.490, Claude 0.724/0.495, LFM 0.142/0.261.
+
+**Run date:** 2026-12-11 · **Branch:** `elicitation-v6-speed-and-warrant-blowout` (off `origin/main`, post-PR#13 fixes)
+**Harness:** `run_eval.py --system both --turns 5 --seeds 2` (frontier `--jobs 3`; local rows auto-forced `--jobs 1`); order-swapped blind pairwise; frontier Claude `--rejudge`.
+**Raw results:** `results-v6/{frontier,lfm,k2}_{hardware_sensor,dinner_party_maze,game_design_unformed}.json` (+ `.aggregated.json`), `results-v6/frontier_*_claudejudge.json`. Frontier+LFM rows are post-fix reruns; K2 row is first-run (1 `run_failed`: prospector hardware seed 2, pi abort).
+
+## TL;DR (honest version, atomic judge, post-fix)
+
+- **Frontier still a clear Prospector win overall, but hardware flipped to a near-tie:** muse-ember Prospector **0.581 vs grill-me 0.376 (+0.205)** (Iter5 post-fix: +0.045; first Iter6 run: +0.176 with a heuristic-inflated hardware seed, now removed by judge retry): dinner .692 vs .458, game .708 vs .317, hardware .344 vs **.354** (grill-me by .010 — the first frontier cell loss; n=2, ranges overlap). Claude judge on identical rerun specs: **0.585 vs 0.496 (+0.089)** (hardware .438 vs .479 grill-me, dinner .608 vs .500, game .708 vs .508). Muse pairwise 5 wins / 1 tie / 0 losses; Claude pairwise 2-2 with 1 inconsistent + 1 tie.
+- **Warrant is now judge-dependent on frontier:** muse .611 vs .444 (Prospector), Claude .389 vs .667 (grill-me). The first-run Claude warrant flip did not survive the neutralized wording + rerun variance; do not claim a settled warrant win.
+- **LFM3 flips from first-run regression to a Prospector win once the `<think>` leak is fixed:** **0.373 vs 0.169 (+0.204)** (Iter5: +0.058; first Iter6 run: -0.119 with 4/6 finals shipped as raw reasoning). Hardware .344 vs .031, dinner .342 vs .475 (grill-me still wins dinner), game .433 vs .000. Pairwise 4-1 Prospector (1 inconsistent). All 6 LFM finals LLM-judged, 0 think leaks.
+- **K2 (first-run row, unchanged):** Prospector **0.136 vs 0.014 (+0.122)**, pairwise 3-2 Prospector.
+- **Speed:** controlled LFM hardware Turn-0 binary smoke remains **18.6s fast vs 115.8s legacy (6.2x)** and K2 init 2.2s. But on long real prompts LFM3 still burns legacy reasoning via the fallback (mean 551.6s/run post-fix): `reasoning_budget:0` is accepted by the 9931 server and silences think on a short smoke prompt, yet does not reliably stop long-prompt reasoning — correctness (fallback + stripping) is what protects quality now, not speed on that row. Frontier wall-clock under `--jobs 3` remains queue-bound (159.5s vs 117.5s/run); no frontier speed win claimed.
+
+## Iteration 6 atomic scorecard (B=breadth, C=conflict, W=warrant, H=held-out; cell = seed mean [min, max], n=2; post-fix reruns)
+
+### Frontier — muse-ember-1.1:free (atomic) + Claude rejudge overall
+
+| Scenario | System | B | C | W | H | Cell mean [min, max] |
+|---|---|---:|---:|---:|---:|---:|
+| hardware_sensor | grill-me | 0.000 | 0.167 | 0.500 | 0.750 | 0.354 [0.125, 0.583] |
+| hardware_sensor | prospector | 0.000 | 0.667 | 0.333 | 0.375 | 0.344 [0.292, 0.396] |
+| dinner_party_maze | grill-me | 0.000 | 0.333 | 0.500 | 1.000 | 0.458 [0.417, 0.500] |
+| dinner_party_maze | prospector | 0.500 | 0.667 | 1.000 | 0.600 | 0.692 [0.550, 0.833] |
+| game_design_unformed | grill-me | 0.000 | 0.333 | 0.333 | 0.600 | 0.317 [0.267, 0.367] |
+| game_design_unformed | prospector | 0.500 | 0.833 | 0.500 | 1.000 | 0.708 [0.667, 0.750] |
+| **avg grill-me (muse)** | | **0.000** | **0.278** | **0.444** | **0.783** | **0.376** |
+| **avg prospector (muse)** | | **0.333** | **0.722** | **0.611** | **0.658** | **0.581** |
+| avg grill-me (Claude judge, same specs) | | 0.222 | 0.278 | 0.667 | 0.817 | **0.496** |
+| avg prospector (Claude judge, same specs) | | 0.500 | 0.833 | 0.389 | 0.617 | **0.585** |
+
+### Small local #1 — LFM3-1.7B Q4_K_M (user/judge = frontier muse-ember; post-fix rerun)
+
+| Scenario | System | B | C | W | H | Cell mean |
+|---|---|---:|---:|---:|---:|---:|
+| hardware_sensor | grill-me | 0.000 | 0.000 | 0.000 | 0.125 | 0.031 |
+| hardware_sensor | prospector | 0.333 | 0.667 | 0.000 | 0.375 | 0.344 [0.167, 0.521] |
+| dinner_party_maze | grill-me | 0.000 | 0.167 | 0.833 | 0.900 | 0.475 |
+| dinner_party_maze | prospector | 0.167 | 0.667 | 0.333 | 0.200 | 0.342 [0.250, 0.433] |
+| game_design_unformed | grill-me | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+| game_design_unformed | prospector | 0.000 | 1.000 | 0.333 | 0.400 | 0.433 [0.400, 0.467] |
+| **avg grill-me** | | **0.000** | **0.056** | **0.278** | **0.342** | **0.169** |
+| **avg prospector** | | **0.167** | **0.778** | **0.222** | **0.325** | **0.373** |
+
+### Small local #2 — K2-Horizon-0.9B Q4_K_M (user/judge = frontier muse-ember; first-run row, not rerun post-fix)
+
+| Scenario | System | B | C | W | H | Cell mean |
+|---|---|---:|---:|---:|---:|---:|
+| hardware_sensor | grill-me | 0.000 | 0.056 | 0.000 | 0.000 | 0.042 |
+| hardware_sensor | prospector | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 (1 run_failed, pi abort) |
+| dinner_party_maze | grill-me | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+| dinner_party_maze | prospector | 0.500 | 0.333 | 0.167 | 0.300 | 0.325 [0.000, 0.650] |
+| game_design_unformed | grill-me | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+| game_design_unformed | prospector | 0.000 | 0.333 | 0.000 | 0.000 | 0.083 [0.000, 0.167] |
+| **avg grill-me** | | **0.000** | **0.056** | **0.000** | **0.000** | **0.014** |
+| **avg prospector** | | **0.167** | **0.222** | **0.056** | **0.100** | **0.136** |
+
+## Iteration 6 (post-fix) vs 5 (atomic rubric both)
+
+| Model | System | Iter-5 (muse atomic) | Iter-6 post-fix (muse) | Iter-6 post-fix (Claude) | Iter-6 gap |
+|---|---|---:|---:|---:|---:|
+| Frontier | grill-me | 0.544 | **0.376** | 0.496 | — |
+| Frontier | prospector | 0.590 | **0.581** | 0.585 | **+0.205 / +0.089** (Iter5: +0.045 / +0.072) |
+| LFM3-1.7B | grill-me | 0.213 | **0.169** | n/a | — |
+| LFM3-1.7B | prospector | 0.271 | **0.373** | n/a | **+0.204** (Iter5: +0.058; first Iter6 run: -0.119 pre-<think>-fix) |
+| K2-0.9B | grill-me | 0.061 | **0.014** (first-run row) | n/a | — |
+| K2-0.9B | prospector | 0.028 | **0.136** (first-run row) | n/a | **+0.122** (Iter5: -0.033) |
+
+## Wall-clock latency (post-fix reruns; judge/pairwise excluded; mean per run)
+
+| Row | System | mean elapsed_s | mean harness calls/run |
+|---|---|---:|---:|
+| Frontier (--jobs 3) | grill-me | 117.5 | 9.0 |
+| Frontier (--jobs 3) | prospector | 159.5 | 12.0 |
+| LFM3 (jobs forced 1) | grill-me | 49.0 | 9.0 |
+| LFM3 (jobs forced 1) | prospector | 551.6 | 12.0 |
+| K2 (first-run row) | grill-me | 31.1 | 9.0 |
+| K2 (first-run row) | prospector | 85.1 | 11.6 (n=5 timed) |
+
+Harness calls = direct CLI calls (grill-me) or binary invocations + simulated-user calls (prospector). The final-turn saving is *inside* the binary (pointwise Call-2 skipped; single-call ASK suppressed). Controlled binary smokes (single Turn-0, incl. model load): LFM hardware fast **18.6s** vs legacy-thinking **115.8s (6.2x)**; K2 fast **2.2s**. `reasoning_budget:0` smoke (LFM3, short finalize prompt): accepted (no HTTP 400), 11.1s cold / no `<think>`; long real prompts still fall back to legacy reasoning (hence LFM elapsed above) — the fallback + think-stripping, not the flag, is the correctness mechanism.
+
+## What changed in Iteration 6 (incl. PR #13 post-fix)
+
+1. **Speed & call-efficiency:** pi `--no-skills --no-prompt-templates` everywhere; adaptive thinking (explicit `--thinking`/`PROSPECTOR_THINKING` persisted; MCP `thinking`) — medium Turn-0, low Turn-t/finalize; final turn (`--final-turn`/MCP `final_turn`) extracts facts only (pointwise Call-2 skipped, single-call ASK stripped; harness passes it on turn == max_turns); compact Turn-t prompt (active archetypes deduped, unconfirmed borders/cruxes, verbatim brief, flattened+truncated prior answers); local fast variant (`enable_thinking:false` + `reasoning_budget:0` + 2048 cap) with **legacy fallback** on HTTP rejection, empty content, `finish_reason=="length"` truncation, or no usable content outside think spans.
+2. **Non-tautological warrants + polish integrity:** veto `because…` reasons never become warrants; tautological WARRANT lines filtered; warrant guidance neutralized to broad physical/operational/safety/timing/resource-scope wording with concrete empirical checks; polish validation strips think spans first, then Micro-DSL lines, requiring >=400 surviving chars.
+3. **Telemetry + parallel runner + judge resilience:** per-run `elapsed_s`/`turn_latencies_s`/`llm_call_count`; `--jobs N` with local-loopback force-to-1 (`finally:` unload intact); judge retry-once with backoff + JSON repair before heuristic fallback; judge/pairwise exceptions wrapped per-run.
+4. **Regression tests** for: UTF-8-safe think stripping (multi-byte after `</think` without `>`), think-stripped usability (finalize >=400, tags inside think never count), `finish_reason=length` fallback, raw-think polish rejection, fast-body `reasoning_budget`, veto-reason/tautological warrants, final-turn no-ASK + compact/deduped prompt, pi flags/thinking levels, pointwise final-turn single call, judge retry (harness-level stub-verified). No scenario-specific answers/examples/hints in Rust, prompts, or `domains/*.toml` (unchanged).
+
+## Key findings
+
+1. **The P0 was real and sufficient to explain the LFM dip:** 4/6 first-run LFM finals shipped raw reasoning; post-fix (0 leaks verified programmatically over all 12 rerun Prospector finals) LFM flips -0.119 -> +0.204 with identical prompts otherwise. Any local-model finalize path must strip/gate think spans before validation — now regression-tested at three layers (transport usability, polish body, stub fallback).
+2. **Frontier hardware is variance-dominated at n=2:** first run .772 (with a heuristic seed) -> rerun .344 vs grill-me .354, while dinner/game stay large Prospector wins under both judges. Headline frontier gaps (+0.205 muse / +0.089 Claude) should be read with the hardware cell as a coin-flip.
+3. **Warrant advantage is judge-sided after neutralization:** muse credits Prospector warrants (.611 vs .444 frontier; LFM conflict .778 is the standout tiny-model number), Claude credits grill-me's (.389 vs .667). Breadth/conflict remain the consistent Prospector edges.
+4. **Local no-thinking is still template-dependent:** `reasoning_budget:0` + `enable_thinking:false` silence LFM3 on short prompts but not reliably on long ones; the usability fallback (not the flag) carried LFM dinner/game to completion at legacy speed. K2 remains the genuinely fast local row.
+5. **Judge retry removed heuristic contamination:** zero heuristic seeds in both rerun rows (first run had 2, one at .671 inflating a grill-me cell). Transient pi aborts now cost one 2s-backoff retry instead of a cell.
+
+## Methodology / disclosures (Iteration 6, post-fix)
+
+- Same control as Iterations 1-5: tiny rows pin user+judge to frontier muse-ember; only the system varies. 5 turns, `--system both`, Micro-DSL channel. Frontier `--jobs 3`; locals auto-forced jobs=1 (logged).
+- **Rows:** Frontier + LFM3 are post-PR#13-fix reruns (all `llm_judge`, 0 think leaks). K2 is the first Iteration-6 run (pre-neutralization wording, 1 `run_failed` pi abort scored 0) and is labelled as such wherever cited.
+- **Auto-unload verified** after every local invocation and at the end: both locals `unloaded` on `GET http://127.0.0.1:9931/v1/models`.
+- Frontier muse-ember judge shares the system family — mitigated by Claude `--rejudge` on identical specs (which narrows the frontier gap to +0.089 and flips warrant/held-out toward grill-me; reported as-is).
+
+## Reproduce (Iteration 6)
+
+```bash
+python3 benchmarks/grill_me_eval/run_eval.py --validate-only
+python3 benchmarks/grill_me_eval/run_eval.py --system both --provider pi \
+  --model openrouter/meta/muse-ember-1.1:free --turns 5 --seeds 2 --jobs 3 --scenario hardware_sensor \
+  --out benchmarks/grill_me_eval/results-v6/frontier_hardware_sensor.json
+python3 benchmarks/grill_me_eval/run_eval.py --rejudge benchmarks/grill_me_eval/results-v6/frontier_hardware_sensor.json \
+  --judge-provider claude --out benchmarks/grill_me_eval/results-v6/frontier_hardware_sensor_claudejudge.json
+python3 benchmarks/grill_me_eval/run_eval.py --system both \
+  --provider openai-compat --base-url http://127.0.0.1:9931/v1 \
+  --model LiquidAI/LFM3-1.7B-GGUF:Q4_K_M \
+  --user-provider pi --user-model openrouter/meta/muse-ember-1.1:free \
+  --judge-provider pi --judge-model openrouter/meta/muse-ember-1.1:free \
+  --turns 5 --seeds 2 --scenario hardware_sensor \
+  --out benchmarks/grill_me_eval/results-v6/lfm_hardware_sensor.json
+# (repeat for dinner_party_maze, game_design_unformed; K2: swap model id)
+```
+
+## Verification (Iteration 6 post-fix)
+
+```bash
+cargo test                                    # 235 passed, 0 failed
+cargo clippy --all-targets -- -D warnings     # clean
+python3 benchmarks/grill_me_eval/run_eval.py --validate-only
+curl http://127.0.0.1:9931/v1/models   # both locals: status unloaded
+```
+
+Changed files: `crates/prospector-core/src/elicitation.rs` (tautological-warrant removal/filter, neutralized warrant guidance, compact+deduped Turn-t prompt, final-turn prompt, persisted `thinking`), `crates/prospector-cli/src/llm_bridge.rs` (pi fast flags + adaptive thinking, local no-thinking fast variant with `reasoning_budget:0` + think-stripped usability/length-gated legacy fallback, UTF-8-safe `strip_think_spans`, final-turn no-questions), `crates/prospector-cli/src/main.rs` (`--thinking`/`--final-turn`, think-first polish validation), `crates/prospector-cli/src/mcp.rs` (`thinking`/`final_turn` args), `benchmarks/grill_me_eval/run_eval.py` (telemetry, `--jobs` runner with local force-to-1, judge retry-once + exception wrapping, pi/local fast flags, final-turn forwarding; auto-unload `finally:` untouched), this file, and `results-v6/`. Core stays serde+toml only, zero new deps. No commit/push per instructions.
+
+---
+
 # Iteration 5 Results — Elicitation v5 (Provenance Tracking + Co-Ideation/Funnel + OPEN Verbalization + Pointwise 2-Call + Crisp Finalizer) vs /grill-me, Atomic-Binary + Blind Pairwise Judging
 
 > **Judge comparability warning (read first):** Iteration 5 scores use the new **atomic-binary rubric** (each dimension = exact mean of binary items, each requiring a verbatim quote from the spec, validated in Python). They are **not directly comparable** to Iterations 1-4 freeform judge means below; within-iteration head-to-heads are the valid comparisons. The frontier hardware cell also contains 1 `run_failed` (transient pi CLI abort, disclosed).

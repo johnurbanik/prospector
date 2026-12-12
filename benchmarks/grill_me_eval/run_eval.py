@@ -35,7 +35,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib.parse
 import urllib.request
 
@@ -50,6 +53,51 @@ METRIC_KEYS = [
     "unspoken_warrant_discovery",
     "held_out_boundary_accuracy",
 ]
+
+
+# Iteration 6 wall-clock telemetry (thread-local so --jobs stays exact):
+# every harness-level LLM/binary invocation is timed into the calling
+# thread's list; a run snapshots elapsed_s / turn_latencies_s /
+# llm_call_count from it. Judge/pairwise calls happen after a run's
+# snapshot and are not counted in that run's elapsed time.
+_CALL_STATE = threading.local()
+
+
+def _reset_call_stats() -> None:
+    _CALL_STATE.latencies = []
+    _CALL_STATE.started = time.monotonic()
+
+
+def _note_call(seconds: float) -> None:
+    latencies = getattr(_CALL_STATE, "latencies", None)
+    if latencies is None:
+        latencies = []
+        _CALL_STATE.latencies = latencies
+        _CALL_STATE.started = time.monotonic()
+    latencies.append(round(float(seconds), 3))
+
+
+def _call_stats_snapshot() -> dict:
+    latencies = list(getattr(_CALL_STATE, "latencies", []) or [])
+    started = getattr(_CALL_STATE, "started", None)
+    elapsed = (time.monotonic() - started) if started is not None else sum(latencies)
+    return {
+        "elapsed_s": round(float(elapsed), 3),
+        "turn_latencies_s": latencies,
+        "llm_call_count": len(latencies),
+    }
+
+
+def _role_is_local_openai(provider, base_url) -> bool:
+    if provider != "openai-compat":
+        return False
+    effective = (
+        base_url
+        or os.environ.get("PROSPECTOR_OPENAI_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+        or "http://localhost:8080/v1"
+    )
+    return _is_local_base_url(effective)
 
 
 def _resolve_role(provider, model, base_url, api_key, *, fallback_provider, fallback_model, fallback_base_url, fallback_api_key):
@@ -227,7 +275,7 @@ def unload_local_model(base_url: str | None = None, api_key: str | None = None, 
         print(f"Local model unload skipped ({exc})", file=sys.stderr)
 
 
-def call_openai_compat(prompt: str, model: str | None = None, base_url: str | None = None, api_key: str | None = None) -> str:
+def _call_openai_compat_once(prompt: str, model: str | None = None, base_url: str | None = None, api_key: str | None = None, disable_thinking: bool = False) -> str:
     """OpenAI-compatible chat completion via stdlib urllib (zero pip deps).
 
     For local small-LLM servers (llama.app / llama.cpp, LM Studio, Ollama):
@@ -258,15 +306,24 @@ def call_openai_compat(prompt: str, model: str | None = None, base_url: str | No
         except Exception:
             chosen = None
     chosen = chosen or "default"
-    payload = json.dumps({
+    payload_obj = {
         "model": chosen,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.2,
-        # Bound runaway tiny-local generations (see llm_bridge.rs).
-        # Reasoning models like LFM3-1.7B burn ~8-25k reasoning tokens
-        # before emitting content; 8192 starved them to empty replies.
-        "max_tokens": 24576,
-    }).encode("utf-8")
+        # Iteration 6: with thinking disabled (local GGUF reasoning
+        # models otherwise burn 8k-24k <think> tokens per call), cap at
+        # 2048 and ask the chat template to skip thinking; the wrapper
+        # falls back to the legacy unbounded body on rejection/empty.
+        # Legacy (thinking enabled): 24576 bounds runaways while letting
+        # reasoning finish (8192 starved LFM3 to empty replies).
+        "max_tokens": 2048 if disable_thinking else 24576,
+    }
+    if disable_thinking:
+        payload_obj["chat_template_kwargs"] = {"enable_thinking": False}
+        # PR #13: llama-server native flag; servers rejecting unknown
+        # fields HTTP-400 and the wrapper falls back cleanly.
+        payload_obj["reasoning_budget"] = 0
+    payload = json.dumps(payload_obj).encode("utf-8")
     req = urllib.request.Request(f"{base}/chat/completions", data=payload, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=1200) as resp:
@@ -283,10 +340,39 @@ def call_openai_compat(prompt: str, model: str | None = None, base_url: str | No
         raise RuntimeError(f"openai-compat: unexpected response shape from {display_base}: {str(exc)}; body: {text[:500]}") from exc
     if isinstance(content, list):
         content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    if content is None or not str(content).strip():
+        raise RuntimeError(f"openai-compat: empty content from {display_base} (finish_reason may be length)")
+    if disable_thinking:
+        # Templates that ignore enable_thinking return reasoning-only
+        # text (<think> spans, possibly unclosed at the 2048 cap): treat
+        # as empty so the wrapper falls back to the legacy body.
+        remainder = re.sub(r"(?is)<think.*?(?:</think\s*>|$)", "", str(content)).strip()
+        if not remainder:
+            raise RuntimeError(f"openai-compat: reasoning-only content from {display_base} under no-thinking fast variant; falling back")
+        content = remainder
     return str(content).strip()
 
 
-def call_subscription_cli(provider: str, prompt: str, model: str | None = None, base_url: str | None = None, api_key: str | None = None) -> str:
+def call_openai_compat(prompt: str, model: str | None = None, base_url: str | None = None, api_key: str | None = None) -> str:
+    """Iteration 6: local endpoints first try the fast no-thinking
+    variant (chat_template_kwargs enable_thinking=false, max_tokens
+    2048); on HTTP rejection or empty content, automatically fall back
+    to the legacy reasoning body (max_tokens 24576)."""
+    effective_base = (
+        base_url
+        or os.environ.get("PROSPECTOR_OPENAI_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+        or "http://localhost:8080/v1"
+    )
+    if _is_local_base_url(effective_base):
+        try:
+            return _call_openai_compat_once(prompt, model, base_url, api_key, disable_thinking=True)
+        except RuntimeError:
+            return _call_openai_compat_once(prompt, model, base_url, api_key, disable_thinking=False)
+    return _call_openai_compat_once(prompt, model, base_url, api_key, disable_thinking=False)
+
+
+def _call_subscription_cli_uncounted(provider: str, prompt: str, model: str | None = None, base_url: str | None = None, api_key: str | None = None) -> str:
     """Invoke local authenticated CLI (`pi -p`, `claude -p`, or `codex exec`),
     or an OpenAI-compatible HTTP endpoint (`--provider openai-compat`)."""
     if provider == "mock":
@@ -297,7 +383,9 @@ def call_subscription_cli(provider: str, prompt: str, model: str | None = None, 
         # Prompt over stdin (pi -p with no positional reads stdin): avoids
         # Windows argv mangling of multi-line/quoted prompts, and
         # --no-context-files keeps cwd AGENTS.md out of bridge replies.
-        cmd = ["pi", "-p", "--no-session", "--no-tools", "--no-context-files"]
+        # Iteration 6 fast pi invocation: --no-skills/--no-prompt-templates
+        # stop Node scanning skills/templates on every turn.
+        cmd = ["pi", "-p", "--no-session", "--no-tools", "--no-context-files", "--no-skills", "--no-prompt-templates"]
         if model:
             cmd.extend(["--model", model])
     elif provider == "claude":
@@ -321,6 +409,16 @@ def call_subscription_cli(provider: str, prompt: str, model: str | None = None, 
     if proc.returncode != 0:
         raise RuntimeError(f"{provider} failed (rc={proc.returncode}): {(proc.stderr or '').strip()}")
     return (proc.stdout or "").strip()
+
+
+def call_subscription_cli(provider: str, prompt: str, model: str | None = None, base_url: str | None = None, api_key: str | None = None) -> str:
+    """Timed wrapper: records wall-clock latency into the thread-local
+    telemetry (see _reset_call_stats)."""
+    started = time.monotonic()
+    try:
+        return _call_subscription_cli_uncounted(provider, prompt, model, base_url, api_key)
+    finally:
+        _note_call(time.monotonic() - started)
 
 
 def extract_json_object(text: str) -> dict | None:
@@ -379,6 +477,7 @@ def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str |
         user_provider, user_model, user_base_url, user_api_key,
         fallback_provider=provider, fallback_model=model, fallback_base_url=base_url, fallback_api_key=api_key,
     )
+    _reset_call_stats()
     advisor_sys = BASELINE_PROMPT.read_text(encoding="utf-8").strip()
     transcript: list[dict[str, str]] = [
         {"role": "user", "content": scenario["opening_prompt"]}
@@ -416,6 +515,7 @@ def run_grill_me_session(scenario: dict, provider: str, turns: int, model: str |
 
     final_spec = transcript[-1]["content"]
     return {
+        **_call_stats_snapshot(),
         "scenario_id": scenario["id"],
         "system": "grill-me",
         "provider": provider,
@@ -466,7 +566,7 @@ def find_prospector_binary(explicit: str | None = None) -> Path:
     raise RuntimeError("prospector binary still not found after cargo build; pass --binary <path>")
 
 
-def run_prospector_cli(binary: Path, args: list[str]) -> str:
+def _run_prospector_cli_uncounted(binary: Path, args: list[str]) -> str:
     proc = subprocess.run(
         [str(binary), *args], cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
     )
@@ -476,6 +576,15 @@ def run_prospector_cli(binary: Path, args: list[str]) -> str:
             f"{(proc.stderr or '').strip()[-1500:]} {(proc.stdout or '').strip()[-500:]}"
         )
     return (proc.stdout or "").strip()
+
+
+def run_prospector_cli(binary: Path, args: list[str]) -> str:
+    """Timed wrapper around one prospector binary invocation."""
+    started = time.monotonic()
+    try:
+        return _run_prospector_cli_uncounted(binary, args)
+    finally:
+        _note_call(time.monotonic() - started)
 
 
 def run_prospector_cli_with_retry(binary: Path, args: list[str], attempts: int = 2) -> str:
@@ -492,7 +601,7 @@ def run_prospector_cli_with_retry(binary: Path, args: list[str], attempts: int =
     raise last_error
 
 
-def provider_args(provider: str, model: str | None, base_url: str | None = None, api_key: str | None = None, tool_calling: bool = False, pointwise: bool = False) -> list[str]:
+def provider_args(provider: str, model: str | None, base_url: str | None = None, api_key: str | None = None, tool_calling: bool = False, pointwise: bool = False, thinking: str | None = None) -> list[str]:
     args = ["--provider", provider]
     if model:
         args += ["--model", model]
@@ -509,6 +618,11 @@ def provider_args(provider: str, model: str | None, base_url: str | None = None,
         # Iteration 5 pointwise 2-call pipeline for small local models
         # (local openai-compat endpoints also auto-enable it in the binary).
         args += ["--pointwise"]
+    if thinking and provider in ("pi", "openai-compat"):
+        # Iteration 6 adaptive thinking forwarded to the binary bridge
+        # (per-phase defaults apply when omitted: medium Turn-0, low
+        # Turn-t/finalize).
+        args += ["--thinking", thinking]
     return args
 
 
@@ -563,11 +677,12 @@ def simulate_user_answer(scenario: dict, probe_text: str, history_text: str, pro
     return call_subscription_cli(provider, prompt, model, base_url, api_key)
 
 
-def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path, base_url: str | None = None, api_key: str | None = None, user_provider: str | None = None, user_model: str | None = None, user_base_url: str | None = None, user_api_key: str | None = None, tool_calling: bool = False, pointwise: bool = False) -> dict:
+def run_prospector_session(scenario: dict, provider: str, turns: int, model: str | None, binary: Path, base_url: str | None = None, api_key: str | None = None, user_provider: str | None = None, user_model: str | None = None, user_base_url: str | None = None, user_api_key: str | None = None, tool_calling: bool = False, pointwise: bool = False, thinking: str | None = None) -> dict:
     user_provider, user_model, user_base_url, user_api_key = _resolve_role(
         user_provider, user_model, user_base_url, user_api_key,
         fallback_provider=provider, fallback_model=model, fallback_base_url=base_url, fallback_api_key=api_key,
     )
+    _reset_call_stats()
     fd, state_path_str = tempfile.mkstemp(prefix=f"prospector-{scenario['id']}-", suffix=".json")
     os.close(fd)
     Path(state_path_str).unlink(missing_ok=True)
@@ -578,7 +693,7 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
             "session", "init",
             "--domain", scenario["domain_id"],
             "--goal", scenario["opening_prompt"],
-            *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling, pointwise=pointwise),
+            *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling, pointwise=pointwise, thinking=thinking),
             "--out", state_path_str,
         ])
         init_out = extract_json_object(init_raw) or {}
@@ -591,6 +706,7 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
             {"role": "user", "content": scenario["opening_prompt"]}
         ]
         for _turn in range(1, turns + 1):
+            _is_final_turn = _turn == turns
             if stopped or not current_bundle:
                 break
             # Bundled turn: up to 3 orthogonal probes in one advisor message
@@ -605,7 +721,10 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
                     "session", "step",
                     "--state", state_path_str,
                     "--answer", answer,
-                    *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling, pointwise=pointwise),
+                    # Iteration 6: the final turn extracts ONLY the final
+                    # facts (no ASK generation / no pointwise Call 2).
+                    *(["--final-turn"] if _is_final_turn else []),
+                    *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling, pointwise=pointwise, thinking=thinking),
                 ])
             except RuntimeError as exc:
                 # Stochastic bridge failure on one turn (common for tiny
@@ -628,12 +747,12 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
             # --provider mock the binary keeps deterministic compilation.
             final_spec = run_prospector_cli(binary, [
                 "session", "finalize", "--state", state_path_str, "--target", "human", "--format", str(output_format),
-                *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling),
+                *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling, thinking=thinking),
             ])
         else:
             finalize_raw = run_prospector_cli(binary, [
                 "session", "finalize", "--state", state_path_str, "--target", "both",
-                *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling),
+                *provider_args(provider, model, base_url, api_key, tool_calling=tool_calling, thinking=thinking),
             ])
             wrapper = extract_json_object(finalize_raw)
             if wrapper and "human_report" in wrapper:
@@ -663,6 +782,7 @@ def run_prospector_session(scenario: dict, provider: str, turns: int, model: str
                 state_summary = {}
 
         return {
+            **_call_stats_snapshot(),
             "scenario_id": scenario["id"],
             "system": "prospector",
             "provider": provider,
@@ -872,17 +992,39 @@ def judge_scores(scenario: dict, result: dict, provider: str, model: str | None,
         "Return ONLY one JSON object: {\"atomic\":{\"<item_id>\":{\"score\":0|1,\"quote\":\"verbatim quote from final spec or empty\"} for every rubric item},"
         "\"evidence\":\"one brief line per dimension\"}. No prose, no fences."
     )
-    try:
-        raw = call_subscription_cli(provider, prompt, model, base_url, api_key)
-        parsed = extract_json_object(raw)
+    # PR #13 P1-2 judge resilience: exactly ONE retry (2s backoff, with a
+    # JSON-repair instruction appended) before ever falling back to the
+    # heuristic scorer, so a transient pi hiccup cannot inject a
+    # heuristic_keyword_coverage score into a cell. Never raises.
+    last_error: Exception | None = None
+    for attempt in range(2):
+        attempt_prompt = prompt if attempt == 0 else (
+            prompt + "\n\nREPAIR: your previous reply was not usable JSON. Return ONLY one JSON object matching the schema above. No prose, no fences, no commentary."
+        )
+        try:
+            raw = call_subscription_cli(provider, attempt_prompt, model, base_url, api_key)
+            parsed = extract_json_object(raw)
+        except Exception as exc:  # judge is advisory; never lose a completed run
+            last_error = exc
+            parsed = None
+            print(f"Judge call failed (attempt {attempt + 1}/2) ({exc}); {'retrying after backoff...' if attempt == 0 else 'giving up.'}", file=sys.stderr)
         if parsed:
-            atomic = normalize_atomic_scores(parsed, scenario, result)
-            if atomic is not None:
-                return atomic
-            return normalize_judge_scores(parsed, scenario)
-        print("Judge returned no parseable JSON; falling back to heuristic scorer.", file=sys.stderr)
-    except Exception as exc:  # judge is advisory; never lose a completed run
-        print(f"Judge failed ({exc}); falling back to heuristic scorer.", file=sys.stderr)
+            try:
+                atomic = normalize_atomic_scores(parsed, scenario, result)
+                if atomic is not None:
+                    return atomic
+                return normalize_judge_scores(parsed, scenario)
+            except Exception as exc:
+                last_error = exc
+                print(f"Judge score normalization failed (attempt {attempt + 1}/2) ({exc})", file=sys.stderr)
+        elif attempt == 0:
+            print("Judge returned no parseable JSON (attempt 1/2); retrying with JSON-repair instruction...", file=sys.stderr)
+        if attempt == 0:
+            time.sleep(2)
+    if last_error is not None:
+        print(f"Judge failed after 1 retry ({last_error}); falling back to heuristic scorer.", file=sys.stderr)
+    else:
+        print("Judge returned no parseable JSON after 1 retry; falling back to heuristic scorer.", file=sys.stderr)
     return heuristic_scores(scenario, result)
 
 
@@ -986,7 +1128,11 @@ def run_blind_pairwise(results: list[dict], scenarios: dict, provider: str, mode
         if not grill or not scenario or grill.get("scores", {}).get("judge_source") == "run_failed":
             continue
         print(f"Blind pairwise (order-swapped) for '{sid}' seed {r.get('seed_index', 0) + 1}...")
-        r["blind_pairwise"] = blind_pairwise(scenario, r, grill, provider, model, base_url, api_key)
+        try:
+            r["blind_pairwise"] = blind_pairwise(scenario, r, grill, provider, model, base_url, api_key)
+        except Exception as exc:  # one pairwise failure must never crash the batch
+            print(f"  pairwise failed ({exc}); continuing.", file=sys.stderr)
+            r["blind_pairwise"] = {"consistent_outcome": "judge_failed", "order_ab_overall": None, "order_ba_overall": None}
         print(f"  pairwise: {r['blind_pairwise'].get('consistent_outcome')} (AB={r['blind_pairwise'].get('order_ab_overall')}, BA={r['blind_pairwise'].get('order_ba_overall')})")
 
 
@@ -1052,6 +1198,7 @@ def print_scorecard(results: list[dict]) -> None:
             f"warrant={s.get('unspoken_warrant_discovery', 0)} "
             f"held_out={s.get('held_out_boundary_accuracy', 0)}{seed_suffix} "
             f"(judge: {s.get('judge_source', 'n/a')})"
+            + (f" elapsed_s={r.get('elapsed_s'):.1f} calls={r.get('llm_call_count')}" if r.get("elapsed_s") is not None else "")
         )
     aggregated = aggregate_seed_results(results)
     if any(a["runs"] > 1 for a in aggregated):
@@ -1088,6 +1235,19 @@ def print_scorecard(results: list[dict]) -> None:
                     for k in METRIC_KEYS
                 )
                 print(f"{sid}: {deltas}")
+    # Iteration 6 wall-clock latency summary (prospector vs grill-me).
+    systems_with_timing = sorted({r.get('system') for r in results if r.get('elapsed_s') is not None})
+    if systems_with_timing:
+        print("\n=== WALL-CLOCK LATENCY (mean per run; judge excluded) ===")
+        for system in systems_with_timing:
+            runs = [r for r in results if r.get('system') == system and r.get('elapsed_s') is not None]
+            if not runs:
+                continue
+            mean_elapsed = sum(float(r.get('elapsed_s') or 0) for r in runs) / len(runs)
+            mean_calls = sum(int(r.get('llm_call_count') or 0) for r in runs) / len(runs)
+            all_lat = [float(v) for r in runs for v in (r.get('turn_latencies_s') or [])]
+            mean_lat = (sum(all_lat) / len(all_lat)) if all_lat else 0.0
+            print(f"{system}: mean_elapsed_s={mean_elapsed:.1f} mean_llm_calls/run={mean_calls:.1f} mean_call_latency_s={mean_lat:.2f} (n={len(runs)})")
     summary = pairwise_summary(results)
     if summary["comparisons"]:
         print("\n=== BLIND ORDER-SWAPPED PAIRWISE (position-consistent only) ===")
@@ -1121,10 +1281,14 @@ def main() -> int:
     parser.add_argument("--tool-calling", action="store_true", help="Prospector openai-compat only: attach native OpenAI tool definitions (binary also handles tool_calls automatically without this).")
     parser.add_argument("--pointwise", action="store_true", help="Prospector openai-compat only: pointwise 2-call pipeline (extractor, then solver-brief questioner). Local small-model endpoints auto-enable it in the binary.")
     parser.add_argument("--no-pairwise", action="store_true", help="Skip the order-swapped blind A/B pairwise judge (default: run it whenever --system both).")
+    parser.add_argument("--jobs", type=int, default=1, help="Parallel scenario/seed workers (ThreadPoolExecutor) for remote/CLI providers. AUTOMATICALLY forced to 1 whenever any provider is a local loopback openai-compat endpoint, so VRAM never contends and the finally: auto-unload stays deterministic.")
+    parser.add_argument("--thinking", default=None, help="Adaptive thinking level forwarded to the Prospector binary (off|minimal|low|medium|high|xhigh|max). Default: per-phase (medium Turn-0, low Turn-t/finalize).")
     parser.add_argument("--rejudge", default=None, help="Re-score an existing results JSON file with the selected judge (--judge-provider/--judge-model) without regenerating interviews; writes to --out (or <file>.rejudged.json). Use e.g. --judge-provider claude to validate frontier results with an independent judge family.")
     args = parser.parse_args()
     if args.seeds < 1:
         parser.error("--seeds must be >= 1")
+    if args.jobs < 1:
+        parser.error("--jobs must be >= 1")
 
     scenarios = load_scenarios()
     if args.validate_only:
@@ -1176,65 +1340,114 @@ def main() -> int:
 
     try:
         target_ids = list(scenarios.keys()) if args.scenario == "all" else [args.scenario]
+        for sid in target_ids:
+            if sid not in scenarios:
+                print(f"Unknown scenario: {sid}", file=sys.stderr)
+                return 1
+        # Iteration 6 parallel frontier: --jobs N runs scenario/seed jobs
+        # on a ThreadPoolExecutor for remote/CLI providers. Local
+        # loopback openai-compat providers (system OR user OR judge)
+        # ALWAYS force jobs=1 so VRAM never contends and the finally:
+        # auto-unload below stays 100% deterministic.
+        local_any = (
+            _role_is_local_openai(args.provider, args.base_url)
+            or _role_is_local_openai(user_provider, user_base_url)
+            or _role_is_local_openai(judge_provider, judge_base_url)
+        )
+        jobs_effective = args.jobs
+        if local_any and jobs_effective > 1:
+            print(f"Forcing --jobs=1: a local loopback openai-compat provider is in use (VRAM safety; auto-unload stays deterministic).", file=sys.stderr)
+            jobs_effective = 1
+        if jobs_effective > 1:
+            print(f"Running with --jobs {jobs_effective} (parallel scenario/seed workers)...")
+
+        def _result_sort_key(r):
+            return (
+                r.get("seed_index", 0),
+                target_ids.index(r.get("scenario_id")) if r.get("scenario_id") in target_ids else 999,
+                0 if r.get("system") == "grill-me" else 1,
+            )
+
+        def _one_run(job):
+            seed_index, sid, system = job
+            scenario = scenarios[sid]
+            print(f"Running {system} on '{sid}' seed {seed_index + 1}/{args.seeds} ({args.turns} turns via system={args.provider}/{args.model}, user={user_provider}/{user_model})...")
+            try:
+                if system == "prospector":
+                    result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key, tool_calling=args.tool_calling, pointwise=args.pointwise, thinking=args.thinking)
+                else:
+                    result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
+            except Exception as exc:
+                # One stochastic failure must not abort the whole matrix:
+                # record an explicit failed run (zero scores) and continue.
+                # For tiny local models, failure-to-produce-a-spec is itself
+                # a headline finding, not a harness bug to hide.
+                print(f"  RUN FAILED ({system} on '{sid}'): {exc}", file=sys.stderr)
+                result = {
+                    "scenario_id": sid,
+                    "system": system,
+                    "provider": args.provider,
+                    "model": args.model,
+                    "user_provider": user_provider,
+                    "user_model": user_model,
+                    "turns": args.turns,
+                    "transcript": [],
+                    "final_spec": "",
+                    "error": str(exc)[:2000],
+                }
+                result["judge_provider"] = judge_provider
+                result["judge_model"] = judge_model
+                result["scores"] = {
+                    **{k: 0.0 for k in METRIC_KEYS},
+                    "held_out_per_scenario": [],
+                    "judge_source": "run_failed",
+                    "evidence": f"run failed before scoring: {str(exc)[:500]}",
+                }
+                result["seed_index"] = seed_index
+                result["seed"] = seed_index + 1
+                return result
+            result["judge_provider"] = judge_provider
+            result["judge_model"] = judge_model
+            try:
+                result["scores"] = judge_scores(scenario, result, judge_provider, judge_model, args.no_judge, base_url=judge_base_url, api_key=judge_api_key)
+            except Exception as exc:
+                print(f"  JUDGE FAILED ({exc}); heuristic fallback.", file=sys.stderr)
+                result["scores"] = heuristic_scores(scenario, result)
+            print(
+                f"  scored ({result['scores']['judge_source']}): "
+                + " ".join(f"{k}={result['scores'][k]}" for k in METRIC_KEYS)
+            )
+            result["seed_index"] = seed_index
+            result["seed"] = seed_index + 1
+            return result
+
+        job_list = [
+            (seed_index, sid, system)
+            for seed_index in range(args.seeds)
+            for sid in target_ids
+            for system in systems
+        ]
         results = []
-        for seed_index in range(args.seeds):
-            for sid in target_ids:
-                if sid not in scenarios:
-                    print(f"Unknown scenario: {sid}", file=sys.stderr)
-                    return 1
-                scenario = scenarios[sid]
-                for system in systems:
-                    print(f"Running {system} on '{sid}' seed {seed_index + 1}/{args.seeds} ({args.turns} turns via system={args.provider}/{args.model}, user={user_provider}/{user_model})...")
-                    try:
-                        if system == "prospector":
-                            result = run_prospector_session(scenario, args.provider, args.turns, args.model, binary, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key, tool_calling=args.tool_calling, pointwise=args.pointwise)
-                        else:
-                            result = run_grill_me_session(scenario, args.provider, args.turns, args.model, base_url=args.base_url, api_key=args.api_key, user_provider=user_provider, user_model=user_model, user_base_url=user_base_url, user_api_key=user_api_key)
-                    except Exception as exc:
-                        # One stochastic failure must not abort the whole matrix:
-                        # record an explicit failed run (zero scores) and continue.
-                        # For tiny local models, failure-to-produce-a-spec is itself
-                        # a headline finding, not a harness bug to hide.
-                        print(f"  RUN FAILED ({system} on '{sid}'): {exc}", file=sys.stderr)
-                        result = {
-                            "scenario_id": sid,
-                            "system": system,
-                            "provider": args.provider,
-                            "model": args.model,
-                            "user_provider": user_provider,
-                            "user_model": user_model,
-                            "turns": args.turns,
-                            "transcript": [],
-                            "final_spec": "",
-                            "error": str(exc)[:2000],
-                        }
-                        result["judge_provider"] = judge_provider
-                        result["judge_model"] = judge_model
-                        result["scores"] = {
-                            **{k: 0.0 for k in METRIC_KEYS},
-                            "held_out_per_scenario": [],
-                            "judge_source": "run_failed",
-                            "evidence": f"run failed before scoring: {str(exc)[:500]}",
-                        }
-                        result["seed_index"] = seed_index
-                        result["seed"] = seed_index + 1
-                        results.append(result)
-                        if args.out:
-                            Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-                        continue
-                    result["judge_provider"] = judge_provider
-                    result["judge_model"] = judge_model
-                    result["scores"] = judge_scores(scenario, result, judge_provider, judge_model, args.no_judge, base_url=judge_base_url, api_key=judge_api_key)
-                    print(
-                        f"  scored ({result['scores']['judge_source']}): "
-                        + " ".join(f"{k}={result['scores'][k]}" for k in METRIC_KEYS)
-                    )
-                    result["seed_index"] = seed_index
-                    result["seed"] = seed_index + 1
-                    results.append(result)
-                    if args.out:
-                        # Incremental write: completed runs survive a later failure.
-                        Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+
+        def _persist():
+            if args.out:
+                # Incremental write (sorted): completed runs survive a
+                # later failure, in both sequential and parallel modes.
+                ordered = sorted(results, key=_result_sort_key)
+                Path(args.out).write_text(json.dumps(ordered, indent=2) + "\n", encoding="utf-8")
+
+        if jobs_effective == 1:
+            for job in job_list:
+                results.append(_one_run(job))
+                _persist()
+        else:
+            with ThreadPoolExecutor(max_workers=jobs_effective) as executor:
+                futures = {executor.submit(_one_run, job): job for job in job_list}
+                for future in as_completed(futures):
+                    results.append(future.result())
+                    _persist()
+        results.sort(key=_result_sort_key)
+        _persist()
 
     finally:
         if args.provider == "openai-compat":
