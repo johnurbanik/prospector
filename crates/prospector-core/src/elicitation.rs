@@ -5355,7 +5355,7 @@ pub fn seed_session_graph(pack: Option<&DomainPack>, domain_id: &str, goal: &str
         phase: WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![],
         resource_borders: borders, morphology: None,
         morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
-    }
+     board_messages: vec![], }
 }
 
 /// If the Turn-0 diff produced no morphology, seed generic dimensions from
@@ -7235,11 +7235,11 @@ mod tests {
                 TemporalLink { id: "sync".to_string(), source_event: "lock_jig".to_string(), target_event: "arrive".to_string(), lower: -6.0, upper: 8.0, kind: LinkKind::Requirement },
             ],
             scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
-        }
+         board_messages: vec![], }
     }
 
     fn empty_graph() -> ProspectGraph {
-        ProspectGraph { id: "empty".to_string(), title: "Empty".to_string(), domain_id: "general".to_string(), vision_statement: String::new(), non_goals: vec![], phase: WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: MorphologyCommitments::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default()  }
+        ProspectGraph { id: "empty".to_string(), title: "Empty".to_string(), domain_id: "general".to_string(), vision_statement: String::new(), non_goals: vec![], phase: WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: MorphologyCommitments::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default()  , board_messages: vec![], }
     }
 
     fn hyp_of(id: &str, plan: &str) -> EigHypothesis {

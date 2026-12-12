@@ -1,1866 +1,881 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Prospector Studio</title>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Prospector · Workspace</title><link rel="icon" href="data:,">
 <style>
-  :root{
-    --bg:#0b1220; --panel:#111c2e; --panel2:#0e1728; --line:#24344d; --line2:#1b2942;
-    --ink:#e2e8f0; --muted:#94a3b8; --faint:#64748b;
-    --accent:#38bdf8; --accent2:#818cf8; --green:#34d399; --amber:#fbbf24; --red:#fb7185;
-    --radius:12px;
-  }
-  *{box-sizing:border-box}
-  html,body{height:100%}
-  body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column;overflow:hidden}
-  button{font:inherit;color:inherit;background:#1e293b;border:1px solid var(--line);border-radius:8px;padding:5px 10px;cursor:pointer}
-  button:hover{border-color:var(--accent);background:#24344d}
-  button.active{background:#075985;border-color:var(--accent);color:#fff}
-  button:focus-visible,select:focus-visible,input:focus-visible,.zw-cell:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-  button:disabled{opacity:.45;cursor:not-allowed}
-  .sr-only{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}
-  select{font:inherit;background:#1e293b;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:5px 8px}
-  /* ------- top bar ------- */
-  header.topbar{display:flex;align-items:center;gap:16px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
-  .brand{display:flex;align-items:center;gap:10px;min-width:0}
-  .brand .mark{width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#0ea5e9,#6366f1);display:grid;place-items:center;font-weight:800;color:#fff;flex:none}
-  .brand h1{font-size:15px;margin:0;letter-spacing:.02em;white-space:nowrap}
-  .brand .sub{color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .topbar .spacer{flex:1}
-  .phase-toggle{display:flex;gap:6px;align-items:center}
-  .phase-toggle .lbl{color:var(--faint);font-size:11px;text-transform:uppercase;letter-spacing:.08em;margin-right:2px}
-  .pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12px;color:var(--muted);white-space:nowrap}
-  .pill.ok{color:#6ee7b7;border-color:#065f46}
-  .pill.bad{color:#fda4af;border-color:#881337}
-  .pill.warn{color:#fcd34d;border-color:#92400e}
-  .dot{width:8px;height:8px;border-radius:50%;background:var(--green);flex:none}
-  .dot.bad{background:var(--red)}
-  /* ------- guest banner ------- */
-  #guestBanner{display:none;background:linear-gradient(90deg,#451a03,#713f12);border-bottom:1px solid #92400e;color:#fde68a;padding:9px 16px;font-size:13px;line-height:1.5}
-  #guestBanner.show{display:block}
-  #guestBanner b{color:#fff}
-  #guestBanner.grill{background:linear-gradient(90deg,#082f49,#155e75);border-bottom-color:#0e7490;color:#bae6fd}
-  #guestBanner.soka{background:linear-gradient(90deg,#2e1065,#4c1d95);border-bottom-color:#7c3aed;color:#ddd6fe}
-  /* ------- layout ------- */
-  main{flex:1;display:grid;grid-template-columns:348px minmax(0,1fr) 392px;min-height:0}
-  aside{background:var(--panel2);overflow-y:auto;padding:12px;min-height:0}
-  aside.left{border-right:1px solid var(--line)}
-  aside.right{border-left:1px solid var(--line);display:flex;flex-direction:column}
-  section.center{display:flex;flex-direction:column;min-width:0;min-height:0;background:#0d1526}
-  .panel{background:var(--panel);border:1px solid var(--line2);border-radius:var(--radius);padding:10px 12px;margin-bottom:12px}
-  .panel h2{font-size:12px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted);margin:0 0 8px;display:flex;align-items:center;gap:8px}
-  .panel h2 .tag{margin-left:auto;font-size:10px;color:var(--faint);text-transform:none;letter-spacing:0}
-  .hint{color:var(--faint);font-size:11.5px;margin:6px 0 0}
-  .empty{color:var(--faint);font-size:12.5px;font-style:italic}
-  /* ------- borders (pinned) ------- */
-  #borderBar{border-bottom:1px solid var(--line);background:var(--panel);padding:8px 14px 10px}
-  #borderBar .bb-title{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px}
-  .border-row{display:grid;grid-template-columns:150px 1fr 150px;gap:10px;align-items:center;padding:3px 0}
-  .border-row .b-label{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .border-row .b-label small{display:block;color:var(--faint);font-size:10.5px}
-  .border-row input[type=range]{width:100%;accent-color:var(--accent)}
-  .border-row .b-val{font-size:12px;text-align:right;font-variant-numeric:tabular-nums;line-height:1.5}
-  .b-state{font-size:10px;border-radius:999px;padding:1px 7px;border:1px solid var(--line);margin-left:6px}
-  .b-state.within{color:#6ee7b7;border-color:#065f46}
-  .b-state.tail_risk{color:#fcd34d;border-color:#92400e}
-  .b-state.overrun{color:#fda4af;border-color:#881337}
-  .b-state.stretch{color:#93c5fd;border-color:#1e40af}
-  .b-state.undetermined{color:var(--muted)}
-  .b-state.unaccounted{color:#fcd34d;border-color:#92400e;background:#451a03;font-weight:700}
-  /* ------- evidence strip / inspector / lead bars / proposals ------- */
-  #evidenceStrip{display:flex;gap:8px;overflow-x:auto;padding:7px 12px;border-top:1px solid var(--line2);background:var(--panel2);min-height:34px;align-items:center}
-  #evidenceStrip .ev-title{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);white-space:nowrap;flex:none}
-  .evidence-card{flex:none;max-width:340px;border:1px solid var(--line);border-radius:9px;background:var(--panel);padding:6px 10px;font-size:11.5px;cursor:pointer;line-height:1.4}
-  .evidence-card:hover{border-color:var(--accent)}
-  .evidence-card b{color:#e0f2fe}
-  .evidence-card .ev-sub{display:block;color:var(--muted);font-size:11px}
-  #inspectorDrawer{position:absolute;top:10px;right:10px;width:min(380px,92%);max-height:calc(100% - 20px);overflow-y:auto;background:rgba(13,21,38,.97);border:1px solid var(--accent);border-radius:12px;padding:12px 14px;z-index:6;box-shadow:0 12px 32px rgba(0,0,0,.55)}
-  #inspectorDrawer[hidden]{display:none}
-  #inspectorDrawer h3{margin:0 24px 4px 0;font-size:15px;line-height:1.3}
-  #inspectorDrawer .insp-close{position:absolute;top:8px;right:8px;padding:2px 9px}
-  #inspectorDrawer .insp-sec{margin-top:10px}
-  #inspectorDrawer .insp-sec h4{margin:0 0 4px;font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--accent)}
-  #inspectorDrawer .insp-sec p,#inspectorDrawer .insp-sec li{font-size:12.5px;line-height:1.5;color:#dbeafe}
-  #inspectorDrawer .insp-sec .lbl{color:var(--muted);font-weight:700}
-  .lead-bar-row{display:grid;grid-template-columns:118px 1fr 92px;gap:8px;align-items:center;margin:5px 0;font-size:11px}
-  .lead-bar-row .lb-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#e2e8f0}
-  .lead-track{position:relative;height:14px;background:#1e293b;border:1px solid var(--line2);border-radius:7px;overflow:hidden}
-  .lead-declared{position:absolute;top:2px;height:8px;border-radius:4px;background:#f59e0b;opacity:.85}
-  .lead-allowed{position:absolute;top:2px;height:8px;border-radius:4px;background:#34d399}
-  .lead-allowed.squeezed{background:#fb7185}
-  .lead-deadline{position:absolute;top:0;width:2px;height:100%;background:#fda4af}
-  .proposal-card{border:1px solid #92400e;background:#1c1917;border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:12px}
-  .proposal-card .p-ans{font-weight:650;color:#fde68a;margin-bottom:3px}
-  .proposal-card .p-meta{color:var(--muted);font-size:11.5px;margin-bottom:6px}
-  /* ------- canvas ------- */
-  #canvasWrap{position:relative;flex:1;min-height:0}
-  #spatialCanvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
-  #spatialCanvas:active{cursor:grabbing}
-  .canvas-hud{position:absolute;left:10px;bottom:10px;display:flex;gap:6px;align-items:center;background:rgba(15,23,42,.85);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:11.5px;color:var(--muted)}
-  .canvas-hud button{padding:2px 8px;font-size:13px;line-height:1.3}
-  #canvasStats{border-top:1px solid var(--line2);padding:7px 14px;font-size:12px;color:var(--muted);background:var(--panel2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  #canvasStats b{color:var(--ink)}
-  /* ------- zwicky ------- */
-  .legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:var(--muted);margin-bottom:8px}
-  .legend .sw{display:inline-block;width:14px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px;border:1px solid var(--line);background:#1e293b}
-  .legend .sw.elim{background:repeating-linear-gradient(45deg,#334155 0 3px,#0f172a 3px 6px)}
-  .legend .sw.norm{background:#451a03}
-  .legend .sw.forced{border-color:var(--accent);background:#082f49}
-  .legend .sw.locked{background:var(--accent)}
-  .zw-dim{margin-bottom:12px}
-  .zw-dim .d-label{font-size:12px;font-weight:600;margin-bottom:4px}
-  .zw-dim .d-label small{color:var(--faint);font-weight:400}
-  .zw-grid{display:flex;flex-wrap:wrap;gap:5px}
-  .zw-cell{position:relative;border:1px solid var(--line);background:#1e293b;border-radius:8px;padding:4px 18px 4px 8px;font-size:12px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis}
-  .zw-cell:hover{border-color:var(--accent)}
-  .zw-cell.viable{color:#dbeafe}
-  .zw-cell.forced{outline:2px solid var(--accent);outline-offset:-2px;color:#e0f2fe}
-  .zw-cell.locked{background:#075985;border-color:var(--accent);color:#fff;font-weight:600}
-  .zw-cell.eliminated{background:repeating-linear-gradient(45deg,#1e293b 0 4px,#0b1220 4px 8px);color:#7d8aa0;text-decoration:line-through}
-  .zw-cell.normative{background:#451a03;color:#fcd34d;border-style:dashed}
-  .zw-cell .x{position:absolute;top:1px;right:3px;color:#94a3b8;font-size:12px;padding:0 2px;border-radius:4px}
-  .zw-cell .x:hover{color:#fff;background:#881337}
-  /* ------- conflicts / stnu / issues ------- */
-  .conflict{border:1px solid #881337;background:#2a0f1c;border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:12px}
-  .conflict .c-head{font-weight:600;color:#fda4af;margin-bottom:4px}
-  .member{display:inline-block;background:#3b0764;border:1px solid #6d28d9;border-radius:999px;padding:1px 8px;margin:2px 3px 2px 0;font-size:11.5px}
-  .member small{color:#c4b5fd}
-  .relax{border:1px solid #065f46;background:#022c22;border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:12px}
-  .relax .c-head{font-weight:600;color:#6ee7b7;margin-bottom:4px}
-  .wait-rule{border-left:3px solid var(--amber);background:#1c1917;border-radius:0 8px 8px 0;padding:6px 9px;margin-bottom:7px;font-size:12px;color:#e7e5e4}
-  .wait-rule b{color:#fcd34d}
-  .issue{font-size:12px;color:#fda4af;padding:3px 0;border-bottom:1px dashed var(--line2)}
-  .issue:last-child{border-bottom:none}
-  .ok-note{color:#6ee7b7;font-size:12.5px}
-  /* ------- right blueprint ------- */
-  .bp-head{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
-  .bp-head h2{margin:0}
-  .bp-head .spacer{flex:1}
-  #blueprint{flex:1;min-height:200px;overflow:auto;background:#0a0f1c;border:1px solid var(--line2);border-radius:10px;padding:12px;font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;word-break:break-word;margin:0}
-  #analysisMeta{font-size:11.5px;color:var(--faint);padding-top:8px}
-  /* ------- toast ------- */
-  #toast{position:fixed;right:16px;bottom:16px;max-width:420px;background:#1e293b;border:1px solid var(--accent);color:var(--ink);border-radius:10px;padding:10px 14px;font-size:12.5px;box-shadow:0 10px 30px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:opacity .25s;z-index:50}
-  #toast.show{opacity:1}
-  #toast.err{border-color:var(--red)}
-  /* ------- diagnostic cards ------- */
-  .diag-group-title{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.09em;color:var(--muted);margin:14px 0 8px;display:flex;align-items:center;gap:8px}
-  .diag-group-title:first-child{margin-top:2px}
-  .diag-group-title .count{background:#1e293b;border:1px solid var(--line);border-radius:999px;padding:0 8px;font-size:10.5px;color:var(--ink)}
-  .diag-group-title .g-ico{font-size:13px}
-  .diag-card{border:1px solid var(--line);border-left-width:4px;border-radius:12px;padding:10px 12px;margin-bottom:10px;background:var(--panel);font-size:12.5px;transition:border-color .15s,transform .15s}
-  .diag-card:hover{border-color:#35507a;transform:translateY(-1px)}
-  .diag-card.sev-high{border-left-color:var(--red);background:linear-gradient(180deg,#1c1120,#111c2e)}
-  .diag-card.sev-med{border-left-color:var(--amber);background:linear-gradient(180deg,#1a1608,#111c2e)}
-  .diag-card.sev-info{border-left-color:var(--accent2);background:linear-gradient(180deg,#12102a,#111c2e)}
-  .diag-card .dc-head{display:flex;align-items:flex-start;gap:8px;margin-bottom:8px}
-  .diag-card .dc-title{font-weight:700;font-size:13px;line-height:1.35;flex:1}
-  .diag-card .dc-title small{display:block;font-weight:400;color:var(--muted);font-size:11.5px;margin-top:2px}
-  .sev-pill{font-size:10px;font-weight:700;border-radius:999px;padding:1px 8px;border:1px solid var(--line);white-space:nowrap;text-transform:uppercase;letter-spacing:.06em}
-  .sev-pill.high{color:#fda4af;border-color:#881337;background:#2a0f1c}
-  .sev-pill.med{color:#fcd34d;border-color:#92400e;background:#451a03}
-  .sev-pill.info{color:#c7d2fe;border-color:#3730a3;background:#1e1b4b}
-  .chip-list{list-style:none;margin:0 0 4px;padding:0;display:flex;flex-direction:column;gap:6px}
-  .chip{display:flex;gap:8px;align-items:flex-start;background:rgba(30,41,59,.75);border:1px solid var(--line2);border-radius:9px;padding:6px 9px;line-height:1.4}
-  .chip .dotb{width:7px;height:7px;border-radius:50%;background:var(--accent);margin-top:6px;flex:none}
-  .chip.sev-high .dotb{background:var(--red)} .chip.sev-med .dotb{background:var(--amber)}
-  .chip .chip-main{flex:1;min-width:0}
-  .chip .chip-sub{display:block;color:var(--muted);font-size:11.5px;margin-top:1px}
-  .id-pill{display:inline-block;font:10px ui-monospace,Consolas,monospace;color:var(--faint);border:1px solid var(--line2);border-radius:999px;padding:0 6px;margin-left:4px;vertical-align:1px;overflow-wrap:anywhere;cursor:default}
-  .dc-meta{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--faint);font-size:11px;margin:6px 0 2px}
-  .dc-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
-  .dc-actions button{font-size:12px;font-weight:600;border-radius:10px;padding:6px 12px;text-align:left;max-width:100%}
-  .btn-primary{background:#065f46;border-color:#10b981;color:#d1fae5}
-  .btn-primary:hover{background:#047857;border-color:#34d399}
-  .btn-ghost{background:transparent}
-  .btn-warn{background:#451a03;border-color:#92400e;color:#fde68a}
-  .pref-pill{font-size:10px;font-weight:700;color:#6ee7b7;border:1px solid #065f46;border-radius:999px;padding:0 6px;margin-left:6px;vertical-align:1px}
-  .fix-btn{font-size:11px;font-weight:600;border-radius:999px;padding:2px 9px;margin:4px 0 0 6px;background:#064e3b;border-color:#059669;color:#a7f3d0;display:inline-block}
-  /* ------- probe dock (grill-us) ------- */
-  .probe-card{border:1px solid var(--line2);border-radius:10px;padding:9px 11px;margin-bottom:9px;background:#0d1b2e;font-size:12.5px}
-  .probe-card .p-title{font-weight:650;margin-bottom:5px;line-height:1.4}
-  .probe-card .p-meta{color:var(--muted);font-size:11.5px;margin-bottom:6px}
-  .probe-card .cand-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
-  .probe-card .cand-row button{border-radius:999px;font-size:11.5px}
-  .probe-card .cand-row button.picked{background:#075985;border-color:var(--accent);color:#fff}
-  .choice-chip{display:inline-block;background:rgba(56,189,248,.12);border:1px solid #075985;color:#bae6fd;border-radius:999px;padding:1px 9px;margin:1px 4px 1px 0;font-size:11.5px}
-  /* ------- SOKA mirror view ------- */
-  body.soka-mode main{display:none}
-  #sokaView{flex:1;overflow-y:auto;padding:22px 20px 40px;background:radial-gradient(900px 420px at 30% -10%,#2e1065 0%,transparent 60%),var(--bg)}
-  #sokaView[hidden]{display:none}
-  .soka-wrap{max-width:860px;margin:0 auto}
-  .soka-hero{border:1px solid #4c1d95;background:linear-gradient(135deg,rgba(76,29,149,.35),rgba(17,28,46,.9));border-radius:16px;padding:20px 22px;margin-bottom:18px}
-  .soka-hero h2{margin:0 0 6px;font-size:20px;letter-spacing:.01em}
-  .soka-hero p{margin:0;color:#c4b5fd;font-size:13.5px;line-height:1.55;max-width:64ch}
-  .soka-progress{display:flex;align-items:center;gap:12px;margin-top:14px;font-size:12.5px;color:#ddd6fe;flex-wrap:wrap}
-  .soka-bar{flex:1;min-width:160px;height:8px;border-radius:99px;background:#1e293b;overflow:hidden;border:1px solid #4c1d95}
-  .soka-bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#818cf8,#38bdf8);transition:width .3s}
-  .mirror-card{border:1px solid var(--line);background:var(--panel);border-radius:14px;padding:16px 18px;margin-bottom:14px;transition:border-color .15s}
-  .mirror-card:hover{border-color:#7c3aed}
-  .mirror-card.answered{border-color:#065f46}
-  .mirror-card .m-eyebrow{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:#a5b4fc;margin-bottom:5px}
-  .mirror-card .m-q{font-size:16px;font-weight:650;line-height:1.4;margin:0 0 4px}
-  .mirror-card .m-ask{color:var(--muted);font-size:12.5px;margin:0 0 12px}
-  .mirror-card .m-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);margin:12px 0 6px}
-  .mirror-card .m-opts{display:flex;flex-wrap:wrap;gap:7px}
-  .mirror-card .m-opts button{border-radius:999px;padding:6px 14px;font-size:12.5px}
-  .mirror-card .m-opts button.picked{background:#4c1d95;border-color:#a78bfa;color:#fff}
-  .mirror-card .m-opts button.picked.imp{background:#065f46;border-color:#34d399}
-  #canvasTip{position:absolute;pointer-events:none;max-width:280px;background:rgba(10,18,32,.96);border:1px solid var(--accent);border-radius:10px;padding:8px 11px;font-size:12px;line-height:1.45;z-index:5;box-shadow:0 8px 24px rgba(0,0,0,.5)}
-  #canvasTip .ct-name{font-weight:700;font-size:13px;color:#fff}
-  #canvasTip .ct-sub{color:var(--muted)}
-  aside::-webkit-scrollbar,#sokaView::-webkit-scrollbar{width:10px}
-  aside::-webkit-scrollbar-thumb,#sokaView::-webkit-scrollbar-thumb{background:#24344d;border-radius:99px;border:2px solid var(--panel2)}
-  @media (max-width:1100px){
-    main{grid-template-columns:1fr;grid-template-rows:auto 52vh auto;overflow-y:auto}
-    aside{overflow:visible}
-    aside.left{order:2;border-right:none;border-top:1px solid var(--line)}
-    section.center{order:1;min-height:52vh}
-    aside.right{order:3;border-left:none;border-top:1px solid var(--line)}
-    #blueprint{min-height:300px}
-  }
-</style>
-</head>
+*{box-sizing:border-box} :root{--ink:#1b3534;--soft:#526866;--line:#cbd7d0;--green:#056b55;--paper:#f8f9f5;--dot:#cfdad28a;--rust:#93431f;--grid:radial-gradient(var(--dot) 1px,transparent 1.2px)}
+body{margin:0;font:16px/1.45 "Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--paper);caret-color:var(--green)}
+::selection{background:var(--green);color:#fff}
+[hidden]{display:none!important}button,input,textarea,select{font:inherit;color:inherit}button,select,a{cursor:pointer}
+button,select,.btn{background:white;border:1px solid var(--line);border-radius:9px;padding:9px 14px;font-size:14px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:7px;text-decoration:none;line-height:1.35}
+button:hover,.btn:hover,select:hover{background:#edf5ef;border-color:#6b9286}button:disabled{cursor:default;opacity:.43}
+button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,.sticky:focus-visible{outline:3px solid #d89642;outline-offset:3px}
+a{color:var(--green)}button.primary,.primary{background:var(--green);color:white;border-color:var(--green)}button.primary:hover{background:#075443}
+.clear{border-color:transparent;background:none;color:var(--green);padding:8px 9px}
+.row,header,.actions,.tools{display:flex;align-items:center;gap:10px}.grow{flex:1;min-width:0}.actions{flex-wrap:wrap}
+header{height:66px;padding:0 25px;background:white;border-bottom:1px solid var(--line)}
+#home{padding:0;background:none;border:0;font-weight:730;font-size:21px;color:var(--ink);letter-spacing:-.7px}
+small,.muted{color:var(--soft);font-size:14px}small{display:block}h1,h2,h3,p{margin:0}h1{font:normal clamp(36px,4.5vw,64px)/1.1 Georgia,serif;letter-spacing:-.045em;text-wrap:balance}
+h2{font-size:24px;line-height:1.25;letter-spacing:-.6px}h3{font-size:17px}p{color:var(--soft)}
+input,textarea{background:white;border:1px solid #b5c7bf;padding:12px;border-radius:9px;width:100%}textarea{resize:vertical;display:block;line-height:1.52}
+::placeholder{color:#526866;opacity:1}
+#start,#plane{background-image:var(--grid);background-size:23px 23px}
+#start{min-height:calc(100dvh - 66px);padding:clamp(44px,10vh,118px) 5vw}
+.launch{max-width:880px;margin:auto}.launch>p{font-size:18px;margin:18px 0 28px}
+.prompt{background:white;border:1.5px solid #9eb9af;border-radius:18px;padding:21px 23px 17px;box-shadow:0 10px 32px #204e4310}
+.prompt:focus-within{border-color:var(--green)}.prompt textarea{resize:none;border:0;outline:0;font-size:20px;padding:0;min-height:117px}
+.prompt button.primary{padding:12px 20px;font-size:16px}
+.recent{margin:28px 0}.recent button{display:flex;justify-content:space-between;width:100%;text-align:left;gap:20px;background:transparent;border:0;border-radius:0;border-bottom:1px solid var(--line);padding:15px 3px;font-size:16px;font-weight:500}
+.recent button:hover{background:#edf3ea}.recent button small{font-weight:600;color:var(--green);flex:none}
+.recent button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#recent h3{margin-bottom:10px}
+#space{height:calc(100dvh - 66px);display:grid;grid-template-columns:minmax(0,1fr) clamp(344px,29vw,456px)}
+#space.wide{grid-template-columns:1fr}#space.wide aside{display:none}
+#canvas{display:flex;flex-direction:column;overflow:hidden;position:relative}
+#heading{display:flex;align-items:start;padding:21px 28px 16px;border-bottom:1px solid var(--line);gap:10px}
+#heading h1{font:600 clamp(19px,1.8vw,28px)/1.25 "Segoe UI",sans-serif;letter-spacing:-.65px;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+#caption{margin-top:5px}.tools{flex-wrap:wrap;padding:10px 22px;border-bottom:1px solid var(--line);background:white;gap:6px}
+#plane{flex:1;overflow:hidden;position:relative;touch-action:none;cursor:grab}
+#paper{position:absolute;top:0;left:0;transform-origin:0 0;width:0;height:0}
+#lines{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
+.sticky{position:absolute;display:flex;flex-direction:column;gap:9px;align-items:stretch;width:248px;height:166px;padding:16px;border:1px solid #c1d3c9;border-radius:13px;box-shadow:0 3px 7px #3547320d;background:#fff;cursor:grab;user-select:none}
+.sticky.rule{background:#fff1d9;border-color:#d7b88c}.sticky.check{background:#e9effc;border-color:#bbcbe8}.sticky.fact{background:#e6f4f1}
+.sticky.lead{background:#d6f1e5;border-color:#409478}.sticky.park{background:#f0f0eb;border-style:dashed}.sticky.drop{background:#f3e9e3;border-color:#c6957c}
+.sticky.selected{outline:3px solid var(--green);outline-offset:3px}.sticky.alert{border:2px solid var(--rust)}
+.sticky .type{font-size:13px;color:#425e59;font-weight:600}.sticky .copy{font-size:17px;line-height:1.35;font-weight:600;letter-spacing:-.3px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;white-space:pre-wrap}
+.sticky .meta{font-size:13px;color:#4a655e;margin-top:auto;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.32;max-height:35px;overflow:hidden}
+.sticky button{padding:0 5px;background:transparent;border:none;min-height:24px;font-size:13px;color:var(--green)}
+.sticky button:hover{background:#ffffffae}.grip{letter-spacing:1px;color:#788e87}
+#scale,#selection{position:absolute;bottom:20px;border:1px solid var(--line);background:white;box-shadow:0 4px 12px #20343012;border-radius:12px;display:flex;align-items:center;padding:5px;gap:4px}
+#scale{left:20px}#selection{right:20px;max-width:calc(100% - 40px);flex-wrap:wrap}#plane:has(#selection:not([hidden])) #scale{display:none}
+#scale button,#selection button{padding:7px 10px}
+#percent{font-variant-numeric:tabular-nums;min-width:38px;text-align:center}
+#hint{position:absolute;top:35%;left:50%;transform:translateX(-50%);max-width:460px;text-align:center;width:84%;color:#42615b;cursor:auto}
+#hint h2{font:normal 32px/1.18 Georgia,serif;margin-bottom:13px}#hint button{margin:17px 4px}
+aside{display:flex;flex-direction:column;border-left:1px solid var(--line);background:white;min-height:0}
+.asidehead{padding:16px 20px;border-bottom:1px solid #e0e8e3}
+#thread{overflow:auto;flex:1;padding:20px;overflow-wrap:anywhere;min-height:0;scrollbar-color:#9eb9af #f8f9f5}
+.msg{margin:0 0 19px;font-size:15px;white-space:pre-wrap}
+.msg b{display:block;font-size:13px;color:var(--green);margin-bottom:6px}
+.msg.me{background:#eef3ef;padding:13px 16px;border-radius:13px}.msg.me b{color:#46615a}
+.msg.event{font-size:13px;color:var(--soft);padding-left:10px;border-left:2px solid #adc9bb}
+#talk{padding:14px 17px;border-top:1px solid #e0e8e3}#talk textarea{min-height:74px;max-height:22vh;font-size:15px;margin-bottom:10px}#talk select{max-width:60%}
+#talk small{font-size:12px;margin-top:8px}
+#conflict{padding:12px 23px;background:#ffeacb;color:#702e10;font-size:14px;overflow-wrap:anywhere;max-height:25%;overflow:auto}
+#conflict button{margin-left:8px;padding:4px 7px}
+#guestBanner{background:#e7f4ec;border-bottom:1px solid #9fc3ae;color:var(--ink);padding:10px 25px;font-size:14px;line-height:1.5}
+#guestBanner.soka{background:#f3e9e3;border-bottom-color:#c6957c;color:#5b2c18}
+#guestBanner b{color:var(--green)}#guestBanner.soka b{color:#7a3413}
+#freshBanner{padding:10px 22px;background:#e7f4ec;border-bottom:1px solid #9fc3ae;color:var(--ink);font-size:14px}
+#freshBanner button{float:right;padding:2px 9px}
+dialog{width:min(580px,94vw);padding:26px;border:none;color:var(--ink);border-radius:16px;max-height:88dvh}
+dialog::backdrop{background:#102d2c90}dialog h2{margin-bottom:16px}dialog p{margin:10px 0 17px}
+dialog label{font-size:14px;margin:13px 0 6px;display:block;font-weight:600}dialog .actions{margin-top:18px}dialog select{width:100%}dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;font:16px/1.6 "Segoe UI",sans-serif;max-height:38dvh;overflow:auto;scrollbar-color:#9eb9af #f8f9f5}
+#dialogbody{overflow-wrap:anywhere}.warn{color:#903815}
+#quit{float:right;margin-left:16px}.narrow{display:none}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-track{background:#f8f9f5}
+::-webkit-scrollbar-thumb{background:#9eb9af;border-radius:99px;border:2px solid #f8f9f5}
+@media(max-width:1000px){.tools{padding:8px;gap:4px}.tools button{font-size:13px;padding:7px}#heading{padding:13px 15px}.hideSmall{display:none}}
+@media(max-width:760px){header{gap:5px;height:58px;padding:0 10px}header button{font-size:13px;padding:8px}#home{font-size:0;gap:0}.narrow{display:block}.desktop{display:none!important}
+#start{padding:7vh 6vw;min-height:calc(100dvh - 58px)}.prompt{padding:15px}.prompt textarea{font-size:17px;min-height:145px}.prompt button.primary{padding:10px 12px;font-size:14px}.prompt small{font-size:12px}
+#space{height:calc(100dvh - 58px);display:flex}#canvas,aside{width:100%}#space:not(.wide) #canvas{display:none}#selection{right:10px;bottom:10px;max-width:calc(100% - 20px)}#scale{left:10px;bottom:10px}.tools{flex-wrap:nowrap;overflow-x:auto}.tools button{white-space:nowrap}.asidehead{padding:11px 15px}
+#thread{padding:15px}#talk textarea{min-height:55px}#heading h1{font-size:17px}#guestBanner{padding:8px 14px}}
+</style></head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <div class="mark" aria-hidden="true">&#9672;</div>
-    <div>
-      <h1>Prospector Studio</h1>
-      <div class="sub" id="workspaceSub">loading workspace&hellip;</div>
-    </div>
-  </div>
-  <div class="spacer"></div>
-  <div class="phase-toggle" role="group" aria-label="Workspace phase">
-    <span class="lbl">Space</span>
-    <button id="phasePossibility" class="active" type="button">Possibility Space</button>
-    <button id="phaseCommitment" type="button">Commitment Space</button>
-  </div>
-  <span class="pill" id="feasPill"><span class="dot" id="feasDot"></span><span id="feasText">analyzing&hellip;</span></span>
-  <span class="pill" id="modePill">local loopback</span>
-</header>
-
-<div id="guestBanner" role="note">
-  <b id="guestBannerLead">You joined a scoped guest session</b> <span id="guestVia">via an ephemeral tunnel link</span> &mdash; mode:
-  <b id="guestMode">canvas</b>. <span id="guestBannerText">You can explore this shared workspace and run
-  live analysis, but host files and personal Brain data are never exposed here.</span>
-</div>
-
-<!-- SOKA close-other mirror (guest-only view; replaces the whole studio) -->
-<section id="sokaView" hidden aria-label="SOKA close-other mirror">
-  <div class="soka-wrap">
-    <div class="soka-hero">
-      <h2>&#128302; SOKA &mdash; Close-Other Mirror</h2>
-      <p id="sokaIntro">A friend answered a short set of questions about this workspace. You are seeing the same questions <b>blinded</b> &mdash; no answers, scores, or workspace details. Guess how they prioritized each one; the host compares your guesses with their real answers afterwards.</p>
-      <div class="soka-progress">
-        <div class="soka-bar" aria-hidden="true"><i id="sokaBarFill"></i></div>
-        <span id="sokaProgressText">0 of 0 answered</span>
-        <button id="sokaCopyBtn" type="button">Copy my guesses</button>
-        <button id="sokaDownloadBtn" type="button">Download JSON</button>
-      </div>
-      <p class="hint" style="color:#a5b4fc">Your guesses stay in this browser tab &mdash; nothing is uploaded. Copy or download them and send them back to the host.</p>
-    </div>
-    <div id="sokaCards"><p class="empty">No mirror prompts were shared with this link.</p></div>
-  </div>
+<header><button id="home" aria-label="My boards"><svg width="31" height="31" viewBox="0 0 44 40"><path fill="#006b56" d="M0 20 11 1H33L44 20 33 39H11Z"/><path d="M12 28 22 15 32 28 M22 15V8" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/></svg>Prospector</button>
+<div class="grow"></div><small id="status" class="hideSmall">Loading your board…</small><button id="open" class="clear">Open file</button><button id="help" class="clear">Guide</button><button id="toggle" hidden>Chat</button><button id="finish" hidden class="primary">Finish</button></header>
+<div id="guestBanner" hidden role="note"></div>
+<input id="file" hidden type="file" accept=".json,.prospect,application/json">
+<main id="start"><div class="launch">
+<h1>What are you figuring out?</h1>
+<p>Start with a question, paste a messy list, or move ideas around on a blank board.</p>
+<form id="launch" class="prompt"><textarea id="seed" aria-label="Starting question and notes" placeholder="I’m wondering whether…&#10;&#10;Put each idea on its own line." required disabled></textarea><div class="row"><button type="button" class="clear" id="blank" disabled>Blank board</button><div class="grow"></div><button class="primary" id="launchBtn" disabled>Start exploring →</button></div></form>
+<p class="muted" style="margin-top:16px;font-size:14px">Tip: one idea per line works well. Lines starting “Must” or “No” become rules; lines ending with “?” become things to check.</p>
+<div id="recent" class="recent"></div>
+</div></main>
+<main id="space" hidden>
+<section id="canvas"><div id="heading"><div class="grow"><h1 id="goal"></h1><small id="caption"></small></div><button class="clear" id="rename">Edit</button></div>
+<div class="tools"><button id="add">+ Idea</button><button id="limit">+ Rule</button><button id="unknown">+ To check</button><button id="arrange" class="clear">Arrange</button><div class="grow"></div><button id="undo" class="clear" disabled>Undo</button><button id="fit">Fit</button></div>
+<div id="freshBanner" hidden role="status"><button id="freshClose" aria-label="Dismiss">×</button><span id="freshText"></span></div>
+<div id="conflict" hidden></div>
+<div id="plane"><div id="paper"></div><div id="hint"><h2>There’s room for a few possibilities.</h2>Double-click anywhere to add a thought, or use chat to unpack the question.<div><button id="first">Add an idea</button><button id="askstart">Ask me a question</button></div></div>
+<div id="scale"><button data-zoom="-1" aria-label="Zoom out">−</button><small id="percent"></small><button data-zoom="1" aria-label="Zoom in">+</button></div><div id="selection" hidden></div></div>
 </section>
-
-<main>
-  <!-- LEFT DOCK -->
-  <aside class="left" aria-label="Morphology, conflicts and schedule dock">
-    <div class="panel" id="zwickyPanel">
-      <h2>&#8676; Morphological Lab <span class="tag">Zwicky matrix &middot; live ripple</span></h2>
-      <div class="legend">
-        <span><span class="sw elim"></span>logic / empirical eliminated</span>
-        <span><span class="sw norm"></span>normative disfavored</span>
-        <span><span class="sw forced"></span>cautiously forced</span>
-        <span><span class="sw locked"></span>locked</span>
-      </div>
-      <div id="zwicky"><p class="empty">No morphological field in this workspace.</p></div>
-      <p class="hint">Click an option to lock / unlock it. Click <b>&times;</b> to veto (eliminate) it. Every edit re-runs the unified solver (&lt;5ms).</p>
-    </div>
-
-    <div class="panel" id="probePanel" hidden>
-      <h2>&#128172; Grill-Us Probe Dock <span class="tag">your turn to push back</span></h2>
-      <div id="probeDock"><p class="empty">No live probes right now.</p></div>
-      <p class="hint">Probes already answered are summarized here. Picking an option previews the solver ripple live &mdash; nothing is saved to the host workspace.</p>
-    </div>
-
-    <div class="panel" id="proposalPanel" hidden>
-      <h2>&#129309; Guest Proposals <span class="tag">facilitator review &middot; nothing applies until you accept</span></h2>
-      <div id="proposalList"><p class="empty">No guest proposals queued.</p></div>
-    </div>
-
-    <div class="panel" id="conflictPanel">
-      <h2>&#9889; QuickXplain <span class="tag">minimal conflicts &amp; 1-click relaxations</span></h2>
-      <div id="conflicts"><p class="empty">No conflicts detected.</p></div>
-    </div>
-
-    <div class="panel" id="stnuPanel">
-      <h2>&#9201; Temporal Schedule <span class="tag">STNU wait rules</span></h2>
-      <div id="stnu"><p class="empty">No temporal links in this workspace.</p></div>
-    </div>
-
-    <div class="panel" id="issuePanel">
-      <h2>&#9888; Diagnostics <span class="tag">grouped cards &middot; human-readable &middot; 1-click fixes</span></h2>
-      <div id="issues"><p class="empty">No issues.</p></div>
-    </div>
-  </aside>
-
-  <!-- CENTER CANVAS -->
-  <section class="center" aria-label="Spatial canvas">
-    <div id="borderBar">
-      <div class="bb-title">Global Resource Borders &mdash; drag a ceiling, watch tensions light up</div>
-      <div id="borderRows"><p class="empty">No resource borders.</p></div>
-    </div>
-    <div id="canvasWrap">
-      <canvas id="spatialCanvas" aria-label="Simonian spatial canvas: modules, seam arcs and resource borders"></canvas>
-      <div class="canvas-hud">
-        <button id="zoomOut" type="button" title="Zoom out">&minus;</button>
-        <button id="zoomIn" type="button" title="Zoom in">+</button>
-        <button id="zoomReset" type="button" title="Fit the whole graph to the canvas">Fit</button>
-        <button id="clearFocus" type="button" hidden>Clear focus</button>
-        <span>drag a card header to move it &middot; drag empty canvas to pan &middot; click a card to inspect &middot; double-click to focus</span>
-      </div>
-      <div id="canvasTip" hidden></div>
-      <div id="inspectorDrawer" hidden role="dialog" aria-label="Module inspector"></div>
-    </div>
-    <div id="evidenceStrip" aria-label="Evidence, warrants and foils"><span class="ev-title">Evidence, Warrants &amp; Foils</span><span class="empty">No evidence modules yet</span></div>
-    <div id="canvasStats">&mdash;</div>
-  </section>
-
-  <!-- RIGHT BLUEPRINT -->
-  <aside class="right" aria-label="Live blueprint preview">
-    <div class="panel" style="flex:1;display:flex;flex-direction:column;min-height:0;margin-bottom:0">
-      <div class="bp-head">
-        <h2>&#9998; Live Blueprint</h2>
-        <div class="spacer"></div>
-        <label class="sr-only" for="formatSelect">Output format</label>
-        <select id="formatSelect">
-          <option value="spec">spec</option>
-          <option value="recipe">recipe</option>
-          <option value="shortlist">shortlist</option>
-          <option value="gdd">gdd</option>
-          <option value="slides">slides</option>
-          <option value="decision">decision</option>
-          <option value="agent-bundle" id="fmtAgentBundle">agent-bundle</option>
-        </select>
-      </div>
-      <pre id="blueprint">Compiling live preview&hellip;</pre>
-      <div class="bp-head" style="margin:10px 0 0">
-        <button id="copyBtn" type="button">Copy</button>
-        <button id="downloadBtn" type="button">Download</button>
-        <div class="spacer"></div>
-        <span id="analysisMeta"></span>
-      </div>
-    </div>
-  </aside>
-</main>
-<div id="toast" role="status"></div>
-
+<aside><div class="asidehead row"><h3 class="grow">Conversation</h3><button id="challenge" class="clear">Challenge me</button><button id="dismiss" aria-label="Close conversation">×</button></div><div id="thread" role="log" aria-label="Conversation"></div>
+<form id="talk"><textarea id="reply" aria-label="Chat reply" placeholder="Reply, push back, or add a few ideas…" required></textarea><div class="row"><select id="intent" aria-label="Add as"><option value="auto">Auto</option><option value="idea">Idea</option><option value="rule">Rule</option><option value="check">To check</option><option value="fact">Evidence</option><option value="text">Chat only</option></select><div class="grow"></div><button class="primary">Send ↑</button></div><small id="talkHint">Adds notes to this board · Shift + Enter for a new line.</small></form></aside></main>
+<dialog id="dialog"><button class="clear" id="quit">Close</button><div id="dialogbody"></div></dialog>
+<noscript><p style="padding:20px">Prospector needs JavaScript to show your board. Please enable it and reload.</p></noscript>
 <script>
 /*__PROSPECTOR_SHARE__*/
-(function(){
-"use strict";
-var $ = function(id){ return document.getElementById(id); };
-function deepClone(v){ return JSON.parse(JSON.stringify(v)); }
-function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];}); }
-function memberText(m){ if(m==null) return "?"; if(typeof m==="string") return m; return m.label || m.id || JSON.stringify(m); }
-function memberDomain(m){ return (m && typeof m==="object" && m.domain) ? String(m.domain) : ""; }
-
-/* ---------- human-readable resolution (raw IDs only as muted pills) ---------- */
-function fmtNum(n){
-  var v = (typeof n==="number" && isFinite(n)) ? n : parseFloat(n);
-  if(!isFinite(v)) return String(n);
-  var r = Math.round(v*100)/100;
-  return String(r);
+const $=k=>document.getElementById(k)
+const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const clone=v=>window.structuredClone?structuredClone(v):JSON.parse(JSON.stringify(v))
+const short=(v,n=50)=>{v=String(v??'');return v.length>n?v.slice(0,n-1)+'…':v}
+function uuid(){if(crypto?.randomUUID)return crypto.randomUUID();const h=()=>Math.floor(Math.random()*65536).toString(16).padStart(4,'0');return h()+h()+'-'+h()+'-'+h()+'-'+h()+'-'+h()+h()+h()}
+const types={idea:'Idea',rule:'Rule',check:'To check',fact:'Evidence'}
+const states={open:'Exploring',lead:'Chosen',park:'Set aside',drop:'Ruled out'}
+const rel={join:'Combined into',need:'Requires',clash:'Conflicts with',link:'Related to'}
+const TOKEN_WORD={lora:'LoRa',ble:'BLE',wifi:'Wi-Fi',lipo:'LiPo',lifepo4:'LiFePO4',socl2:'Li-SOCl2',lisocl2:'Li-SOCl2',li:'Li',cr2032:'CR2032',ip67:'IP67',ip65:'IP65',mah:'mAh',ui:'UI'}
+function prettyPhrase(s){return String(s).split(/[_\-]+/).filter(Boolean).map((p,i)=>{const low=p.toLowerCase();if(TOKEN_WORD[low])return TOKEN_WORD[low];if(/^[0-9]+$/.test(p))return p;return i===0?low.charAt(0).toUpperCase()+low.slice(1):low}).join(' ')}
+function cleanText(s){let out=String(s??'');out=out.replace(/([A-Za-z][A-Za-z0-9_-]*)=([A-Za-z0-9][A-Za-z0-9_-]*)/g,(m,d,o)=>prettyPhrase(d)+' = '+prettyPhrase(o));out=out.replace(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g,m=>prettyPhrase(m));return out}
+const pathToken=(location.pathname.match(/^\/s\/([^/]+)/)||[])[1]||''
+const shareToken=()=>window.PROSPECTOR_SHARE_TOKEN||pathToken||new URLSearchParams(location.search).get('token')||''
+let mode=window.PROSPECTOR_SHARE_MODE||'local'
+let graph=null,messages=[],sel=[],undoStack=[],camera={x:32,y:35,z:1},gesture=null
+let revision=0,hasUserSession=false,hasSession=false,bootDomain='general',bootReady=false
+let editVersion=0,savedVersion=0,saving=false,saveQueued=false,saveTimer=null,suppressSave=false
+let compileCache={layout:'decision-note',text:''}
+const media=matchMedia('(max-width:760px)')
+const isPreview=()=>mode==='grill-us'||mode==='soka'
+const isSoka=()=>mode==='soka'
+// Guest views (scoped share modes served via /s/<token>) never read or
+// write browser storage: blinded guesses and guest previews stay in-tab.
+const storageOff=()=>mode==='grill-us'||mode==='soka'||mode==='canvas'
+let localRecents=[]
+if(!storageOff()){try{localRecents=JSON.parse(localStorage.getItem('prospector-studio-v3')||'[]')}catch{localRecents=[]}}
+function setStatus(t){$('status').textContent=t}
+async function api(path,method='GET',body=null){
+  const opts={method,headers:{}}
+  if(body!=null){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body)}
+  const tok=shareToken();if(tok)opts.headers['X-Prospector-Token']=tok
+  const res=await fetch(path,opts)
+  let data=null;try{data=await res.json()}catch{}
+  return {ok:res.ok,status:res.status,data}
 }
-function niceCeil(x){
-  var v = parseFloat(x); if(!isFinite(v)) return x;
-  if(v < 10) return Math.ceil(v*2)/2;
-  return Math.ceil(v);
-}
-function exactRaiseTarget(status){
-  /* PR #15: the exact minimum SAT ceiling computed server-side
-     (locks kept, caps excluded, verified by simulation). This is the
-     ONLY target a 1-click repair may offer when present — a blind
-     +10% bump can still leave the booked total over the ceiling. */
-  if(!status) return null;
-  var ex = (typeof status.exact_minimum_ceiling==="number" && isFinite(status.exact_minimum_ceiling)) ? status.exact_minimum_ceiling : null;
-  if(ex!=null && status.ceiling!=null && ex > status.ceiling) return ex;
-  if(ex!=null && status.ceiling==null) return ex;
-  return null;
-}
-function raiseTarget(status){ /* exact verified ceiling when available, else generous head-room */
-  if(!status) return null;
-  var exact = exactRaiseTarget(status);
-  if(exact!=null) return exact;
-  var base = status.min_feasible_upper!=null ? status.min_feasible_upper : (status.upper_at_min!=null ? status.upper_at_min : status.min_feasible_lower);
-  if(base==null) base = Math.max(status.ceiling||0, status.fixed_upper||0);
-  var t = niceCeil(base*1.1);
-  if(status.ceiling!=null && !(t > status.ceiling)) t = niceCeil(status.ceiling*1.1 + 1);
-  if(status.ceiling!=null && !(t > status.ceiling)) t = niceCeil(status.ceiling + 1);
-  if(status.ceiling!=null && !(t > status.ceiling)) t = status.ceiling + 1;
-  return t;
-}
-var TOKEN_WORD = { lora:"LoRa", ble:"BLE", wifi:"Wi-Fi", lipo:"LiPo", lifepo4:"LiFePO4", socl2:"Li-SOCl2", lisocl2:"Li-SOCl2", li:"Li", cr2032:"CR2032", ip67:"IP67", ip65:"IP65", abs:"ABS", pc:"PC", aa:"AA", mah:"mAh", fw:"Firmware", rf:"RF", bom:"BOM", dc:"DC", usb:"USB", pcb:"PCB", ui:"UI" };
-var OPTION_PRETTY = { li_socl2_aa:"Li-SOCl\u2082 AA", lipo_500mah:"LiPo 500mAh", cr2032:"CR2032", lora_915:"LoRa 915 MHz", ip67_abs:"IP67 ABS", ip65_pc:"IP65 PC", li_socl2_hybrid_cap:"Li-SOCl\u2082 hybrid cap", lipo_rechargeable:"LiPo rechargeable", lifepo4_solar_trickle:"LiFePO4 + solar trickle", coin_cell_wildcard:"Coin cell (wildcard)" };
-function prettyToken(tok){
-  var s = String(tok==null?"":tok);
-  if(OPTION_PRETTY[s]) return OPTION_PRETTY[s];
-  var parts = s.split(/[_\-]+/).filter(Boolean);
-  if(!parts.length) return s;
-  return parts.map(function(p,i){
-    var low = p.toLowerCase();
-    if(TOKEN_WORD[low]) return TOKEN_WORD[low];
-    if(/^[0-9]+$/.test(p)) return p;
-    return i===0 ? (low.charAt(0).toUpperCase()+low.slice(1)) : low;
-  }).join(" ");
-}
-function prettyLabel(rawId, rawLabel){
-  var lab = (rawLabel!=null && String(rawLabel).trim()) ? String(rawLabel).trim() : prettyToken(rawId);
-  if(lab===String(rawId)){ var p = prettyToken(rawId); return p.charAt(0).toUpperCase()+p.slice(1); }
-  return lab;
-}
-function truncate(s, n){ s = String(s==null?"":s); return s.length>n ? s.slice(0,Math.max(1,n-1))+"\u2026" : s; }
-function buildIndex(g){
-  var idx = { modules:Object.create(null), dims:Object.create(null), borders:Object.create(null), decisions:Object.create(null), args:Object.create(null), seams:Object.create(null), moduleOfArg:Object.create(null) };
-  if(!g) return idx;
-  (g.modules||[]).forEach(function(m){
-    idx.modules[m.id] = m.name || prettyToken(m.id);
-    (m.decisions||[]).forEach(function(d){ idx.decisions[d.id] = d.title || prettyToken(d.id); });
-    (m.arguments||[]).forEach(function(a){ idx.args[a.id] = a.claim || prettyToken(a.id); idx.moduleOfArg[a.id] = m.id; });
-  });
-  ((g.morphology||{}).dimensions||[]).forEach(function(d){ idx.dims[d.id] = prettyLabel(d.id, d.label); });
-  (g.resource_borders||[]).forEach(function(b){ idx.borders[b.id] = b.label || prettyToken(b.id); });
-  (g.seams||[]).forEach(function(s){ idx.seams[s.id] = s; });
-  return idx;
-}
-function dimOptText(dimId, opt, idx){
-  var dl = (idx && idx.dims[dimId]) || prettyLabel(dimId, null);
-  return dl + " = " + prettyToken(opt);
-}
-function escRe(s){ return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
-function humanizeText(s, idx){
-  var out = String(s==null?"":s);
-  /* dim=opt pairs first */
-  out = out.replace(/([A-Za-z][A-Za-z0-9_]*)=([A-Za-z0-9][A-Za-z0-9_\-]*)/g, function(_, dim, opt){
-    if(idx && idx.dims[dim]) return dimOptText(dim, opt, idx);
-    return prettyLabel(dim,null) + " = " + prettyToken(opt);
-  });
-  /* known ids (longest first), incl. quoted forms */
-  var pairs = [];
-  function collect(map, fn){ Object.keys(map||{}).forEach(function(k){ pairs.push([k, fn(map[k])]); }); }
-  if(idx){
-    collect(idx.modules, function(v){ return v; });
-    collect(idx.borders, function(v){ return v; });
-    collect(idx.decisions, function(v){ return v; });
-    collect(idx.args, function(v){ return "\u201c"+truncate(v,72)+"\u201d"; });
-    collect(idx.dims, function(v){ return v; });
-  }
-  pairs.sort(function(a,b){ return b[0].length-a[0].length; });
-  pairs.forEach(function(pr){
-    if(!pr[0]) return;
-    out = out.replace(new RegExp("\\b"+escRe(pr[0])+"\\b","g"), function(){ return pr[1]; });
-  });
-  /* standalone raw option ids */
-  out = out.replace(/\b(lora_915|lipo_500mah|li_socl2_aa|li_socl2_hybrid_cap|cr2032|ip67_abs|ip65_pc)\b/g, function(_, o){ return prettyToken(o); });
-  return out.charAt(0).toUpperCase()+out.slice(1);
-}
-function humanizeMember(m, g, idx){
-  var id = (m && typeof m==="object" && m.id) ? String(m.id) : memberText(m);
-  var label = (m && typeof m==="object" && m.label) ? String(m.label) : id;
-  var out = { text:"", sub:"", id:id };
-  var mm;
-  if((mm = id.match(/^cap:(.+)$/))){
-    var b = (g.resource_borders||[]).filter(function(x){ return x.id===mm[1]; })[0];
-    out.text = (idx.borders[mm[1]]||prettyToken(mm[1])) + (b ? " \u2264 " + fmtNum(b.ceiling) + " " + (b.unit||"") : "");
-    return out;
-  }
-  if((mm = id.match(/^lock:(.+)$/))){
-    var locked = ((g.morphology_commitments||{}).locked||{})[mm[1]];
-    out.text = dimOptText(mm[1], locked!=null?locked:"?", idx) + " is locked";
-    if(locked==null) out.text = humanizeText(label, idx);
-    return out;
-  }
-  if((mm = id.match(/^rule:(\d+)$/))){
-    var rules = ((g.morphology||{}).incompatibilities)||[];
-    var r = rules[parseInt(mm[1],10)];
-    out.text = r ? humanizeText(r.reason, idx) : humanizeText(label, idx);
-    out.sub = r ? (dimOptText(r.dim_a, r.opt_a, idx) + " \u00d7 " + dimOptText(r.dim_b, r.opt_b, idx)) : "";
-    return out;
-  }
-  if((mm = id.match(/^justify:(.+?)->([^=]+)=(.+)$/))){
-    out.text = dimOptText(mm[2], mm[3], idx) + " needs its supporting argument";
-    out.sub = idx.args[mm[1]] ? "\u201c"+truncate(idx.args[mm[1]],110)+"\u201d" : "";
-    return out;
-  }
-  if((mm = id.match(/^arg:(.+)$/)) || (mm = id.match(/^argument:(.+)$/))){
-    out.text = idx.args[mm[1]] ? "\u201c"+truncate(idx.args[mm[1]],110)+"\u201d" : humanizeText(label, idx);
-    return out;
-  }
-  out.text = humanizeText(label, idx);
-  return out;
-}
-/* Relaxation descriptors: a button label + a pure graph mutation. */
-function borderStatusFor(d, bid){ var rows=(d&&d.resource_borders)||[]; for(var i=0;i<rows.length;i++) if(rows[i].id===bid) return rows[i]; return null; }
-function relaxationDescriptor(m, g, d, idx){
-  if(!m || typeof m!=="object" || !m.id) return null;
-  var id = String(m.id), mm;
-  if((mm = id.match(/^cap:(.+)$/)) || (mm = id.match(/^border:(.+)$/))){
-    var bid = mm[1];
-    var b = (g.resource_borders||[]).filter(function(x){ return x.id===bid; })[0];
-    var st = borderStatusFor(d, bid);
-    var target = raiseTarget(st) || niceCeil(((b&&b.ceiling)||0)*1.1);
-    var curCeil = b ? b.ceiling : null;
-    if(curCeil!=null && !(target > curCeil)) target = niceCeil(curCeil*1.1 + 1);
-    if(curCeil!=null && !(target > curCeil)) target = curCeil + 1;
-    var blab = idx.borders[bid] || (b&&b.label) || prettyToken(bid);
-    var exactTag = exactRaiseTarget(st)!=null ? " (exact minimum \u2014 solver-verified)" : "";
-    return { label:"Raise " + blab + " ceiling to " + fmtNum(target) + " " + ((b&&b.unit)||"") + exactTag, kind:"raise-border", borderId:bid, target:target,
-      apply:function(copy){ (copy.resource_borders||[]).forEach(function(cb){ if(cb.id===bid){ cb.ceiling = target; if(cb.stretch_ceiling!=null) cb.stretch_ceiling = Math.max(cb.stretch_ceiling, target); } }); } };
-  }
-  if((mm = id.match(/^lock:(.+)$/))){
-    var dim = mm[1], dlab = idx.dims[dim] || prettyLabel(dim,null);
-    return { label:"Unlock " + dlab, kind:"unlock", dim:dim,
-      apply:function(copy){ if(copy.morphology_commitments && copy.morphology_commitments.locked) delete copy.morphology_commitments.locked[dim]; } };
-  }
-  if((mm = id.match(/^rule:(\d+)$/))){
-    var n = parseInt(mm[1],10), rules = ((g.morphology||{}).incompatibilities)||[], r = rules[n];
-    return { label:"Drop rule: " + truncate(r?humanizeText(r.reason,idx):"", 64), kind:"drop-rule", ruleIndex:n,
-      apply:function(copy){ var rs = copy.morphology && copy.morphology.incompatibilities; if(rs && n>=0 && n<rs.length) rs.splice(n,1); } };
-  }
-  if((mm = id.match(/^justify:(.+?)->([^=]+)=(.+)$/))){
-    var argId = mm[1], jdim = mm[2], jopt = mm[3];
-    return { label:"Remove support link: " + dimOptText(jdim, jopt, idx), kind:"drop-support", argId:argId, dim:jdim, option:jopt,
-      apply:function(copy){ (copy.modules||[]).forEach(function(mod){ (mod.arguments||[]).forEach(function(a){ if(a.id===argId && a.supports) a.supports = a.supports.filter(function(s){ var sd = (typeof s==="string") ? null : s.dimension, so = (typeof s==="string") ? s : s.option; return !(sd===jdim && so===jopt) && s!==jdim+"="+jopt; }); }); }); } };
-  }
-  return null;
-}
-function applyRelaxationMembers(copy, members, g, d, idx){
-  /* Rule removals go through an index Set, applied in one filter pass:
-     splicing rule:0 then rule:1 ascending would shift indices and delete
-     the wrong rules (e.g. [A,B,C] -> A,C instead of just A,B). */
-  var toDrop = new Set();
-  (members||[]).forEach(function(m){
-    var rm = (m && m.id) ? String(m.id).match(/^rule:(\d+)$/) : null;
-    if(rm){ toDrop.add(parseInt(rm[1],10)); return; }
-    var desc = relaxationDescriptor(m, g, d, idx); if(desc) desc.apply(copy);
-  });
-  if(toDrop.size && copy.morphology && copy.morphology.incompatibilities){
-    copy.morphology.incompatibilities = copy.morphology.incompatibilities.filter(function(_, ix){ return !toDrop.has(ix); });
-  }
-  return copy;
-}
-
-/* ---------- share / guest context ---------- */
-function detectShare(){
-  var mode = (typeof window.PROSPECTOR_SHARE_MODE === "string" && window.PROSPECTOR_SHARE_MODE) ? window.PROSPECTOR_SHARE_MODE : "local";
-  var token = (typeof window.PROSPECTOR_SHARE_TOKEN === "string" && window.PROSPECTOR_SHARE_TOKEN) ? window.PROSPECTOR_SHARE_TOKEN : "";
-  var m = window.location.pathname.match(/^\/s\/([^\/]+)/);
-  if(m){ token = token || decodeURIComponent(m[1]); if(mode==="local") mode = "canvas"; }
-  var q = new URLSearchParams(window.location.search).get("token");
-  if(q){ token = token || q; if(mode==="local") mode = "canvas"; }
+const get=id=>graph?graph.board_nodes.find(n=>n.id===id):null
+const selected=()=>sel.map(get).filter(Boolean)
+const active=n=>n.state==='lead'||(n.kind==='rule'&&n.state==='open')
+const statusLabel=n=>n.state==='open'?types[n.kind]:states[n.state]
+const say=(body,by='guide')=>{if(body&&String(body).trim())messages.push({body:String(body),by})}
+function remember(){if(!graph)return;undoStack.push({graph:clone(graph),messages:clone(messages)});if(undoStack.length>35)undoStack.shift();if($('undo'))$('undo').disabled=false}
+function rememberLocal(){
+  if(!graph||storageOff())return
   try{
-    if(token) sessionStorage.setItem("prospector-token", token);
-    var saved = sessionStorage.getItem("prospector-token");
-    if(saved && !token){ token = saved; if(mode==="local") mode = "canvas"; }
-  }catch(e){ /* storage unavailable: injected token above still applies */ }
-  var tunnel = (typeof window.PROSPECTOR_TUNNEL === "string") ? window.PROSPECTOR_TUNNEL : "";
-  return { mode: mode, token: token, tunnel: tunnel };
+    const item={id:graph.id,title:graph.title,graph:clone(graph),messages:clone(messages),at:Date.now()}
+    localRecents=[item,...localRecents.filter(b=>b.id!==graph.id)].slice(0,20)
+    localStorage.setItem('prospector-studio-v3',JSON.stringify(localRecents))
+  }catch{}
 }
-var share = detectShare();
-function tunnelActive(){ return !!(share && share.tunnel); }
-function tunnelBadge(){ return tunnelActive() ? ("ephemeral tunnel\u00b7" + share.tunnel) : "local loopback"; }
-var state = {
-  graph: null, previewGraph: null, diagnostics: null, lastOutput: "",
-  viewPhase: "possibility_space", analyzing: false, borderTimer: null,
-  focusIds: {}, sokaAnswers: {}, guestMode: "", index: null,
-  revision: null, pendingProbes: [], turnHistory: [], guestProposals: [], cardPos: {}, zoomedOnce: false
-};
-function currentGraph(){ return state.previewGraph || state.graph; }
-function persistAllowed(){ return share.mode==="local" || share.mode==="canvas"; }
-
-function applyGuestBanner(mode){
-  var banner = $("guestBanner");
-  var via = $("guestVia");
-  if(via) via.textContent = tunnelActive() ? "via an ephemeral tunnel link" : "via a scoped guest link on local loopback";
-  if(mode==="soka"){
-    banner.className = "show soka";
-    $("guestBannerLead").textContent = "SOKA guest session";
-    $("guestBannerText").textContent = "Blinded mirror prompts only \u2014 no workspace answers, scores, or host data are shown or uploaded.";
-  } else if(mode==="grill-us"){
-    banner.className = "show grill";
-    $("guestBannerLead").textContent = "Grill-Us guest session";
-    $("guestBannerText").textContent = "Push back on the host\u2019s plan in the Probe Dock. Human-format previews only \u2014 no agent bundle, no host files, and edits never save back to the host.";
-  } else if(mode && mode!=="local"){
-    banner.className = "show";
-    $("guestBannerLead").textContent = "You joined a scoped guest session";
-    $("guestBannerText").textContent = "You can explore this shared workspace and run live analysis, but host files and personal Brain data are never exposed here.";
-  } else { banner.className = ""; }
-  if($("guestMode")) $("guestMode").textContent = mode || "local";
+function validKind(v){v=String(v||'idea');if(v==='evidence')return 'fact';if(v==='unknown'||v==='to-check')return 'check';return types[v]?v:'idea'}
+function validState(v){return states[v]?v:'open'}
+function validRel(v){return rel[v]?v:'link'}
+const VALID_ID=/^[A-Za-z0-9_-]{1,80}$/
+function isValidId(v){return VALID_ID.test(String(v??''))}
+function emptyGraph(title='',domain=''){
+  return {id:uuid(),title:title||'Untitled board',domain_id:domain||bootDomain||'general',vision_statement:title||'',
+    non_goals:[],phase:'possibility_space',modules:[],seams:[],resource_borders:[],morphology:null,
+    morphology_commitments:{locked:{},nogoods:[],option_costs:[]},temporal_links:[],scenarios:[],probe_history:[],
+    ordered_checks:[],declined_border_ids:[],board_nodes:[],board_edges:[],board_messages:[],board_initialized:false,
+    board_synced_sources:[],board_synced_states:{}}
 }
-if(share.mode!=="local" && share.mode!==""){
-  applyGuestBanner(share.mode);
-  state.guestMode = share.mode;
-  $("modePill").textContent = tunnelBadge() + " \u00b7 guest " + share.mode;
-} else {
-  $("modePill").textContent = tunnelBadge();
+function normalizeGraph(g){
+  if(!g||typeof g!=='object')g=emptyGraph()
+  const out={...g}
+  out.id=isValidId(out.id)?String(out.id):uuid();out.title=String(out.title||'Untitled board');out.domain_id=String(out.domain_id||'general')
+  out.vision_statement=String(out.vision_statement||'')
+  for(const k of ['non_goals','modules','seams','resource_borders','temporal_links','scenarios','probe_history','ordered_checks','declined_border_ids','board_nodes','board_edges','board_messages'])if(!Array.isArray(out[k]))out[k]=[]
+  out.board_messages=out.board_messages.map(m=>({by:String(m?.by||'guide'),body:String(m?.body??'')})).filter(m=>m.body.trim())
+  if(!out.morphology&&out.morphology!==null)out.morphology=null
+  if(!out.morphology_commitments||typeof out.morphology_commitments!=='object')out.morphology_commitments={locked:{},nogoods:[],option_costs:[]}
+  out.phase=out.phase||'possibility_space'
+  // Sanitize imported node ids (Round-2 P1-6): anything outside a
+  // strict id alphabet (or a duplicate) is remapped to a fresh UUID,
+  // and incident edges follow the remap via the raw-id key.
+  const seenIds=new Set(),idRemap=new Map()
+  out.board_nodes=out.board_nodes.map(n=>{
+    const rawId=String(n?.id??'')
+    let id=(isValidId(rawId)&&!seenIds.has(rawId))?rawId:uuid()
+    seenIds.add(id)
+    if(typeof rawId==='string'&&!idRemap.has(rawId))idRemap.set(rawId,id)
+    return {id,kind:validKind(n?.kind||n?.type),state:validState(n?.state),text:String(n?.text??n?.label??''),detail:String(n?.detail||''),x:Number.isFinite(+n?.x)?+n.x:0,y:Number.isFinite(+n?.y)?+n.y:0,...(n?.source_ref?{source_ref:String(n.source_ref)}:{})}
+  }).filter(n=>n.text.trim())
+  const ids=new Set(out.board_nodes.map(n=>n.id))
+  out.board_edges=out.board_edges.map(e=>{const aRaw=String(e?.a??''),bRaw=String(e?.b??'');return {a:idRemap.get(aRaw)||aRaw,b:idRemap.get(bRaw)||bRaw,kind:validRel(e?.kind||e?.type)}}).filter(e=>ids.has(e.a)&&ids.has(e.b)&&e.a!==e.b)
+  if(!Array.isArray(out.board_synced_sources))out.board_synced_sources=[]
+  if(!out.board_synced_states||typeof out.board_synced_states!=='object')out.board_synced_states={}
+  if(out.board_initialized!==true)out.board_initialized=!!out.board_initialized
+  return out
 }
-
-var toastTimer = null;
-function toast(msg, isErr){
-  var t = $("toast"); t.textContent = msg; t.className = "show" + (isErr?" err":"");
-  clearTimeout(toastTimer); toastTimer = setTimeout(function(){ t.className=""; }, 3600);
+function freeSpot(){
+  const i=graph.board_nodes.length,cols=media.matches?1:3
+  let spot={x:(i%cols)*320,y:Math.floor(i/cols)*214}
+  while(graph.board_nodes.some(o=>Math.abs(spot.x-o.x)<264&&Math.abs(spot.y-o.y)<180))spot.y+=214
+  return spot
 }
-
-function api(path, opts){
-  opts = opts || {};
-  var headers = {};
-  if(share.token) headers["X-Prospector-Token"] = share.token;
-  var init = { method: opts.method || "GET", headers: headers };
-  if(opts.body !== undefined){ headers["Content-Type"]="application/json"; init.body = JSON.stringify(opts.body); }
-  return fetch(path, init).then(function(res){
-    return res.text().then(function(txt){
-      var data = null; try{ data = JSON.parse(txt); }catch(e){ data = txt; }
-      if(!res.ok){ var msg = (data && data.error) ? data.error : ("request failed ("+res.status+")"); var err = new Error(msg); err.status = res.status; err.data = data; throw err; }
-      return data;
-    });
-  });
+function makeNode(text,kind='idea',state='open',pos=null,detail=''){
+  const spot=pos||freeSpot()
+  const n={id:uuid(),kind:validKind(kind),state:validState(state),text:String(text),detail:String(detail||''),x:spot.x,y:spot.y}
+  graph.board_nodes.push(n);return n
 }
-
-/* ---------- canvas viewport ---------- */
-var view = { x: 24, y: 20, scale: 1 };
-var canvas = $("spatialCanvas"), ctx = canvas.getContext("2d");
-function fitCanvas(){
-  var wrap = $("canvasWrap").getBoundingClientRect();
-  var dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.max(50, Math.round(wrap.width*dpr));
-  canvas.height = Math.max(50, Math.round(wrap.height*dpr));
-  ctx.setTransform(dpr,0,0,dpr,0,0);
-  drawCanvas();
+function parse(v){return String(v).split(/\n|\s+or\s+|\s+vs\.?\s+/i).map(s=>s.trim().replace(/^(?:[-*•]|\d+[.)])\s+/,'' )).filter(Boolean)}
+function classifyLine(line){
+  return /\?$|^(check|find out|unsure|depends|not sure|i don.t know|verify|unknown|if )/i.test(line)?'check':/^(no |must |can.t |never |we need|i need|limit |under |budget|avoid )/i.test(line)?'rule':'idea'
 }
-var META_MODULE_IDS = { rejected_options:true, warrants_and_spikes:true, design_constraints:true };
-function isMetaModule(m){
-  if(!m) return false;
-  if(META_MODULE_IDS[m.id]) return true;
-  var n = String(m.name||"").toLowerCase();
-  return n==="rejected options" || n==="warrants & spikes" || n==="warrants and spikes" || n==="design constraints";
+function addText(v,kind='auto'){
+  if(kind==='text')return []
+  const added=[]
+  const lines=kind==='auto'&&/^(if |depends|i don.t know|not sure|must |no |we need|i need)/i.test(v)?[v]:kind==='auto'?parse(v):String(v).split('\n')
+  for(const line of lines.filter(x=>x.trim())){
+    const type=kind==='auto'?classifyLine(line):kind
+    added.push(makeNode(line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/,''),type))
+  }
+  return added
 }
-function modulePositions(g){
-  var pos = {}, mods = ((g && g.modules) || []).filter(function(m){ return !isMetaModule(m); });
-  var cols = Math.max(1, Math.ceil(Math.sqrt(mods.length)||1));
-  mods.forEach(function(m,i){
-    var cx = (i%cols), cy = Math.floor(i/cols);
-    var custom = state.cardPos && state.cardPos[m.id];
-    pos[m.id] = { x: custom ? custom.x : 30 + cx*330, y: custom ? custom.y : 30 + cy*232, w: 290, h: 205, module: m };
-  });
-  return pos;
+function conflictsList(){
+  return graph.board_edges.filter(e=>{const a=get(e.a),b=get(e.b);return a&&b&&((e.kind==='clash'&&active(a)&&active(b))||(e.kind==='need'&&active(a)&&['park','drop'].includes(b.state)))})
 }
-function canvasModules(g){ return ((g && g.modules) || []).filter(function(m){ return !isMetaModule(m); }); }
-function fitToContent(){
-  var g = currentGraph(); if(!g || !canvas.clientWidth) return;
-  var pos = modulePositions(g), ids = Object.keys(pos);
-  if(!ids.length){ view = {x:24,y:20,scale:1}; drawCanvas(); return; }
-  var minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
-  ids.forEach(function(id){ var p=pos[id]; minx=Math.min(minx,p.x); miny=Math.min(miny,p.y); maxx=Math.max(maxx,p.x+p.w); maxy=Math.max(maxy,p.y+p.h); });
-  var W=canvas.clientWidth, H=canvas.clientHeight;
-  var s = Math.min((W-32)/Math.max(1,(maxx-minx)), (H-32)/Math.max(1,(maxy-miny)));
-  view.scale = Math.min(1.5, Math.max(.2, s));
-  view.x = (W-(maxx-minx)*view.scale)/2 - minx*view.scale;
-  view.y = (H-(maxy-miny)*view.scale)/2 - miny*view.scale;
-  drawCanvas();
+function prompt(extra=false){
+  const candidates=graph.board_nodes.filter(n=>n.kind==='idea'&&n.state==='open'),picked=graph.board_nodes.filter(n=>n.state==='lead'),rule=graph.board_nodes.find(n=>n.kind==='rule'&&active(n))
+  const names=selected().filter(n=>n.kind==='idea')
+  const who=n=>'“'+short(cleanText(n.text),65)+'”'
+  if(conflictsList().length)return 'Two choices collide. Which one can change? The board shows the pair.'
+  let q
+  const a=names[0]||picked[0]||candidates[0],b=names[1]||candidates.find(n=>n!==a)
+  if(!a)q=['What would a good outcome look like for “'+short(cleanText(graph.title),72)+'”? Start with a rough idea, or paste several on separate lines.','What’s the smallest thing worth trying? What’s a completely different way to get there?','What would you try if you had to start tomorrow?']
+  else if(picked.length&&!names.length&&!extra)return 'You have a direction. Finish with the current plan, or select a note to challenge an assumption.'
+  else if(b)q=['What would make you switch from '+who(a)+' to '+who(b)+'?','What is worth keeping from each? Select both notes to combine them without losing either.','When would neither '+who(a)+' nor '+who(b)+' work?']
+  else q=['What would have to be true for '+who(a)+' to work?','If '+who(a)+' were off the table, what would you try instead?','What would you expect to see if '+who(a)+' was wrong?']
+  if(rule&&a)q.unshift('What part of '+who(a)+' might run up against '+who(rule)+'?')
+  return q.find(t=>!messages.some(m=>m.body===t))||'What would change your mind? You can also leave this open and finish with the current notes.'
 }
-function wrapByWidth(text, maxWidth){
-  var words = String(text||"").split(/\s+/).filter(Boolean), lines = [], cur = "";
-  words.forEach(function(w){
-    var trial = cur ? cur + " " + w : w;
-    var width = (ctx && ctx.measureText) ? ctx.measureText(trial).width : trial.length*6;
-    if(width > maxWidth && cur){ lines.push(cur); cur = w; } else { cur = trial; }
-  });
-  if(cur) lines.push(cur);
-  return lines.length ? lines : [];
+function probeText(p){
+  let q=String(p?.natural_question||p?.question||p?.text||'').trim();if(!q)return ''
+  const a=String(p?.option_a_label||'').trim(),b=String(p?.option_b_label||'').trim()
+  if(a&&a!=='Option A'&&!q.includes(a))q+='\nA — '+a
+  if(b&&b!=='Option B'&&!q.includes(b))q+='\nB — '+b
+  return q
 }
-function wrapText(text, maxChars){
-  var words = String(text||"").split(/\s+/).filter(Boolean), lines = [], cur = "";
-  words.forEach(function(w){
-    if((cur+" "+w).trim().length > maxChars && cur){ lines.push(cur); cur = w; } else { cur = (cur+" "+w).trim(); }
-  });
-  if(cur) lines.push(cur);
-  return lines;
-}
-function roundRect(x,y,w,h,r){
-  ctx.beginPath();
-  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
-  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
-}
-function memberIds(list){
-  var out = {};
-  (list||[]).forEach(function(m){ var t = memberText(m); out[t]=true; });
-  return out;
-}
-function shortModuleName(name, idx, id){
-  var n = (idx && idx.modules[id]) || name || id || "?";
-  n = String(n).replace(/\s+(Subsystem|Module)$/i, "");
-  return truncate(n.split(/\s+/)[0] || n, 14);
-}
-function focusModules(ids, label){
-  var g = currentGraph(); if(!g) return;
-  state.focusIds = {};
-  var list = (ids||[]).filter(Boolean);
-  list.forEach(function(id){ state.focusIds[id] = true; });
-  var cf = $("clearFocus"); if(cf) cf.hidden = !list.length;
-  if(list.length && canvas.clientWidth){
-    var pos = modulePositions(g), minx=1e9, miny=1e9, maxx=-1e9, maxy=-1e9, found=false;
-    list.forEach(function(id){ var p=pos[id]; if(!p) return; found=true; minx=Math.min(minx,p.x); miny=Math.min(miny,p.y); maxx=Math.max(maxx,p.x+p.w); maxy=Math.max(maxy,p.y+p.h); });
-    if(found){
-      var W=canvas.clientWidth, H=canvas.clientHeight;
-      var s = Math.min((W-48)/Math.max(1,(maxx-minx)), (H-48)/Math.max(1,(maxy-miny)), 1.6);
-      view.scale = Math.min(2, Math.max(.3, s));
-      view.x = 24 - minx*view.scale + Math.max(0,(W-48-(maxx-minx)*view.scale)/2);
-      view.y = 24 - miny*view.scale + Math.max(0,(H-48-(maxy-miny)*view.scale)/2);
+function sessionPending(sess){if(!sess)return[];const out=[],seen=new Set();for(const p of[sess.pending_probe,...(sess.pending_probe_bundle||[])])if(p&&p.id&&!seen.has(p.id)){seen.add(p.id);out.push(p)}return out}
+function deriveMessages(payload){
+  // Verbatim board messages win when present: exact order and duplicate
+  // replies preserved 1:1, with no synthetic probes derived from them.
+  const bm=payload?.graph?.board_messages||payload?.session?.graph?.board_messages||payload?.board_messages
+  if(Array.isArray(bm)&&bm.length)return bm.map(m=>({by:String(m?.by||'guide'),body:String(m?.body??'')})).filter(m=>m.body.trim())
+  const out=[]
+  const sess=payload?.session&&typeof payload.session==='object'?payload.session:null
+  const turns=payload?.turn_history||sess?.turn_history||[]
+  const goal=String(sess?.goal||payload?.goal||'')
+  if(goal&&!turns.some(t=>String(t.user_answer||'')===goal))out.push({by:'me',body:goal})
+  for(const t of turns){const a=String(t?.user_answer||'').trim();if(a)out.push({by:'me',body:a})}
+  const pending=payload?.pending_probes||sessionPending(sess)
+  for(const p of pending){const q=probeText(p);if(q)out.push({by:'guide',body:q})}
+  if(isSoka()&&Array.isArray(payload?.mirror_prompts)){
+    for(const mp of payload.mirror_prompts){
+      let body=String(mp.title||'');const cands=(mp.candidates||[]).map(cleanText).filter(Boolean)
+      if(cands.length)body+='\nOptions: '+cands.join(' · ')
+      if(body.trim())out.push({by:'guide',body})
     }
   }
-  drawCanvas();
-  if(label) toast(label);
+  const seen=new Set()
+  return out.filter(m=>{const k=m.by+'::'+m.body;if(seen.has(k))return false;seen.add(k);return true})
 }
-function clearFocus(){ state.focusIds = {}; var cf=$("clearFocus"); if(cf) cf.hidden=true; var tip=$("canvasTip"); if(tip) tip.hidden=true; drawCanvas(); }
-function closeInspector(){ var d=$("inspectorDrawer"); if(d){ d.hidden=true; d.innerHTML=""; } }
-/* PR #15: click a card (or an evidence-strip entry) to inspect its full
-   Toulmin structure — Claim / Grounds / Warrant / Undercutters. */
-function openInspector(moduleId){
-  var g = currentGraph(); if(!g) return;
-  var m = (g.modules||[]).filter(function(x){ return x.id===moduleId; })[0];
-  if(!m) return;
-  var d = $("inspectorDrawer"); if(!d) return;
-  var html = '<button type="button" class="insp-close" id="inspClose" aria-label="Close inspector">&times;</button>';
-  html += '<h3>'+esc(m.name||m.id)+'</h3>';
-  html += '<div style="color:var(--muted);font-size:11.5px">'+esc(m.phase==="commitment_space"?"Commitment Space":"Possibility Space")+' &middot; <span class="id-pill">'+esc(m.id)+"</span></div>";
-  if(m.purpose) html += '<div class="insp-sec"><h4>Purpose</h4><p>'+esc(m.purpose)+"</p></div>";
-  var decs = m.decisions||[];
-  if(decs.length){
-    html += '<div class="insp-sec"><h4>Decisions</h4><ul style="margin:0;padding-left:18px">';
-    decs.forEach(function(dec){
-      html += '<li><span class="lbl">'+esc(dec.title||dec.id)+":</span> "+esc(dec.selected||"(unresolved)")+" <span class=\"id-pill\">"+esc(dec.status||"")+"</span>";
-      if(dec.rationale) html += '<span class="chip-sub" style="display:block;color:var(--muted)">'+esc(dec.rationale)+"</span>";
-      html += "</li>";
-    });
-    html += "</ul></div>";
+function graphFromPayload(payload){
+  if(payload?.graph&&typeof payload.graph==='object')return normalizeGraph(clone(payload.graph))
+  if(Array.isArray(payload?.mirror_prompts)){
+    const g=emptyGraph(payload.title||'Untitled board',payload.domain_id||'general');g.vision_statement=''
+    graph=g
+    for(const mp of payload.mirror_prompts){const detail=(mp.candidates||[]).map(cleanText).join(' · ');if(mp.title)makeNode(cleanText(mp.title),'check','open',null,detail)}
+    return normalizeGraph(g)
   }
-  var args = m.arguments||[];
-  if(args.length){
-    html += '<div class="insp-sec"><h4>Arguments &mdash; why?</h4>';
-    args.forEach(function(a){
-      html += '<div style="border-top:1px solid var(--line2);padding-top:8px;margin-top:8px">';
-      html += '<p><span class="lbl">Claim:</span> '+esc(a.claim||"(no claim)")+"</p>";
-      html += '<p><span class="lbl">Grounds:</span> '+esc((a.grounds&&a.grounds.length)?a.grounds.join("; "):"(none recorded)")+"</p>";
-      html += '<p><span class="lbl">Warrant:</span> '+esc(a.warrant||"(none recorded)")+"</p>";
-      if(a.rebutters && a.rebutters.length) html += '<p><span class="lbl">Rebutters:</span> '+esc(a.rebutters.join("; "))+"</p>";
-      if(a.undercutters && a.undercutters.length) html += '<p><span class="lbl">Undercutters / spikes:</span> '+esc(a.undercutters.join("; "))+"</p>";
-      if(a.supports && a.supports.length){
-        var sup = a.supports.map(function(s){ return typeof s==="string" ? s : (s.dimension+"="+s.option); }).join(", ");
-        html += '<p><span class="lbl">Supports:</span> '+esc(sup)+"</p>";
+  if(Array.isArray(payload?.modules)){
+    const g=emptyGraph(payload.title||'Untitled board',payload.domain_id||'general');g.vision_statement=String(payload.vision_statement||'')
+    graph=g
+    for(const m of payload.modules){if(['warrants_and_spikes','rejected_options','design_constraints'].includes(m.id)||!m.name)continue;makeNode(String(m.name),'idea','open',null,'')}
+    return normalizeGraph(g)
+  }
+  if(payload&&typeof payload==='object'&&(payload.board_nodes||payload.id))return normalizeGraph(clone(payload))
+  return emptyGraph(payload?.title||'')
+}
+function mergeMessages(fresh){
+  const out=messages.slice()
+  for(const m of fresh)if(!out.some(x=>x.by===m.by&&x.body===m.body))out.push(m)
+  messages=out
+}
+function updateGuestBanner(){
+  const el=$('guestBanner')
+  if(mode==='grill-us'){el.hidden=false;el.className='';el.innerHTML='<b>Guest view</b> — you’re helping explore this board. Notes you send go to the host for review; board changes here stay in this tab.'}
+  else if(mode==='soka'){el.hidden=false;el.className='soka';el.innerHTML='<b>Blinded mirror</b> — questions only, with no host answers. Your guesses stay in this tab.'}
+  else{el.hidden=true;el.className='';el.innerHTML=''}
+  updateTalkHint()
+}
+function updateTalkHint(){
+  const el=$('talkHint');if(!el)return
+  if(mode==='grill-us')el.textContent='Sent to the host for review · Shift + Enter for a new line.'
+  else if(mode==='soka')el.textContent='Your guesses stay in this tab · Shift + Enter for a new line.'
+  else if(hasSession)el.textContent='Replies update the board with your assistant · Shift + Enter for a new line.'
+  else el.textContent='Adds notes to this board · Shift + Enter for a new line.'
+}
+function adoptPayload(payload,opts={}){
+  if(!payload||typeof payload!=='object')return
+  if(payload.mode)mode=String(payload.mode)
+  if('has_user_session' in payload)hasUserSession=!!payload.has_user_session
+  if('session' in payload)hasSession=!!payload.session
+  if(typeof payload.revision==='number')revision=payload.revision
+  bootDomain=String(payload.default_domain||payload.graph?.domain_id||payload.domain_id||bootDomain||'general')
+  graph=graphFromPayload(payload)
+  sel=sel.filter(get)
+  const fresh=deriveMessages(payload)
+  if(opts.rebuild===false)mergeMessages(fresh);else messages=fresh
+  updateGuestBanner()
+}
+function showFreshBanner(text){$('freshText').textContent=text;$('freshBanner').hidden=false}
+function queueSave(){
+  rememberLocal()
+  if(!graph)return
+  if(isPreview()){setStatus('Guest preview · changes stay in this tab');return}
+  if(suppressSave)return
+  editVersion++;setStatus('Saving…')
+  clearTimeout(saveTimer);saveTimer=setTimeout(runSaveLoop,120)
+}
+function boardTitle(){return graph.title==='Prospector Session'&&graph.vision_statement?graph.vision_statement:graph.title}
+function serverGraph(){
+  const g=clone(graph)
+  g.board_messages=clone(messages||[]).map(m=>({by:String(m.by||'guide'),body:String(m.body??'')}))
+  for(const n of g.board_nodes||[])if(n.kind==='check'&&!String(n.detail||'').trim()&&String(n.source_ref||'').startsWith('warrant:'))n.detail='To verify: '+n.text
+  const hasManual=(g.board_nodes||[]).some(n=>!n.source_ref)
+  if(hasManual||(g.board_initialized&&!(g.board_synced_sources||[]).length&&(g.board_nodes||[]).length))g.board_initialized=false
+  return g
+}
+async function postGraphOnce(){
+  return api('/api/workspace','POST',{graph:serverGraph(),revision})
+}
+// Adopt the winning server workspace after a 409 (payload may already
+// carry it, as session-endpoint conflicts do, or we fetch it). Any
+// 409 reload invalidates the local undo history: pre-conflict snapshots
+// belong to the losing board and must never overwrite the winner.
+async function adoptConflictWorkspace(data){
+  let payload=(data&&typeof data==='object'&&(data.graph||data.session||data.mirror_prompts||Array.isArray(data.modules)))?data:null
+  if(!payload){try{const r=await api('/api/workspace');if(r.ok&&r.data)payload=r.data}catch{}}
+  if(!payload)return false
+  adoptPayload(payload,{rebuild:true})
+  undoStack=[];sel=[];editVersion=0;savedVersion=0
+  return true
+}
+async function handleSaveConflict(){
+  if(await adoptConflictWorkspace(null)){
+    showFreshBanner('Updated from disk/CLI — board refreshed to rev '+revision)
+    say('Board refreshed to the latest saved version (rev '+revision+').','event')
+    render();fit();setStatus('Saved · rev '+revision);return true
+  }
+  showFreshBanner('This board changed elsewhere — reload to see the latest version.')
+  setStatus('Update conflict · reload to continue');return false
+}
+async function runSaveLoop(){
+  if(saving){saveQueued=true;return}
+  saving=true
+  try{
+    while(editVersion>savedVersion||saveQueued){
+      saveQueued=false;const v=editVersion
+      let res
+      try{res=await postGraphOnce()}catch{setStatus('Save failed · kept in this tab');break}
+      if(res.status===409){await handleSaveConflict();break}
+      if(!res.ok||!res.data){setStatus('Save failed · kept in this tab');break}
+      const haveNewer=editVersion!==v
+      if(typeof res.data.revision==='number')revision=res.data.revision
+      savedVersion=v
+      if(res.data.graph&&!haveNewer&&!gesture){
+        suppressSave=true
+        const keepSel=sel.slice()
+        graph=normalizeGraph(res.data.graph);sel=keepSel.filter(get);render();suppressSave=false
       }
-      html += "</div>";
-    });
-    html += "</div>";
-  }
-  var drawKeys = Object.keys(m.resource_draws||{});
-  if(drawKeys.length){
-    var idx = buildIndex(g);
-    html += '<div class="insp-sec"><h4>Resource draws</h4><ul style="margin:0;padding-left:18px">';
-    drawKeys.forEach(function(k){ var dv=m.resource_draws[k]; html += '<li>'+esc(idx.borders[k]||k)+": "+fmtNum(dv.lower)+"\u2013"+fmtNum(dv.upper)+" "+esc(dv.unit||"")+"</li>"; });
-    html += "</ul></div>";
-  }
-  if(!decs.length && !args.length) html += '<p class="empty" style="margin-top:10px">No decisions or arguments recorded for this module.</p>';
-  d.innerHTML = html; d.hidden = false;
-  var close = $("inspClose"); if(close) close.addEventListener("click", closeInspector);
-}
-/* PR #15: meta-containers (Rejected Options / Warrants & Spikes /
-   Design Constraints) live OUT of the architecture grid, in this
-   dedicated evidence strip under the canvas. */
-function renderEvidenceStrip(){
-  var g = currentGraph(), host = $("evidenceStrip"); if(!g || !host) return;
-  var metas = (g.modules||[]).filter(isMetaModule);
-  var cards = [];
-  metas.forEach(function(m){
-    (m.arguments||[]).forEach(function(a){
-      cards.push({ module:m, arg:a });
-    });
-    if(!(m.arguments||[]).length && m.purpose) cards.push({ module:m, arg:null });
-  });
-  if(!cards.length){
-    host.innerHTML = '<span class="ev-title">Evidence, Warrants &amp; Foils</span><span class="empty">No evidence modules yet</span>';
-    return;
-  }
-  var html = '<span class="ev-title">Evidence, Warrants &amp; Foils</span>';
-  cards.slice(0,24).forEach(function(c, ci){
-    var a = c.arg;
-    var title = a ? (a.claim||"Argument") : (c.module.name||c.module.id);
-    var sub = a && a.warrant ? ("Warrant: "+a.warrant) : (a && a.undercutters && a.undercutters.length ? a.undercutters[0] : (c.module.name||""));
-    html += '<div class="evidence-card" data-evidence="'+ci+'" tabindex="0" role="button" title="Inspect '+esc(c.module.name||c.module.id)+'"><b>'+esc(truncate(title, 90))+'</b>'+(sub?'<span class="ev-sub">'+esc(truncate(sub, 140))+"</span>":"")+"</div>";
-  });
-  host.innerHTML = html;
-  host.querySelectorAll("[data-evidence]").forEach(function(el){
-    function open(){ var c = cards[parseInt(el.getAttribute("data-evidence"),10)]; if(c) openInspector(c.module.id); }
-    el.addEventListener("click", open);
-    el.addEventListener("keydown", function(e){ if(e.key==="Enter" || e.key===" "){ e.preventDefault(); open(); } });
-  });
-}
-function drawCanvas(){
-  if(!ctx || !currentGraph() || state.guestMode==="soka") return;
-  var g = currentGraph(), d = state.diagnostics || {};
-  var idx = buildIndex(g);
-  var W = canvas.clientWidth, H = canvas.clientHeight;
-  ctx.save();
-  ctx.clearRect(0,0,W,H);
-  ctx.fillStyle = "#0d1526"; ctx.fillRect(0,0,W,H);
-  ctx.translate(view.x, view.y); ctx.scale(view.scale, view.scale);
-  /* dot grid */
-  ctx.fillStyle = "rgba(56,189,248,0.13)";
-  var step = 34;
-  var x0 = Math.max(0,-view.x/view.scale), y0 = Math.max(0,-view.y/view.scale);
-  var x1 = x0 + W/view.scale, y1 = y0 + H/view.scale;
-  for(var gx=Math.floor(x0/step)*step; gx<x1; gx+=step)
-    for(var gy=Math.floor(y0/step)*step; gy<y1; gy+=step){ ctx.beginPath(); ctx.arc(gx,gy,1.4,0,6.29); ctx.fill(); }
-
-  var pos = modulePositions(g);
-  var cyclic = {};
-  ((d.dsm && d.dsm.clusters) || []).forEach(function(c){ if(c.cyclic) (c.members||[]).forEach(function(id){ cyclic[id]=true; }); });
-  var feedback = {};
-  (((d.dsm||{}).feedback_marks)||[]).forEach(function(e){ feedback[e.from+"->"+e.to]=true; });
-  var conflictIds = memberIds((d.conflicts&&d.conflicts[0]&&d.conflicts[0].members)||[]);
-  var conflictText = Object.keys(conflictIds).join(" \u00b7 ");
-
-  /* seam arcs (labels drawn after cards so they never hide behind them) */
-  var seamLabels = [];
-  (g.seams||[]).forEach(function(s){
-    var a = pos[s.source_module_id], b = pos[s.target_module_id];
-    if(!a || !b) return;
-    var ax=a.x+a.w/2, ay=a.y+a.h/2, bx=b.x+b.w/2, by=b.y+b.h/2;
-    var mx=(ax+bx)/2, my=(ay+by)/2 - 46;
-    var isCycle = feedback[s.source_module_id+"->"+s.target_module_id] || feedback[s.target_module_id+"->"+s.source_module_id] || (cyclic[s.source_module_id] && cyclic[s.target_module_id]);
-    var strong = /strong|critical|high|tight/i.test(s.coupling_strength||"");
-    ctx.beginPath(); ctx.moveTo(ax,ay); ctx.quadraticCurveTo(mx,my,bx,by);
-    ctx.strokeStyle = isCycle ? "#fb7185" : (strong ? "#818cf8" : "rgba(56,189,248,0.55)");
-    ctx.lineWidth = isCycle ? 3 : (strong ? 2.2 : 1.4);
-    ctx.setLineDash(isCycle ? [7,4] : []);
-    ctx.stroke(); ctx.setLineDash([]);
-    seamLabels.push({ x:mx, y:my-14, cycle:!!isCycle, text:shortModuleName(null, idx, s.source_module_id) + " \u2194 " + shortModuleName(null, idx, s.target_module_id) + (isCycle ? "  \u21bb cycle" : "") });
-  });
-
-  /* module cards */
-  var hasFocus = Object.keys(state.focusIds||{}).length>0;
-  Object.keys(pos).forEach(function(id){
-    var p = pos[id], m = p.module;
-    var inConflict = conflictText.indexOf(id)>=0 || conflictText.indexOf(m.name)>=0;
-    var isFocused = !!(state.focusIds && state.focusIds[id]);
-    var phaseDim = (state.viewPhase==="commitment_space" && m.phase!=="commitment_space") ||
-                   (state.viewPhase==="possibility_space" && m.phase==="commitment_space");
-    ctx.save();
-    if(phaseDim) ctx.globalAlpha = 0.42;
-    if(hasFocus && !isFocused) ctx.globalAlpha = Math.min(ctx.globalAlpha===1?0.38:ctx.globalAlpha, 0.38);
-    if(isFocused){ ctx.shadowColor="rgba(56,189,248,.65)"; ctx.shadowBlur=18; }
-    roundRect(p.x,p.y,p.w,p.h,12);
-    ctx.fillStyle = "#111c2e"; ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.strokeStyle = isFocused ? "#38bdf8" : (inConflict ? "#fb7185" : (m.phase==="commitment_space" ? "#38bdf8" : "#24344d"));
-    ctx.lineWidth = isFocused ? 3 : (inConflict ? 2.6 : 1.4); ctx.stroke();
-    if(cyclic[id]){ ctx.strokeStyle="rgba(251,113,133,.45)"; ctx.lineWidth=5; ctx.stroke(); }
-    /* PR #15: text is measured, wrapped by PIXEL width, laid out on
-       distinct baselines and CLIPPED to the card — summary/claim/
-       warrant lines can never overlap or paint outside the card. */
-    ctx.save(); roundRect(p.x,p.y,p.w,p.h,12); ctx.clip();
-    var tx = p.x+14, ty = p.y+22, maxW = p.w-28, bottom = p.y+p.h-10;
-    function drawWrapped(text, font, color, maxLines, lineHeight){
-      ctx.font = font; ctx.fillStyle = color;
-      wrapByWidth(text, maxW).slice(0, maxLines).forEach(function(ln){
-        if(ty + lineHeight > bottom + lineHeight) return;
-        if(ty > bottom) return;
-        ctx.fillText(ln, tx, ty); ty += lineHeight;
-      });
+      setStatus('Saved · rev '+revision)
+      if(editVersion===v)break
     }
-    drawWrapped(String(m.name||id), "700 15px system-ui,sans-serif", "#f1f5f9", 2, 19); ty += 1;
-    ctx.fillStyle = "#94a3b8"; ctx.font = "10.5px system-ui,sans-serif";
-    if(ty <= bottom){ ctx.fillText((m.phase==="commitment_space"?"COMMITMENT":"POSSIBILITY")+(cyclic[id]?" \u00b7 \u21bb DSM cycle":"")+(isFocused?" \u00b7 focused":""), tx, ty); } ty += 17;
-    /* aggregate thermometer (ty is always the next text baseline) */
-    var locked = (m.decisions||[]).filter(function(x){return x.status==="locked";}).length;
-    var tot = Math.max(1,(m.decisions||[]).length);
-    var frac = m.phase==="commitment_space" ? Math.max(.45, locked/tot) : Math.min(.6, .25 + .35*(locked/tot));
-    ctx.fillStyle="#1e293b"; roundRect(tx, ty, p.w-28, 8, 4); ctx.fill();
-    ctx.fillStyle = inConflict ? "#fb7185" : "#34d399";
-    roundRect(tx, ty, Math.max(10,(p.w-28)*frac), 8, 4); ctx.fill(); ty += 19;
-    /* NEVER render a placeholder summary: empty means no summary line. */
-    if(m.aggregate_summary){ drawWrapped(m.aggregate_summary, "10.5px system-ui,sans-serif", "#7d8aa0", 2, 14); ty += 5; }
-    (m.decisions||[]).slice(0,2).forEach(function(dec){
-      var statusLab = dec.status==="locked"?"locked":(dec.status==="tentative"?"tentative":"open");
-      var line = "\u25aa " + (dec.title||"") + (dec.selected?": "+dec.selected:"") + "  [" + statusLab + "]";
-      drawWrapped(line, "12px system-ui,sans-serif", dec.status==="locked" ? "#7dd3fc" : "#cbd5e1", 2, 15);
-    });
-    (m.arguments||[]).slice(0,1).forEach(function(a){
-      if(ty <= bottom) drawWrapped("\u2696 " + (a.claim || ""), "12px system-ui,sans-serif", "#a5b4fc", 2, 15);
-      if(a.warrant && ty <= bottom) drawWrapped("Warrant: " + a.warrant, "italic 11px system-ui,sans-serif", "#c4b5fd", 2, 14);
-    });
-    var draws = Object.keys(m.resource_draws||{});
-    ctx.fillStyle="#94a3b8"; ctx.font="11px system-ui,sans-serif";
-    draws.slice(0,2).forEach(function(k){
-      var dv = m.resource_draws[k];
-      if(ty > bottom) return;
-      ctx.font = "11px system-ui,sans-serif"; ctx.fillStyle = "#94a3b8";
-      ctx.fillText(truncate((idx.borders[k]||k)+": "+fmtNum(dv.lower)+"\u2013"+fmtNum(dv.upper)+" "+(dv.unit||""), 46), tx, ty); ty += 14;
-    });
-    if(inConflict && ty <= bottom){ ctx.fillStyle="#fda4af"; ctx.font="600 11px system-ui,sans-serif"; ctx.fillText("\u26a0 in QuickXplain conflict", tx, ty); }
-    ctx.restore(); /* close clip */
-    roundRect(p.x,p.y,p.w,p.h,12);
-    ctx.strokeStyle = isFocused ? "#38bdf8" : (inConflict ? "#fb7185" : (m.phase==="commitment_space" ? "#38bdf8" : "#24344d"));
-    ctx.lineWidth = isFocused ? 3 : (inConflict ? 2.6 : 1.4); ctx.stroke();
-    ctx.restore();
-  });
-
-  /* seam labels on top, with a dark backing pill for legibility */
-  seamLabels.forEach(function(L){
-    ctx.font = "600 11px system-ui,sans-serif";
-    var w = ((ctx.measureText && ctx.measureText(L.text)) || {}).width || (L.text.length*6+8);
-    roundRect(L.x-w/2-7, L.y-11, w+14, 19, 9);
-    ctx.fillStyle = "rgba(10,18,32,.92)"; ctx.fill();
-    ctx.strokeStyle = L.cycle ? "rgba(251,113,133,.55)" : "rgba(56,189,248,.35)"; ctx.lineWidth=1; ctx.stroke();
-    ctx.fillStyle = L.cycle ? "#fda4af" : "#7dd3fc"; ctx.textAlign="center";
-    ctx.fillText(L.text, L.x, L.y+3); ctx.textAlign="left";
-  });
-
-  if(!(g.modules||[]).length){
-    ctx.fillStyle="#64748b"; ctx.font="15px system-ui,sans-serif";
-    ctx.fillText("No modules yet \u2014 this workspace is a blank spatial surface.", 40, 60);
+  }finally{
+    saving=false
+    if(editVersion>savedVersion&&!isPreview()){clearTimeout(saveTimer);saveTimer=setTimeout(runSaveLoop,60)}
   }
-  ctx.restore();
 }
-var drag = null;
-function canvasWorld(e){
-  var rect = canvas.getBoundingClientRect();
-  return { x:(e.clientX-rect.left-view.x)/view.scale, y:(e.clientY-rect.top-view.y)/view.scale, px:e.clientX-rect.left, py:e.clientY-rect.top, rect:rect };
-}
-function moduleAt(e){
-  var g = currentGraph(); if(!g) return null;
-  var w = canvasWorld(e), pos = modulePositions(g);
-  var ids = Object.keys(pos);
-  for(var i=ids.length-1;i>=0;i--){ var p=pos[ids[i]]; if(w.x>=p.x && w.x<=p.x+p.w && w.y>=p.y && w.y<=p.y+p.h) return { id:ids[i], module:p.module, pos:p, world:w }; }
-  return null;
-}
-canvas.addEventListener("pointerdown", function(e){
-  var hit = moduleAt(e);
-  var w = canvasWorld(e);
-  /* PR #15: pointer-down on a card HEADER drags that card alone;
-     empty canvas (or card body) pans the view. */
-  if(hit && w.y >= hit.pos.y && w.y <= hit.pos.y + 46){
-    drag = { cardId: hit.id, offX: w.x - hit.pos.x, offY: w.y - hit.pos.y, moved: false, sx: e.clientX, sy: e.clientY };
-  } else {
-    drag = { x: e.clientX, y: e.clientY, moved: false, sx: e.clientX, sy: e.clientY, hitId: hit ? hit.id : null };
+// Single-attempt save for launch/import/recent-open. NEVER retries a
+// 409 with a fresh revision (that would silently overwrite a newer
+// board another client/CLI saved): on conflict the winning server
+// workspace is adopted instead. Returns 'saved' | 'adopted' | 'failed'.
+// `directive` may carry {session} (replace) or {reset_session:true}
+// for the server-side P1-3 session handling.
+async function saveGraphOnce(directive={}){
+  if(isPreview())return 'saved'
+  let res
+  try{res=await api('/api/workspace','POST',{graph:serverGraph(),revision,...directive})}catch{return 'failed'}
+  if(res.ok&&res.data){
+    if(typeof res.data.revision==='number')revision=res.data.revision
+    editVersion=0;savedVersion=0
+    if(directive.session||directive.reset_session)hasSession=true
+    if(res.data.graph){const keepSel=sel.slice();graph=normalizeGraph(res.data.graph);sel=keepSel.filter(get)}
+    setStatus('Saved · rev '+revision);return 'saved'
   }
-  canvas.setPointerCapture(e.pointerId);
-  var tip=$("canvasTip"); if(tip) tip.hidden=true;
-});
-canvas.addEventListener("pointermove", function(e){
-  if(drag){
-    if(Math.abs(e.clientX-drag.sx) + Math.abs(e.clientY-drag.sy) > 4) drag.moved = true;
-    if(drag.cardId){
-      var w = canvasWorld(e);
-      state.cardPos = state.cardPos || {};
-      state.cardPos[drag.cardId] = { x: w.x - drag.offX, y: w.y - drag.offY };
-    } else {
-      view.x += e.clientX-drag.x; view.y += e.clientY-drag.y; drag.x = e.clientX; drag.y = e.clientY;
+  if(res.status===409){
+    if(await adoptConflictWorkspace(res.data)){
+      showFreshBanner('Loaded existing workspace updated on server (rev '+revision+')')
+      return 'adopted'
     }
-    drawCanvas(); return;
+    return 'failed'
   }
-  var hit = moduleAt(e), tip = $("canvasTip");
-  if(!tip) return;
-  if(!hit){ tip.hidden = true; canvas.style.cursor = "grab"; return; }
-  canvas.style.cursor = "pointer";
-  var m = hit.module;
-  var decTxt = (m.decisions||[]).map(function(d){ return esc(d.title||"") + (d.selected?": "+esc(d.selected):""); }).join("<br>");
-  tip.innerHTML = '<div class="ct-name">'+esc(m.name||hit.id)+'</div>'+
-    '<div class="ct-sub">'+esc(m.phase==="commitment_space"?"Commitment Space":"Possibility Space")+' &middot; double-click to focus</div>'+
-    (m.aggregate_summary?'<div>'+esc(m.aggregate_summary)+'</div>':"")+(decTxt?'<div>'+decTxt+'</div>':"");
-  tip.hidden = false;
-  var wr = $("canvasWrap").getBoundingClientRect();
-  var lx = Math.min(hit.world.px+14, Math.max(8, wr.width-292));
-  var ly = Math.min(hit.world.py+14, Math.max(8, wr.height-150));
-  tip.style.left = lx+"px"; tip.style.top = ly+"px";
-});
-canvas.addEventListener("pointerup", function(e){
-  var wasDrag = drag;
-  drag = null;
-  /* Click (no meaningful movement) on a card inspects it. */
-  if(wasDrag && !wasDrag.moved){
-    var hitId = wasDrag.cardId || wasDrag.hitId;
-    if(hitId && moduleAt(e)) openInspector(hitId);
+  return 'failed'
+}
+function commit(){render();queueSave()}
+function workspace(open){
+  $('start').hidden=open;$('space').hidden=!open;$('toggle').hidden=!open;$('finish').hidden=!open
+  if(!open){renderRecents();if(bootReady&&!isPreview())setStatus(hasUserSession?'Saved · rev '+revision:'Start a board')}
+}
+function renderRecents(){
+  const el=$('recent');if(!el)return
+  el.innerHTML=localRecents.length?'<h3>Continue a board</h3>'+localRecents.map((b,i)=>{
+    const count=b.graph?.board_nodes?.length??b.nodes?.length??0
+    return '<button data-recent="'+i+'"><span>'+esc(cleanText(b.title||'Untitled board'))+'</span><small>'+count+' notes</small></button>'
+  }).join(''):''
+}
+function alignThread(){const log=$('thread');if(log)log.scrollTop=log.scrollHeight}
+function chat(open){
+  $('space').classList.toggle('wide',!open);$('toggle').textContent=open?(media.matches?'Board':'Hide chat'):'Chat'
+  alignThread()
+}
+function openBoard(){
+  workspace(true);chat(!media.matches);$('reply').value='';$('intent').value='auto';render();fit()
+}
+function render(){
+  if(!graph)return
+  rememberLocal()
+  $('goal').textContent=cleanText(boardTitle())
+  const ideaCount=graph.board_nodes.filter(n=>n.kind==='idea').length
+  $('caption').textContent=graph.board_nodes.length?ideaCount+' idea'+(ideaCount===1?'':'s')+'  ·  '+graph.board_nodes.filter(n=>n.state==='lead').length+' chosen  ·  '+graph.board_nodes.filter(n=>n.kind==='check'&&n.state==='open').length+' to check':'Add ideas freely. Decide when you’re ready.'
+  $('undo').disabled=!undoStack.length
+  $('hint').hidden=!!graph.board_nodes.length
+  const labels={guide:'Follow-up',me:'You',recorded:'Question',answer:'Reply'}
+  $('thread').innerHTML=messages.map(m=>'<div class="msg '+esc(m.by)+'">'+(m.by==='event'?'':'<b>'+esc(labels[m.by]||'Note')+'</b>')+esc(cleanText(m.body))+'</div>').join('')
+  alignThread()
+  const errors=conflictsList();$('conflict').hidden=!errors.length
+  if(errors.length){const e=errors[0],a=get(e.a),b=get(e.b);$('conflict').innerHTML='<strong>'+errors.length+' conflict'+(errors.length>1?'s':'')+'</strong> · '+esc(short(cleanText(a.text)))+' '+(e.kind==='need'?'requires a set-aside item':'conflicts with')+' “'+esc(short(cleanText(b.text)))+'” '+btn('resolve','Resolve')}
+  drawBoard()
+}
+function btn(name,text,style=''){return '<button type="button" class="'+style+'" data-act="'+name+'">'+esc(text)+'</button>'}
+function drawBoard(){
+  const errors=conflictsList()
+  $('paper').innerHTML='<svg id="lines" width="1" height="1"></svg>'+graph.board_nodes.map(n=>{
+    const rawDetail=String(n.detail||'');const detail=(isSoka()||rawDetail===n.text||rawDetail==='To verify: '+n.text)?'':cleanText(rawDetail)
+    return '<div tabindex="0" role="group" aria-label="'+esc(cleanText(n.text))+'" class="sticky '+n.kind+' '+n.state+(sel.includes(n.id)?' selected':'')+(errors.some(e=>e.a===n.id||e.b===n.id)?' alert':'')+'" style="left:'+n.x+'px;top:'+n.y+'px" data-id="'+esc(n.id)+'"><div class="row"><span class="type grow">'+esc(statusLabel(n))+'</span><span class="grip">⠿</span></div><div class="copy">'+esc(cleanText(n.text))+'</div><div class="row" style="margin-top:auto"><div class="grow meta">'+esc(detail)+'</div><button data-edit="'+esc(n.id)+'">Edit</button></div></div>'
+  }).join('')
+  sel=sel.filter(get)
+  $('selection').hidden=!sel.length
+  if(sel.length){
+    const n=selected()[0]
+    $('selection').innerHTML=(sel.length===2?btn('connect','Connect'):'')+(sel.length>1?btn('merge','Combine','primary'):btn('edit','Edit'))+(n.state!=='lead'?btn('pick','Choose','primary'):'')+(n.state!=='open'?btn('restore','Reopen'):'')+btn('park','Set aside')+(n.state!=='drop'?btn('drop','Rule out'):'')+btn('focus','Ask about this')+btn('clear','×','clear')
   }
-});
-canvas.addEventListener("pointerleave", function(){ var tip=$("canvasTip"); if(tip) tip.hidden=true; });
-canvas.addEventListener("dblclick", function(e){ var hit=moduleAt(e); if(hit) focusModules([hit.id], "Focused "+(hit.module.name||hit.id)+" \u2014 everything else dimmed."); });
-var clearFocusBtn = $("clearFocus"); if(clearFocusBtn) clearFocusBtn.addEventListener("click", clearFocus);
-canvas.addEventListener("wheel", function(e){
-  e.preventDefault();
-  var rect = canvas.getBoundingClientRect();
-  var cx = e.clientX-rect.left, cy = e.clientY-rect.top;
-  var f = Math.exp(-e.deltaY*0.0012);
-  var ns = Math.min(3, Math.max(.25, view.scale*f));
-  view.x = cx - (cx-view.x)*(ns/view.scale);
-  view.y = cy - (cy-view.y)*(ns/view.scale);
-  view.scale = ns; drawCanvas();
-}, { passive:false });
-$("zoomIn").addEventListener("click", function(){ view.scale=Math.min(3,view.scale*1.2); drawCanvas(); });
-$("zoomOut").addEventListener("click", function(){ view.scale=Math.max(.25,view.scale/1.2); drawCanvas(); });
-$("zoomReset").addEventListener("click", function(){ fitToContent(); });
-window.addEventListener("resize", fitCanvas);
-
-/* ---------- phase toggle ---------- */
-function setPhase(p){
-  state.viewPhase = p;
-  $("phasePossibility").classList.toggle("active", p==="possibility_space");
-  $("phaseCommitment").classList.toggle("active", p==="commitment_space");
-  drawCanvas();
+  wires();transform()
 }
-$("phasePossibility").addEventListener("click", function(){ setPhase("possibility_space"); });
-$("phaseCommitment").addEventListener("click", function(){ setPhase("commitment_space"); });
-
-/* ---------- mutation + analyze pipeline ---------- */
-function analyzeGraph(g){
-  return api("/api/analyze", { method:"POST", body:g }).then(function(d){
-    state.diagnostics = d; return d;
-  });
+function wires(){
+  const lines=$('lines');if(!lines)return
+  lines.innerHTML='<defs><marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#577970"/></marker></defs>'+graph.board_edges.map(e=>{
+    const a=get(e.a),b=get(e.b);if(!a||!b)return ''
+    const dx=b.x-a.x,dy=b.y-a.y
+    const r=Math.min(.49,1/Math.max(Math.abs(dx)/126,Math.abs(dy)/85))
+    const x=a.x+124+dx*r,y=a.y+83+dy*r,X=b.x+124-dx*r,Y=b.y+83-dy*r
+    const warn=e.kind==='clash'
+    return '<path d="M'+x+' '+y+'L'+X+' '+Y+'" stroke="'+(warn?'#a34828':'#577970')+'" stroke-width="2.5" '+(warn?'stroke-dasharray="6 4"':e.kind==='link'?'':'marker-end="url(#tip)"')+'/><text x="'+(x+X)/2+'" y="'+((y+Y)/2-5)+'" text-anchor="middle" fill="'+(warn?'#923e20':'#36564d')+'" stroke="#f8f9f5" stroke-width="5" paint-order="stroke" font-size="13">'+rel[e.kind]+'</text>'
+  }).join('')
 }
-function refreshCompile(){
-  if(state.guestMode==="soka") return Promise.resolve(); /* blinded guests never compile (server 403s it) */
-  var fmt = $("formatSelect").value, g = currentGraph();
-  return api("/api/compile?format="+encodeURIComponent(fmt), { method:"POST", body:g })
-    .then(function(data){
-      var out = (data && typeof data==="object" && typeof data.output==="string") ? data.output
-              : (typeof data==="string" ? data : JSON.stringify(data,null,2));
-      state.lastOutput = out;
-      $("blueprint").textContent = out;
-    })
-    .catch(function(e){ $("blueprint").textContent = "Compile failed: "+e.message; });
+function transform(){
+  const {x,y,z}=camera;$('paper').style.transform='translate('+x+'px,'+y+'px) scale('+z+')';$('percent').textContent=Math.round(z*100)+'%';$('plane').style.backgroundPosition=x+'px '+y+'px'
 }
-function refreshAll(){
-  return analyzeGraph(currentGraph()).then(function(){
-    renderAll();
-    return refreshCompile();
-  }).catch(function(e){ toast("Analysis failed: "+e.message, true); });
+function fit(overview=false){
+  if(!graph||!$('plane').clientWidth)return
+  if(!graph.board_nodes.length){camera={x:32,y:35,z:1};transform();return}
+  const a=graph.board_nodes.map(n=>n.x),b=graph.board_nodes.map(n=>n.y),l=Math.min(...a),t=Math.min(...b),w=Math.max(...a)-l+248,h=Math.max(...b)-t+166
+  const W=$('plane').clientWidth,H=$('plane').clientHeight-76
+  let z=Math.min(1.17,(W-50)/w,(H-38)/h);z=Math.max(.14,z)
+  if(!overview&&z<.75){z=media.matches?Math.min(1.04,(W-32)/248):.8;camera={x:(media.matches?(W-248*z)/2:24)-l*z,y:24-t*z,z};transform();return}
+  camera={x:(W-w*z)/2-l*z,y:Math.max(20,(H-h*z)*.41)-t*z,z};transform()
 }
-/* PR #15 unified revisioned persistence: every host mutation posts
-   {graph, revision} to /api/workspace; the server persists state.json
-   atomically and returns the new revision. A 409 reloads the current
-   workspace instead of silently overwriting newer work. */
-function storeWorkspacePayload(data){
-  if(!data || typeof data!=="object") return null;
-  if(isSokaPayload(data)) return data;
-  var g = data.graph || data;
-  state.graph = g; state.previewGraph = null;
-  if(typeof data.revision==="number") state.revision = data.revision;
-  state.pendingProbes = Array.isArray(data.pending_probes) ? data.pending_probes : [];
-  state.turnHistory = Array.isArray(data.turn_history) ? data.turn_history : [];
-  state.guestProposals = Array.isArray(data.guest_proposals) ? data.guest_proposals : [];
-  return g;
+function revealNote(note){
+  const p=$('plane');if(!p.clientWidth)return
+  const right=(note.x+248)*camera.z+camera.x,bottom=(note.y+166)*camera.z+camera.y
+  if(right>p.clientWidth-18)camera.x-=right-p.clientWidth+18
+  if(bottom>p.clientHeight-89)camera.y-=bottom-p.clientHeight+89
+  transform()
 }
-function fetchWorkspace(){
-  return api("/api/workspace").then(function(data){
-    if(isSokaPayload(data) || share.mode==="soka") return data;
-    return storeWorkspacePayload(data);
-  }).catch(function(e){
-    /* older server shape fallback */
-    return api("/api/graph").then(function(g){ storeWorkspacePayload({graph:g}); return g; });
-  });
+function zoom(dir,x=$('plane').clientWidth/2,y=$('plane').clientHeight/2){
+  const z=Math.max(.18,Math.min(2,camera.z*Math.pow(1.16,dir)))
+  camera={x:x+(camera.x-x)*z/camera.z,y:y+(camera.y-y)*z/camera.z,z};transform()
 }
-function persistWorkspaceGraph(copy){
-  var body = { graph: copy };
-  if(state.revision!=null) body.revision = state.revision;
-  return api("/api/workspace", { method:"POST", body: body }).then(function(data){
-    if(data && typeof data.revision==="number") state.revision = data.revision;
-    state.graph = (data && data.graph) ? data.graph : deepClone(copy);
-    state.previewGraph = null;
-    if(data && Array.isArray(data.guest_proposals)) state.guestProposals = data.guest_proposals;
-    return data;
-  }).catch(function(e){
-    if(e && e.status===409){
-      toast("Workspace changed elsewhere \u2014 reloading latest revision\u2026", true);
-      return fetchWorkspace().then(function(){ state.previewGraph = null; return refreshAll(); }).then(function(){ return e; });
-    }
-    throw e;
-  });
+function arrangeLayout(){
+  const cols=media.matches?1:Math.max(1,Math.min(4,Math.ceil(Math.sqrt(graph.board_nodes.length*1.3))))
+  graph.board_nodes.forEach((n,i)=>{n.x=i%cols*340;n.y=Math.floor(i/cols)*229})
 }
-function mutate(fn, persist){
-  var copy = deepClone(currentGraph());
-  fn(copy);
-  state.previewGraph = copy;
-  return analyzeGraph(copy).then(function(){
-    renderAll();
-    var chain = Promise.resolve();
-    if(persist && persistAllowed()){
-      chain = persistWorkspaceGraph(copy).catch(function(e){ toast("Preview only (not saved): "+e.message, true); });
-    } else if(persist){
-      toast("Guest preview \u2014 graph edits are not saved to the host (mode: "+share.mode+")");
-    }
-    return chain.then(function(){ renderAll(); return refreshCompile(); });
-  }).catch(function(e){ toast("Edit failed: "+e.message, true); });
+function dialog(title,body){
+  $('dialogbody').innerHTML='<h2>'+esc(title)+'</h2>'+body
+  if(!$('dialog').open)$('dialog').showModal()
+  $('dialog').scrollTop=0
+  const f=$('dialogbody').querySelector('textarea,select,button.primary,button');if(f)f.focus()
 }
-
-/* ---------- borders ---------- */
-function borderStateFor(id){
-  var rows = (state.diagnostics && state.diagnostics.resource_borders) || [];
-  for(var i=0;i<rows.length;i++) if(rows[i].id===id) return rows[i];
-  return null;
-}
-function fixedDraw(g, borderId){
-  var lo=0, hi=0;
-  (g.modules||[]).forEach(function(m){ var dv=(m.resource_draws||{})[borderId]; if(dv){ lo+=dv.lower||0; hi+=dv.upper||0; } });
-  return { lo:lo, hi:hi };
-}
-/* PR #15 ONE accounting truth: solver BorderStatus fields when present
-   (fixed_draw/option_draw/total_draw/slack from the lock-preserving
-   robust assignment), else a locked-choices manual fallback. */
-function borderAccounting(g, b, st){
-  var fd = fixedDraw(g, b.id);
-  var eff = b.hard_limit ? b.ceiling : (b.stretch_ceiling!=null ? b.stretch_ceiling : b.ceiling);
-  if(st && typeof st.total_draw==="number"){
-    return { fixed:st.fixed_draw||0, option:st.option_draw||0, total:st.total_draw, totalLower:(typeof st.total_lower==="number"?st.total_lower:st.total_draw), slack:(typeof st.slack==="number"?st.slack:eff-st.total_draw), eff:eff, unaccounted:!!st.unaccounted, exact:(typeof st.exact_minimum_ceiling==="number"?st.exact_minimum_ceiling:null) };
+function closeBox(){$('dialog').close()}
+function opts(dict,val){return Object.entries(dict).map(([k,v])=>'<option value="'+k+'" '+(k===val?'selected':'')+'>'+esc(v)+'</option>').join('')}
+function editNode(n=null,type='idea',pos=null,merge=false){
+  const parents=selected()
+  dialog(merge?'Combine ideas':n?'Edit note':'Add to the board',
+    (merge?'<p>'+parents.map(x=>esc(cleanText(x.text))).join(' + ')+'</p>':'')+
+    '<form id="item"><label for="what">'+(merge?'What could these become together?':'Note')+'</label><textarea id="what" required rows="3">'+esc(n?cleanText(n.text):'')+'</textarea><label for="detail">Reason, context or source</label><textarea id="detail" rows="2">'+esc(n?cleanText(n.detail||''):'')+'</textarea><div class="row"><div class="grow"><label for="kind">Type</label><select id="kind">'+opts(types,n?.kind||type)+'</select></div><div class="grow"><label for="stage">State</label><select id="stage">'+opts(states,n?.state||'open')+'</select></div></div><div class="actions"><button class="primary">'+(n?'Save changes':merge?'Combine':'Add note')+'</button>'+(n?btn('remove','Delete','clear warn'):'')+'</div></form>')
+  $('what').focus()
+  $('item').onsubmit=e=>{
+    e.preventDefault();const value=$('what').value.trim();if(!value)return
+    remember();const out=n||makeNode(value,$('kind').value,$('stage').value,pos)
+    Object.assign(out,{text:value,detail:$('detail').value.trim(),kind:$('kind').value,state:$('stage').value})
+    if(merge)for(const p of parents)if(!graph.board_edges.some(x=>x.a===p.id&&x.b===out.id&&x.kind==='join'))graph.board_edges.push({a:p.id,b:out.id,kind:'join'})
+    say((merge?'Combined '+parents.map(p=>short(cleanText(p.text),35)).join(' + ')+' → ':n?'Edited · ':'Added · ')+value,'event')
+    sel=[out.id];say(prompt());closeBox();commit();if(!n&&!pos){fit();revealNote(out)}
   }
-  var locked = ((g.morphology_commitments||{}).locked)||{};
-  var costs = (((g.morphology_commitments||{}).option_costs)||[]).filter(function(c){ return c.border_id===b.id; });
-  var option = 0;
-  costs.forEach(function(c){ if(locked[c.dimension]===c.option) option += c.upper||0; });
-  var costSumAll = costs.reduce(function(s,c){ return s+(c.upper||0); }, 0);
-  var total = fd.hi + option;
-  return { fixed:fd.hi, option:option, total:total, totalLower:fd.lo+option, slack:eff-total, eff:eff, unaccounted:(fd.hi<=0 && costSumAll<=0), exact:null };
+  if(n)$('item').querySelector('[data-act=remove]').onclick=()=>{remember();graph.board_nodes=graph.board_nodes.filter(o=>o!==n);graph.board_edges=graph.board_edges.filter(e=>e.a!==n.id&&e.b!==n.id);sel=[];say('Removed · '+cleanText(n.text),'event');closeBox();commit()}
 }
-function borderDisplayState(b, st, acct){
-  if(acct && acct.unaccounted) return { cls:"unaccounted", label:"unaccounted (0 booked)" };
-  if(st && acct && acct.total > acct.eff + 1e-9 && st.state==="within") return { cls:"overrun", label:"overrun" };
-  if(st) return { cls:st.state, label:st.state };
-  return null;
-}
-function accountingText(b, st, acct){
-  if(acct.unaccounted) return "unaccounted (0 booked fixed+option)";
-  return "fixed " + fmtNum(acct.fixed) + " + option " + fmtNum(acct.option) + " = total " + fmtNum(acct.total) + " " + (b.unit||"") + " vs " + fmtNum(acct.eff) + " (slack " + fmtNum(acct.slack) + ")";
-}
-function wantExactFix(st, acct){
-  if(!st || !acct || acct.unaccounted) return false;
-  return st.state==="tail_risk" || st.state==="overrun" || st.state==="stretch" || acct.total > acct.eff + 1e-9;
-}
-function renderBorders(rebuild){
-  var g = currentGraph(); if(!g) return;
-  var host = $("borderRows");
-  var borders = g.resource_borders || [];
-  if(!borders.length){ host.innerHTML = '<p class="empty">No resource borders.</p>'; return; }
-  /* In-place refresh when the same borders are already on screen: rebuilding
-     the rows on every analyze would destroy the slider element mid-drag. */
-  var rows = host.querySelectorAll(".border-row");
-  if(rows.length === borders.length){
-    var matches = true;
-    for(var i=0;i<borders.length;i++){
-      if(rows[i].getAttribute("data-border-id") !== borders[i].id){ matches = false; break; }
-    }
-    if(matches){
-      borders.forEach(function(b, idx){
-        var row = rows[idx], st = borderStateFor(b.id), fd = fixedDraw(g, b.id);
-        var acct = borderAccounting(g, b, st);
-        var small = row.querySelector(".b-label small");
-        if(small) small.textContent = accountingText(b, st, acct);
-        var input = row.querySelector("input");
-        var out = row.querySelector(".b-out");
-        if(input){
-          var max = Math.max(b.ceiling*2, b.ceiling+10, fd.hi*1.5, 1);
-          if(parseFloat(input.getAttribute("max")||"0") < max) input.setAttribute("max", String(max));
-          if(document.activeElement !== input){
-            input.value = b.ceiling;
-            if(out) out.textContent = "\u2264 " + b.ceiling + " " + (b.unit||"");
-          }
-        }
-        var val = row.querySelector(".b-val");
-        if(val){
-          var pill = val.querySelector(".b-state");
-          var disp = borderDisplayState(b, st, acct);
-          if(disp){
-            if(!pill){ pill = document.createElement("span"); val.appendChild(pill); }
-            pill.className = "b-state " + disp.cls;
-            pill.textContent = disp.label;
-          } else if(pill){ pill.remove(); }
-          var fb = val.querySelector(".fix-btn");
-          var wantFix = wantExactFix(st, acct);
-          if(wantFix && !fb){
-            var tgt = raiseTarget(st);
-            fb = document.createElement("button"); fb.type="button"; fb.className="fix-btn";
-            fb.textContent = "raise to " + fmtNum(tgt) + (exactRaiseTarget(st)!=null ? " (exact)" : "");
-            fb.title = exactRaiseTarget(st)!=null ? "Exact minimum feasible ceiling (solver-verified)" : "Raise this ceiling";
-            (function(borderId, target){ fb.addEventListener("click", function(){ mutate(function(copy){ (copy.resource_borders||[]).forEach(function(cb){ if(cb.id===borderId) cb.ceiling=target; }); }, true); }); })(b.id, tgt);
-            val.appendChild(fb);
-          } else if(!wantFix && fb){ fb.remove(); }
-        }
-      });
-      return;
+function connectDialog(){
+  const [a,b]=selected();if(!a||!b)return
+  dialog('How do these fit together?','<p>'+esc(cleanText(a.text))+'</p><select id="relation">'+opts({need:rel.need,clash:rel.clash,link:rel.link},'need')+'</select><p>'+esc(cleanText(b.text))+'</p>'+btn('tie','Connect','primary')+' '+btn('reverse','Swap order')+' '+btn('unlink','Disconnect'))
+  const find=e=>(e.a===a.id&&e.b===b.id)||(e.a===b.id&&e.b===a.id)
+  const revBtn=$('dialogbody').querySelector('[data-act=reverse]')
+  if(revBtn)revBtn.onclick=()=>{const k=$('relation').value;sel.reverse();connectDialog();const s=$('relation');if(s)s.value=k}
+  for(const action of ['tie','unlink']){
+    const bEl=$('dialogbody').querySelector('[data-act='+action+']');if(!bEl)continue
+    bEl.onclick=()=>{
+      remember();graph.board_edges=graph.board_edges.filter(e=>!find(e));const k=$('relation')?.value||'need'
+      if(action==='tie')graph.board_edges.push({a:a.id,b:b.id,kind:k})
+      say(short(cleanText(a.text))+' · '+(action==='tie'?rel[k]:'Disconnected from')+' · '+short(cleanText(b.text)),'event')
+      sel=[];closeBox();commit()
     }
   }
-  host.innerHTML = "";
-  borders.forEach(function(b){
-    var st = borderStateFor(b.id), fd = fixedDraw(g, b.id), acct = borderAccounting(g, b, st), disp = borderDisplayState(b, st, acct);
-    var row = document.createElement("div"); row.className = "border-row"; row.setAttribute("data-border-id", b.id);
-    var max = Math.max(b.ceiling*2, b.ceiling+10, acct.total*1.5, 1);
-    row.innerHTML =
-      '<div class="b-label">'+esc(b.label||b.id)+'<small>'+esc(accountingText(b, st, acct))+'</small></div>'+
-      '<input type="range" min="0" max="'+max+'" step="0.5" value="'+b.ceiling+'" aria-label="Ceiling for '+esc(b.label||b.id)+'">'+
-      '<div class="b-val"><span class="b-out">\u2264 '+b.ceiling+' '+(esc(b.unit||""))+'</span>'+(disp?'<span class="b-state '+esc(disp.cls)+'">'+esc(disp.label)+"</span>":"")+"</div>";
-    var input = row.querySelector("input"), out = row.querySelector(".b-out");
-    input.addEventListener("input", function(){
-      var v = parseFloat(input.value);
-      out.textContent = "\u2264 "+v+" "+(b.unit||"");
-      clearTimeout(state.borderTimer);
-      state.borderTimer = setTimeout(function(){
-        mutate(function(copy){
-          copy.resource_borders.forEach(function(cb){ if(cb.id===b.id) cb.ceiling = v; });
-        }, false);
-      }, 140);
-    });
-    if(wantExactFix(st, acct)){
-      var fb2 = document.createElement("button"); fb2.type="button"; fb2.className="fix-btn"; fb2.title = exactRaiseTarget(st)!=null ? "Exact minimum feasible ceiling (solver-verified)" : "Raise this ceiling so the safe envelope fits";
-      fb2.textContent = "raise to " + fmtNum(raiseTarget(st)) + (exactRaiseTarget(st)!=null ? " (exact)" : "");
-      (function(borderId, target){ fb2.addEventListener("click", function(){ mutate(function(copy){ (copy.resource_borders||[]).forEach(function(cb){ if(cb.id===borderId) cb.ceiling=target; }); }, true); toast("Ceiling raised \u2014 re-analyzing\u2026"); }); })(b.id, raiseTarget(st));
-      var bv = row.querySelector(".b-val"); if(bv) bv.appendChild(fb2);
+}
+function setState(ids,value){
+  remember();for(const id of ids){const n=get(id);if(n){n.state=value;say(states[value]+' · '+cleanText(n.text),'event')}}
+  sel=[];say(prompt());commit()
+}
+function shownDetail(n){const d=String(n.detail||'');return (d&&d!==n.text&&d!=='To verify: '+n.text)?cleanText(d):''}
+function localReport(layout='decision-note'){
+  const lines=['# '+cleanText(boardTitle())]
+  if(layout==='outline'){
+    const sorted=graph.board_nodes.filter(n=>n.state!=='drop'&&n.state!=='park'&&n.kind==='idea').sort((a,b)=>Math.round(a.y/90)-Math.round(b.y/90)||a.x-b.x)
+    lines.push('','## Outline in board order','',...(sorted.length?sorted.map((n,i)=>(i+1)+'. '+cleanText(n.text)+(shownDetail(n)?' — '+shownDetail(n):'')):['No ideas recorded.']))
+    return lines.join('\n')
+  }
+  if(layout==='checklist'){
+    const tasks=graph.board_nodes.filter(n=>n.kind==='check'&&n.state==='open')
+    lines.push('','## Work to verify','',...(tasks.length?tasks.map(n=>'- [ ] '+cleanText(n.text)+(shownDetail(n)?' — '+shownDetail(n):'')):['No checks recorded.']))
+    return lines.join('\n')
+  }
+  const sections=[['Chosen',n=>n.state==='lead'],['Rules',n=>n.kind==='rule'&&n.state==='open'],['Open ideas',n=>n.kind==='idea'&&n.state==='open'],['Evidence',n=>n.kind==='fact'&&n.state==='open'],['To check',n=>n.kind==='check'&&n.state==='open'],['Set aside',n=>n.state==='park'],['Ruled out',n=>n.state==='drop']]
+  for(const [title,pred] of sections){
+    const items=graph.board_nodes.filter(pred).map(n=>cleanText(n.text)+(shownDetail(n)?' — '+shownDetail(n):''))
+    if(items.length)lines.push('','## '+title,'',...items.map(v=>'- '+v))
+  }
+  const conf=conflictsList()
+  if(conf.length)lines.push('','## Conflicts to resolve','',...conf.map(e=>'- '+cleanText(get(e.a).text)+' · '+rel[e.kind]+' · '+cleanText(get(e.b).text)))
+  if(graph.board_edges.length)lines.push('','## Connections','',...graph.board_edges.map(e=>'- '+cleanText(get(e.a)?.text||'')+' → '+rel[e.kind]+' → '+cleanText(get(e.b)?.text||'')))
+  return lines.join('\n')
+}
+function saveDownload(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2500)}
+function boardExport(){
+  return {format:'prospector-board-1',id:graph.id,title:graph.title,
+    nodes:graph.board_nodes.map(n=>({id:n.id,type:n.kind,kind:n.kind,state:n.state,text:n.text,detail:n.detail,x:n.x,y:n.y,...(n.source_ref?{source_ref:n.source_ref}:{})})),
+    edges:graph.board_edges.map(e=>({a:e.a,b:e.b,type:e.kind,kind:e.kind})),
+    messages:clone(messages),graph:clone(graph)}
+}
+async function loadCompile(layout){
+  compileCache={layout,text:''}
+  const pre=$('finishPre');if(pre)pre.textContent='Preparing your notes…'
+  if(isSoka()){compileCache.text=localReport(layout);if(pre)pre.textContent=compileCache.text;return}
+  try{
+    const res=await api('/api/compile?format='+encodeURIComponent(layout),'POST',serverGraph())
+    const text=res.ok?String(res.data?.output||res.data?.text||res.data?.markdown||''):'' 
+    compileCache.text=text||localReport(layout)
+  }catch{compileCache.text=localReport(layout)}
+  if(pre)pre.textContent=compileCache.text
+}
+function finishDialog(){
+  const draft=conflictsList().length||!graph.board_nodes.some(n=>n.state==='lead')
+  dialog(draft?'Working notes':'Decision note','<p id="finishNote">'+(conflictsList().length?'This draft includes unresolved conflicts.':draft?'Keep the possibilities open.':'Your choices, checks and alternatives are included.')+'</p><label for="layout">Read this board as</label><select id="layout"><option value="decision-note">Decisions and alternatives</option><option value="outline">Outline in board order</option><option value="checklist">Checklist with supporting notes</option></select><div class="actions">'+btn('md','Download Markdown','primary')+btn('json','Save editable board')+btn('log','Save conversation')+'</div><pre id="finishPre">Preparing your notes…</pre>')
+  const selEl=$('layout')
+  selEl.onchange=()=>loadCompile(selEl.value)
+  $('dialogbody').querySelector('[data-act=md]').onclick=()=>saveDownload('prospector.md',compileCache.text||localReport(selEl.value),'text/markdown')
+  $('dialogbody').querySelector('[data-act=json]').onclick=()=>saveDownload('board.json',JSON.stringify(boardExport(),null,2),'application/json')
+  $('dialogbody').querySelector('[data-act=log]').onclick=()=>saveDownload('conversation.txt',messages.map(m=>m.by+'\n'+m.body).join('\n\n'),'text/plain')
+  loadCompile('decision-note')
+}
+function renameDialog(){
+  dialog('What are you figuring out?','<form id="nameform"><label for="newname">Your question</label><textarea rows="4" id="newname" required>'+esc(graph.title==='Untitled board'?'':cleanText(graph.title))+'</textarea><div class="actions"><button class="primary">Save question</button></div></form>')
+  $('newname').focus()
+  $('nameform').onsubmit=e=>{
+    e.preventDefault();const v=$('newname').value.trim();if(!v)return
+    remember();const old=graph.title;graph.title=v;if(!graph.vision_statement||graph.vision_statement===old)graph.vision_statement=v
+    say(v,'me');say(prompt());closeBox();commit()
+  }
+}
+function helpDialog(){
+  dialog('Think on the board','<p>Start with any question or paste several lines. Each line after the first becomes a note. Select two notes to combine them, connect them or explore a tradeoff.</p><h3>Make the relationships explicit</h3><p>Choose two connected ideas that conflict, or set aside something a chosen idea requires. You’ll see what changed and ways to fix it.</p><h3>Take the conversation anywhere</h3><p>Chat adds notes and, when your assistant is connected, updates the board from its replies. Mark unknowns as “To check.” Select a note first to attach a reply. Finish whenever the plan is useful. Save the editable board to reopen it via Open file.</p><h3>Saving</h3><p>Drag notes or the background, scroll to pan and use Ctrl + wheel to zoom. Your board saves to the local server as you work; if it changes elsewhere, the board refreshes and tells you. Double-click the empty board to add a note right there.</p>')
+}
+function selectToggle(id){sel=sel.includes(id)?sel.filter(i=>i!==id):[...sel,id];drawBoard()}
+async function conversationSubmit(e){
+  e.preventDefault()
+  const v=$('reply').value.trim();if(!v)return
+  const kind=$('intent').value
+  if(isPreview()){
+    say(v,'me')
+    if(mode==='grill-us'){
+      try{
+        const res=await api('/api/guest-proposals','POST',{answer:v})
+        say(res.ok?'Sent to the host for review.':'Could not send that just now — your note stays in this tab.','event')
+      }catch{say('Could not send that just now — your note stays in this tab.','event')}
+    }else say('Your guess stays in this tab.','event')
+    $('intent').value='auto';$('reply').value='';render();return
+  }
+  if(kind==='text'){
+    say(v,'me');say(prompt());$('intent').value='auto';$('reply').value='';render();return
+  }
+  if(kind!=='auto'){
+    remember();say(v,'me');const before=graph.board_nodes.length;const hadSelection=sel.length===1?sel[0]:null
+    addText(v,kind);const added=graph.board_nodes.slice(before)
+    if(added.length)say('Added '+added.map(n=>types[n.kind].toLowerCase()+' “'+short(cleanText(n.text),36)+'”').join(', '),'event')
+    if(added.length===1&&hadSelection)graph.board_edges.push({a:hadSelection,b:added[0].id,kind:'link'})
+    say(prompt());$('intent').value='auto';$('reply').value='';commit();fit();return
+  }
+  if(hasSession||hasUserSession){
+    say(v,'me');render();setStatus('Sending…');$('reply').value=''
+    let res=null
+    try{res=await api('/api/session/step','POST',{answer:v,revision})}catch{}
+    if(res?.ok&&res.data){
+      adoptPayload(res.data,{rebuild:false});editVersion=0;savedVersion=0
+      render();fit();queueSave();return
     }
-    input.addEventListener("change", function(){
-      var v = parseFloat(input.value);
-      if(persistAllowed()){
-        persistWorkspaceGraph(deepClone(currentGraph()))
-          .then(function(){ toast("Ceiling saved: "+(b.label||b.id)+" \u2264 "+v+" "+(b.unit||"")); })
-          .catch(function(e){ toast("Ceiling preview only: "+e.message, true); });
-      }
-    });
-    host.appendChild(row);
-  });
-}
-
-/* ---------- zwicky lab ---------- */
-function renderZwicky(){
-  var g = currentGraph(), host = $("zwicky"); host.innerHTML = "";
-  var field = g && g.morphology;
-  if(!field || !field.dimensions || !field.dimensions.length){
-    host.innerHTML = '<p class="empty">No morphological field in this workspace.</p>'; return;
-  }
-  var morph = (state.diagnostics && state.diagnostics.morphology) || {};
-  var brave = morph.brave || {}, cautious = morph.cautious || {}, eliminated = morph.eliminated || {};
-  var normative = {};
-  (field.incompatibilities||[]).forEach(function(r){
-    if(r.layer==="normative"){
-      (normative[r.dim_a] = normative[r.dim_a]||{})[r.opt_a] = true;
-      (normative[r.dim_b] = normative[r.dim_b]||{})[r.opt_b] = true;
+    if(res?.status===409){
+      try{const latest=await api('/api/workspace');if(latest.ok&&latest.data){adoptPayload(latest.data,{rebuild:true});undoStack=[]}}catch{}
+      showFreshBanner('Updated from disk/CLI — board refreshed to rev '+revision)
     }
-  });
-  var lockedMap = ((g.morphology_commitments||{}).locked) || {};
-  field.dimensions.forEach(function(dim){
-    var wrap = document.createElement("div"); wrap.className = "zw-dim";
-    var live = brave[dim.id] ? brave[dim.id].length : dim.options.length;
-    wrap.innerHTML = '<div class="d-label">'+esc(prettyLabel(dim.id, dim.label))+' <small>'+(dim.label && dim.label!==dim.id ? esc(dim.id)+' \u00b7 ' : '')+live+' viable</small></div>';
-    var grid = document.createElement("div"); grid.className = "zw-grid";
-    dim.options.forEach(function(opt){
-      var cell = document.createElement("button");
-      cell.type = "button"; cell.className = "zw-cell";
-      var isLocked = lockedMap[dim.id]===opt;
-      var isElim = (eliminated[dim.id]||[]).indexOf(opt)>=0;
-      var isForced = (cautious[dim.id]||[]).indexOf(opt)>=0;
-      var isNorm = normative[dim.id] && normative[dim.id][opt];
-      if(isLocked) cell.classList.add("locked");
-      else if(isElim) cell.classList.add("eliminated");
-      else if(isForced) cell.classList.add("forced");
-      else if(isNorm) cell.classList.add("normative");
-      else cell.classList.add("viable");
-      cell.title = prettyToken(opt) + (isLocked?" \u00b7 locked (click to unlock)":isElim?" \u00b7 eliminated by logic/empirics":isForced?" \u00b7 cautiously forced":" \u00b7 click to lock");
-      cell.innerHTML = "<span>"+esc(prettyToken(opt))+'</span><span class="x" title="Veto / eliminate this option">&times;</span>';
-      cell.addEventListener("click", function(){
-        mutate(function(copy){
-          copy.morphology_commitments = copy.morphology_commitments || { locked:{}, nogoods:[], option_costs:[] };
-          copy.morphology_commitments.locked = copy.morphology_commitments.locked || {};
-          if(copy.morphology_commitments.locked[dim.id]===opt) delete copy.morphology_commitments.locked[dim.id];
-          else copy.morphology_commitments.locked[dim.id] = opt;
-        }, true);
-      });
-      var x = cell.querySelector(".x");
-      x.addEventListener("click", function(ev){
-        ev.stopPropagation();
-        mutate(function(copy){
-          copy.morphology_commitments = copy.morphology_commitments || { locked:{}, nogoods:[], option_costs:[] };
-          copy.morphology_commitments.nogoods = copy.morphology_commitments.nogoods || [];
-          var ng = copy.morphology_commitments.nogoods;
-          var idx = -1;
-          for(var i=0;i<ng.length;i++){
-            var opts = ng[i].options||[];
-            if(opts.length===1 && opts[0].dimension===dim.id && opts[0].option===opt){ idx=i; break; }
-          }
-          if(idx>=0) ng.splice(idx,1);
-          else ng.push({ options:[{dimension:dim.id, option:opt}], layer:"logical", reason:"Vetoed in Studio Morphological Lab" });
-          if(copy.morphology_commitments.locked && copy.morphology_commitments.locked[dim.id]===opt)
-            delete copy.morphology_commitments.locked[dim.id];
-        }, true);
-      });
-      grid.appendChild(cell);
-    });
-    wrap.appendChild(grid);
-    host.appendChild(wrap);
-  });
-}
-
-/* ---------- conflicts + diagnostic cards ---------- */
-function memberListHtml(members){ /* kept for compatibility: humanized chips, no raw dump */
-  var g = currentGraph(), idx2 = g ? buildIndex(g) : null;
-  return (members||[]).map(function(m){ var h = humanizeMember(m, g||{}, idx2||buildIndex(null)); return '<span class="member">'+esc(h.text)+"</span>"; }).join("");
-}
-function chipHtml(b, sev){
-  return '<li class="chip '+(sev==='high'?'sev-high':sev==='med'?'sev-med':'')+'"><span class="dotb"></span><span class="chip-main">'+esc(b.text)+
-    (b.sub?'<span class="chip-sub">'+esc(b.sub)+"</span>":"")+
-    (b.id?'<span class="id-pill" title="Solver constraint id">'+esc(b.id)+"</span>":"")+"</span></li>";
-}
-function memberIdSet(list){ var o={}; (list||[]).forEach(function(m){ if(m&&m.id) o[m.id]=true; }); return o; }
-function cheapestAltOption(g, dim, excludeOpt){
-  var costs = (((g||{}).morphology_commitments||{}).option_costs||[]).filter(function(c){ return c.dimension===dim && c.option!==excludeOpt; });
-  costs.sort(function(a,b){ return (a.lower||0)-(b.lower||0); });
-  return costs.length ? costs[0].option : null;
-}
-function pickAltOption(g, d, dim, excludeOpt){
-  /* Brave options first, then cheapest; never suggest an option a hard rule
-     already forbids against a currently locked dimension. */
-  var locked = ((g.morphology_commitments||{}).locked)||{};
-  var rules = ((g.morphology||{}).incompatibilities)||[];
-  function ruledOut(opt){
-    return rules.some(function(r){
-      if(r.layer==="normative") return false;
-      if(r.dim_a===dim && r.opt_a===opt && locked[r.dim_b]===r.opt_b) return true;
-      if(r.dim_b===dim && r.opt_b===opt && locked[r.dim_a]===r.opt_a) return true;
-      return false;
-    });
+    remember();say(v,'me')
+    const before=graph.board_nodes.length;addText(v,'auto');const added=graph.board_nodes.slice(before)
+    say('Your assistant is unavailable right now, so this was added to the board here.','event')
+    if(added.length)say('Added '+added.map(n=>types[n.kind].toLowerCase()+' “'+short(cleanText(n.text),36)+'”').join(', '),'event')
+    say(prompt());$('intent').value='auto';$('reply').value='';commit();fit();return
   }
-  var ordered = [];
-  var brave = d && d.morphology && d.morphology.brave && d.morphology.brave[dim];
-  (brave||[]).forEach(function(o){ ordered.push(o); });
-  var costs = (((g.morphology_commitments||{}).option_costs)||[]).filter(function(c){ return c.dimension===dim; }).sort(function(a,b){ return (a.lower||0)-(b.lower||0); });
-  costs.forEach(function(c){ ordered.push(c.option); });
-  var dimDef = (((g.morphology||{}).dimensions)||[]).filter(function(x){ return x.id===dim; })[0];
-  if(dimDef) (dimDef.options||[]).forEach(function(o){ ordered.push(o); });
-  for(var i=0;i<ordered.length;i++){ var o=ordered[i]; if(o!==excludeOpt && !ruledOut(o)) return o; }
-  return cheapestAltOption(g, dim, excludeOpt);
+  remember();say(v,'me');const before=graph.board_nodes.length;const hadSelection=sel.length===1?sel[0]:null
+  addText(v,'auto');const added=graph.board_nodes.slice(before)
+  if(added.length)say('Added '+added.map(n=>types[n.kind].toLowerCase()+' “'+short(cleanText(n.text),36)+'”').join(', '),'event')
+  if(added.length===1&&hadSelection)graph.board_edges.push({a:hadSelection,b:added[0].id,kind:'link'})
+  if(/^(both|keep both|roughly equal|either|unsure|i don.t know|not sure)[.!]?$/i.test(v)&&!added.length)say(graph.board_nodes.filter(n=>n.kind==='idea').length>=2?'Both paths stay open. What would you need to learn before choosing?':'Try the opposite. What would make this a complete waste of time? Capture that as a rule, or leave it open.')
+  say(prompt());$('intent').value='auto';$('reply').value='';commit();fit()
 }
-function issueCoveredByCards(s, g, d){
-  if(/^(Cross-domain conflict|Conflict):/i.test(s) && (d.conflicts||[]).length) return true;
-  if(/^Border '/.test(s) && (d.resource_borders||[]).some(function(b){ return b.state && b.state!=="within" && b.state!=="undetermined"; })) return true;
-  if(/^Hidden cyclic coupling/.test(s) && (((d.dsm||{}).clusters)||[]).some(function(c){ return c.cyclic; })) return true;
-  if(/^Argument '/.test(s)) return true; /* rendered as Defeated Assumption cards below */
-  return false;
-}
-function buildDiagnosticCards(g, d){
-  g = g || {}; d = d || {};
-  var idx = buildIndex(g), cards = [];
-  var prefIds = memberIdSet(d.preferred_relaxation);
-  /* Cross-domain / constraint conflicts */
-  (d.conflicts||[]).forEach(function(c, ci){
-    var bullets = (c.members||[]).map(function(m){ return humanizeMember(m, g, idx); });
-    var actions = [];
-    (c.members||[]).forEach(function(m){
-      var desc = relaxationDescriptor(m, g, d, idx);
-      if(desc) actions.push({ label:desc.label, desc:desc, primary:!!prefIds[m.id], preferred:!!prefIds[m.id] });
-    });
-    if(ci===0 && (d.preferred_relaxation||[]).length>1) actions.unshift({ label:"Apply preferred relaxation", members:d.preferred_relaxation, primary:true, preferred:true });
-    var doms = (c.domains||[]).map(function(x){ return prettyToken(x); }).join(" \u00b7 ");
-    cards.push({ group:"conflict", title:(c.cross_domain?"Cross-Domain Conflict":"Constraint Conflict")+" "+(ci+1),
-      subtitle:"These " + bullets.length + " constraints cannot all hold at once. Relax any one \u2014 the solver marks its preferred fix.",
-      severity:"high", bullets:bullets, meta:doms?[("domains: "+doms)]:[], actions:actions });
-  });
-  /* Resource borders \u2014 PR #15: SAME fixed+option=total reconciliation
-     as the top bars and the compiled memo; unaccounted borders get
-     their own card instead of a misleading green pass. */
-  (d.resource_borders||[]).forEach(function(st){
-    var blab = idx.borders[st.id] || st.label || prettyToken(st.id);
-    var borderObj = (g.resource_borders||[]).filter(function(x){ return x.id===st.id; })[0] || st;
-    var acct = borderAccounting(g, borderObj, st);
-    if(acct.unaccounted){
-      cards.push({ group:"border", title:"Unaccounted Border \u2014 " + blab,
-        subtitle:"Zero fixed+option draws are booked against this cap, so the solver cannot verify it \u2014 \"within\" would be fiction.",
-        severity:"med",
-        bullets:[
-          { text:"Booked: fixed " + fmtNum(acct.fixed) + " + option " + fmtNum(acct.option) + " = total " + fmtNum(acct.total) + " " + (st.unit||""), sub:"Nothing is booked yet", id:st.id },
-          { text:"Ceiling is " + fmtNum(st.ceiling) + " " + (st.unit||""), sub:"Ask the team for the missing COST/DRAW estimates", id:st.id }
-        ], meta:[], actions:[] });
-      return;
+async function launchSubmit(){
+  const raw=$('seed').value.trim();if(!raw)return
+  const lines=raw.split('\n').map(s=>s.trim()).filter(Boolean)
+  if(!lines.length)return
+  $('seed').value=''
+  undoStack=[];sel=[];editVersion=0;savedVersion=0
+  if(lines.length>=2){
+    const title=lines[0]
+    graph=emptyGraph(title);graph.vision_statement=title
+    messages=[{by:'me',body:raw}];addText(lines.slice(1).join('\n'),'auto');say(prompt())
+    openBoard()
+    if(isPreview()){setStatus('Guest preview · changes stay in this tab');return}
+    setStatus('Saving…')
+    const saveResult=await saveGraphOnce({reset_session:true})
+    render();fit()
+    if(saveResult==='failed'){setStatus('Only in this tab · could not save yet');say('This board is open here, but it has not saved to the server yet.','event');render()}
+    return
+  }
+  const goal=lines[0]
+  graph=emptyGraph(goal);graph.vision_statement=goal
+  messages=[{by:'me',body:goal}]
+  if(/\s+(?:or|vs\.?)\s+/i.test(goal))addText(goal.replace(/^(should (?:we|i) |either |choose between )/i,'').replace(/\?$/,''),'auto')
+  if(isPreview()){say(prompt());openBoard();setStatus('Guest preview · changes stay in this tab');return}
+  say('Starting your board…','event');openBoard();setStatus('Starting…')
+  let res=null
+  try{res=await api('/api/session/start','POST',{goal,revision})}catch{}
+  if(res?.ok&&res.data){
+    adoptPayload(res.data,{rebuild:true});editVersion=0;savedVersion=0;hasSession=true
+    render();fit();setStatus('Saved · rev '+revision);return
+  }
+  if(res?.status===409){
+    if(await adoptConflictWorkspace(res.data)){
+      showFreshBanner('Loaded existing workspace updated on server (rev '+revision+')')
+      render();fit();setStatus('Saved · rev '+revision);return
     }
-    var overBooked = acct.total > acct.eff + 1e-9;
-    if((!st.state || st.state==="within") && !overBooked) return;
-    var title = st.state==="tail_risk" ? "Budget Tail Risk \u2014 " + blab : st.state==="overrun" ? "Budget Overrun \u2014 " + blab : st.state==="stretch" ? "Budget Stretch \u2014 " + blab : "Budget Overrun \u2014 " + blab;
-    var bullets = [];
-    bullets.push({ text:"Booked: fixed " + fmtNum(acct.fixed) + " + option " + fmtNum(acct.option) + " = total " + fmtNum(acct.total) + " " + (st.unit||""), sub:"Slack " + fmtNum(acct.slack) + " " + (st.unit||""), id:st.id });
-    if(st.min_feasible_upper!=null) bullets.push({ text:"Even the cheapest safe plan tops out at " + fmtNum(st.min_feasible_upper) + " " + (st.unit||""), sub:"Upper envelope across feasible choices", id:st.id });
-    else if(st.min_feasible_lower!=null) bullets.push({ text:"Cheapest feasible plan needs at least " + fmtNum(st.min_feasible_lower) + " " + (st.unit||""), id:st.id });
-    bullets.push({ text:"Ceiling is " + fmtNum(st.ceiling) + " " + (st.unit||"") + (st.hard_limit?" (hard limit)":(st.stretch_ceiling!=null?" (stretch ceiling " + fmtNum(st.stretch_ceiling) + ")":" (preferred target)")), id:st.id });
-    if(acct.exact!=null && overBooked) bullets.push({ text:"Exact minimum feasible ceiling: " + fmtNum(acct.exact) + " " + (st.unit||""), sub:"Solver-verified \u2014 raising to this resolves this border", id:st.id });
-    bullets.push({ text:"Modules draw " + fmtNum(st.fixed_lower) + "\u2013" + fmtNum(st.fixed_upper) + " " + (st.unit||""), sub:"Fixed component draws (before option costs)", id:st.id });
-    var actions = [];
-    var desc = relaxationDescriptor({ id:"cap:"+st.id }, g, d, idx);
-    if(desc) actions.push({ label:desc.label, desc:desc, primary:true });
-    var drawMods = (g.modules||[]).filter(function(m){ return m.resource_draws && m.resource_draws[st.id]; })
-      .sort(function(a,b){ return (b.resource_draws[st.id].upper||0)-(a.resource_draws[st.id].upper||0); }).slice(0,2).map(function(m){ return m.id; });
-    if(drawMods.length) actions.push({ label:"Focus biggest draws on canvas", kind:"focus", ids:drawMods });
-    cards.push({ group:"border", title:title, subtitle:st.state==="tail_risk"?"A feasible plan exists, but only just \u2014 the safe upper envelope crosses the ceiling.":"The booked total already crosses this ceiling.", severity:(st.state==="overrun"||overBooked)?"high":"med", bullets:bullets, meta:[], actions:actions });
-  });
-  /* Arguments */
-  var argNode = {}; (g.modules||[]).forEach(function(m){ (m.arguments||[]).forEach(function(a){ argNode[a.id] = { node:a, module:m }; }); });
-  (d.arguments||[]).forEach(function(a){
-    var rec = argNode[a.id], supports = rec && rec.node.supports && rec.node.supports.length ? rec.node.supports : null;
-    var defeated = supports && a.label!=="in";
-    var unverified = supports && a.label==="in" && (a.open_challenges||[]).length;
-    if(!defeated && !unverified) return;
-    var bullets = [{ text:"\u201c" + humanizeText(a.claim||a.id, idx) + "\u201d", sub:rec?("in " + (idx.modules[rec.module.id]||rec.module.id)):"", id:a.id }];
-    (a.defeaters||[]).forEach(function(df){ bullets.push({ text:"Defeated by \u201c" + truncate(idx.args[df]||humanizeText(df,idx), 110) + "\u201d", id:df }); });
-    (a.open_challenges||[]).forEach(function(oc){ bullets.push({ text:"Unverified challenge: " + humanizeText(oc, idx) }); });
-    var actions = [];
-    if(rec) actions.push({ label:"Focus " + (idx.modules[rec.module.id]||"module") + " on canvas", kind:"focus", ids:[rec.module.id] });
-    if(supports){
-      var s0 = supports[0];
-      var sdim = (typeof s0==="string") ? s0.split("=")[0] : s0.dimension;
-      var sopt = (typeof s0==="string") ? s0.split("=")[1] : s0.option;
-      if(sdim && sopt){
-        var alt = pickAltOption(g, d, sdim, sopt);
-        if(alt) actions.push({ label:"Try " + dimOptText(sdim, alt, idx), kind:"lock-option", dim:sdim, option:alt });
-        var ddesc = relaxationDescriptor({ id:"justify:"+a.id+"->"+sdim+"="+sopt }, g, d, idx);
-        if(ddesc) actions.push({ label:ddesc.label, desc:ddesc });
-      }
+  }
+  say('Your assistant is unavailable right now — this board is saved here and you can keep adding ideas.','event')
+  say(prompt());render();setStatus('Saving…')
+  const saveResult=await saveGraphOnce({reset_session:true})
+  render();fit()
+  if(saveResult==='failed')setStatus('Only in this tab · could not save yet')
+}
+async function blankBoard(){
+  graph=emptyGraph('');graph.vision_statement='';messages=[];sel=[];undoStack=[];editVersion=0;savedVersion=0
+  openBoard()
+  if(!isPreview()){
+    setStatus('Saving…')
+    const saveResult=await saveGraphOnce({reset_session:true})
+    render()
+    if(saveResult==='adopted')return
+    if(saveResult==='failed')setStatus('Only in this tab · could not save yet')
+  }
+  renameDialog()
+}
+function graphFromImport(data){
+  if(data?.format==='prospector-board-1'){
+    let g
+    if(data.graph&&(Array.isArray(data.graph.board_nodes)||Array.isArray(data.graph.modules)))g=normalizeGraph(clone(data.graph))
+    else{
+      g=emptyGraph(data.title||'Untitled board');if(isValidId(data.id))g.id=String(data.id)
+      for(const n of(data.nodes||[]))g.board_nodes.push({id:String(n?.id??''),kind:validKind(n?.kind||n?.type),state:validState(n?.state),text:String(n?.text??''),detail:String(n?.detail||''),x:Number.isFinite(+n?.x)?+n.x:0,y:Number.isFinite(+n?.y)?+n.y:0,...(n?.source_ref?{source_ref:String(n.source_ref)}:{})})
+      for(const e of(data.edges||[]))g.board_edges.push({a:String(e?.a??''),b:String(e?.b??''),kind:validRel(e?.kind||e?.type)})
+      g=normalizeGraph(g)
     }
-    cards.push({ group:"argument", title:unverified && !defeated ? "Unverified Assumption" : "Defeated Assumption",
-      subtitle:"An argument justifying a design choice is not currently accepted.",
-      severity:"med", bullets:bullets, meta:[], actions:actions });
-  });
-  /* DSM cycles */
-  var tearByCluster = {}; (((d.dsm||{}).tear_sets)||[]).forEach(function(t){ tearByCluster[(t.cluster_members||[]).join("|")] = t; });
-  (((d.dsm||{}).clusters)||[]).forEach(function(cl){
-    if(!cl.cyclic) return;
-    var names = (cl.members||[]).map(function(id){ return idx.modules[id]||prettyToken(id); });
-    var bullets = [{ text:names.join(" \u2194 "), sub:(cl.members||[]).length+" modules in a feedback loop" }];
-    var tear = tearByCluster[(cl.members||[]).join("|")];
-    if(tear && (tear.torn_edges||[]).length){
-      var e0 = tear.torn_edges[0];
-      var sb = idx.seams[e0.label];
-      bullets.push({ text:"Weakest link to break: " + (idx.modules[e0.from]||e0.from) + " \u2192 " + (idx.modules[e0.to]||e0.to), sub:sb ? humanizeText(sb.interface_contract||"", idx) : "", id:e0.label });
+    const msgs=Array.isArray(data.messages)?data.messages.map(m=>({by:['guide','me','event','recorded','answer'].includes(m.by)?m.by:'guide',body:String(m.body??'')})).filter(m=>m.body.trim()):[]
+    return {graph:g,messages:msgs,directive:{reset_session:true}}
+  }
+  if(data?.graph&&typeof data.graph==='object'&&(Array.isArray(data.turn_history)||data.pending_probe||Array.isArray(data.pending_probe_bundle))){
+    return {graph:normalizeGraph(clone(data.graph)),messages:deriveMessages({session:data,turn_history:data.turn_history,pending_probes:sessionPending(data)}),directive:{session:data}}
+  }
+  if(data&&(Array.isArray(data.modules)||Array.isArray(data.board_nodes))){
+    const msgs=Array.isArray(data.board_messages)&&data.board_messages.length?deriveMessages({graph:data}):Array.isArray(data.turn_history)?deriveMessages({turn_history:data.turn_history,pending_probes:sessionPending(data)}):[]
+    return {graph:normalizeGraph(clone(data)),messages:msgs,directive:{reset_session:true}}
+  }
+  throw new Error('Expected a saved board, a workspace graph, or a session file.')
+}
+async function importFile(file){
+  const oldGraph=graph,oldMessages=messages,oldRevision=revision
+  try{
+    const data=JSON.parse(await file.text())
+    const imported=graphFromImport(data)
+    graph=imported.graph;messages=imported.messages;sel=[];undoStack=[];editVersion=0;savedVersion=0
+    if(!messages.length)say(prompt())
+    openBoard()
+    if(!isPreview()){
+      setStatus('Saving…')
+      const saveResult=await saveGraphOnce(imported.directive||{})
+      render();fit()
+      if(saveResult==='failed'){setStatus('Only in this tab · could not save yet');say('This file is open here, but it has not saved to the server yet.','event');render()}
     }
-    cards.push({ group:"cycle", title:"Module Coupling Cycle", subtitle:"These modules influence each other in a loop \u2014 change one and the others ripple.", severity:"med", bullets:bullets, meta:[], actions:[{ label:"Focus cycle modules on canvas", kind:"focus", ids:(cl.members||[]).slice() }] });
-  });
-  /* Anything structured diagnostics did not cover */
-  (d.issues||[]).forEach(function(s){ if(issueCoveredByCards(s, g, d)) return;
-    var mentioned = Object.keys(idx.modules).filter(function(id){ return new RegExp("\\b"+escRe(id)+"\\b").test(s); });
-    cards.push({ group:"other", title:"Model Issue", subtitle:"", severity:"info", bullets:[{ text:humanizeText(s, idx) }], meta:[], actions:mentioned.length?[{ label:"Focus mentioned modules", kind:"focus", ids:mentioned }]:[] });
-  });
-  (d.model_warnings||[]).forEach(function(s){ cards.push({ group:"other", title:"Model Warning", subtitle:"", severity:"info", bullets:[{ text:humanizeText(s, idx) }], meta:[], actions:[] }); });
-  return cards;
-}
-var DIAG_GROUPS = [
-  { id:"conflict", icon:"\u26a1", label:"Cross-Domain Conflicts" },
-  { id:"border", icon:"\ud83d\udcb2", label:"Budget & Borders" },
-  { id:"argument", icon:"\u2696", label:"Defeated Assumptions" },
-  { id:"cycle", icon:"\ud83d\udd04", label:"Module Coupling Cycles" },
-  { id:"other", icon:"\u2139", label:"Other Model Issues" }
-];
-function runCardAction(a, g, d, idx){
-  if(a.desc){ var desc=a.desc; mutate(function(copy){ desc.apply(copy); }, true); toast(desc.label+" \u2014 re-analyzing\u2026"); }
-  else if(a.members){ var mem=a.members; mutate(function(copy){ applyRelaxationMembers(copy, mem, g, d, idx); }, true); toast("Relaxation applied \u2014 re-analyzing\u2026"); }
-  else if(a.kind==="focus") focusModules(a.ids, "Focused on canvas.");
-  else if(a.kind==="lock-option"){ var dim=a.dim, opt=a.option; mutate(function(copy){ copy.morphology_commitments = copy.morphology_commitments||{locked:{},nogoods:[],option_costs:[]}; copy.morphology_commitments.locked = copy.morphology_commitments.locked||{}; copy.morphology_commitments.locked[dim]=opt; }, true); toast("Trying "+dim+" = "+opt+" \u2014 re-analyzing\u2026"); }
-}
-function renderConflicts(){
-  var g = currentGraph(), d = state.diagnostics || {}, host = $("conflicts");
-  if(!g){ host.innerHTML = '<p class="empty">No conflicts detected.</p>'; return; }
-  var idx = buildIndex(g);
-  var conflicts = d.conflicts || [];
-  if(!conflicts.length && !(d.preferred_relaxation||[]).length){
-    host.innerHTML = '<p class="ok-note">\u2713 No QuickXplain conflicts \u2014 constraints hold together.</p>'; return;
-  }
-  var actions = [], html = '<p style="margin:0 0 8px;font-size:12.5px;color:var(--muted)">One-click relaxations below; full grouped cards are in <b>Diagnostics</b>.</p>';
-  conflicts.forEach(function(c,i){
-    html += '<div class="conflict" style="background:transparent;border:none;padding:0;margin-bottom:10px"><div class="c-head" style="color:#fda4af">'+esc((c.cross_domain?"Cross-domain":"")+" Conflict "+(i+1))+'</div><ul class="chip-list">'+
-      (c.members||[]).map(function(m){ return chipHtml(humanizeMember(m,g,idx), "high"); }).join("")+'</ul><div class="dc-actions">';
-    var prefIds = memberIdSet(d.preferred_relaxation);
-    (c.members||[]).forEach(function(m){
-      var desc = relaxationDescriptor(m,g,d,idx); if(!desc) return;
-      var ai = actions.push({ label:desc.label, desc:desc, primary:!!prefIds[m.id] })-1;
-      html += '<button type="button" data-qx-act="'+ai+'" class="'+(prefIds[m.id]?"btn-primary":"btn-ghost")+'">'+esc(desc.label)+(prefIds[m.id]?'<span class="pref-pill">preferred</span>':"")+'</button>';
-    });
-    html += "</div></div>";
-  });
-  html += '<button type="button" class="btn-ghost" data-qx-scroll="1" style="font-size:12px">Open grouped Diagnostic Cards \u2193</button>';
-  host.innerHTML = html;
-  host.querySelectorAll("button[data-qx-act]").forEach(function(btn){
-    btn.addEventListener("click", function(){ var a=actions[parseInt(btn.getAttribute("data-qx-act"),10)]; if(a) runCardAction(a,g,d,idx); });
-  });
-  var sc = host.querySelector("button[data-qx-scroll]");
-  if(sc) sc.addEventListener("click", function(){ var p=$("issuePanel"); if(p) p.scrollIntoView({behavior:"smooth", block:"start"}); });
-}
-
-/* ---------- stnu ---------- */
-function renderStnu(){
-  var d = state.diagnostics || {}, host = $("stnu");
-  var t = d.temporal;
-  if(!t){ host.innerHTML = '<p class="empty">No STNU schedule in this workspace.</p>'; return; }
-  var html = '<p style="margin:0 0 8px;font-size:12.5px">Dynamic controllability: '+
-    (t.dynamically_controllable?'<b style="color:#6ee7b7">yes</b>':'<b style="color:#fda4af">NO</b>')+"</p>";
-  (t.wait_rules||[]).forEach(function(w){
-    html += '<div class="wait-rule"><b>WAIT</b> \u2014 hold <b>'+esc(w.event)+"</b> until contingent <b>"+esc(w.contingent)+"</b> occurs or <b>"+esc(w.wait)+"</b> time units elapse after <b>"+esc(w.activation)+"</b>."+
-      (w.description?'<div style="color:#a8a29e;margin-top:2px">'+esc(w.description)+"</div>":"")+"</div>";
-  });
-  (t.squeezed_contingencies||[]).forEach(function(s){
-    html += '<div class="wait-rule" style="border-color:#fb7185">Squeezed contingency <b>'+esc(s.link_id)+"</b>: declared ["+esc((s.declared||[])[0])+", "+esc((s.declared||[])[1])+"], only ["+esc((s.allowed||[])[0])+", "+esc((s.allowed||[])[1])+"] is safe.</div>";
-  });
-  /* PR #15 visual lead-time vs deadline bars per contingent link:
-     amber = declared window, green/red = allowed after deadline
-     binding, pink tick = deadline bound. */
-  var gNow = currentGraph();
-  var contingentLinks = ((gNow && gNow.temporal_links)||[]).filter(function(l){ return l.kind==="contingent"; });
-  if(contingentLinks.length){
-    var squeezedById = {};
-    (t.squeezed_contingencies||[]).forEach(function(s){ squeezedById[s.link_id] = s; });
-    var maxScale = 1;
-    contingentLinks.forEach(function(l){
-      maxScale = Math.max(maxScale, l.upper||0);
-      var sq = squeezedById[l.id];
-      if(sq && sq.allowed) maxScale = Math.max(maxScale, sq.allowed[1]||0);
-      if(sq && sq.declared) maxScale = Math.max(maxScale, sq.declared[1]||0);
-    });
-    html += '<div style="margin:2px 0 8px"><div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin-bottom:4px">Lead-time vs deadline</div>';
-    contingentLinks.forEach(function(l){
-      var sq = squeezedById[l.id];
-      var declared = sq && sq.declared ? sq.declared : [l.lower, l.upper];
-      var allowed = sq && sq.allowed ? sq.allowed : null;
-      var pct = function(v){ return Math.min(100, Math.max(0, 100*(v||0)/maxScale)); };
-      html += '<div class="lead-bar-row"><span class="lb-name" title="'+esc(l.source_event+' \u2192 '+l.target_event)+'"><b>'+esc(l.id)+'</b></span><span class="lead-track">'+
-        '<span class="lead-declared" style="left:'+pct(declared[0])+'%;width:'+Math.max(1,pct(declared[1])-pct(declared[0]))+'%"></span>'+
-        (allowed ? '<span class="lead-allowed'+(sq?' squeezed':'')+'" style="left:'+pct(allowed[0])+'%;width:'+Math.max(1,pct(allowed[1])-pct(allowed[0]))+'%"></span><span class="lead-deadline" style="left:'+pct(allowed[1])+'%"></span>' : '')+
-        '</span><span>'+fmtNum(declared[0])+'\u2013'+fmtNum(declared[1])+(allowed ? ' \u2192 deadline '+fmtNum(allowed[1]) : '')+'</span></div>';
-    });
-    html += '<div class="hint">Amber = declared lead window'+(Object.keys(squeezedById).length?' \u00b7 red = squeezed to the deadline bound':'')+'.</div></div>';
-  }
-  if(t.violation_reason) html += '<p class="issue">'+esc(t.violation_reason)+"</p>";
-  if(!(t.wait_rules||[]).length && !(t.squeezed_contingencies||[]).length && t.dynamically_controllable)
-    html += '<p class="ok-note">\u2713 Schedule is dynamically controllable with no wait gates.</p>';
-  host.innerHTML = html;
-}
-
-/* ---------- diagnostics / header / stats ---------- */
-function renderHeader(){
-  var g = currentGraph(), d = state.diagnostics;
-  if(g){
-    $("workspaceSub").textContent = (g.title||g.id||"")+" \u00b7 "+(g.domain_id||"general")+" \u00b7 "+(g.id||"");
-    document.title = "Prospector Studio \u2014 " + (g.title||g.id||"");
-  }
-  if(d){
-    var feas = !!d.feasible;
-    $("feasPill").className = "pill " + (feas?"ok":"bad");
-    $("feasDot").className = "dot" + (feas?"":" bad");
-    $("feasText").textContent = feas ? "feasible" : "infeasible \u2014 see conflicts";
-    var counts = d.counts || {};
-    $("analysisMeta").textContent = counts.variables!==undefined ?
-      (counts.variables+" vars \u00b7 "+counts.arguments+" args \u00b7 "+counts.hard+" hard / "+counts.relaxable+" relaxable") : "";
+  }catch(error){
+    graph=oldGraph;messages=oldMessages;revision=oldRevision
+    dialog('Unable to open file','<p>'+esc(cleanText(error?.message||'That file could not be read.'))+'</p><p>Try a board saved from Finish, a workspace graph, or a session file.</p>')
   }
 }
-function renderIssues(){
-  var g = currentGraph(), d = state.diagnostics || {}, host = $("issues");
-  if(!g){ host.innerHTML = '<p class="empty">No issues.</p>'; return; }
-  var idx = buildIndex(g);
-  var cards = buildDiagnosticCards(g, d);
-  if(!cards.length){ host.innerHTML = '<p class="ok-note">\u2713 No model or solver issues \u2014 every card is green.</p>'; return; }
-  var sevLabel = { high:"Action needed", med:"Watch", info:"Info" };
-  var flatActions = [], html = "";
-  DIAG_GROUPS.forEach(function(gr){
-    var groupCards = cards.filter(function(c){ return c.group===gr.id; });
-    if(!groupCards.length) return;
-    html += '<div class="diag-group-title"><span class="g-ico">'+gr.icon+'</span>'+esc(gr.label)+'<span class="count">'+groupCards.length+"</span></div>";
-    groupCards.forEach(function(c){
-      html += '<article class="diag-card sev-'+c.severity+'"><div class="dc-head"><div class="dc-title">'+esc(c.title)+(c.subtitle?'<small>'+esc(c.subtitle)+"</small>":"")+'</div><span class="sev-pill '+c.severity+'">'+sevLabel[c.severity]+"</span></div>";
-      if(c.bullets.length) html += '<ul class="chip-list">'+c.bullets.map(function(b){ return chipHtml(b, c.severity); }).join("")+"</ul>";
-      if(c.meta && c.meta.length) html += '<div class="dc-meta">'+c.meta.map(function(m0){ return '<span>'+esc(m0)+"</span>"; }).join("")+"</div>";
-      if(c.actions && c.actions.length){
-        html += '<div class="dc-actions">';
-        c.actions.forEach(function(a){
-          var ai = flatActions.push(a)-1;
-          html += '<button type="button" data-diag-act="'+ai+'" class="'+(a.primary?"btn-primary":"btn-ghost")+'">'+esc(a.label)+(a.preferred?'<span class="pref-pill">preferred</span>':"")+'</button>';
-        });
-        html += "</div>";
-      }
-      html += "</article>";
-    });
-  });
-  host.innerHTML = html;
-  host.querySelectorAll("button[data-diag-act]").forEach(function(btn){
-    btn.addEventListener("click", function(){ var a=flatActions[parseInt(btn.getAttribute("data-diag-act"),10)]; if(a) runCardAction(a,g,d,idx); });
-  });
-}
-function renderStats(){
-  var g = currentGraph(), d = state.diagnostics; if(!g) return;
-  var idxS = buildIndex(g);
-  var cyclic = (((d||{}).dsm||{}).clusters||[]).filter(function(c){return c.cyclic;});
-  var cycText = cyclic.length ? cyclic.map(function(c){return (c.members||[]).map(function(id){ return idxS.modules[id]||shortModuleName(null,idxS,id); }).join(" \u2194 ");}).join("; ") : "none";
-  var morph = (d||{}).morphology;
-  var morphText = morph ? (" \u00b7 surviving designs: <b>"+morph.feasibility_surviving+"</b> / "+morph.total_formal_configurations) : "";
-  $("canvasStats").innerHTML =
-    "<b>"+((g.modules||[]).length)+"</b> modules \u00b7 <b>"+((g.seams||[]).length)+"</b> seams \u00b7 DSM cyclic clusters: <b>"+esc(cycText)+"</b>"+morphText+
-    " \u00b7 phase: <b>"+(g.phase==="commitment_space"?"Commitment Space":"Possibility Space")+"</b>";
-}
-function renderAll(){
-  state.index = buildIndex(currentGraph());
-  renderHeader(); renderBorders(); renderZwicky(); renderConflicts(); renderStnu(); renderIssues(); renderStats(); drawCanvas(); renderEvidenceStrip(); renderProposals();
-  if(state.guestMode==="grill-us" || (state.pendingProbes||[]).length) renderProbeDock(currentGraph());
-}
-
-/* ---------- blueprint actions ---------- */
-$("formatSelect").addEventListener("change", function(){ refreshCompile(); });
-$("copyBtn").addEventListener("click", function(){
-  var txt = state.lastOutput || $("blueprint").textContent;
-  function done(){ toast("Blueprint copied to clipboard"); }
-  if(navigator.clipboard && navigator.clipboard.writeText){
-    navigator.clipboard.writeText(txt).then(done, function(){ fallbackCopy(txt); done(); });
-  } else { fallbackCopy(txt); done(); }
-});
-function fallbackCopy(txt){
-  var ta = document.createElement("textarea"); ta.value = txt;
-  document.body.appendChild(ta); ta.select();
-  try{ document.execCommand("copy"); }catch(e){ /* ignore */ }
-  document.body.removeChild(ta);
-}
-$("downloadBtn").addEventListener("click", function(){
-  var fmt = $("formatSelect").value;
-  var ext = fmt==="agent-bundle" ? "json" : "md";
-  var g = currentGraph();
-  var name = "prospector-"+(fmt||"spec")+"-"+((g&&g.id)||"workspace")+"."+ext;
-  var blob = new Blob([state.lastOutput || $("blueprint").textContent], { type:"text/plain;charset=utf-8" });
-  var url = URL.createObjectURL(blob);
-  var a = document.createElement("a"); a.href = url; a.download = name;
-  document.body.appendChild(a); a.click(); document.body.removeChild(a);
-  setTimeout(function(){ URL.revokeObjectURL(url); }, 500);
-  toast("Downloaded "+name);
-});
-
-/* ---------- SOKA close-other mirror ---------- */
-function isSokaPayload(g){ return !!g && (g.mode==="soka" || Array.isArray(g.mirror_prompts)); }
-function sokaAnswersPayload(){
-  var g = state.graph||{};
-  return { mode:"soka", workspace_id:g.id||"", title:g.title||"", guessed_at:new Date().toISOString(), answers:state.sokaAnswers };
-}
-function updateSokaProgress(){
-  var total = (state.sokaPrompts||[]).length, done = 0;
-  Object.keys(state.sokaAnswers||{}).forEach(function(k){ if(state.sokaAnswers[k] && state.sokaAnswers[k].choice!=null) done++; });
-  var fill = $("sokaBarFill"); if(fill) fill.style.width = total ? Math.round(100*done/total)+"%" : "0%";
-  var txt = $("sokaProgressText"); if(txt) txt.textContent = done+" of "+total+" answered"+(total&&done===total?" \u2014 ready to send back":"");
-}
-function renderSokaCards(){
-  var host = $("sokaCards"); if(!host) return;
-  var prompts = state.sokaPrompts||[];
-  if(state.sokaError){ host.innerHTML = '<div class="mirror-card"><p class="m-q">Could not load mirror prompts</p><p class="m-ask">'+esc(state.sokaError)+"</p></div>"; return; }
-  if(!prompts.length){ host.innerHTML = '<div class="mirror-card"><p class="m-q">No mirror prompts were shared</p><p class="m-ask">This SOKA link did not include any questions. Ask the host to re-share it.</p></div>'; return; }
-  var html = "";
-  prompts.forEach(function(p, pi){
-    var ans = state.sokaAnswers[p.decision_id]||{};
-    html += '<article class="mirror-card'+(ans.choice!=null?" answered":"")+'">'+
-      '<div class="m-eyebrow">'+esc(p.module_name||"Workspace")+'<span class="id-pill">'+esc(p.decision_id||"")+"</span></div>"+
-      '<h3 class="m-q">'+esc(p.title||"Untitled decision")+"</h3>"+
-      '<p class="m-ask">What do you think they chose \u2014 and how much did it matter to them?</p>'+
-      '<div class="m-label">They probably picked</div><div class="m-opts">';
-    (p.candidates||[]).forEach(function(c, ci){
-      html += '<button type="button" data-soka-choice="'+pi+':'+ci+'" class="'+(ans.choice===c?"picked":"")+'">'+esc(c)+"</button>";
-    });
-    html += '</div><div class="m-label">They probably called this</div><div class="m-opts">';
-    [["critical","Critical"],["important","Important"],["minor","Minor"]].forEach(function(pr){
-      html += '<button type="button" data-soka-imp="'+pi+':'+pr[0]+'" class="imp '+(ans.importance===pr[0]?"picked":"")+'">'+pr[1]+"</button>";
-    });
-    html += "</div></article>";
-  });
-  host.innerHTML = html;
-  host.querySelectorAll("button[data-soka-choice]").forEach(function(btn){
-    btn.addEventListener("click", function(){
-      var parts = btn.getAttribute("data-soka-choice").split(":");
-      var p = state.sokaPrompts[parseInt(parts[0],10)], cand = p && (p.candidates||[])[parseInt(parts[1],10)];
-      if(!p || cand==null) return;
-      state.sokaAnswers[p.decision_id] = state.sokaAnswers[p.decision_id]||{};
-      state.sokaAnswers[p.decision_id].choice = cand;
-      state.sokaAnswers[p.decision_id].title = p.title||"";
-      state.sokaAnswers[p.decision_id].module_name = p.module_name||"";
-      renderSokaCards(); updateSokaProgress();
-    });
-  });
-  host.querySelectorAll("button[data-soka-imp]").forEach(function(btn){
-    btn.addEventListener("click", function(){
-      var parts = btn.getAttribute("data-soka-imp").split(":");
-      var p = state.sokaPrompts[parseInt(parts[0],10)]; if(!p) return;
-      state.sokaAnswers[p.decision_id] = state.sokaAnswers[p.decision_id]||{};
-      state.sokaAnswers[p.decision_id].importance = parts[1];
-      renderSokaCards(); updateSokaProgress();
-    });
-  });
-}
-function enterSoka(g){
-  state.guestMode = "soka"; state.graph = g||{}; state.previewGraph = null;
-  document.body.classList.add("soka-mode");
-  applyGuestBanner("soka");
-  $("modePill").textContent = tunnelBadge() + " \u00b7 guest soka";
-  var pt = document.querySelector(".phase-toggle"); if(pt) pt.style.display = "none";
-  var pill = $("feasPill"); if(pill){ pill.className = "pill warn"; var ft=$("feasText"); if(ft) ft.textContent = "blinded mirror"; var fd=$("feasDot"); if(fd) fd.className="dot"; }
-  if(g && g.title){ $("workspaceSub").textContent = g.title + " \u00b7 SOKA mirror"; document.title = "SOKA Mirror \u2014 " + g.title; }
-  /* Neutral alphabetical order: never sort (or display) by the host's ranks. */
-  state.sokaPrompts = ((g&&g.mirror_prompts)||[]).slice().sort(function(a,b){ return String(a.title||"").localeCompare(String(b.title||"")) || String(a.module_name||"").localeCompare(String(b.module_name||"")) || String(a.decision_id||"").localeCompare(String(b.decision_id||"")); });
-  state.sokaError = (g && g.loadError) ? String(g.loadError) : "";
-  var viewEl = $("sokaView"); if(viewEl) viewEl.hidden = false;
-  renderSokaCards(); updateSokaProgress();
-  if(!state.sokaBound){
-    state.sokaBound = true;
-    var cp = $("sokaCopyBtn"); if(cp) cp.addEventListener("click", function(){ var txt=JSON.stringify(sokaAnswersPayload(), null, 2); if(navigator.clipboard&&navigator.clipboard.writeText){ navigator.clipboard.writeText(txt).then(function(){ toast("Mirror guesses copied \u2014 send them back to the host"); }, function(){ fallbackCopy(txt); toast("Mirror guesses copied"); }); } else { fallbackCopy(txt); toast("Mirror guesses copied"); } });
-    var dl = $("sokaDownloadBtn"); if(dl) dl.addEventListener("click", function(){ var txt=JSON.stringify(sokaAnswersPayload(), null, 2); var blob=new Blob([txt],{type:"application/json"}); var url=URL.createObjectURL(blob); var a=document.createElement("a"); a.href=url; a.download="soka-mirror-guesses.json"; document.body.appendChild(a); a.click(); document.body.removeChild(a); setTimeout(function(){ URL.revokeObjectURL(url); },500); toast("Downloaded soka-mirror-guesses.json"); });
+async function openRecent(i){
+  const item=localRecents[i];if(!item)return
+  try{
+    const imported=item.graph?{graph:normalizeGraph(clone(item.graph)),messages:clone(item.messages||[])}:graphFromImport(item)
+    graph=imported.graph;messages=imported.messages||[];sel=[];undoStack=[];editVersion=0;savedVersion=0
+    if(!messages.length)say(prompt())
+    openBoard()
+    if(!isPreview()){setStatus('Saving…');const saveResult=await saveGraphOnce(imported.directive||{reset_session:true});render();fit();if(saveResult==='failed')setStatus('Only in this tab · could not save yet')}
+  }catch(error){
+    dialog('Unable to open file','<p>'+esc(cleanText(error?.message||'That saved board could not be opened.'))+'</p>')
   }
 }
-/* ---------- Grill-Us probe focus ---------- */
-var CHOICE_LABEL = { prefer_a:"Prefer A", prefer_b:"Prefer B", roughly_equal:"Roughly equal", freeform_response:"Free-form answer", depends_on:"Depends on context", defer_to_spike:"Deferred to a spike", noticeable3x:"noticeable (3\u00d7)", even1x:"even", strong10x:"strong (10\u00d7)", decisive30x_plus:"decisive (30\u00d7+)" };
-function humanChoice(v){ var s=String(v||""); return CHOICE_LABEL[s] || prettyToken(s); }
-function enterGrillAware(g){
-  state.guestMode = "grill-us";
-  applyGuestBanner("grill-us");
-  $("modePill").textContent = tunnelBadge() + " \u00b7 guest grill-us";
-  var opt = $("fmtAgentBundle");
-  if(opt){ opt.hidden = true; opt.disabled = true; opt.style.display = "none"; }
-  var sel = $("formatSelect"); if(sel && sel.value==="agent-bundle") sel.value = "spec";
-  var panel = $("probePanel"); if(panel) panel.hidden = false;
-  renderProbeDock(g);
+function selectToggle(id){sel=sel.includes(id)?sel.filter(i=>i!==id):[...sel,id];drawBoard()}
+$('plane').onpointerdown=e=>{
+  if(e.target.closest('button,#selection,#hint,#scale')||e.button!==0)return
+  const card=e.target.closest('.sticky'),n=card&&get(card.dataset.id)
+  gesture={id:e.pointerId,x:e.clientX,y:e.clientY,n,card,base:{x:(n||camera).x,y:(n||camera).y},moved:false}
+  $('plane').setPointerCapture(e.pointerId)
 }
-function pendingProbeOptions(p){
-  if(p && Array.isArray(p.expanded_options) && p.expanded_options.length) return p.expanded_options;
-  var out = [];
-  if(p && p.option_a_label) out.push({ choice:"prefer_a", label:p.option_a_label });
-  if(p && p.option_b_label) out.push({ choice:"prefer_b", label:p.option_b_label });
-  return out;
+$('plane').onpointermove=e=>{
+  const g=gesture;if(!g||g.id!==e.pointerId)return
+  const x=e.clientX-g.x,y=e.clientY-g.y
+  if(!g.moved&&Math.hypot(x,y)<5)return
+  if(!g.moved&&g.n)remember()
+  g.moved=true
+  if(g.n){g.n.x=g.base.x+x/camera.z;g.n.y=g.base.y+y/camera.z;if(g.card){g.card.style.left=g.n.x+'px';g.card.style.top=g.n.y+'px'}wires()}
+  else{camera.x=g.base.x+x;camera.y=g.base.y+y;transform()}
 }
-function submitGuestProposal(payload){
-  return api("/api/guest-proposals", { method:"POST", body: payload }).then(function(data){
-    toast("Proposal queued for the facilitator \u2014 nothing changes until they accept it");
-    return data;
-  });
+$('plane').onpointerup=e=>{
+  const g=gesture;gesture=null;if(!g)return
+  if(g.moved){if(g.n)queueSave();return}
+  if(g.n)selectToggle(g.n.id);else{sel=[];drawBoard()}
 }
-/* PR #15 host review queue: pending guest proposals with 1-click
-   accept (applies deterministically server-side) / reject. */
-function renderProposals(){
-  var panel = $("proposalPanel"), host = $("proposalList");
-  if(!panel || !host) return;
-  if(!persistAllowed()){ panel.hidden = true; return; }
-  var pending = (state.guestProposals||[]).filter(function(p){ return p.status==="pending"; });
-  if(!pending.length){ panel.hidden = true; host.innerHTML = '<p class="empty">No guest proposals queued.</p>'; return; }
-  panel.hidden = false;
-  var html = "";
-  pending.forEach(function(p){
-    html += '<div class="proposal-card"><div class="p-ans">'+esc(p.answer||"")+'</div>'+
-      '<div class="p-meta">'+esc(p.proposer||"guest")+' &middot; probe: '+esc(p.probe_id||"\u2014")+(p.choice?' &middot; choice: '+esc(p.choice):"")+' &middot; <span class="id-pill">'+esc(p.id||"")+"</span></div>"+
-      '<div class="dc-actions" style="margin-top:2px">'+
-      '<button type="button" class="btn-primary" data-prop-accept="'+esc(p.id)+'">Accept &amp; apply</button>'+
-      '<button type="button" class="btn-ghost" data-prop-reject="'+esc(p.id)+'">Reject</button></div></div>';
-  });
-  host.innerHTML = html;
-  function decide(id, action){
-    return api("/api/guest-proposals/"+encodeURIComponent(id)+"/"+action, { method:"POST", body:{} })
-      .then(function(data){
-        if(data && data.graph) state.graph = data.graph;
-        if(data && typeof data.revision==="number") state.revision = data.revision;
-        toast(action==="accept" ? "Proposal accepted \u2014 applied to the workspace" : "Proposal rejected");
-        return fetchWorkspace().then(function(){ return refreshAll(); });
-      })
-      .catch(function(e){ toast("Proposal decision failed: "+e.message, true); });
+$('plane').onpointercancel=()=>{gesture=null}
+$('plane').ondblclick=e=>{
+  if(e.target.closest('button,#selection,#hint,#scale,.sticky'))return
+  const box=$('plane').getBoundingClientRect()
+  editNode(null,'idea',{x:(e.clientX-box.left-camera.x)/camera.z-124,y:(e.clientY-box.top-camera.y)/camera.z-83})
+}
+$('plane').onwheel=e=>{
+  e.preventDefault()
+  if(e.ctrlKey||e.metaKey){const b=$('plane').getBoundingClientRect();zoom(-Math.sign(e.deltaY),e.clientX-b.left,e.clientY-b.top)}
+  else{camera.x-=e.deltaX;camera.y-=e.deltaY;transform()}
+}
+$('plane').onkeydown=e=>{
+  const id=e.target?.dataset?.id
+  if(id&&['Enter',' '].includes(e.key)){e.preventDefault();selectToggle(id);const el=[...$('paper').querySelectorAll('[data-id]')].find(el=>el.dataset.id===id);if(el)el.focus()}
+}
+$('plane').onclick=e=>{
+  const b=e.target.closest('button');if(!b)return
+  if(b.id==='first')return editNode()
+  if(b.id==='askstart'){$('challenge').click();return}
+  if(b.dataset.zoom)return zoom(+b.dataset.zoom)
+  if(b.dataset.edit)return editNode(get(b.dataset.edit))
+  const k=b.dataset.act
+  if(k==='clear'){sel=[];drawBoard()}
+  if(k==='connect')connectDialog()
+  if(k==='merge')editNode(null,'idea',null,true)
+  if(k==='edit')editNode(selected()[0])
+  if(k==='pick')setState(sel,'lead')
+  if(k==='park')setState(sel,'park')
+  if(k==='drop')setState(sel,'drop')
+  if(k==='restore')setState(sel,'open')
+  if(k==='focus')$('challenge').click()
+}
+$('conflict').onclick=e=>{
+  if(!e.target.closest('button'))return
+  const edge=conflictsList()[0];if(!edge)return
+  const a=get(edge.a),b=get(edge.b);if(!a||!b)return
+  dialog('Resolve one conflict','<p>'+esc(cleanText(a.text))+' · '+rel[edge.kind]+' · '+esc(cleanText(b.text))+'</p><div class="actions">'+btn('first','Set aside “'+short(cleanText(a.text),35)+'”')+btn('second',(edge.kind==='need'?'Restore':'Set aside')+' “'+short(cleanText(b.text),35)+'”')+btn('edge','Remove the connection')+'</div>')
+  $('dialogbody').querySelector('[data-act=first]').onclick=()=>{closeBox();setState([a.id],'park')}
+  $('dialogbody').querySelector('[data-act=second]').onclick=()=>{closeBox();setState([b.id],edge.kind==='need'?'open':'park')}
+  $('dialogbody').querySelector('[data-act=edge]').onclick=()=>{remember();graph.board_edges=graph.board_edges.filter(x=>x!==edge);closeBox();commit()}
+}
+$('home').onclick=()=>workspace(false)
+$('launch').onsubmit=e=>{e.preventDefault();launchSubmit()}
+$('blank').onclick=()=>{blankBoard()}
+$('recent').onclick=e=>{const b=e.target.closest('[data-recent]');if(b)openRecent(+b.dataset.recent)}
+$('rename').onclick=()=>renameDialog()
+$('quit').onclick=closeBox
+$('freshClose').onclick=()=>{$('freshBanner').hidden=true}
+$('finish').onclick=()=>finishDialog()
+$('fit').onclick=()=>fit(true)
+$('arrange').onclick=()=>{remember();arrangeLayout();commit();fit()}
+$('add').onclick=()=>editNode()
+$('limit').onclick=()=>editNode(null,'rule')
+$('unknown').onclick=()=>editNode(null,'check')
+$('undo').onclick=()=>{
+  if(!undoStack.length)return
+  const prev=undoStack.pop();graph=prev.graph;messages=prev.messages;sel=[];render();queueSave();fit()
+}
+$('toggle').onclick=()=>{chat($('space').classList.contains('wide'));fit()}
+$('dismiss').onclick=()=>{chat(false);fit()}
+$('challenge').onclick=()=>{remember();say(prompt(true));chat(true);render();$('reply').focus()}
+$('talk').onsubmit=e=>{conversationSubmit(e)}
+for(const id of ['seed','reply']){
+  $(id).onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();const f=$(id).form;if(f)f.requestSubmit()}}
+}
+$('help').onclick=()=>helpDialog()
+$('open').onclick=()=>$('file').click()
+$('file').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)importFile(f)}
+if(media.addEventListener)media.addEventListener('change',()=>{if(!$('space').hidden)chat(!$('space').classList.contains('wide'))})
+async function init(){
+  workspace(false);renderRecents()
+  try{
+    const res=await api('/api/workspace')
+    if(!res.ok||!res.data)throw new Error('workspace unavailable')
+    adoptPayload(res.data,{rebuild:true})
+    const guest=isPreview()
+    const returningBoard=!guest&&!hasUserSession&&!!localRecents[0]?.id&&!!res.data.graph?.id&&localRecents[0].id===res.data.graph.id
+    if(guest||hasUserSession||returningBoard){
+      if(!messages.length&&graph)say(prompt())
+      openBoard()
+      if(guest)setStatus('Guest preview · changes stay in this tab')
+      else setStatus('Saved · rev '+revision)
+    }else{
+      workspace(false);setStatus('Start a board')
+    }
+  }catch{
+    setStatus('Local boards · saved in this browser')
+    workspace(false)
+  }finally{
+    bootReady=true
+    $('seed').disabled=false;$('blank').disabled=false;$('launchBtn').disabled=false
   }
-  host.querySelectorAll("[data-prop-accept]").forEach(function(btn){ btn.addEventListener("click", function(){ decide(btn.getAttribute("data-prop-accept"), "accept"); }); });
-  host.querySelectorAll("[data-prop-reject]").forEach(function(btn){ btn.addEventListener("click", function(){ decide(btn.getAttribute("data-prop-reject"), "reject"); }); });
 }
-function renderProbeDock(g){
-  var host = $("probeDock"); if(!host || !g) return;
-  var panel = $("probePanel"); if(panel) panel.hidden = false;
-  var idx = buildIndex(g), html = "";
-  /* PR #15: REAL pending probes first (session pending_probe+bundle
-     exposed via /api/workspace) — decision cards are only a fallback
-     when the session has no pending probe. */
-  var pending = state.pendingProbes || [];
-  if(pending.length) html += '<div class="diag-group-title" style="margin-top:2px">Live questions from the host<span class="count">'+pending.length+"</span></div>";
-  pending.forEach(function(p, pi){
-    var q = p.natural_question || p.question || "";
-    html += '<div class="probe-card"><div class="p-meta">'+esc(prettyToken(p.kind||"probe"))+(p.target_dimension?" &middot; "+esc(p.target_dimension):"")+'</div>'+
-      '<div class="p-title">'+esc(q)+'</div><div class="cand-row">';
-    pendingProbeOptions(p).forEach(function(opt, oi){
-      html += '<button type="button" data-pending-choice="'+pi+":"+oi+'">'+esc(opt.label||opt.choice||"")+"</button>";
-    });
-    html += "</div>"+
-      '<div style="display:flex;gap:6px;margin-top:8px"><input type="text" data-probe-freeform="'+pi+'" placeholder="Or propose your own answer\u2026" aria-label="Proposed answer" style="flex:1;min-width:0;background:#1e293b;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:5px 9px;font:inherit;font-size:12.5px">'+
-      '<button type="button" data-probe-send="'+pi+'">Send proposal</button></div>'+
-      '<div class="hint" data-probe-note="'+pi+'" hidden>Queued \u2014 waiting for the facilitator to accept.</div></div>';
-  });
-  (g.probe_history||[]).forEach(function(p){
-    var targets = (p.target_node_ids||[]).map(function(id){ return '<span class="choice-chip">'+esc(idx.modules[id]||idx.decisions[id]||prettyToken(id))+"</span>"; }).join("");
-    html += '<div class="probe-card"><div class="p-title">Answered probe</div><div class="p-meta">'+targets+'</div>'+
-      '<div><span class="choice-chip">'+esc(humanChoice(p.choice))+"</span>"+(p.strength?'<span class="choice-chip">'+esc(humanChoice(p.strength))+"</span>":"")+'</div></div>';
-  });
-  var live = [];
-  if(!pending.length) (g.modules||[]).forEach(function(m){ (m.decisions||[]).forEach(function(dec){ if(String(dec.status||"").toLowerCase()!=="locked") live.push({ m:m, dec:dec }); }); });
-  if(live.length) html += '<div class="diag-group-title" style="margin-top:4px">Live questions for you<span class="count">'+live.length+"</span></div>";
-  live.forEach(function(it, li){
-    html += '<div class="probe-card"><div class="p-meta">'+esc(idx.modules[it.m.id]||it.m.id)+"</div>"+
-      '<div class="p-title">'+esc(it.dec.title||it.dec.id)+"</div>"+
-      '<div class="cand-row">';
-    (it.dec.candidates||[]).forEach(function(c, ci){
-      html += '<button type="button" data-probe-cand="'+li+":"+ci+'"'+(it.dec.selected===c?' class="picked"':"")+'>'+esc(c)+"</button>";
-    });
-    html += "</div></div>";
-  });
-  if(!pending.length && !(g.probe_history||[]).length && !live.length) html = '<p class="empty">No live probes right now.</p>';
-  host.innerHTML = html;
-  host.querySelectorAll("button[data-pending-choice]").forEach(function(btn){
-    btn.addEventListener("click", function(){
-      var parts = btn.getAttribute("data-pending-choice").split(":");
-      var p = pending[parseInt(parts[0],10)]; var opt = p && pendingProbeOptions(p)[parseInt(parts[1],10)];
-      if(!p || !opt) return;
-      btn.disabled = true;
-      submitGuestProposal({ probe_id: p.id, choice: opt.choice, answer: opt.label }).then(function(){
-        var note = host.querySelector('[data-probe-note="'+parts[0]+'"]'); if(note) note.hidden = false;
-      }).catch(function(e){ btn.disabled = false; toast("Could not send proposal: "+e.message, true); });
-    });
-  });
-  host.querySelectorAll("button[data-probe-send]").forEach(function(btn){
-    btn.addEventListener("click", function(){
-      var pi = btn.getAttribute("data-probe-send");
-      var p = pending[parseInt(pi,10)]; if(!p) return;
-      var input = host.querySelector('[data-probe-freeform="'+pi+'"]');
-      var answer = input ? input.value.trim() : "";
-      if(!answer){ toast("Type a proposed answer first", true); return; }
-      submitGuestProposal({ probe_id: p.id, answer: answer }).then(function(){
-        var note = host.querySelector('[data-probe-note="'+pi+'"]'); if(note) note.hidden = false;
-        if(input) input.value = "";
-      }).catch(function(e){ toast("Could not send proposal: "+e.message, true); });
-    });
-  });
-  host.querySelectorAll("button[data-probe-cand]").forEach(function(btn){
-    btn.addEventListener("click", function(){
-      var parts = btn.getAttribute("data-probe-cand").split(":");
-      var it = live[parseInt(parts[0],10)], cand = it && (it.dec.candidates||[])[parseInt(parts[1],10)];
-      if(!it || cand==null) return;
-      var mid = it.m.id, did = it.dec.id;
-      mutate(function(copy){ (copy.modules||[]).forEach(function(mm){ (mm.decisions||[]).forEach(function(dd){ if(mm.id===mid && dd.id===did){ dd.selected = cand; dd.status = "tentative"; } }); }); }, true);
-    });
-  });
-}
-/* test/automation hook (pure helpers; harmless in production) */
-window.__PROSPECTOR_STUDIO__ = { buildIndex:buildIndex, buildDiagnosticCards:buildDiagnosticCards, humanizeMember:humanizeMember, humanizeText:humanizeText, prettyToken:prettyToken, dimOptText:dimOptText, relaxationDescriptor:relaxationDescriptor, applyRelaxationMembers:applyRelaxationMembers, raiseTarget:raiseTarget, exactRaiseTarget:exactRaiseTarget, borderAccounting:borderAccounting, accountingText:accountingText, isMetaModule:isMetaModule, openInspector:openInspector, fitToContent:fitToContent, isSokaPayload:isSokaPayload, enterSoka:enterSoka, enterGrillAware:enterGrillAware, DIAG_GROUPS:DIAG_GROUPS, state:state };
-
-/* ---------- boot ---------- */
-fitCanvas();
-fetchWorkspace().then(function(g){
-  if(isSokaPayload(g) || share.mode==="soka"){ enterSoka(g||{}); return; }
-  if(g && g.mode==="grill-us") enterGrillAware(g);
-  if(g && g.phase) setPhase(String(g.phase).indexOf("commitment")>=0 ? "commitment_space" : "possibility_space");
-  return refreshAll().then(function(){ fitToContent(); });
-}).catch(function(e){
-  if(share.mode==="soka"){ enterSoka({ mirror_prompts:[], loadError:e.message }); return; }
-  $("workspaceSub").textContent = "failed to load workspace";
-  $("blueprint").textContent = "Failed to load workspace: "+e.message;
-  toast("Failed to load workspace: "+e.message, true);
-});
-})();
-</script>
-</body>
-</html>
+init()
+</script></body></html>

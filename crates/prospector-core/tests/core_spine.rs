@@ -310,7 +310,7 @@ fn simonian_graph_dual_compilers_and_domain_packs() {
             bucket_allocation: None,
             notes: String::new(),
         }], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
-    };
+     board_messages: vec![], };
 
     let bundle = compile_agent_bundle(&graph);
     assert_eq!(bundle.module_tasks.len(), 2);
