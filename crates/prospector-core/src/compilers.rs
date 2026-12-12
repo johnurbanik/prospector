@@ -11,9 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::epistemic::ExpandedChoice;
-use crate::models::{DecisionStatus, OrderedCheck, ProspectGraph, ScenarioTest};
+use crate::models::{
+    BoardEdge, BoardNode, BoardNodeKind, BoardNodeState, DecisionStatus, OrderedCheck,
+    ProspectGraph, ScenarioTest,
+};
 use crate::morphology::{MorphologicalField, MorphologicalPropagationResult, NaryIncompatibility};
-use crate::workspace_solver::WorkspaceDiagnostics;
+use crate::workspace_solver::{WorkspaceDiagnostics, board_conflict_descriptions};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentModuleTask {
@@ -51,6 +54,18 @@ pub struct AgentExecutionBundle {
     #[serde(default)]
     pub ordered_checks: Vec<OrderedCheck>,
     pub research_spikes: Vec<SpikeTask>,
+}
+
+/// Border ids (live + declined) a rejected-options text may name.
+fn provisional_border_ids(graph: &ProspectGraph) -> BTreeSet<String> {
+    graph.resource_borders.iter().map(|b| b.id.clone()).chain(graph.declined_border_ids.iter().cloned()).collect()
+}
+
+/// True when a rejected-candidate text is really a declined/provisional
+/// border guess (`provisional <border_id> ceiling`, …) — same filter
+/// the board sync applies, so guesses never leak into any export.
+fn is_provisional_border_reject(graph: &ProspectGraph, text: &str) -> bool {
+    crate::elicitation::board_is_provisional_border_reject(text, &provisional_border_ids(graph))
 }
 
 pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
@@ -100,6 +115,7 @@ pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
         let acceptance_scenarios: Vec<ScenarioTest> = graph
             .scenarios
             .iter()
+            .filter(|sc| !(sc.context == "Explicitly rejected candidate" && is_provisional_border_reject(graph, &sc.stimulus)))
             .filter(|sc| match &sc.module_id {
                 Some(m) => m == &module.id,
                 // Global scenarios attach to the FIRST module task only.
@@ -187,6 +203,12 @@ pub enum OutputFormat {
     Slides,
     Spec,
     Decision,
+    /// Task 3 clean board decision note (`notes` / `decision-note`).
+    DecisionNote,
+    /// Task 3 board-order outline (`outline` / `path`).
+    Outline,
+    /// Task 3 verification checklist (`checklist` / `tasks`).
+    Checklist,
     AgentBundle,
     Custom(String),
 }
@@ -219,6 +241,9 @@ impl OutputFormat {
             "slides" | "slide" | "deck" | "presentation" | "slide-plan" => Self::Slides,
             "spec" | "specification" | "system-spec" | "engineering-spec" => Self::Spec,
             "decision" | "decision-memo" | "memo" => Self::Decision,
+            "notes" | "decision-note" => Self::DecisionNote,
+            "outline" | "path" => Self::Outline,
+            "checklist" | "tasks" => Self::Checklist,
             "agent" | "agent-bundle" | "agent-execution-bundle" | "bundle" => Self::AgentBundle,
             _ => Self::Custom(trimmed.to_string()),
         })
@@ -234,6 +259,9 @@ impl OutputFormat {
             Self::Slides => "slides".to_string(),
             Self::Spec => "spec".to_string(),
             Self::Decision => "decision".to_string(),
+            Self::DecisionNote => "decision-note".to_string(),
+            Self::Outline => "outline".to_string(),
+            Self::Checklist => "checklist".to_string(),
             Self::AgentBundle => "agent-bundle".to_string(),
             Self::Custom(label) => label.clone(),
         }
@@ -563,14 +591,14 @@ fn ledger_explicit_rejected(graph: &ProspectGraph) -> Vec<(String, String)> {
                 };
                 let grounds = arg.grounds.join("; ");
                 let reason = if !grounds.is_empty() { grounds } else if !rest_reason.is_empty() { rest_reason } else { text.to_string() };
-                if !candidate.is_empty() && seen.insert(ledger_slug(&candidate)) { out.push((candidate, reason)); }
+                if !candidate.is_empty() && !is_provisional_border_reject(graph, &candidate) && seen.insert(ledger_slug(&candidate)) { out.push((candidate, reason)); }
             }
         }
     }
     for sc in graph.scenarios.iter().filter(|s| s.context == "Explicitly rejected candidate") {
         let candidate = sc.stimulus.trim().to_string();
         let reason = sc.expected_outcome.trim().strip_prefix("Do not use:").unwrap_or(sc.expected_outcome.trim()).trim().to_string();
-        if !candidate.is_empty() && seen.insert(ledger_slug(&candidate)) { out.push((candidate, reason)); }
+        if !candidate.is_empty() && !is_provisional_border_reject(graph, &candidate) && seen.insert(ledger_slug(&candidate)) { out.push((candidate, reason)); }
     }
     out
 }
@@ -631,13 +659,13 @@ fn ledger_archetype_line(graph: &ProspectGraph, diag: Option<&WorkspaceDiagnosti
     }
     for module in &graph.modules {
         for arg in &module.arguments {
-            if (arg.claim.starts_with("Rejected:") || arg.claim.starts_with("Foil:")) && ledger_text_mentions(&arg.claim, &arch.label) {
+            if (arg.claim.starts_with("Rejected:") || arg.claim.starts_with("Foil:")) && ledger_text_mentions(&arg.claim, &arch.label) && !is_provisional_border_reject(graph, &arg.claim) {
                 reasons.push(truncate_words(arg.claim.trim_start_matches("Rejected:").trim_start_matches("Foil:").trim(), 200));
             }
         }
     }
     for sc in graph.scenarios.iter().filter(|s| s.context == "Explicitly rejected candidate") {
-        if ledger_text_mentions(&sc.stimulus, &arch.label) {
+        if ledger_text_mentions(&sc.stimulus, &arch.label) && !is_provisional_border_reject(graph, &sc.stimulus) {
             reasons.push(format!("rejected candidate `{}`: {}", sc.stimulus, sc.expected_outcome));
         }
     }
@@ -930,7 +958,10 @@ pub fn synthesis_lines_with_survival(
         for module in &graph.modules {
             for arg in &module.arguments {
                 if let Some(text) = arg.claim.strip_prefix("Foil:") {
-                    foil_lines.push(format!("- Tempting foil \u{2014} {}", text.trim()));
+                    let foil_name = text.trim().split(" \u{2014} ").next().unwrap_or(text.trim()).trim();
+                    if !is_provisional_border_reject(graph, foil_name) {
+                        foil_lines.push(format!("- Tempting foil \u{2014} {}", text.trim()));
+                    }
                 }
             }
         }
@@ -978,6 +1009,10 @@ pub fn synthesis_lines_with_survival(
         for arg in &module.arguments {
             if arg.claim.starts_with("Rejected:") || arg.claim.starts_with("Foil:") {
                 let text = arg.claim.trim_start_matches("Rejected:").trim_start_matches("Foil:").trim();
+                let reject_name = text.split(" \u{2014} ").next().unwrap_or(text).trim();
+                if is_provisional_border_reject(graph, reject_name) {
+                    continue;
+                }
                 let grounds = arg.grounds.join("; ");
                 if grounds.is_empty() || text.contains(&grounds) {
                     ruled.push(format!("- Explicitly rejected: {text}"));
@@ -1246,7 +1281,7 @@ fn border_lines(graph: &ProspectGraph) -> Vec<String> {
 }
 
 fn scenario_lines(graph: &ProspectGraph) -> Vec<String> {
-    graph.scenarios.iter().map(|sc| {
+    graph.scenarios.iter().filter(|sc| !(sc.context == "Explicitly rejected candidate" && is_provisional_border_reject(graph, &sc.stimulus))).map(|sc| {
         let tag = if sc.is_veto_invariant { " [VETO INVARIANT]" } else { "" };
         format!("- **`{}`{tag}:** When *{}* -> **{}**", sc.id, sc.stimulus, sc.expected_outcome)
     }).collect()
@@ -1487,7 +1522,9 @@ fn render_slides(graph: &ProspectGraph, survival: Option<&MorphologicalPropagati
             evidence.push(format!("{}: {}", module.name, module.aggregate_summary));
         }
         for arg in &module.arguments {
-            evidence.push(format!("Claim: {}", arg.claim));
+            if !is_provisional_border_reject(graph, &arg.claim) {
+                evidence.push(format!("Claim: {}", arg.claim));
+            }
         }
         for dec in &module.decisions {
             evidence.push(format!("Decision [{:?}] {} = {}", dec.status, dec.title, dec.selected.as_deref().unwrap_or("UNRESOLVED")));
@@ -1501,7 +1538,7 @@ fn render_slides(graph: &ProspectGraph, survival: Option<&MorphologicalPropagati
             &backup,
         );
     }
-    let mut constraint_backup: Vec<String> = graph.scenarios.iter().map(|s| format!("Scenario {}: {} -> {}", s.id, s.stimulus, s.expected_outcome)).collect();
+    let mut constraint_backup: Vec<String> = graph.scenarios.iter().filter(|s| !(s.context == "Explicitly rejected candidate" && is_provisional_border_reject(graph, &s.stimulus))).map(|s| format!("Scenario {}: {} -> {}", s.id, s.stimulus, s.expected_outcome)).collect();
     constraint_backup.extend(graph.check_resource_borders());
     push_slide(
         &mut lines, &mut slide,
@@ -1564,6 +1601,9 @@ fn render_spec(graph: &ProspectGraph, survival: Option<&MorphologicalPropagation
             lines.push(format!("- **Decision [{:?}] {}:** `{}`", dec.status, dec.title, dec.selected.as_deref().unwrap_or("UNRESOLVED")));
         }
         for arg in &module.arguments {
+            if is_provisional_border_reject(graph, &arg.claim) {
+                continue;
+            }
             lines.push(format!("- **Assertion:** {}", arg.claim));
         }
         lines.push(String::new());
@@ -1659,6 +1699,218 @@ fn render_custom(graph: &ProspectGraph, label: &str, survival: Option<&Morpholog
     finish(lines)
 }
 
+/// Board view for the Task-3 clean exporters: the graph's own board
+/// when populated, otherwise a derived view synced from the graph
+/// (legacy graphs / fixtures without board state still export fully).
+struct BoardView {
+    nodes: Vec<BoardNode>,
+    edges: Vec<BoardEdge>,
+}
+
+fn board_view(graph: &ProspectGraph) -> BoardView {
+    let mut view = if !graph.board_nodes.is_empty() {
+        BoardView { nodes: graph.board_nodes.clone(), edges: graph.board_edges.clone() }
+    } else {
+        let mut derived = graph.clone();
+        crate::elicitation::sync_board_from_graph(&mut derived);
+        BoardView { nodes: derived.board_nodes, edges: derived.board_edges }
+    };
+    // Round-2 P1-4: declined/provisional border rejections must never
+    // render as raw-snake_case Ruled-out Ideas, even from a board
+    // synced before the fix.
+    let border_ids: BTreeSet<String> = graph.resource_borders.iter().map(|b| b.id.clone()).chain(graph.declined_border_ids.iter().cloned()).collect();
+    view.nodes.retain(|n| !(n.kind == BoardNodeKind::Idea && crate::elicitation::board_is_provisional_border_reject(&n.text, &border_ids)));
+    let live: BTreeSet<&str> = view.nodes.iter().map(|n| n.id.as_str()).collect();
+    view.edges.retain(|e| live.contains(e.a.as_str()) && live.contains(e.b.as_str()));
+    view
+}
+
+/// Board-node state for a check label, when a check sticky represents
+/// an ordered-check step (Round-2 P2-1).
+fn board_check_state_by_label(view: &BoardView) -> BTreeMap<String, BoardNodeState> {
+    view.nodes
+        .iter()
+        .filter(|n| n.kind == BoardNodeKind::Check)
+        .map(|n| (norm_label(&n.text), n.state))
+        .collect()
+}
+
+fn board_title(graph: &ProspectGraph) -> String {
+    if graph.title.trim().is_empty() { "Untitled board".to_string() } else { graph.title.trim().to_string() }
+}
+
+fn board_node_line(node: &BoardNode) -> String {
+    let text = node.text.trim();
+    if node.detail.trim().is_empty() || node.detail.trim() == text {
+        text.to_string()
+    } else {
+        format!("{text} \u{2014} {}", node.detail.trim())
+    }
+}
+
+fn board_items(view: &BoardView, pred: impl Fn(&BoardNode) -> bool) -> Vec<String> {
+    view.nodes.iter().filter(|n| pred(n)).map(board_node_line).collect()
+}
+
+fn board_connections(view: &BoardView) -> Vec<String> {
+    let text_of = |id: &str| view.nodes.iter().find(|n| n.id == id).map(|n| n.text.trim().to_string());
+    let mut out = Vec::new();
+    for edge in &view.edges {
+        if let (Some(a), Some(b)) = (text_of(&edge.a), text_of(&edge.b)) {
+            out.push(format!("{a} \u{2192} {} \u{2192} {b}", edge.kind.label()));
+        }
+    }
+    out
+}
+
+fn board_conflicts_for(graph: &ProspectGraph, view: &BoardView) -> Vec<String> {
+    if graph.board_nodes.is_empty() && !view.nodes.is_empty() {
+        let mut tmp = graph.clone();
+        tmp.board_nodes = view.nodes.clone();
+        tmp.board_edges = view.edges.clone();
+        board_conflict_descriptions(&tmp)
+    } else {
+        board_conflict_descriptions(graph)
+    }
+}
+
+fn norm_label(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// `To check` lines: open check notes plus the numbered ordered-check
+/// sequence (steps already represented by a check note are not repeated
+/// as bullets, but the full numbered sequence always appears).
+fn board_to_check_lines(graph: &ProspectGraph, view: &BoardView) -> Vec<String> {
+    let ordered_labels: BTreeSet<String> = graph.ordered_checks.iter().map(|c| norm_label(&c.label)).collect();
+    let mut lines: Vec<String> = view
+        .nodes
+        .iter()
+        .filter(|n| n.kind == BoardNodeKind::Check && n.state == BoardNodeState::Open)
+        .filter(|n| !ordered_labels.contains(&norm_label(&n.text)))
+        .map(|n| format!("- {}", board_node_line(n)))
+        .collect();
+    // Round-2 P2-1: an ordered step whose check sticky is Park/Drop
+    // belongs in Set aside / Ruled out, not in To check.
+    let check_states = board_check_state_by_label(view);
+    let mut numbered = 0usize;
+    for check in &graph.ordered_checks {
+        if check_states.get(&norm_label(&check.label)).is_some_and(|st| *st != BoardNodeState::Open) {
+            continue;
+        }
+        numbered += 1;
+        let mut line = format!("{numbered}. {}", check.label.trim());
+        if !check.rationale.trim().is_empty() && check.rationale.trim() != check.label.trim() {
+            line.push_str(&format!(" \u{2014} {}", check.rationale.trim()));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+fn push_board_section(lines: &mut Vec<String>, title: &str, items: Vec<String>) {
+    if items.is_empty() {
+        return;
+    }
+    lines.push(String::new());
+    lines.push(format!("## {title}"));
+    lines.push(String::new());
+    for item in items {
+        lines.push(format!("- {item}"));
+    }
+}
+
+fn render_decision_note(graph: &ProspectGraph) -> String {
+    let view = board_view(graph);
+    let mut lines = vec![format!("# {}", board_title(graph))];
+    push_board_section(&mut lines, "Conflicts to resolve", board_conflicts_for(graph, &view));
+    push_board_section(&mut lines, "Chosen", board_items(&view, |n| n.state == BoardNodeState::Lead));
+    push_board_section(&mut lines, "Rules", board_items(&view, |n| n.kind == BoardNodeKind::Rule && n.state == BoardNodeState::Open));
+    push_board_section(&mut lines, "Open ideas", board_items(&view, |n| n.kind == BoardNodeKind::Idea && n.state == BoardNodeState::Open));
+    push_board_section(&mut lines, "Evidence", board_items(&view, |n| n.kind == BoardNodeKind::Fact && n.state == BoardNodeState::Open));
+    let to_check = board_to_check_lines(graph, &view);
+    if !to_check.is_empty() {
+        lines.push(String::new());
+        lines.push("## To check".to_string());
+        lines.push(String::new());
+        lines.extend(to_check);
+    }
+    push_board_section(&mut lines, "Set aside", board_items(&view, |n| n.state == BoardNodeState::Park));
+    push_board_section(&mut lines, "Ruled out", board_items(&view, |n| n.state == BoardNodeState::Drop));
+    push_board_section(&mut lines, "Connections", board_connections(&view));
+    finish(lines)
+}
+
+fn render_outline(graph: &ProspectGraph) -> String {
+    let view = board_view(graph);
+    let mut lines = vec![format!("# {}", board_title(graph)), String::new(), "## Outline in board order".to_string(), String::new()];
+    let mut ideas: Vec<&BoardNode> = view
+        .nodes
+        .iter()
+        .filter(|n| n.kind == BoardNodeKind::Idea && !matches!(n.state, BoardNodeState::Drop | BoardNodeState::Park))
+        .collect();
+    ideas.sort_by(|a, b| {
+        let row = |n: &BoardNode| (n.y / 90.0).round() as i64;
+        row(a).cmp(&row(b)).then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    for (idx, node) in ideas.iter().enumerate() {
+        lines.push(format!("{}. {}", idx + 1, board_node_line(node)));
+    }
+    push_board_section(&mut lines, "Conflicts to resolve", board_conflicts_for(graph, &view));
+    push_board_section(&mut lines, "Rules", board_items(&view, |n| n.kind == BoardNodeKind::Rule && n.state == BoardNodeState::Open));
+    push_board_section(&mut lines, "Evidence", board_items(&view, |n| n.kind == BoardNodeKind::Fact && n.state == BoardNodeState::Open));
+    let to_check = board_to_check_lines(graph, &view);
+    if !to_check.is_empty() {
+        lines.push(String::new());
+        lines.push("## To check".to_string());
+        lines.push(String::new());
+        lines.extend(to_check);
+    }
+    push_board_section(&mut lines, "Set aside", board_items(&view, |n| n.state == BoardNodeState::Park));
+    push_board_section(&mut lines, "Ruled out", board_items(&view, |n| n.state == BoardNodeState::Drop));
+    push_board_section(&mut lines, "Connections", board_connections(&view));
+    finish(lines)
+}
+
+fn render_checklist(graph: &ProspectGraph) -> String {
+    let view = board_view(graph);
+    let mut lines = vec![format!("# {}", board_title(graph)), String::new(), "## Work to verify".to_string(), String::new()];
+    let ordered_labels: BTreeSet<String> = graph.ordered_checks.iter().map(|c| norm_label(&c.label)).collect();
+    let check_states = board_check_state_by_label(&view);
+    let mut tasks: Vec<String> = Vec::new();
+    for check in &graph.ordered_checks {
+        if check_states.get(&norm_label(&check.label)).is_some_and(|st| *st != BoardNodeState::Open) {
+            continue;
+        }
+        let mut task = check.label.trim().to_string();
+        if !check.rationale.trim().is_empty() && check.rationale.trim() != check.label.trim() {
+            task.push_str(&format!(" \u{2014} {}", check.rationale.trim()));
+        }
+        tasks.push(task);
+    }
+    for node in &view.nodes {
+        if node.kind == BoardNodeKind::Check && node.state == BoardNodeState::Open && !ordered_labels.contains(&norm_label(&node.text)) {
+            tasks.push(board_node_line(node));
+        }
+    }
+    if tasks.is_empty() {
+        lines.push("No checks recorded.".to_string());
+    } else {
+        for task in tasks {
+            lines.push(format!("- [ ] {task}"));
+        }
+    }
+    push_board_section(&mut lines, "Conflicts to resolve", board_conflicts_for(graph, &view));
+    push_board_section(&mut lines, "Chosen", board_items(&view, |n| n.state == BoardNodeState::Lead));
+    push_board_section(&mut lines, "Rules", board_items(&view, |n| n.kind == BoardNodeKind::Rule && n.state == BoardNodeState::Open));
+    push_board_section(&mut lines, "Open ideas", board_items(&view, |n| n.kind == BoardNodeKind::Idea && n.state == BoardNodeState::Open));
+    push_board_section(&mut lines, "Evidence", board_items(&view, |n| n.kind == BoardNodeKind::Fact && n.state == BoardNodeState::Open));
+    push_board_section(&mut lines, "Set aside", board_items(&view, |n| n.state == BoardNodeState::Park));
+    push_board_section(&mut lines, "Ruled out", board_items(&view, |n| n.state == BoardNodeState::Drop));
+    push_board_section(&mut lines, "Connections", board_connections(&view));
+    finish(lines)
+}
+
 fn render_agent_bundle_markdown(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> String {
     let bundle = compile_agent_bundle(graph);
     let mut lines = vec![
@@ -1708,6 +1960,9 @@ pub fn render_output_format(graph: &ProspectGraph, format: &OutputFormat) -> Str
         OutputFormat::Slides => render_slides(graph, survival),
         OutputFormat::Spec => render_spec(graph, survival),
         OutputFormat::Decision => render_decision(graph, survival),
+        OutputFormat::DecisionNote => render_decision_note(graph),
+        OutputFormat::Outline => render_outline(graph),
+        OutputFormat::Checklist => render_checklist(graph),
         OutputFormat::AgentBundle => render_agent_bundle_markdown(graph, survival),
         OutputFormat::Custom(label) => render_custom(graph, &label, survival),
     }
@@ -1813,6 +2068,9 @@ pub fn compile_human_report(graph: &ProspectGraph) -> String {
                 lines.push(format!("- **Decision [{:?}] {}:** `{sel}`", dec.status, dec.title));
             }
             for arg in &module.arguments {
+                if is_provisional_border_reject(graph, &arg.claim) {
+                    continue;
+                }
                 lines.push(format!("- **Assertion:** {}", arg.claim));
                 if !arg.warrant.is_empty() {
                     lines.push(format!("  - *Warrant:* {}", arg.warrant));
@@ -1923,7 +2181,7 @@ mod tests {
                 id: "sc_cold".to_string(), module_id: None, stimulus: "TX burst at -20C".to_string(),
                 context: "winter".to_string(), expected_outcome: "no brownout".to_string(), is_veto_invariant: true,
             }],
-            probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
+            probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
         }
     }
 
@@ -2230,6 +2488,196 @@ mod tests {
             let n = uniq.len();
             uniq.dedup();
             assert_eq!(uniq.len(), n, "duplicate veto strings in {}: {:?}", t.module_id, t.veto_invariants);
+        }
+    }
+
+    // ---- Task 3 clean board export layouts ------------------------------------
+
+    fn board_export_graph() -> ProspectGraph {
+        use crate::models::{BoardEdge, BoardEdgeKind, BoardNode, BoardNodeKind, BoardNodeState};
+        let node = |id: &str, kind: BoardNodeKind, state: BoardNodeState, text: &str, detail: &str, x: f64, y: f64| BoardNode {
+            id: id.to_string(), kind, state, text: text.to_string(), detail: detail.to_string(), x, y, source_ref: None,
+        };
+        let mut g = sample_graph();
+        g.title = "Board Export Test".to_string();
+        g.board_nodes = vec![
+            node("n_alpha", BoardNodeKind::Idea, BoardNodeState::Lead, "Alpha path", "main route", 640.0, 10.0),
+            node("n_gamma", BoardNodeKind::Idea, BoardNodeState::Open, "Gamma path", "", 320.0, 0.0),
+            node("n_beta", BoardNodeKind::Idea, BoardNodeState::Lead, "Beta path", "backup route", 0.0, 100.0),
+            node("n_parked", BoardNodeKind::Idea, BoardNodeState::Park, "Set aside path", "", 0.0, 428.0),
+            node("n_dropped", BoardNodeKind::Idea, BoardNodeState::Drop, "Ruled out path", "", 320.0, 428.0),
+            node("n_rule", BoardNodeKind::Rule, BoardNodeState::Open, "No peanuts anywhere", "", 640.0, 214.0),
+            node("n_fact", BoardNodeKind::Fact, BoardNodeState::Open, "Cold test passed", "lab report", 0.0, 642.0),
+            node("n_check", BoardNodeKind::Check, BoardNodeState::Open, "Verify archives", "ask the librarian", 320.0, 642.0),
+        ];
+        g.board_edges = vec![BoardEdge { a: "n_alpha".to_string(), b: "n_beta".to_string(), kind: BoardEdgeKind::Clash }];
+        g.ordered_checks = vec![
+            crate::models::OrderedCheck { id: "step1".to_string(), label: "First check step".to_string(), rationale: "do first".to_string(), requires_options: vec![], incompatible_options: vec![] },
+            crate::models::OrderedCheck { id: "step2".to_string(), label: "Second check step".to_string(), rationale: String::new(), requires_options: vec![], incompatible_options: vec![] },
+        ];
+        g
+    }
+
+    #[test]
+    fn task3_parse_aliases_and_slugs() {
+        for raw in ["notes", "decision-note", "decision_note"] {
+            assert_eq!(OutputFormat::parse(raw).unwrap(), OutputFormat::DecisionNote, "{raw}");
+        }
+        assert_eq!(OutputFormat::DecisionNote.slug(), "decision-note");
+        for raw in ["outline", "path"] {
+            assert_eq!(OutputFormat::parse(raw).unwrap(), OutputFormat::Outline, "{raw}");
+        }
+        assert_eq!(OutputFormat::Outline.slug(), "outline");
+        for raw in ["checklist", "tasks"] {
+            assert_eq!(OutputFormat::parse(raw).unwrap(), OutputFormat::Checklist, "{raw}");
+        }
+        assert_eq!(OutputFormat::Checklist.slug(), "checklist");
+    }
+
+    #[test]
+    fn task3_decision_note_is_clean_prose_with_all_sections() {
+        let g = board_export_graph();
+        let out = render_output_format(&g, &OutputFormat::DecisionNote);
+        assert!(out.starts_with("# Board Export Test"), "{out}");
+        for needle in ["## Conflicts to resolve", "conflicts with", "## Chosen", "Alpha path", "## Rules", "No peanuts anywhere", "## Open ideas", "Gamma path", "## Evidence", "Cold test passed \u{2014} lab report", "## To check", "Verify archives", "1. First check step", "2. Second check step", "## Set aside", "Set aside path", "## Ruled out", "Ruled out path", "## Connections", "Alpha path \u{2192} Conflicts with \u{2192} Beta path"] {
+            assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+        }
+        for banned in ["QuickXplain", "STNU", "n_alpha", "n_beta", "board_export"] {
+            assert!(!out.contains(banned), "decision-note leaked {banned:?}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn task3_outline_respects_spatial_reading_order() {
+        let g = board_export_graph();
+        let out = render_output_format(&g, &OutputFormat::Outline);
+        assert!(out.contains("## Outline in board order"), "{out}");
+        let gamma = out.find("1. Gamma path").expect(&out);
+        let alpha = out.find("2. Alpha path").expect(&out);
+        let beta = out.find("3. Beta path").expect(&out);
+        assert!(gamma < alpha && alpha < beta, "board (y,x) order expected:\n{out}");
+        assert!(!out.contains("4. Set aside path") && !out.contains("4. Ruled out path"), "parked/dropped excluded from outline:\n{out}");
+        for needle in ["## Rules", "## Evidence", "## To check", "## Set aside", "## Ruled out", "## Connections"] {
+            assert!(out.contains(needle), "missing {needle} in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn task3_checklist_emits_unchecked_boxes() {
+        let g = board_export_graph();
+        let out = render_output_format(&g, &OutputFormat::Checklist);
+        assert!(out.starts_with("# Board Export Test"), "{out}");
+        assert!(out.contains("## Work to verify"), "{out}");
+        assert!(out.contains("- [ ] First check step"), "{out}");
+        assert!(out.contains("- [ ] Second check step"), "{out}");
+        assert!(out.contains("- [ ] Verify archives \u{2014} ask the librarian"), "{out}");
+        assert!(out.find("## Work to verify").unwrap() < out.find("## Chosen").unwrap(), "{out}");
+        for needle in ["## Rules", "## Open ideas", "## Set aside", "## Ruled out"] {
+            assert!(out.contains(needle), "missing {needle} in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn task3_exports_fall_back_to_derived_board_without_board_nodes() {
+        let g = sample_graph();
+        assert!(g.board_nodes.is_empty());
+        let out = render_output_format(&g, &OutputFormat::DecisionNote);
+        assert!(out.contains("Main Module"), "derived idea missing:\n{out}");
+        assert!(out.contains("No cellular modem"), "non-goal rule missing:\n{out}");
+        assert!(out.contains("Verify leakage at +60C"), "open spike from module warrant missing:\n{out}");
+    }
+
+    fn section_of<'a>(text: &'a str, heading: &str) -> &'a str {
+        let start = text.find(heading).unwrap_or_else(|| panic!("missing {heading} in:\n{text}"));
+        let rest = &text[start + heading.len()..];
+        match rest.find("\n## ") {
+            Some(end) => &text[start..start + heading.len() + end],
+            None => &text[start..],
+        }
+    }
+
+    #[test]
+    fn round2_parked_and_dropped_checks_leave_to_check_and_checklist() {
+        use crate::models::{BoardNode, BoardNodeKind, BoardNodeState};
+        let mut g = board_export_graph();
+        let node = |id: &str, kind: BoardNodeKind, state: BoardNodeState, text: &str| BoardNode {
+            id: id.to_string(), kind, state, text: text.to_string(), detail: String::new(), x: 0.0, y: 0.0, source_ref: None,
+        };
+        g.board_nodes.push(node("n_parked_check", BoardNodeKind::Check, BoardNodeState::Park, "Parked check"));
+        g.board_nodes.push(node("n_dropped_check", BoardNodeKind::Check, BoardNodeState::Drop, "Dropped check"));
+        // An ordered step represented by the parked check sticky.
+        g.ordered_checks.insert(0, crate::models::OrderedCheck { id: "parked_step".to_string(), label: "Parked check".to_string(), rationale: "later".to_string(), requires_options: vec![], incompatible_options: vec![] });
+        let notes = render_output_format(&g, &OutputFormat::DecisionNote);
+        let to_check = section_of(&notes, "## To check");
+        assert!(!to_check.contains("Parked check"), "parked check must leave To check:\n{to_check}");
+        assert!(!to_check.contains("Dropped check"), "dropped check must leave To check:\n{to_check}");
+        assert!(to_check.contains("1. First check step"), "remaining steps renumber:\n{to_check}");
+        assert!(section_of(&notes, "## Set aside").contains("Parked check"), "{notes}");
+        assert!(section_of(&notes, "## Ruled out").contains("Dropped check"), "{notes}");
+        let checklist = render_output_format(&g, &OutputFormat::Checklist);
+        assert!(!checklist.contains("- [ ] Parked check"), "{checklist}");
+        assert!(!checklist.contains("- [ ] Dropped check"), "{checklist}");
+        assert!(checklist.contains("- [ ] First check step"), "{checklist}");
+    }
+
+    #[test]
+    fn round2_outline_and_checklist_carry_conflicts_evidence_connections() {
+        let g = board_export_graph();
+        let outline = render_output_format(&g, &OutputFormat::Outline);
+        for heading in ["## Conflicts to resolve", "## Evidence", "## Connections"] {
+            assert!(outline.contains(heading), "outline missing {heading}:\n{outline}");
+        }
+        assert!(section_of(&outline, "## Conflicts to resolve").contains("conflicts with"), "{outline}");
+        assert!(section_of(&outline, "## Evidence").contains("Cold test passed"), "{outline}");
+        let checklist = render_output_format(&g, &OutputFormat::Checklist);
+        for heading in ["## Conflicts to resolve", "## Evidence", "## Connections"] {
+            assert!(checklist.contains(heading), "checklist missing {heading}:\n{checklist}");
+        }
+        assert!(section_of(&checklist, "## Evidence").contains("Cold test passed"), "{checklist}");
+        assert!(section_of(&checklist, "## Connections").contains("Conflicts with"), "{checklist}");
+    }
+
+    #[test]
+    fn final_agent_bundle_and_human_exports_skip_provisional_rejects() {
+        let mut g = sample_graph();
+        g.resource_borders.push(ResourceBorder { provisional: true, id: "compute_or_assay_cost_usd".to_string(), label: "compute_or_assay_cost_usd <= 500 USD SOFT".to_string(), ceiling: 500.0, unit: "USD".to_string(), hard_limit: false, stretch_ceiling: None });
+        g.resource_borders.push(ResourceBorder { provisional: true, id: "turnaround_days".to_string(), label: "turnaround_days <= 30 days SOFT".to_string(), ceiling: 30.0, unit: "days".to_string(), hard_limit: false, stretch_ceiling: None });
+        let arg = |id: &str, claim: &str| ArgumentNode { id: id.to_string(), claim: claim.to_string(), grounds: vec!["reason".to_string()], warrant: String::new(), rebutters: vec![], undercutters: vec![], supports: vec![] };
+        g.modules.push(Module {
+            id: "rejected_options".to_string(), name: "Rejected Options".to_string(), purpose: "Candidates explicitly ruled out.".to_string(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![],
+            arguments: vec![
+                arg("rej-prov1", "Rejected: provisional compute_or_assay_cost_usd ceiling \u{2014} I did not set this budget"),
+                arg("rej-prov2", "Rejected: provisional turnaround_days ceiling \u{2014} I did not set this deadline"),
+                arg("rej-beta", "Rejected: Beta path \u{2014} busts the unit BOM hard cap"),
+            ],
+            resource_draws: BTreeMap::new(), parent_ideas: vec![],
+        });
+        let rej_scen = |id: &str, stimulus: &str| ScenarioTest { id: id.to_string(), module_id: Some("rejected_options".to_string()), stimulus: stimulus.to_string(), context: "Explicitly rejected candidate".to_string(), expected_outcome: "Do not use: reason".to_string(), is_veto_invariant: false };
+        g.scenarios.push(rej_scen("rej-prov1", "provisional compute_or_assay_cost_usd ceiling"));
+        g.scenarios.push(rej_scen("rej-prov2", "provisional turnaround_days ceiling"));
+        g.scenarios.push(rej_scen("rej-beta", "Beta path"));
+        let bundle_debug = format!("{:?}", compile_agent_bundle(&g));
+        assert!(!bundle_debug.contains("provisional compute_or_assay_cost_usd"), "agent bundle leaked provisional reject: {bundle_debug}");
+        assert!(!bundle_debug.contains("turnaround_days ceiling"), "agent bundle leaked provisional reject: {bundle_debug}");
+        assert!(bundle_debug.contains("Beta path"), "genuine rejection kept in bundle: {bundle_debug}");
+        for format in [OutputFormat::Decision, OutputFormat::Spec, OutputFormat::Slides] {
+            let out = render_output_format(&g, &format);
+            assert!(!out.contains("provisional compute_or_assay_cost_usd"), "{format:?} leaked: {out}");
+            assert!(!out.contains("provisional turnaround_days"), "{format:?} leaked: {out}");
+            assert!(out.contains("Beta path"), "{format:?} must keep genuine rejection: {out}");
+        }
+    }
+
+    #[test]
+    fn round2_provisional_border_rejects_never_render_in_exports() {
+        use crate::models::{BoardNode, BoardNodeKind, BoardNodeState};
+        let mut g = board_export_graph();
+        g.resource_borders.push(ResourceBorder { provisional: true, id: "compute_or_assay_cost_usd".to_string(), label: "compute_or_assay_cost_usd <= 500 USD SOFT".to_string(), ceiling: 500.0, unit: "USD".to_string(), hard_limit: false, stretch_ceiling: None });
+        g.board_nodes.push(BoardNode { id: "n_prov".to_string(), kind: BoardNodeKind::Idea, state: BoardNodeState::Drop, text: "provisional compute_or_assay_cost_usd ceiling".to_string(), detail: "I did not set this budget".to_string(), x: 0.0, y: 0.0, source_ref: None });
+        for format in [OutputFormat::DecisionNote, OutputFormat::Outline, OutputFormat::Checklist] {
+            let out = render_output_format(&g, &format);
+            assert!(!out.contains("provisional compute_or_assay_cost_usd"), "{format:?} leaked provisional reject:\n{out}");
+            assert!(!out.contains("compute_or_assay_cost_usd"), "{format:?} leaked raw border id:\n{out}");
         }
     }
 }

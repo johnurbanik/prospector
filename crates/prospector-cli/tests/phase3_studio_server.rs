@@ -218,6 +218,53 @@ fn serve_delivers_studio_health_graph_analyze_and_compile() {
 }
 
 #[test]
+fn compile_serves_three_task3_board_export_layouts() {
+    let mut server = Server::spawn(&["serve", "--port", "0"], &[]);
+    let port = server.port;
+    let graph = r#"{
+        "id":"board-http","title":"HTTP Board","domain_id":"general",
+        "modules":[],"resource_borders":[],"seams":[],"temporal_links":[],
+        "scenarios":[],"probe_history":[],"morphology":null,
+        "ordered_checks":[{"id":"step1","label":"First HTTP check","rationale":"do it first"},{"id":"step2","label":"Second HTTP check","rationale":""}],
+        "board_nodes":[
+            {"id":"a","kind":"idea","state":"lead","text":"Alpha http path","detail":"chosen","x":640,"y":10},
+            {"id":"b","kind":"idea","state":"open","text":"Beta http path","detail":"","x":0,"y":100},
+            {"id":"c","kind":"rule","state":"open","text":"No peanuts","detail":"","x":320,"y":214},
+            {"id":"d","kind":"check","state":"open","text":"Verify HTTP archives","detail":"ask librarian","x":640,"y":214}
+        ],
+        "board_edges":[{"a":"a","b":"c","kind":"link"}]
+    }"#;
+    // decision-note (canonical slug + alias)
+    for (path, slug) in [("/api/compile?format=decision-note", "decision-note"), ("/api/compile?format=notes", "decision-note")] {
+        let (status, _, body) = http(port, "POST", path, &[], Some(graph.as_bytes()));
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(&format!("\"format\":\"{slug}\"")), "{body}");
+        assert!(body.contains("HTTP Board"), "{body}");
+        assert!(body.contains("## Chosen") && body.contains("Alpha http path"), "{body}");
+        assert!(body.contains("## Rules") && body.contains("No peanuts"), "{body}");
+        assert!(body.contains("## To check") && body.contains("Verify HTTP archives"), "{body}");
+        assert!(body.contains("1. First HTTP check"), "{body}");
+        assert!(!body.contains("QuickXplain"), "{body}");
+    }
+    // outline respects spatial (y, x) drag order: Alpha (row 0) before Beta (row 1)
+    let (status, _, body) = http(port, "POST", "/api/compile?format=outline", &[], Some(graph.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"format\":\"outline\""), "{body}");
+    let alpha = body.find("1. Alpha http path").expect(&body);
+    let beta = body.find("2. Beta http path").expect(&body);
+    assert!(alpha < beta, "{body}");
+    // checklist emits unchecked boxes (canonical slug + alias)
+    for path in ["/api/compile?format=checklist", "/api/compile?format=tasks"] {
+        let (status, _, body) = http(port, "POST", path, &[], Some(graph.as_bytes()));
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("## Work to verify"), "{body}");
+        assert!(body.contains("- [ ] First HTTP check"), "{body}");
+        assert!(body.contains("- [ ] Verify HTTP archives"), "{body}");
+    }
+    server.shutdown();
+}
+
+#[test]
 fn serve_rejects_oversized_and_malformed_requests_without_dying() {
     let mut server = Server::spawn(&["serve", "--port", "0"], &[]);
     let port = server.port;

@@ -124,7 +124,7 @@ fn sample_hardware_graph() -> ProspectGraph {
             spike_question: Some("Measure hybrid supercap leakage current at 60C.".into()),
             bucket_allocation: None,
             notes: String::new(),
-        }], ordered_checks: vec![], declined_border_ids: Default::default(), 
+        }], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
     }
 }
 
@@ -286,7 +286,7 @@ fn print_usage() {
            prospector check <file.json> [--json]      Unified feasibility / conflict / DSM / STNU check\n\
            prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock|openai-compat> [--model <m>] [--base-url <url>] [--api-key <k>] [--bundle <n>] [--tool-calling] [--thinking <off|minimal|low|medium|high|xhigh|max>] --out <state.json>\n\
            prospector session step --state <state.json> --answer <text|--answer -  (stdin, avoids shell $ expansion)> --provider <...> [--model <m>] [--base-url <url>] [--bundle <n>] [--tool-calling] [--thinking <level>] [--final-turn|--no-questions]\n\
-           prospector session finalize --state <state.json> --target <human|agent|both> [--format <auto|recipe|shortlist|gdd|slides|spec|decision|agent-bundle|custom:...>] [--polish --provider <...>] [--brain-dir <path> --brain-scope <scope>] (on session init)\n\
+           prospector session finalize --state <state.json> --target <human|agent|both> [--format <auto|recipe|shortlist|gdd|slides|spec|decision|decision-note|outline|checklist|agent-bundle|custom:...>] [--polish --provider <...>] [--brain-dir <path> --brain-scope <scope>] (on session init)\n\
            prospector brain list [--dir <path>] [--scope <scope>] [--json]\n\
            prospector brain resolve --scope <scope> [--dir <path>] [--json]\n\
            prospector brain add --scope <scope> --kind <soft_prior|hard_veto|capability|default_border|calibration_prior|interaction_style> --text <text> [--dir <path>]\n\

@@ -261,6 +261,123 @@ pub struct ProspectGraph {
     /// explicitly states a positive new cap for that border.
     #[serde(default)]
     pub declined_border_ids: BTreeSet<String>,
+    /// First-class spatial sticky-board notes, bidirectionally synced
+    /// with the semantic graph (see `elicitation::sync_board_from_graph` /
+    /// `sync_graph_from_board`). Empty on legacy graphs.
+    #[serde(default)]
+    pub board_nodes: Vec<BoardNode>,
+    #[serde(default)]
+    pub board_edges: Vec<BoardEdge>,
+    /// True once `sync_board_from_graph` has run at least once: from
+    /// then on the board is authoritative for deletions/edits, so
+    /// `sync_graph_from_board` may propagate sticky deletions and
+    /// edge removals back into the graph (Task 3 Round-2 P1-2).
+    #[serde(default)]
+    pub board_initialized: bool,
+    /// `source_ref`s present on the board at the last graph->board
+    /// sync. A tracked source whose sticky disappears is a deletion
+    /// gesture; a newly derived source is not.
+    #[serde(default)]
+    pub board_synced_sources: BTreeSet<String>,
+    /// Board state per `source_ref` at the last sync — distinguishes a
+    /// genuine sticky gesture (state changed since last sync) from a
+    /// stale board snapshot whose graph was edited elsewhere
+    /// (Round-2 P1-1 transition tracking).
+    #[serde(default)]
+    pub board_synced_states: BTreeMap<String, BoardNodeState>,
+}
+
+/// Spatial sticky-board node kind (Task 3: one `ProspectGraph` for both
+/// chat gestures and direct canvas manipulation). Wire values match
+/// `prospector_mock.html` `types` 1:1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardNodeKind {
+    #[default]
+    Idea,
+    Rule,
+    Check,
+    Fact,
+}
+
+/// Spatial sticky-board node state: Exploring / Chosen / Set aside /
+/// Ruled out. `Park` is a soft, revisitable preference — never an
+/// empirical impossibility (Task-1 soft-preference epistemics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardNodeState {
+    #[default]
+    Open,
+    Lead,
+    Park,
+    Drop,
+}
+
+/// One sticky note on the spatial board. `source_ref` records the graph
+/// element this note was derived from (e.g. `module:arch-alpha`,
+/// `border:bom_usd`, `ordered_check:step1`) so bidirectional sync can
+/// match user-edited notes back to their graph source; `None` for purely
+/// manual canvas notes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoardNode {
+    pub id: String,
+    pub kind: BoardNodeKind,
+    pub state: BoardNodeState,
+    pub text: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+}
+
+impl BoardNode {
+    /// Identical to `prospector_mock.html` `active(n)`:
+    /// `n.state === 'lead' || (n.type === 'rule' && n.state === 'open')`.
+    pub fn is_active(&self) -> bool {
+        board_node_active(self)
+    }
+}
+
+/// Whether a board node is active for conflict enforcement.
+pub fn board_node_active(node: &BoardNode) -> bool {
+    node.state == BoardNodeState::Lead
+        || (node.kind == BoardNodeKind::Rule && node.state == BoardNodeState::Open)
+}
+
+/// Spatial board edge kind: Combined into / Requires / Conflicts with /
+/// Related to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardEdgeKind {
+    Join,
+    Need,
+    Clash,
+    #[default]
+    Link,
+}
+
+impl BoardEdgeKind {
+    /// Human-readable relationship label (mock `rel` table).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Join => "Combined into",
+            Self::Need => "Requires",
+            Self::Clash => "Conflicts with",
+            Self::Link => "Related to",
+        }
+    }
+}
+
+/// One directed relationship between two board nodes (`a -> b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardEdge {
+    pub a: String,
+    pub b: String,
+    pub kind: BoardEdgeKind,
 }
 
 fn default_domain() -> String {
@@ -268,6 +385,18 @@ fn default_domain() -> String {
 }
 
 impl ProspectGraph {
+    /// Look up a board node by id.
+    pub fn board_node(&self, id: &str) -> Option<&BoardNode> {
+        self.board_nodes.iter().find(|n| n.id == id)
+    }
+
+    /// Look up a board node by its graph `source_ref` (e.g. `module:arch-x`).
+    pub fn board_node_by_source(&self, source_ref: &str) -> Option<&BoardNode> {
+        self.board_nodes
+            .iter()
+            .find(|n| n.source_ref.as_deref() == Some(source_ref))
+    }
+
     /// The single option required on each dimension across all ordered
     /// checks, when every check that constrains that dimension agrees on
     /// one option. Dimensions where two ordered steps require *different*

@@ -504,7 +504,7 @@ fn workspace_graph(ceiling: f64, defeated_argument: bool, cyclic_seams: bool) ->
             },
         ],
         scenarios: vec![],
-        probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
+        probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
     }
 }
 
