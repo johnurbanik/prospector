@@ -125,7 +125,7 @@ fn sample_hardware_graph() -> ProspectGraph {
             bucket_allocation: None,
             notes: String::new(),
         }], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
-    }
+     board_messages: vec![], }
 }
 
 /// The hardware demo enriched with a morphological field, option costs, defeasible arguments,

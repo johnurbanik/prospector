@@ -2197,12 +2197,34 @@ fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>
         Ok(v) => v,
         Err(e) => return error_json(400, &format!("invalid JSON body: {e}")),
     };
-    let (graph_value, expected): (serde_json::Value, Option<u64>) = if value.get("graph").is_some() && value.get("modules").is_none() {
+    // Task 4 Round-2 P1-3: optional session directive on the wrapper
+    // form. `"session": <object>` replaces the server session with the
+    // imported envelope (its graph is overwritten with the posted,
+    // board-synced graph below); `"session": null` or
+    // `"reset_session": true` replaces it with a fresh empty session
+    // around the posted graph (fresh board / board-only import, so a
+    // previous session's turn history can never resurface on reload).
+    // Absent directive = keep the current session (ordinary board edits).
+    enum SessionDirective {
+        Keep,
+        Replace(Box<ElicitationSessionState>),
+        Reset,
+    }
+    let (graph_value, expected, directive): (serde_json::Value, Option<u64>, SessionDirective) = if value.get("graph").is_some() && value.get("modules").is_none() {
         let exp = value.get("revision").or_else(|| value.get("expected_revision")).or_else(|| value.get("base_revision")).and_then(|v| v.as_u64());
-        (value.get("graph").cloned().unwrap_or(serde_json::Value::Null), exp)
+        let directive = match value.get("session") {
+            Some(serde_json::Value::Null) => SessionDirective::Reset,
+            Some(sess_value) => match serde_json::from_value::<ElicitationSessionState>(sess_value.clone()) {
+                Ok(sess) => SessionDirective::Replace(Box::new(sess)),
+                Err(e) => return error_json(400, &format!("invalid session in workspace write: {e}")),
+            },
+            None if value.get("reset_session").and_then(|v| v.as_bool()).unwrap_or(false) => SessionDirective::Reset,
+            None => SessionDirective::Keep,
+        };
+        (value.get("graph").cloned().unwrap_or(serde_json::Value::Null), exp, directive)
     } else {
         let exp = req.headers.get("x-prospector-revision").and_then(|v| v.trim().parse::<u64>().ok());
-        (value.clone(), exp)
+        (value.clone(), exp, SessionDirective::Keep)
     };
     let mut graph: ProspectGraph = match serde_json::from_value(graph_value) {
         Ok(g) => g,
@@ -2229,6 +2251,47 @@ fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>
         let mut slot = match shared.graph.lock() { Ok(g) => g, Err(_) => return error_json(500, "workspace lock poisoned") };
         *slot = graph.clone();
     }
+    // Apply the session directive inside the same critical section as
+    // the revision check, BEFORE persist (which syncs graph/diagnostics
+    // into the session slot and bumps the revision). A Replace keeps
+    // the imported turn history / pending probes verbatim (only its
+    // graph is synced to the posted board); a Reset installs a fresh
+    // empty session so no stale history survives. The imported/fresh
+    // session revision is floored at the current revision so the
+    // persist bump can never move the shared revision backwards.
+    match directive {
+        SessionDirective::Keep => {}
+        SessionDirective::Replace(boxed) => {
+            let mut sess = *boxed;
+            if sess.revision < current {
+                sess.revision = current;
+            }
+            sess.graph = graph.clone();
+            if let Ok(mut slot) = shared.guest_proposals.lock() {
+                *slot = sess.guest_proposals.clone();
+            }
+            if let Ok(mut slot) = shared.session.lock() {
+                *slot = Some(sess);
+            }
+            shared.has_user_session.store(true, Ordering::SeqCst);
+        }
+        SessionDirective::Reset => {
+            let goal = if graph.vision_statement.trim().is_empty() {
+                graph.title.clone()
+            } else {
+                graph.vision_statement.clone()
+            };
+            let mut sess = ElicitationSessionState::new(graph.clone(), goal);
+            sess.revision = current;
+            if let Ok(mut slot) = shared.guest_proposals.lock() {
+                slot.clear();
+            }
+            if let Ok(mut slot) = shared.session.lock() {
+                *slot = Some(sess);
+            }
+            shared.has_user_session.store(true, Ordering::SeqCst);
+        }
+    }
     let revision = match persist_workspace(shared, &graph, proposals_snapshot(shared), true) {
         Ok(r) => r,
         Err(e) => return error_json(500, &format!("persisting workspace: {e}")),
@@ -2243,6 +2306,8 @@ fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>
         {
             map.insert("pending_probes".to_string(), serde_json::json!(sess.pending_probes()));
             map.insert("turn_history".to_string(), serde_json::json!(sess.turn_history));
+            map.insert("session".to_string(), serde_json::to_value(sess).unwrap_or(serde_json::Value::Null));
+            map.insert("has_user_session".to_string(), serde_json::json!(true));
         }
     }
     (200, "application/json", json_bytes(&payload))
@@ -2723,12 +2788,15 @@ mod tests {
     }
 
     #[test]
-    fn studio_html_contains_guest_views_and_diagnostic_cards() {
-        // Regression guard for the Studio UX dogfood pass: the embedded UI
-        // must ship the SOKA mirror view, Grill-Us probe dock and grouped
-        // diagnostic-card rendering (not the old raw issues dump).
-        for marker in ["sokaView", "probePanel", "diag-card", "buildDiagnosticCards", "mirror-card", "inspectorDrawer", "evidenceStrip", "openInspector", "fitToContent", "proposalPanel", "guest-proposals", "local loopback", "lead-bar-row"] {
+    fn studio_html_contains_v2_board_shell_and_guest_views() {
+        // Regression guard for Studio v2: the embedded UI ships the spatial
+        // board shell wired to the workspace/session/compile/guest APIs,
+        // with no solver jargon in the delivered page.
+        for marker in ["What are you figuring out?", "+ Idea", "+ Rule", "+ To check", "Challenge me", "Finish", "guestBanner", "sticky", "/api/workspace", "/api/session/start", "/api/session/step", "/api/compile", "/api/guest-proposals"] {
             assert!(STUDIO_HTML.contains(marker), "studio HTML missing '{marker}'");
+        }
+        for banned in ["Zwicky matrix", "Morphological Lab", "QuickXplain", "STNU", "Possibility Space", "Commitment Space", "http://", "https://"] {
+            assert!(!STUDIO_HTML.contains(banned), "studio HTML leaked '{banned}'");
         }
     }
 

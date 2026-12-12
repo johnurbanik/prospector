@@ -221,6 +221,16 @@ pub(crate) fn option_is_static_snapshot(text: &str) -> bool {
             .any(|k| lower.contains(k))
 }
 
+/// One preserved board conversation message (speaker tag + verbatim
+/// body), stored on the graph itself so an imported board's exact
+/// chat order — including duplicate replies — survives save/reload
+/// 1:1 without deriving synthetic session probes from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardMessage {
+    pub by: String,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProspectGraph {
     pub id: String,
@@ -268,6 +278,13 @@ pub struct ProspectGraph {
     pub board_nodes: Vec<BoardNode>,
     #[serde(default)]
     pub board_edges: Vec<BoardEdge>,
+    /// Verbatim board conversation (`by` + `body`) in exact
+    /// chronological order, duplicates included. Studio persists its
+    /// thread here on every workspace save; when empty, the thread is
+    /// derived from session turn history + pending probes instead
+    /// (legacy/session-file graphs).
+    #[serde(default)]
+    pub board_messages: Vec<BoardMessage>,
     /// True once `sync_board_from_graph` has run at least once: from
     /// then on the board is authoritative for deletions/edits, so
     /// `sync_graph_from_board` may propagate sticky deletions and

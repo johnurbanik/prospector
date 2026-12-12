@@ -2182,7 +2182,7 @@ mod tests {
                 context: "winter".to_string(), expected_outcome: "no brownout".to_string(), is_veto_invariant: true,
             }],
             probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
-        }
+         board_messages: vec![], }
     }
 
     #[test]

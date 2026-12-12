@@ -148,26 +148,32 @@ fn serve_delivers_studio_health_graph_analyze_and_compile() {
     let mut server = Server::spawn(&["serve", "--port", "0"], &[]);
     let port = server.port;
 
-    // Studio HTML delivery: embedded Canvas2D UI, fully offline.
+    // Studio v2 HTML delivery: spatial board shell, fully offline.
     let (status, head, body) = http(port, "GET", "/", &[], None);
     assert_eq!(status, 200, "{head}\n{body}");
     assert!(head.to_ascii_lowercase().contains("text/html"), "{head}");
     for needle in [
-        "Prospector Studio",
-        "spatialCanvas",
-        "Morphological Lab",
-        "QuickXplain",
-        "STNU",
-        "Live Blueprint",
-        "Possibility Space",
-        "Commitment Space",
-        "agent-bundle",
+        "What are you figuring out?",
+        "+ Idea",
+        "+ Rule",
+        "+ To check",
+        "Challenge me",
+        "Finish",
         "guestBanner",
     ] {
         assert!(body.contains(needle), "studio HTML missing '{needle}'");
     }
-    assert!(!body.contains("http://") && !body.contains("https://cdn"), "no external CDN deps");
-    assert!(body.to_ascii_lowercase().contains("canvas"), "Canvas2D surface present");
+    assert!(!body.contains("http://") && !body.contains("https://"), "no external CDN deps");
+    assert!(!body.contains("Zwicky matrix"), "solver jargon leaked into Studio v2");
+    assert!(!body.contains("Morphological Lab"), "solver jargon leaked into Studio v2");
+    assert!(!body.contains("QuickXplain"), "solver jargon leaked into Studio v2");
+    assert!(!body.contains("STNU"), "solver jargon leaked into Studio v2");
+    assert!(!body.contains("Possibility Space"), "solver jargon leaked into Studio v2");
+    assert!(!body.contains("Commitment Space"), "solver jargon leaked into Studio v2");
+    assert!(!body.contains("prospector_session.html"), "broken mock-only link leaked into Studio v2");
+    assert!(!body.contains("prospector_examples.html"), "broken mock-only link leaked into Studio v2");
+    assert!(body.contains("sticky"), "spatial board cards present");
+    assert!(body.to_ascii_lowercase().contains("canvas"), "board canvas surface present");
 
     // Health + domains + default rich demo graph.
     let (status, _, body) = http(port, "GET", "/api/health", &[], None);
@@ -802,6 +808,159 @@ fn serve_empty_and_legacy_demo_report_start_metadata_task2() {
     assert_eq!(ws["default_domain"], "hardware-design", "{ws}");
     assert_eq!(ws["graph"]["id"], "hw-sensor-rev1", "{ws}");
     demo.shutdown();
+}
+
+#[test]
+fn workspace_session_directive_replace_and_reset_task4() {
+    // Task 4 Round-2 P1-3: POST /api/workspace accepts an optional
+    // session directive -- `"session": <envelope>` replaces the
+    // server session (imported session.json keeps its turn history +
+    // pending probes after reload) and `"reset_session": true`
+    // installs a fresh empty session (fresh board / board-only import
+    // clears any previous session). Regression: previously a graph-only
+    // write left the stale shared.session in place, so reload showed
+    // the OLD session's history over an imported board.
+    let state_path = task2_unique_state_path("task4-directive");
+    let state_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty", "--out", &state_str], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "POST", "/api/session/start", &[], Some(br#"{"goal":"Original session goal"}"#));
+    assert_eq!(status, 200, "{body}");
+    let started = task2_json(&body);
+    assert_eq!(started["revision"], 1, "{started}");
+    assert_eq!(started["has_user_session"], true, "{started}");
+
+    // (a) Import a different session envelope over the live one.
+    let mut imported_graph = started["graph"].clone();
+    imported_graph["title"] = serde_json::json!("Imported Session Board");
+    imported_graph["vision_statement"] = serde_json::json!("Imported session goal");
+    let mut imported_session = started["session"].clone();
+    imported_session["goal"] = serde_json::json!("Imported session goal");
+    imported_session["turn_history"] = serde_json::json!([
+        {"turn": 0, "user_answer": "Imported answer alpha"},
+        {"turn": 1, "user_answer": "Imported answer beta"},
+    ]);
+    let imported_probe = serde_json::json!({"id": "imp-1", "kind": "hidden_warrant", "question": "Imported pending question?", "natural_question": "Imported pending question?"});
+    imported_session["pending_probe"] = imported_probe.clone();
+    imported_session["pending_probe_bundle"] = serde_json::json!([imported_probe]);
+    imported_session["graph"] = imported_graph.clone();
+    let payload = serde_json::json!({"graph": imported_graph, "revision": 1, "session": imported_session}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["revision"], 2, "{body}");
+    // Reload: imported history/probes/graph win, originals are gone.
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["graph"]["title"], "Imported Session Board", "{ws}");
+    assert_eq!(ws["session"]["goal"], "Imported session goal", "{ws}");
+    let answers: Vec<&str> = ws["turn_history"].as_array().expect("turns").iter().filter_map(|t| t["user_answer"].as_str()).collect();
+    assert_eq!(answers, vec!["Imported answer alpha", "Imported answer beta"], "{ws}");
+    assert_eq!(ws["pending_probes"].as_array().map(|a| a.len()), Some(1), "{ws}");
+    assert_eq!(ws["pending_probes"][0]["question"], "Imported pending question?", "{ws}");
+    assert!(!body.contains("Original session goal"), "stale session goal leaked: {body}");
+
+    // (b) Board-only write with reset_session clears imported history.
+    let mut fresh_graph = ws["graph"].clone();
+    fresh_graph["title"] = serde_json::json!("Fresh Board XYZ");
+    fresh_graph["vision_statement"] = serde_json::json!("Fresh board vision");
+    let payload = serde_json::json!({"graph": fresh_graph, "revision": 2, "reset_session": true}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(task2_json(&body)["revision"], 3, "{body}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["graph"]["title"], "Fresh Board XYZ", "{ws}");
+    assert_eq!(ws["turn_history"].as_array().map(|a| a.len()), Some(0), "reset must clear turn history: {ws}");
+    assert_eq!(ws["pending_probes"].as_array().map(|a| a.len()), Some(0), "reset must clear pending probes: {ws}");
+    assert_eq!(ws["session"]["goal"], "Fresh board vision", "{ws}");
+    assert!(!body.contains("Imported answer alpha"), "stale imported history leaked: {ws}");
+
+    // (c) Board-notes session (what Studio sends for an imported
+    // prospector-board-1 file): notes survive as turn history + a
+    // pending probe after reload.
+    let mut picnic_graph = ws["graph"].clone();
+    picnic_graph["title"] = serde_json::json!("Picnic Board");
+    let picnic_session = serde_json::json!({
+        "graph": picnic_graph.clone(),
+        "goal": "Picnic Board",
+        "turn_history": [{"turn": 0, "user_answer": "Picnic note kept"}],
+        "pending_probe": {"id": "note-0", "kind": "hidden_warrant", "question": "Bring blankets?", "natural_question": "Bring blankets?"},
+        "pending_probe_bundle": [{"id": "note-0", "kind": "hidden_warrant", "question": "Bring blankets?", "natural_question": "Bring blankets?"}],
+    });
+    let payload = serde_json::json!({"graph": picnic_graph, "revision": 3, "session": picnic_session}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["graph"]["title"], "Picnic Board", "{ws}");
+    assert!(body.contains("Picnic note kept"), "board note lost on reload: {ws}");
+    assert!(body.contains("Bring blankets?"), "board probe lost on reload: {ws}");
+
+    // The file-backed envelope on disk agrees (no stale session file).
+    let on_disk = std::fs::read_to_string(&state_path).expect("state file persisted");
+    assert!(on_disk.contains("Picnic Board"), "disk envelope stale: {on_disk}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&state_path);
+}
+
+#[test]
+fn workspace_board_messages_preserved_exactly_task4() {
+    // Task 4 final P1-3: graph.board_messages persists the board thread
+    // verbatim (exact order, duplicate replies kept, no synthetic
+    // probes invented from messages), while a session.json-style write
+    // with empty board_messages keeps its turn_history/pending that way.
+    let state_path = task2_unique_state_path("task4-board-messages");
+    let state_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", "--port", "0", "--provider", "mock", "--empty", "--out", &state_str], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let mut graph = task2_json(&body)["graph"].clone();
+    graph["title"] = serde_json::json!("Messages Board");
+    let exact = serde_json::json!([
+        {"by": "me", "body": "Yes"},
+        {"by": "guide", "body": "First follow-up?"},
+        {"by": "event", "body": "Added something"},
+        {"by": "me", "body": "Yes"},
+        {"by": "guide", "body": "Second follow-up?"},
+    ]);
+    graph["board_messages"] = exact.clone();
+    let payload = serde_json::json!({"graph": graph, "revision": 0, "reset_session": true}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["graph"]["board_messages"], exact, "board messages must round-trip 1:1 (order + duplicates): {ws}");
+    assert_eq!(ws["turn_history"].as_array().map(|a| a.len()), Some(0), "board messages must not become session turns: {ws}");
+    assert_eq!(ws["pending_probes"].as_array().map(|a| a.len()), Some(0), "board messages must not invent probes: {ws}");
+    assert!(!body.contains("\"option_a_label\":\"Option A\""), "dummy probe options invented: {body}");
+
+    // Session-style write with EMPTY board_messages: server invents
+    // nothing; turn history + pending probes ride the session slot.
+    let mut graph2 = ws["graph"].clone();
+    graph2["board_messages"] = serde_json::json!([]);
+    let sess = serde_json::json!({
+        "graph": graph2.clone(),
+        "goal": "Session messages goal",
+        "turn_history": [{"turn": 0, "user_answer": "Session turn answer"}],
+        "pending_probe": {"id": "sp-1", "kind": "hidden_warrant", "question": "Session pending q?"},
+        "pending_probe_bundle": [{"id": "sp-1", "kind": "hidden_warrant", "question": "Session pending q?"}],
+    });
+    let payload = serde_json::json!({"graph": graph2, "revision": 1, "session": sess}).to_string();
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(payload.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    let ws = task2_json(&body);
+    assert_eq!(ws["graph"]["board_messages"].as_array().map(|a| a.len()), Some(0), "empty board_messages stays empty: {ws}");
+    assert!(body.contains("Session turn answer"), "session turn lost: {ws}");
+    assert!(body.contains("Session pending q?"), "session pending lost: {ws}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&state_path);
 }
 
 #[test]
