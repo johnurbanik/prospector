@@ -1322,11 +1322,17 @@ pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
         }
         push_stub(&mut diff, &mut stub_ids, "design_constraints", "Design Constraints", "Constraints and vetoes stated during elicitation.");
         let arg_id = unique_fact_id(&slug_truncate(c, 48), &mut arg_ids);
+        // Iteration 6 (Opus PR #12 P2-2): a user-stated veto's own reason
+        // ("No X because Y") is the veto itself, NEVER a Toulmin warrant.
+        // Auto-extracting it minted tautological warrants ("Warrant for No
+        // X because Y: Y") that polluted warrant slots and starved real
+        // unspoken bridge assumptions. Constraint arguments carry no
+        // warrant; only explicit WARRANT lines (filtered below) do.
         diff.arguments_add.push(ArgumentAddition {
             module_id: "design_constraints".to_string(),
             argument: ArgumentNode {
                 id: arg_id, claim: truncate(c, 260), grounds: vec![],
-                warrant: extract_after_keyword(c).unwrap_or_default(), rebutters: vec![], undercutters: vec![], supports: vec![],
+                warrant: String::new(), rebutters: vec![], undercutters: vec![], supports: vec![],
             },
         });
         let mentioned = mentioned_options(c, &candidates);
@@ -1435,8 +1441,11 @@ pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
         }
     }
 
-    // Unspoken warrants + spikes.
+    // Unspoken warrants + spikes. Iteration 6: tautological warrants
+    // (assumption merely restates the claim / a stated veto reason) are
+    // dropped so real unspoken bridge assumptions are not starved.
     for w in &warrants {
+        if is_tautological_warrant(w) { continue; }
         push_stub(&mut diff, &mut stub_ids, "warrants_and_spikes", "Warrants & Spikes", "Unspoken bridge assumptions and the spikes that verify them.");
         let mut spike: Option<String> = None;
         let mut claim_part = w.clone();
@@ -1492,15 +1501,24 @@ fn compact_event_name(text: &str) -> String {
     if words.is_empty() { "finish".to_string() } else { words.join("_") }
 }
 
-fn extract_after_keyword(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    for kw in [" because ", " since ", " reason: ", " \u{2014} "] {
-        if let Some(pos) = lower.find(kw) {
-            let rest = text[pos + kw.len()..].trim();
-            if !rest.is_empty() && rest.chars().count() <= 220 { return Some(truncate(rest, 220)); }
-        }
-    }
-    None
+/// Iteration 6: true when a WARRANT line merely restates its own claim
+/// (the assumed proposition is already contained in the claim text, e.g.
+/// the claim repeats the reason and the assumption copies that reason
+/// back). Such tautologies carry no bridge-assumption information and are
+/// dropped in [`facts_to_diff`] so genuine unspoken warrants keep their
+/// slots. Domain-general token containment only.
+fn is_tautological_warrant(text: &str) -> bool {
+    let (claim_part, rest) = match text.split_once("::") {
+        Some((c, r)) => (c, r),
+        None => return false,
+    };
+    let assumption = rest.split(';').next().unwrap_or(rest).trim();
+    let assumption = assumption.strip_prefix("assumes ").unwrap_or(assumption).trim();
+    let claim_tokens = fact_token_set(claim_part);
+    let assumption_tokens = fact_token_set(assumption);
+    if assumption_tokens.len() < 2 || claim_tokens.is_empty() { return false; }
+    let covered = assumption_tokens.iter().filter(|t| claim_tokens.contains(*t)).count();
+    covered as f64 / assumption_tokens.len() as f64 >= 0.8
 }
 
 fn with_natural(mut probe: ProbeCard, natural: impl Into<String>) -> ProbeCard {
@@ -1885,6 +1903,12 @@ pub struct ElicitationSessionState {
     /// (`--pointwise` / `PROSPECTOR_POINTWISE=1` / local small-model auto);
     /// persisted so `session step` inherits the Turn-0 setting.
     #[serde(default)] pub pointwise: bool,
+    /// Iteration 6 adaptive thinking level (`--thinking` /
+    /// `PROSPECTOR_THINKING`: off|minimal|low|medium|high|xhigh|max);
+    /// persisted so `session step`/`finalize` inherit the Turn-0 setting.
+    /// `None` = per-phase defaults in the CLI bridge (medium Turn-0,
+    /// low Turn-t/finalize).
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub thinking: Option<String>,
     #[serde(default)] pub pending_probe: Option<ProbeCard>,
     /// Orthogonal probes bundled with `pending_probe` for this turn
     /// (pending probe first). Empty when nothing is pending.
@@ -1916,7 +1940,7 @@ impl ElicitationSessionState {
     pub fn new(graph: ProspectGraph, goal: impl Into<String>) -> Self {
         Self {
             graph, hypotheses: Vec::new(), turn_history: Vec::new(), diagnostics: None,
-            domain_pack: None, goal: goal.into(), provider: String::new(), model: None, base_url: None, tool_calling: false, pointwise: false,
+            domain_pack: None, goal: goal.into(), provider: String::new(), model: None, base_url: None, tool_calling: false, pointwise: false, thinking: None,
             pending_probe: None, pending_probe_bundle: Vec::new(), probe_bundle_size: DEFAULT_PROBE_BUNDLE_SIZE, candidate_probes: Vec::new(), stopped: false, confirmed_scenario_ids: Vec::new(), stop_reason: None, divergence: None, active_memory_chips: Vec::new(), ignored_memory_ids: Vec::new(), brain_scope: None,
         }
     }
@@ -2527,7 +2551,7 @@ fn micro_dsl_schema_hint() -> &'static str {
     // surfaced in an unrelated game-design interview (PR #9 red-team).
     // Elicitation v3: one directive per line, zero JSON braces/quoting \u{2014}
     // roughly 5x fewer output tokens than the v2 AtomicFacts JSON blob.
-    "Micro-DSL lines (one directive per line, NOTHING else):\nARCHETYPE: <concrete option A> :: <how it works> :: <main tradeoff>\nARCHETYPE: <concrete option B> :: <how it works> :: <main tradeoff>\nDIM: <dimension name> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <hard limit or veto, one line>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <candidate> :: <reason it fails>\nWARRANT: <claim> :: assumes <unspoken assumption or what could break it>\nASK: <sharp question?>\nOmit any line kind with nothing new. Numbers appear ONLY inside CAP and LEAD lines."
+    "Micro-DSL lines (one directive per line, NOTHING else):\nARCHETYPE: <concrete option A> :: <how it works> :: <main tradeoff>\nARCHETYPE: <concrete option B> :: <how it works> :: <main tradeoff>\nDIM: <dimension name> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <hard limit or veto, one line>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <candidate> :: <reason it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nASK: <sharp question?>\nOmit any line kind with nothing new. Numbers appear ONLY inside CAP and LEAD lines."
 }
 
 /// Backwards-compatible alias kept for internal callers/tests that still
@@ -2583,7 +2607,7 @@ pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>
     let _ = writeln!(out, "- CAP: numeric caps only, one CAP line each, ALWAYS <metric> <= <num> <unit> HARD (or SOFT). A numeric limit the goal itself states is a SETTLED cap (record it, never ask to confirm it). Add a provisional cap for every DEFAULT_BORDER above only when the goal does NOT state that number and you are guessing a plausible ceiling to be calibrated later; Lead/prep/fabrication windows use LEAD lines (next bullet).");
     let _ = writeln!(out, "- LEAD: lead/prep/fabrication windows, LEAD: <task> <min>..<max> <unit>, one line per window.");
     let _ = writeln!(out, "- REJECT: obvious tempting candidates that already fail a stated constraint, \"<candidate> :: <reason it fails>\" (e.g. budget bust, environment impossibility, schedule squeeze). Omit REJECT lines if none is clear yet \u{2014} do not invent rejections.");
-    let _ = writeln!(out, "- WARRANT (2-4 lines): hidden bridge assumptions that must hold for the archetypes to actually work, WARRANT: <claim> :: assumes <unspoken assumption or what could break it>. Name the assumption underneath values, physics, food safety, scope, or other people \u{2014} not generic risks.");
+    let _ = writeln!(out, "- WARRANT (2-4 lines): hidden bridge assumptions that must hold for the archetypes to actually work, WARRANT: <claim> :: assumes <unspoken assumption or what could break it> ; spike: <concrete Day-1 empirical/bench check>. A WARRANT must name an UNSPOKEN physical, operational, safety, timing, or resource/scope bridge assumption that could fail under the user's stated conditions \u{2014} never restate a reason the user already stated for a veto (a stated \"because ...\" reason is the veto itself, not a warrant), and never a generic risk. Pair each warrant with a concrete Day-1 check that could falsify it before irreversible choices lock.");
     let _ = writeln!(out, "- ASK (2-3 lines): sharp, natural opening questions for the human that MUST funnel from broad to specific: (a) draw out the user's initial gut leaning \u{2014} their tempting 'obvious' plan, personal creative seed ideas, or first instinct before analysis (latent biases and creative fantasies surface early, while they can still be adopted as archetypes or recorded as foils); (b) ask for their reaction to the contrasting concrete sketches you just proposed (which feels closer, what would make them switch); (c) sweep broadly for hidden stakeholder/environmental/operational dealbreakers, hidden vetoes / non-negotiables / environment extremes, and any DOMAIN CRUX CHECKLIST item above the goal does not already settle \u{2014} plus the #1 unspoken warrant. NEVER ask the user to confirm a limit their own goal already states. Ask about concrete things (\u{201c}does anyone have allergies or dietary restrictions?\u{201d}, \u{201c}what temperature range must this survive?\u{201d}), never abstract labels (genre, style, \u{201c}what do you prefer?\u{201d}).");
     let _ = writeln!(out, "- CHECKLIST: for each DOMAIN CRUX CHECKLIST item, record it (VETO/CAP/LEAD/WARRANT) only when the goal clearly implies it; otherwise ask about it in ASK \u{2014} never invent a settled fact to tick it off.");
     let _ = writeln!(out, "- DELTA ONLY: emit each fact at most once, never repeat unchanged facts; omit a directive with nothing new. One short line per fact, no JSON.");
@@ -2616,6 +2640,19 @@ pub fn build_turn0_prompt_with_chips(goal: &str, domain_id: &str, pack: Option<&
 /// challenges, surviving morphological sets) and graph summary below.
 /// Uses `state.diagnostics` when present, otherwise analyses on the spot.
 pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> String {
+    build_turn_prompt_inner(state, last_answer, false)
+}
+
+/// Final-turn variant (Iteration 6): the interview is over after this
+/// answer, so the bridge extracts ONLY the user's final-turn facts and
+/// emits NO `ASK:` question-generation lines at all (saves a whole
+/// question-generation call in the pointwise pipeline and the wasted
+/// ASK tokens in the single-call path).
+pub fn build_final_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> String {
+    build_turn_prompt_inner(state, last_answer, true)
+}
+
+fn build_turn_prompt_inner(state: &ElicitationSessionState, last_answer: &str, final_turn: bool) -> String {
     let computed;
     let diag: &WorkspaceDiagnostics = match &state.diagnostics {
         Some(d) => d,
@@ -2652,10 +2689,12 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
     let _ = writeln!(out, "- turn 0 USER (goal): {}", one_line(&state.goal));
     if state.turn_history.is_empty() { let _ = writeln!(out, "- (no prior turns)"); }
     for t in &state.turn_history {
-        let _ = writeln!(out, "- turn {} probe_ids=[{}] USER: {}", t.turn, t.probe_ids.join(","), one_line(&t.user_answer));
+        let _ = writeln!(out, "- turn {} probe_ids=[{}] USER: {}", t.turn, t.probe_ids.join(","), truncate(&one_line(&t.user_answer), 320));
     }
     let _ = writeln!(out, "\n## SOLVER DIAGNOSTIC BRIEF (exactly 5 lines, verified Rust solver output on the graph BEFORE this answer)");
-    let _ = writeln!(out, "{}", build_solver_brief(state, diag));
+    let brief = build_solver_brief(state, diag);
+    let brief_lines: Vec<&str> = brief.lines().collect();
+    let _ = writeln!(out, "{}", brief);
     // Iteration 4: explicit checklist state (brief line 5 also carries the
     // first unaddressed item) so tiny models confirm/probe, not invent.
     let _ = writeln!(out, "\n## DOMAIN CRUX CHECKLIST (confirm or probe unaddressed items; never invent settled facts)");
@@ -2676,46 +2715,59 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
         }
         None => { let _ = writeln!(out, "- (no morphological field yet)"); }
     }
-    let _ = writeln!(out, "GRAPH_BORDERS:");
-    for b in &graph.resource_borders { let _ = writeln!(out, "- {} {} <= {:.2} {} hard={} provisional={} stretch_ceiling={}", b.id, one_line(&b.label), b.ceiling, b.unit, b.hard_limit, b.provisional, fmt_opt_f64(b.stretch_ceiling)); }
-    let _ = writeln!(out, "GRAPH_MODULES:");
-    for m in &graph.modules {
-        let decisions: Vec<String> = m.decisions.iter().map(|d| format!("{}={:?}({})", d.id, d.status, d.selected.as_deref().unwrap_or("unresolved"))).collect();
-        let _ = writeln!(out, "- {} {} decisions=[{}]", m.id, one_line(&m.name), decisions.join(", "));
+    // Iteration 6 compact context: only ACTIVE archetypes and
+    // UNCONFIRMED borders/cruxes are sent (plus the 5-line brief); the
+    // full already-confirmed graph dump is not re-sent every turn.
+    let _ = writeln!(out, "ACTIVE_ARCHETYPES:");
+    {
+        let mut shown = 0usize;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        if let Some(field) = &graph.morphology
+            && let Some(dim) = field.dimensions.iter().find(|d| d.id == "archetype") {
+            let locked = graph.morphology_commitments.locked.get("archetype");
+            for opt in &dim.options {
+                if shown >= 8 { break; }
+                // PR #13 P1-2: dedup across morphology options and arch-*
+                // modules (same archetype must never print twice).
+                if !seen.insert(slugify(opt)) { continue; }
+                shown += 1;
+                let tag = if locked == Some(opt) { " LOCKED" } else { "" };
+                let purpose = graph.modules.iter().filter(|m| m.id.starts_with("arch-")).find(|m| m.name == *opt).map(|m| truncate(&one_line(&m.purpose), 180)).unwrap_or_else(|| truncate(opt, 120));
+                let _ = writeln!(out, "- archetype {} :: {}{}", truncate(opt, 120), purpose, tag);
+            }
+        }
+        for m in graph.modules.iter().filter(|m| m.id.starts_with("arch-")) {
+            if shown >= 8 { break; }
+            if !seen.insert(slugify(&m.name)) { continue; }
+            shown += 1;
+            let _ = writeln!(out, "- archetype {} :: {}", truncate(&m.name, 120), truncate(&one_line(&m.purpose), 180));
+        }
+        if shown == 0 { let _ = writeln!(out, "- (none recorded yet)"); }
+    }
+    let _ = writeln!(out, "GRAPH_BORDERS (unconfirmed only):");
+    {
+        let mut shown = 0usize;
+        for b in graph.resource_borders.iter().filter(|b| !border_effectively_confirmed(state, b)) {
+            shown += 1;
+            let _ = writeln!(out, "- {} {} <= {:.2} {} hard={} provisional={} stretch_ceiling={}", b.id, one_line(&b.label), b.ceiling, b.unit, b.hard_limit, b.provisional, fmt_opt_f64(b.stretch_ceiling));
+        }
+        if shown == 0 { let _ = writeln!(out, "- (all borders user-confirmed)"); }
     }
     let _ = writeln!(out, "\n## SOLVER DIAGNOSTICS (feasible={}, background_consistent={})", diag.feasible, diag.background_consistent);
+    // Iteration 6 compact diagnostics: each verbose section collapses to
+    // its single verified Solver Brief line (already printed verbatim
+    // above) \u{2014} the brief carries the same members/ceilings/links.
+    let brief_line = |idx: usize| brief_lines.get(idx).copied().unwrap_or("(brief unavailable)");
     let _ = writeln!(out, "## QUICKXPLAIN CONFLICTS");
-    if diag.conflicts.is_empty() { let _ = writeln!(out, "- none"); }
-    for (i, c) in diag.conflicts.iter().enumerate() {
-        let members: Vec<String> = c.members.iter().map(|m| format!("{} ({})", m.label, m.id)).collect();
-        let _ = writeln!(out, "- conflict {} cross_domain={} domains={:?}: {}", i + 1, c.cross_domain, c.domains, members.join(" + "));
-    }
-    if !diag.preferred_relaxation.is_empty() {
-        let labels: Vec<String> = diag.preferred_relaxation.iter().map(|m| m.label.clone()).collect();
-        let _ = writeln!(out, "- preferred_relaxation (MCS): drop {}", labels.join(" + "));
-    }
+    let _ = writeln!(out, "- {}", brief_line(0));
     let _ = writeln!(out, "## RESOURCE BORDER TAIL RISKS");
-    if diag.resource_borders.is_empty() { let _ = writeln!(out, "- none"); }
-    for b in &diag.resource_borders {
-        let _ = writeln!(out, "- {} ({}) state={:?} ceiling={:.2} {} min_feasible={} upper_at_min={} min_feasible_upper={}", b.id, one_line(&b.label), b.state, b.ceiling, b.unit, fmt_opt_f64(b.min_feasible_lower), fmt_opt_f64(b.upper_at_min), fmt_opt_f64(b.min_feasible_upper));
-    }
+    let _ = writeln!(out, "- {}", brief_line(1));
     let _ = writeln!(out, "## STNU WAIT / SQUEEZE ALERTS");
-    match &diag.temporal {
-        None => { let _ = writeln!(out, "- no temporal network"); }
-        Some(t) => {
-            let _ = writeln!(out, "- dynamically_controllable={}", t.dynamically_controllable);
-            if let Some(r) = &t.violation_reason { let _ = writeln!(out, "- violation: {}", one_line(r)); }
-            for s in &t.squeezed_contingencies { let _ = writeln!(out, "- squeezed {} declared=[{:.1},{:.1}] allowed=[{:.1},{:.1}]", s.link_id, s.declared.0, s.declared.1, s.allowed.0, s.allowed.1); }
-            for w in &t.wait_rules { let _ = writeln!(out, "- WAIT {}: {}", w.event, one_line(&w.description)); }
-            if t.squeezed_contingencies.is_empty() && t.wait_rules.is_empty() && t.dynamically_controllable { let _ = writeln!(out, "- no squeezed contingencies or wait rules"); }
-        }
-    }
+    let _ = writeln!(out, "- {}", brief_line(2));
     let _ = writeln!(out, "## OPEN ARGUMENT CHALLENGES");
-    if diag.arguments.is_empty() { let _ = writeln!(out, "- no arguments"); }
-    for a in &diag.arguments {
-        if !a.open_challenges.is_empty() || !a.defeaters.is_empty() || a.label != crate::solvers::constraint_store::ArgumentLabel::In {
-            let _ = writeln!(out, "- {} [{:?}] claim={} defeaters=[{}] open_challenges=[{}]", a.id, a.label, truncate(&a.claim, 160), a.defeaters.join(", "), a.open_challenges.join("; "));
-        }
+    let _ = writeln!(out, "- {}", brief_line(3));
+    if let Some(a) = diag.arguments.iter().find(|a| !a.open_challenges.is_empty()) {
+        let _ = writeln!(out, "- open challenge: {}", truncate(&a.open_challenges[0], 220));
     }
     let _ = writeln!(out, "## SURVIVING MORPHOLOGICAL SETS");
     match &diag.morphology {
@@ -2723,17 +2775,20 @@ pub fn build_turn_prompt(state: &ElicitationSessionState, last_answer: &str) -> 
         Some(m) => {
             let surv = if m.feasibility_count_capped { "capped/not enumerated".to_string() } else { m.feasibility_surviving.to_string() };
             let _ = writeln!(out, "- feasible configurations: {} of {}", surv, m.total_formal_configurations);
-            for (dim, brave) in &m.brave { let _ = writeln!(out, "- {} brave=[{}] cautious=[{}] eliminated=[{}]", dim, brave.join(", "), m.cautious.get(dim).map(|v| v.join(", ")).unwrap_or_default(), m.eliminated.get(dim).map(|v| v.join(", ")).unwrap_or_default()); }
+            for (dim, brave) in &m.brave { let _ = writeln!(out, "- {} brave=[{}]", dim, brave.join(", ")); }
         }
     }
-    let _ = writeln!(out, "## ISSUES");
-    if diag.issues.is_empty() { let _ = writeln!(out, "- none"); }
-    for issue in &diag.issues { let _ = writeln!(out, "- {}", truncate(issue, 300)); }
+    let _ = writeln!(out, "## UNCONFIRMED CRUXES");
+    let _ = writeln!(out, "- {}", brief_line(4));
     let _ = writeln!(out, "\nINSTRUCTIONS:");
-    let _ = writeln!(out, "- Convert ONLY what the user just stated (USER_ANSWER, in light of ASKED_THIS_TURN and the transcript) into Micro-DSL delta lines \u{2014} never leave a stated fact as prose only: vetoes/non-negotiables/allergy-style prohibitions and environment extremes the user states => VETO (one line each, \"No X because Y\") \u{2014} these are USER-CONFIRMED immediately, never provisional; numeric budget/schedule/time caps the user states or confirms => CAP (<metric> <= <num> <unit> HARD) \u{2014} likewise settled, never re-asked; lead/prep/bake/build windows => LEAD (<task> <min>..<max> <unit>); candidates the user rules out or that fail a stated constraint => REJECT (<candidate> :: <reason>); tempting candidates killed by coupled constraints => FOIL (<candidate> :: <exact killing constraints>); a newly revealed orthogonal axis => DIM (<name> :: <opt1> | <opt2> | <opt3>); hidden assumptions the answer reveals => WARRANT (<claim> :: assumes <what could break it>). DYNAMIC RE-CENTERING: if the user volunteers their own creative seed, idea, or initial leaning, adopt a viable version of it as an ARCHETYPE line in their own words, and record a broken initial leaning as an explicit FOIL/REJECT entry with the exact constraint that broke it \u{2014} never silently drop the user's own idea. If the user clearly CHOSE one named archetype over another, emit ONLY the chosen archetype (exact earlier name) as an ARCHETYPE line and each beaten alternative as a REJECT line \"<alternative> :: user chose <chosen> instead\". If the answer says roughly-equal/depends/defer/not sure, do NOT force a choice and do NOT re-ask the abstract label \u{2014} instead surface concrete contrasting archetypes or boundary scenarios in ASK lines (and ARCHETYPE lines when a genuinely new concrete option emerges) so latent preferences surface through concrete choices.");
+    let _ = writeln!(out, "- Convert ONLY what the user just stated (USER_ANSWER, in light of ASKED_THIS_TURN and the transcript) into Micro-DSL delta lines \u{2014} never leave a stated fact as prose only: vetoes/non-negotiables/allergy-style prohibitions and environment extremes the user states => VETO (one line each, \"No X because Y\") \u{2014} these are USER-CONFIRMED immediately, never provisional; numeric budget/schedule/time caps the user states or confirms => CAP (<metric> <= <num> <unit> HARD) \u{2014} likewise settled, never re-asked; lead/prep/bake/build windows => LEAD (<task> <min>..<max> <unit>); candidates the user rules out or that fail a stated constraint => REJECT (<candidate> :: <reason>); tempting candidates killed by coupled constraints => FOIL (<candidate> :: <exact killing constraints>); a newly revealed orthogonal axis => DIM (<name> :: <opt1> | <opt2> | <opt3>); hidden assumptions the answer reveals => WARRANT (<claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>). A WARRANT is never a restated user-stated veto reason (\"because ...\" is the veto itself) and never a generic risk \u{2014} it must name an unspoken physical, operational, safety, timing, or resource/scope bridge assumption that could fail under stated conditions, paired with a concrete empirical check. DYNAMIC RE-CENTERING: if the user volunteers their own creative seed, idea, or initial leaning, adopt a viable version of it as an ARCHETYPE line in their own words, and record a broken initial leaning as an explicit FOIL/REJECT entry with the exact constraint that broke it \u{2014} never silently drop the user's own idea. If the user clearly CHOSE one named archetype over another, emit ONLY the chosen archetype (exact earlier name) as an ARCHETYPE line and each beaten alternative as a REJECT line \"<alternative> :: user chose <chosen> instead\". If the answer says roughly-equal/depends/defer/not sure, do NOT force a choice and do NOT re-ask the abstract label \u{2014} instead surface concrete contrasting archetypes or boundary scenarios in ASK lines (and ARCHETYPE lines when a genuinely new concrete option emerges) so latent preferences surface through concrete choices.");
     let _ = writeln!(out, "- NEVER ask the user to confirm a veto, cap, budget, time, scope or equipment limit that the opening goal or any earlier answer already states \u{2014} those are USER-CONFIRMED settled facts, not probes (provenance is tracked deterministically; re-asking them wastes the whole budget). Spend 100% of questions on genuine unknowns, solver conflicts (brief lines 1-3), warrants (line 4), unspoken user leanings/seeds, and unprobed cruxes (line 5) that the user has NOT already answered.");
     let _ = writeln!(out, "- SUBSYSTEM PRE-MORTEM (always): ask whether the sub-components / scope pieces actually fit inside the user's total money/time/calendar ceiling (brief line 2 subsystem rollup \u{2014} name the border and headroom), and what physical, safety, or operational extreme breaks the leading mechanism at its worst moment. If the rollup shows negative or thin headroom, make that your sharpest question; never let a hidden component cost/scope blowup pass silently.");
-    let _ = writeln!(out, "- ASK (1-2 lines): the sharpest grill-style follow-ups, each grounded in BOTH the transcript and the Solver Diagnostic Brief and naming the exact evidence: (a) resolve any detected conflict/tension, border tail-risk or STNU squeeze from brief lines 1-3 (name the exact members, ceilings or squeezed link from the brief \u{2014} never a generic question); (b) explicitly challenge the #1 unspoken assumption/warrant or blind spot from brief line 4 (\u{201c}what if <assumption> is false \u{2014} would you still pick X?\u{201d}); (c) run the subsystem pre-mortem from brief line 2 (do the pieces fit the total ceiling? what extreme breaks the leading mechanism?); (d) probe the first unaddressed DOMAIN CRUX CHECKLIST item and the unprobed cruxes from brief line 5 that are NOT already user-stated (still-provisional caps the user has not given a number for, wide-open dimensions) with concrete contrasting archetypes or boundary cases at their worst realistic moment (\u{201c}what happens if \u{2026}?\u{201d}). Whenever the user is unsure or roughly equal, offer concrete contrasting archetypes by full name/description instead of an abstract label. Reference concrete names, numbers and ceilings from the brief/transcript; never ask abstract genre/style/category labels and never ask the user to re-confirm a limit already stated.");
+    if final_turn {
+        let _ = writeln!(out, "- FINAL TURN (no questions): emit ONLY fact delta lines (ARCHETYPE/DIM/FOIL/VETO/CAP/LEAD/REJECT/WARRANT) converting what the user just stated \u{2014} NO ASK lines at all. The interview ends after this turn; question generation is skipped entirely.");
+    } else {
+        let _ = writeln!(out, "- ASK (1-2 lines): the sharpest grill-style follow-ups, each grounded in BOTH the transcript and the Solver Diagnostic Brief and naming the exact evidence: (a) resolve any detected conflict/tension, border tail-risk or STNU squeeze from brief lines 1-3 (name the exact members, ceilings or squeezed link from the brief \u{2014} never a generic question); (b) explicitly challenge the #1 unspoken assumption/warrant or blind spot from brief line 4 (\u{201c}what if <assumption> is false \u{2014} would you still pick X?\u{201d}); (c) run the subsystem pre-mortem from brief line 2 (do the pieces fit the total ceiling? what extreme breaks the leading mechanism?); (d) probe the first unaddressed DOMAIN CRUX CHECKLIST item and the unprobed cruxes from brief line 5 that are NOT already user-stated (still-provisional caps the user has not given a number for, wide-open dimensions) with concrete contrasting archetypes or boundary cases at their worst realistic moment (\u{201c}what happens if \u{2026}?\u{201d}). Whenever the user is unsure or roughly equal, offer concrete contrasting archetypes by full name/description instead of an abstract label. Reference concrete names, numbers and ceilings from the brief/transcript; never ask abstract genre/style/category labels and never ask the user to re-confirm a limit already stated.");
+    }
     let _ = writeln!(out, "- DELTA ONLY: never repeat facts already recorded in earlier turns unless the user restated or corrected them; omit a directive entirely when nothing new was stated (ASK lines for the next probe are still expected). One short line per fact, no numbers except inside CAP/LEAD lines.");
     let _ = writeln!(out, "OUTPUT FORMAT:\n{}\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts). No JSON, no prose, no markdown fences.", atomic_schema_hint());
     out
@@ -5197,5 +5252,61 @@ mod tests {
         assert!(tp.contains("SUBSYSTEM PRE-MORTEM"), "{tp}");
         assert!(tp.contains("USER-CONFIRMED"), "{tp}");
         assert!(tp.contains("FOIL"), "{tp}");
+    }
+
+    #[test]
+    fn veto_because_reason_never_becomes_tautological_warrant_p2_2() {
+        // Iteration 6 / Opus PR #12 P2-2: a user-stated veto's own reason
+        // must NOT be auto-extracted into a Toulmin warrant argument.
+        let facts = AtomicFacts {
+            constraints_or_vetoes: vec!["No alpha output because beta condition holds".to_string()],
+            unspoken_warrants: vec![
+                // Tautological: the assumption just restates the claim.
+                "Alpha output is safe because beta condition holds :: assumes beta condition holds".to_string(),
+                // Genuine bridge assumption with a spike: kept.
+                "Leading option works at extremes :: assumes the core mechanism stays within its rated envelope ; spike: measure at the stated extreme on Day 1".to_string(),
+            ],
+            ..AtomicFacts::default()
+        };
+        let diff = facts_to_diff(&facts, &empty_graph());
+        let constraint_args: Vec<_> = diff.arguments_add.iter().filter(|a| a.module_id == "design_constraints").collect();
+        assert_eq!(constraint_args.len(), 1, "{constraint_args:?}");
+        assert!(constraint_args[0].argument.warrant.trim().is_empty(), "veto reason leaked into warrant: {:?}", constraint_args[0].argument);
+        assert!(!diff.arguments_add.iter().any(|a| a.module_id == "warrants_and_spikes" && a.argument.claim.contains("Alpha output is safe")), "tautological warrant kept: {:?}", diff.arguments_add);
+        assert!(diff.arguments_add.iter().any(|a| a.module_id == "warrants_and_spikes" && a.argument.warrant.contains("rated envelope")), "real bridge warrant dropped: {:?}", diff.arguments_add);
+    }
+
+    #[test]
+    fn active_archetypes_deduped_across_dim_and_modules_p1_2() {
+        // PR #13 P1-2: the same archetype listed in the morphology
+        // dimension AND as an arch-* module must print exactly once.
+        let mut graph = empty_graph();
+        graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".into(), label: "Archetype".into(), options: vec!["Alpha approach".into(), "Beta approach".into()] }], incompatibilities: vec![] });
+        graph.modules.push(Module { id: "arch-alpha_approach".into(), name: "Alpha approach".into(), purpose: "Alpha approach :: first sketch".into(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new() });
+        let state = ElicitationSessionState::new(graph, "goal");
+        let tp = build_turn_prompt(&state, "answer\nwith a second line");
+        let section = tp.split("ACTIVE_ARCHETYPES:").nth(1).unwrap_or_default();
+        assert_eq!(section.matches("- archetype Alpha approach ::").count(), 1, "archetype duplicated in compact prompt:\n{section}");
+        // Multi-line prior answers flatten onto one line before truncation.
+        assert!(tp.contains("answer with a second line"), "prior answer not flattened: {tp}");
+        assert!(!tp.contains("answer\nwith a second line"), "prior answer kept its newline");
+    }
+
+    #[test]
+    fn final_turn_prompt_emits_no_ask_and_turn_prompt_is_compact_p6() {
+        let mut state = ElicitationSessionState::new(conflict_graph(), "goal");
+        state.hypotheses = vec![hyp_of("h1", "radio=lora")];
+        let fp = build_final_turn_prompt(&state, "settled answer");
+        assert!(fp.contains("FINAL TURN"), "{fp}");
+        assert!(fp.contains("NO ASK lines at all"), "{fp}");
+        assert!(!fp.contains("- ASK (1-2 lines)"), "final prompt still asks for questions: {fp}");
+        // Compact Turn-t context: brief + active archetypes + unconfirmed
+        // cruxes, no verbose already-confirmed graph/issue dumps.
+        let tp = build_turn_prompt(&state, "answer");
+        assert!(tp.contains("ACTIVE_ARCHETYPES"), "{tp}");
+        assert!(tp.contains("UNCONFIRMED CRUXES"), "{tp}");
+        assert!(!tp.contains("GRAPH_MODULES"), "verbose module dump retained: {tp}");
+        assert!(!tp.contains("## ISSUES"), "verbose issue dump retained: {tp}");
+        assert!(tp.contains("Day-1 empirical check"), "warrant guidance not sharpened: {tp}");
     }
 }

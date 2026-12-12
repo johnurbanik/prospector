@@ -168,6 +168,15 @@ pub struct LlmProvider {
     /// `PROSPECTOR_POINTWISE=1`, or auto-detected for local/small
     /// openai-compat endpoints.
     pub pointwise: bool,
+    /// Iteration 6 adaptive thinking level (`--thinking` /
+    /// `PROSPECTOR_THINKING`: off|minimal|low|medium|high|xhigh|max).
+    /// `None` = per-phase defaults: medium on Turn-0 framing, low on
+    /// Turn-t Micro-DSL delta steps and finalize polish.
+    pub thinking: Option<String>,
+    /// Iteration 6 final-turn mode (`--final-turn` / `--no-questions`):
+    /// extract ONLY fact lines \u{2014} no ASK generation and (pointwise)
+    /// no Call-2 questioner call at all.
+    pub no_questions: bool,
 }
 
 fn pointwise_env_default() -> Option<bool> {
@@ -559,9 +568,36 @@ fn response_has_tool_calls(value: &serde_json::Value) -> bool {
         .any(|ptr| value.pointer(ptr).is_some())
 }
 
+/// Valid pi `--thinking` levels (Iteration 6).
+pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn normalize_thinking_level(raw: &str) -> Option<String> {
+    let level = raw.trim().to_ascii_lowercase();
+    THINKING_LEVELS.contains(&level.as_str()).then_some(level)
+}
+
+fn thinking_env_default() -> Option<String> {
+    std::env::var("PROSPECTOR_THINKING").ok().and_then(|v| normalize_thinking_level(&v))
+}
+
+/// True for elicitation/extraction/finalize prompts whose facts are
+/// already solved in Rust (Turn-0 framing excluded \u{2014} see
+/// `thinking_level_for`): the fast no-thinking local variant applies.
+fn is_fast_phase_prompt(prompt: &str) -> bool {
+    prompt.contains("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS")
+        || prompt.contains("POINTWISE CALL")
+        || prompt.contains("You are synthesizing the FINAL specification")
+        || prompt.contains("REPAIR: your previous reply had no usable elicitation facts")
+}
+
 /// Chat-completions request body; native tools are attached only when
-/// `use_tools` is set (opt-in `--tool-calling`).
-fn openai_compat_request_body(model: &str, prompt: &str, use_tools: bool) -> serde_json::Value {
+/// `use_tools` is set (opt-in `--tool-calling`). Iteration 6: when
+/// `disable_thinking` is set (local GGUF reasoning models otherwise burn
+/// 8k-24k `<think>` tokens per call), the request asks the chat template
+/// to skip thinking and caps generation at 2048 tokens; the transport
+/// falls back to the legacy body if the server rejects the fields or
+/// returns empty content.
+fn openai_compat_request_body(model: &str, prompt: &str, use_tools: bool, disable_thinking: bool) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -569,9 +605,19 @@ fn openai_compat_request_body(model: &str, prompt: &str, use_tools: bool) -> ser
         // Reasoning models (LFM3-1.7B) burn ~8-25k tokens in reasoning
         // before emitting content \u{2014} an 8192 cap starved LFM3 to
         // finish_reason=length with empty content (observed directly).
-        // 24576 bounds runaways while letting reasoning finish.
-        "max_tokens": 24576,
+        // 24576 bounds runaways while letting reasoning finish. With
+        // thinking disabled the Micro-DSL delta/final prose is short:
+        // 2048 tokens is ample and 4-8x faster on local GGUF servers.
+        "max_tokens": if disable_thinking { 2048 } else { 24576 },
     });
+    if disable_thinking {
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+        // PR #13: llama-server native flag to disable <think> generation
+        // even when the Jinja template ignores enable_thinking. Servers
+        // that reject unknown fields answer HTTP 400 and the transport
+        // falls back to the legacy body (both fields dropped) cleanly.
+        body["reasoning_budget"] = serde_json::json!(0);
+    }
     if use_tools {
         body["tools"] = atomic_tool_definitions();
         body["tool_choice"] = serde_json::Value::String("auto".to_string());
@@ -602,6 +648,8 @@ impl LlmProvider {
             model: model.filter(|m| !m.trim().is_empty()),
             tool_calling: tool_calling_env_default(),
             pointwise,
+            thinking: thinking_env_default(),
+            no_questions: false,
         })
     }
 
@@ -619,6 +667,44 @@ impl LlmProvider {
     pub fn with_tool_calling(mut self, enabled: bool) -> Self {
         self.tool_calling = enabled;
         self
+    }
+
+    /// Builder-style explicit thinking level (validated; invalid values
+    /// are ignored, leaving per-phase defaults in charge).
+    pub fn with_thinking(mut self, thinking: Option<String>) -> Self {
+        self.thinking = thinking.and_then(|t| normalize_thinking_level(&t));
+        self
+    }
+
+    /// Builder-style final-turn mode (no question generation).
+    pub fn with_no_questions(mut self, enabled: bool) -> Self {
+        self.no_questions = enabled;
+        self
+    }
+
+    /// Iteration 6 adaptive thinking for one prompt: an explicit
+    /// `--thinking` / `PROSPECTOR_THINKING` setting wins everywhere;
+    /// otherwise Turn-0 framing runs at `medium` while Turn-t delta
+    /// steps, pointwise calls, repairs and finalize polish (facts
+    /// already solved in Rust) run at `low`. Generic prompts get none.
+    pub fn thinking_level_for(&self, prompt: &str) -> Option<String> {
+        if let Some(level) = &self.thinking { return Some(level.clone()); }
+        if prompt.contains("TURN_0_POSSIBILITY_ENUMERATION") && !prompt.contains("POINTWISE CALL") {
+            return Some("medium".to_string());
+        }
+        if is_fast_phase_prompt(prompt) { return Some("low".to_string()); }
+        None
+    }
+
+    /// OpenAI-compatible fast variant: thinking disabled when the
+    /// effective level is off/minimal/low, or (no explicit level) for
+    /// fast-phase elicitation/finalize prompts on local endpoints.
+    fn openai_disable_thinking(&self, prompt: &str, base_url: &str) -> bool {
+        if let Some(level) = &self.thinking {
+            return matches!(level.as_str(), "off" | "minimal" | "low");
+        }
+        let local = base_url.contains("127.0.0.1") || base_url.contains("localhost") || base_url.contains("::1");
+        local && (is_fast_phase_prompt(prompt) || prompt.contains("TURN_0_POSSIBILITY_ENUMERATION"))
     }
 
     pub fn kind_name(&self) -> &'static str { self.kind.as_str() }
@@ -640,7 +726,12 @@ impl LlmProvider {
                 // Windows argv quoting of multi-line prompts entirely.
                 // --no-context-files stops AGENTS.md/CLAUDE.md in the cwd
                 // from poisoning bridge replies (prompts are self-contained).
-                let mut args = vec!["-p".to_string(), "--no-session".to_string(), "--no-tools".to_string(), "--no-context-files".to_string()];
+                // Iteration 6: --no-skills/--no-prompt-templates stop Node
+                // scanning skills/templates on every turn, and adaptive
+                // --thinking (medium Turn-0, low Turn-t/finalize) cuts
+                // 60-75% of per-turn wall-clock latency.
+                let mut args = vec!["-p".to_string(), "--no-session".to_string(), "--no-tools".to_string(), "--no-context-files".to_string(), "--no-skills".to_string(), "--no-prompt-templates".to_string()];
+                if let Some(level) = self.thinking_level_for(prompt) { args.push("--thinking".to_string()); args.push(level); }
                 if let Some(m) = &self.model { args.push("--model".to_string()); args.push(m.clone()); }
                 Some(("pi".to_string(), args))
             }
@@ -715,11 +806,33 @@ impl LlmProvider {
             _ => unreachable!("complete_openai_compat on non-compat provider"),
         };
         let model = self.resolve_openai_model(&base_url, api_key.as_deref());
-        let body = openai_compat_request_body(&model, prompt, use_tools).to_string();
-        let display = display_base_url(&base_url);
-        let (_status, text) = http_request("POST", &base_url, "/chat/completions", api_key.as_deref(), Some(&body))?;
+        // Iteration 6: try the fast no-thinking variant first (local
+        // GGUF servers), then automatically fall back to the legacy
+        // unbounded-reasoning body when the server rejects the extra
+        // fields (HTTP error) or returns empty content. Unusable
+        // tool_calls do NOT fall back \u{2014} they take the existing
+        // accurate-error / repair path.
+        let disable = self.openai_disable_thinking(prompt, &base_url);
+        let variants: Vec<bool> = if disable { vec![true, false] } else { vec![false] };
+        let mut last_err = String::new();
+        for (idx, &fast) in variants.iter().enumerate() {
+            match self.openai_attempt(&model, &base_url, api_key.as_deref(), prompt, use_tools, fast) {
+                Ok(v) => return Ok(v),
+                Err((e, retryable)) => {
+                    last_err = e;
+                    if !retryable || idx + 1 == variants.len() { break; }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn openai_attempt(&self, model: &str, base_url: &str, api_key: Option<&str>, prompt: &str, use_tools: bool, disable_thinking: bool) -> Result<String, (String, bool)> {
+        let body = openai_compat_request_body(model, prompt, use_tools, disable_thinking).to_string();
+        let display = display_base_url(base_url);
+        let (_status, text) = http_request("POST", base_url, "/chat/completions", api_key, Some(&body)).map_err(|e| (e, true))?;
         let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| format!("openai-compat at {display} returned non-JSON response: {e}; body: {}", truncate(&text, 500)))?;
+            .map_err(|e| (format!("openai-compat at {display} returned non-JSON response: {e}; body: {}", truncate(&text, 500)), true))?;
         let content = value.pointer("/choices/0/message/content")
             .and_then(|c| match c {
                 serde_json::Value::String(s) => Some(s.clone()),
@@ -736,11 +849,23 @@ impl LlmProvider {
             (None, Some(c)) => c,
             (None, None) => {
                 if response_has_tool_calls(&value) {
-                    return Err(format!("openai-compat at {display} returned tool_calls but none were usable (unknown tool or malformed arguments): {}", truncate(&text, 500)));
+                    return Err((format!("openai-compat at {display} returned tool_calls but none were usable (unknown tool or malformed arguments): {}", truncate(&text, 500)), false));
                 }
-                return Err(format!("openai-compat at {display} returned no choices[0] content and no tool_calls: {}", truncate(&text, 500)));
+                return Err((format!("openai-compat at {display} returned no choices[0] content and no tool_calls: {}", truncate(&text, 500)), true));
             }
         };
+        // PR #13 P1-1 finish_reason gate: a fast reply truncated at the
+        // 2048 cap (`finish_reason == "length"`) whose think-stripped
+        // text is empty / lacks complete directives (or <400 chars of
+        // prose on finalize) is unusable -> legacy fallback. Usability
+        // is judged ONLY on strip_think_spans output (tags/`{` inside
+        // <think> never count), and the returned fast text is likewise
+        // think-stripped so raw reasoning can never leak downstream.
+        let finish_reason = value.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()).unwrap_or_default();
+        let combined = if disable_thinking { strip_think_spans(&combined) } else { combined };
+        if disable_thinking && !response_usable_for_elicitation(prompt, &combined) {
+            return Err((format!("openai-compat at {display} fast no-thinking reply unusable after think-stripping (finish_reason={finish_reason}; template may ignore enable_thinking): {}", truncate(combined.trim(), 300)), true));
+        }
         if std::env::var_os("PROSPECTOR_DEBUG_LLM").is_some() {
             eprintln!("[llm:openai-compat base={display} model={model}] {}", truncate(combined.trim(), 6000));
         }
@@ -801,6 +926,11 @@ impl LlmProvider {
         let extractor_prompt = pointwise_extractor_prompt(prompt);
         let mut facts = self.complete_facts_only(&extractor_prompt)?;
         facts.next_questions.clear();
+        // Iteration 6 final turn: extract ONLY the final-turn facts \u{2014}
+        // skip the fresh-brief + Call-2 questioner call completely.
+        if self.no_questions {
+            return Ok(facts_to_diff(&facts, graph));
+        }
         // Fresh solver brief on the graph AFTER extraction (Rust kernel,
         // not the stale pre-answer brief embedded in the Turn-t prompt).
         // PR #12 P1-3: clone the FULL session state (turn_history,
@@ -866,6 +996,13 @@ impl LlmProvider {
         if self.pointwise_enabled() {
             return self.complete_atomic_or_diff_pointwise(prompt, graph, state);
         }
+        // Iteration 6 final turn (single-call path): tell the model to
+        // emit fact lines only, and strip any ASK-derived probes below.
+        let owned_prompt;
+        let prompt = if self.no_questions {
+            owned_prompt = format!("{prompt}\nFINAL TURN OVERRIDE: emit ONLY fact delta lines (ARCHETYPE/DIM/FOIL/VETO/CAP/LEAD/REJECT/WARRANT) \u{2014} NO ASK lines at all. The interview ends after this turn.");
+            &owned_prompt
+        } else { prompt };
         use prospector_core::elicitation::{AtomicFacts, GraphDiff, facts_to_diff, parse_micro_dsl};
         fn nonempty_diff(d: &GraphDiff) -> bool {
             d.title.is_some() || d.vision_statement.is_some() || !d.non_goals_add.is_empty()
@@ -906,7 +1043,7 @@ impl LlmProvider {
                 Err(e) => Err(format!("Micro-DSL/JSON validation failed after 1 repair round: {e} (first error: {first_err})")),
             }
         }
-        match self.complete_for_atomic(prompt) {
+        let mut diff = match self.complete_for_atomic(prompt) {
             // Transport-level empty/unusable replies (e.g. only unknown or
             // malformed tool_calls) take the same 1-step repair path as
             // unparseable content, carrying the accurate error along.
@@ -916,7 +1053,9 @@ impl LlmProvider {
                 Ok(None) => do_repair(self, prompt, graph, "expected Micro-DSL lines (ARCHETYPE/VETO/CAP/LEAD/REJECT/WARRANT/ASK, DELTA ONLY) or AtomicFacts JSON", &raw),
                 Err(first_err) => do_repair(self, prompt, graph, &first_err, &raw),
             },
-        }
+        }?;
+        if self.no_questions { diff.probes.clear(); }
+        Ok(diff)
     }
 
     /// Completion parsed as JSON value `T`, with exactly one deterministic
@@ -1880,7 +2019,7 @@ fn normalize_value(v: &mut serde_json::Value) {
 /// delta lines (or native tool calls), not JSON. The generic
 /// `repair_prompt` JSON wording stays for `complete_json` callers.
 pub fn repair_atomic_prompt(original: &str, error: &str, bad_output: &str) -> String {
-    format!("REPAIR: your previous reply had no usable elicitation facts.\nVALIDATION_ERROR: {}\n\nORIGINAL_REQUEST:\n{}\n\nINVALID_REPLY:\n{}\n\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts), or native tool calls if tools are available:\nARCHETYPE: <name> :: <how it works> :: <tradeoff>\nVETO: <non-negotiable requirement>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <option> :: <why it fails>\nWARRANT: <claim> :: assumes <what could break it>\nASK: <crisp question>\nNo JSON, no prose, no markdown fences.", error, truncate(original, 9000), truncate(bad_output, 12000))
+    format!("REPAIR: your previous reply had no usable elicitation facts.\nVALIDATION_ERROR: {}\n\nORIGINAL_REQUEST:\n{}\n\nINVALID_REPLY:\n{}\n\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts), or native tool calls if tools are available:\nARCHETYPE: <name> :: <how it works> :: <tradeoff>\nVETO: <non-negotiable requirement>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <option> :: <why it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nASK: <crisp question>\nNo JSON, no prose, no markdown fences.", error, truncate(original, 9000), truncate(bad_output, 12000))
 }
 
 pub fn repair_prompt(original: &str, error: &str, bad_output: &str) -> String {
@@ -1897,7 +2036,7 @@ fn pointwise_extractor_prompt(prompt: &str) -> String {
     let end = cut.min(instructions).min(prompt.len());
     let excerpt = truncate(&prompt[..end], 7000);
     format!(
-        "POINTWISE CALL 1/2 \u{2014} STATE EXTRACTOR. Emit ONLY fact lines, NO questions:\nARCHETYPE: <name> :: <how it works> :: <tradeoff>\nDIM: <dimension> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <non-negotiable requirement>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <option> :: <why it fails>\nWARRANT: <claim> :: assumes <what could break it>\nRules: facts the user stated are settled (record them, never question them); a volunteered user idea becomes an ARCHETYPE line; a broken initial leaning becomes a FOIL line. Ignore any ASK/question instructions in the excerpt below \u{2014} questions are written by Call 2. One short line per fact, DELTA ONLY, no prose.\n\nEXCERPT:\n{excerpt}"
+        "POINTWISE CALL 1/2 \u{2014} STATE EXTRACTOR. Emit ONLY fact lines, NO questions:\nARCHETYPE: <name> :: <how it works> :: <tradeoff>\nDIM: <dimension> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <non-negotiable requirement>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <option> :: <why it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nRules: facts the user stated are settled (record them, never question them); a volunteered user idea becomes an ARCHETYPE line; a broken initial leaning becomes a FOIL line. A WARRANT is never a restated user-stated veto reason \u{2014} name only unspoken physical, operational, safety, timing, or resource/scope bridge assumptions that could fail under stated conditions, paired with a concrete empirical check. Ignore any ASK/question instructions in the excerpt below \u{2014} questions are written by Call 2. One short line per fact, DELTA ONLY, no prose.\n\nEXCERPT:\n{excerpt}"
     )
 }
 
@@ -1936,6 +2075,65 @@ fn pointwise_ask_lines(raw: &str) -> Vec<String> {
             (!q.is_empty()).then(|| q.to_string())
         })
         .collect()
+}
+
+/// Strip `<think>...</think>` spans (unclosed = to EOF). PR #13 P0:
+/// 100% UTF-8 safe \u{2014} only the FULL closing tag `</think>` (8 ASCII
+/// bytes) is matched, and every slice offset lands on an ASCII tag
+/// boundary. A `</think` prefix without `>` (e.g. followed by a
+/// multi-byte char) is NOT a closing tag: an open span containing it
+/// is unclosed and dropped to end-of-string, never sliced mid-char.
+/// (The previous `+8` fallback for a missing `>` could land inside a
+/// multi-byte UTF-8 character and panic.) `to_ascii_lowercase` is
+/// byte-length preserving, so offsets from `lower` align with `text`.
+pub fn strip_think_spans(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        let open = lower[i..].find("<think").map(|o| i + o);
+        let close = lower[i..].find("</think>").map(|o| i + o);
+        match (open, close) {
+            (Some(o), Some(c)) if o < c => {
+                out.push_str(&text[i..o]);
+                i = c + "</think>".len();
+            }
+            (Some(o), Some(c)) => {
+                // Closing tag before the next opening tag: drop the stray
+                // closing tag only, then rescan from after it.
+                let _ = o;
+                out.push_str(&text[i..c]);
+                i = c + "</think>".len();
+            }
+            (Some(o), None) => {
+                out.push_str(&text[i..o]);
+                break; // unclosed <think> span: drop to end-of-string
+            }
+            (None, Some(c)) => {
+                out.push_str(&text[i..c]);
+                i = c + "</think>".len(); // stray full closing tag: drop tag only
+            }
+            (None, None) => { out.push_str(&text[i..]); break; }
+        }
+    }
+    out
+}
+
+/// True when a fast-variant reply carries usable content OUTSIDE think
+/// spans (PR #13 P0/P1-1: usability is ALWAYS judged on
+/// `strip_think_spans(text)` \u{2014} tags/`{` inside `<think>` never
+/// count). Finalize/polish prompts legitimately return prose, but only
+/// count it when at least 400 chars survive think-stripping; a
+/// truncated-at-2048 raw-reasoning reply therefore reads unusable and
+/// triggers the legacy fallback instead of shipping as the final spec.
+fn response_usable_for_elicitation(prompt: &str, combined: &str) -> bool {
+    let stripped = strip_think_spans(combined);
+    if prompt.contains("You are synthesizing the FINAL specification") {
+        return stripped.trim().len() >= 400;
+    }
+    if stripped.trim().is_empty() { return false; }
+    const TAGS: [&str; 9] = ["ARCHETYPE:", "DIM:", "FOIL:", "VETO:", "CAP:", "LEAD:", "REJECT:", "WARRANT:", "ASK:"];
+    TAGS.iter().any(|t| stripped.contains(t)) || stripped.contains('{')
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -2224,7 +2422,7 @@ mod tests {
         assert!(facts2.rejected_with_reason[0].contains("ble_mesh"));
         // complete_atomic_or_diff happy path through the mock provider:
         // flat facts translate into an archetype dimension + hypotheses.
-        let provider = LlmProvider { kind: LlmProviderKind::Mock, model: None, tool_calling: false, pointwise: false };
+        let provider = LlmProvider { kind: LlmProviderKind::Mock, model: None, tool_calling: false, pointwise: false, thinking: None, no_questions: false };
         let graph = prospector_core::models::ProspectGraph { id: "g".into(), title: "G".into(), domain_id: "hardware-design".into(), vision_statement: String::new(), non_goals: vec![], phase: prospector_core::models::WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![] };
         let diff = provider.complete_atomic_or_diff(t0, &graph).unwrap();
         assert!(diff.dimensions_add.iter().any(|d| d.id == "archetype" && d.options.len() == 3), "{diff:?}");
@@ -2377,15 +2575,145 @@ mod tests {
     fn provider_parse_and_command_shapes() {
         assert_eq!(LlmProviderKind::parse("PI").unwrap(), LlmProviderKind::Pi);
         assert!(LlmProviderKind::parse("gpt").is_err());
-        let pi = LlmProvider { kind: LlmProviderKind::Pi, model: Some("openrouter/meta/muse-ember-1.1:free".to_string()), tool_calling: false, pointwise: false };
+        let pi = LlmProvider { kind: LlmProviderKind::Pi, model: Some("openrouter/meta/muse-ember-1.1:free".to_string()), tool_calling: false, pointwise: false, thinking: None, no_questions: false };
         let (bin, args) = pi.command_for("hello").unwrap();
         assert_eq!(bin, "pi");
         assert!(args.contains(&"--no-session".to_string()) && args.contains(&"--no-tools".to_string()) && args.contains(&"--no-context-files".to_string()));
+        // Iteration 6 fast pi invocation: no skills/template scans.
+        assert!(args.contains(&"--no-skills".to_string()) && args.contains(&"--no-prompt-templates".to_string()), "{args:?}");
         assert!(!args.contains(&"hello".to_string()), "pi prompt travels over stdin, not argv");
         let claude = LlmProvider::new("claude", None).unwrap();
         assert_eq!(claude.command_for("hi").unwrap().1[0], "-p");
         let codex = LlmProvider::new("codex", None).unwrap();
         assert_eq!(codex.command_for("hi").unwrap().1[0], "exec");
+    }
+
+    #[test]
+    fn adaptive_thinking_pi_levels_and_local_disable_p6() {
+        let pi = LlmProvider { kind: LlmProviderKind::Pi, model: None, tool_calling: false, pointwise: false, thinking: None, no_questions: false };
+        // Turn-0 framing: medium. Turn-t delta + finalize polish: low.
+        let t0 = pi.command_for("TURN_0_POSSIBILITY_ENUMERATION\nGOAL: x").unwrap().1;
+        assert!(t0.windows(2).any(|w| w == ["--thinking".to_string(), "medium".to_string()]), "{t0:?}");
+        let tt = pi.command_for("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS").unwrap().1;
+        assert!(tt.windows(2).any(|w| w == ["--thinking".to_string(), "low".to_string()]), "{tt:?}");
+        let fin = pi.command_for("You are synthesizing the FINAL specification").unwrap().1;
+        assert!(fin.windows(2).any(|w| w == ["--thinking".to_string(), "low".to_string()]), "{fin:?}");
+        // Explicit --thinking wins on every phase; invalid ignored.
+        let over = pi.clone().with_thinking(Some("HIGH".to_string()));
+        assert_eq!(over.thinking_level_for("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS"), Some("high".to_string()));
+        assert_eq!(pi.clone().with_thinking(Some("bogus".to_string())).thinking, None);
+        // Local GGUF fast variant: enable_thinking=false + 2048 cap.
+        let fast = openai_compat_request_body("m", "TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS", false, true);
+        assert_eq!(fast["chat_template_kwargs"]["enable_thinking"], serde_json::Value::Bool(false));
+        assert_eq!(fast["reasoning_budget"], serde_json::json!(0), "PR #13: llama-server native no-think flag on the fast attempt");
+        assert_eq!(fast["max_tokens"], serde_json::json!(2048));
+        let legacy = openai_compat_request_body("m", "p", false, false);
+        assert!(legacy.get("chat_template_kwargs").is_none());
+        assert_eq!(legacy["max_tokens"], serde_json::json!(24576));
+    }
+
+    #[test]
+    fn pointwise_final_turn_skips_call2_p6() {
+        // Iteration 6: --final-turn/--no-questions makes exactly ONE
+        // pointwise call (the extractor) and yields zero probes.
+        let content = "ARCHETYPE: Alpha traybake :: oven traybake served hot :: fastest\nASK: this must be dropped";
+        let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":content}}]}).to_string();
+        let (port, handle) = stub_serve_once(body);
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap().with_pointwise(true).with_no_questions(true);
+        let diff = provider.complete_atomic_or_diff("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS\nGOAL: final", &stub_graph()).unwrap();
+        let _req = handle.join().unwrap();
+        assert!(diff.probes.is_empty(), "final turn must emit no probes: {:?}", diff.probes);
+        assert!(diff.dimensions_add.iter().any(|d| d.id == "archetype"), "final-turn facts lost: {diff:?}");
+    }
+
+    #[test]
+    fn fast_no_thinking_unusable_reply_falls_back_to_legacy_p6() {
+        // Template ignores enable_thinking: first (fast) reply is pure
+        // reasoning prose with no DSL -> automatic legacy retry (no
+        // chat_template_kwargs, 24576 cap) must run and succeed.
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut requests: Vec<String> = Vec::new();
+            for content in ["I need to think carefully about many options and tradeoffs here.", "ARCHETYPE: Alpha traybake :: oven traybake served hot :: fastest\nASK: Which cap must hold?"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = String::from_utf8_lossy(&read_http_request(&mut stream)).into_owned();
+                let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":content}}]}).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+                requests.push(req);
+            }
+            requests
+        });
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap().with_pointwise(false);
+        let diff = provider.complete_atomic_or_diff("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS\nGOAL: x", &stub_graph()).unwrap();
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2, "fast-then-legacy fallback must make exactly 2 calls: {requests:?}");
+        assert!(requests[0].contains("enable_thinking"), "first call is the fast variant: {}", requests[0]);
+        assert!(!requests[1].contains("enable_thinking"), "fallback call drops chat_template_kwargs: {}", requests[1]);
+        assert!(diff.dimensions_add.iter().any(|d| d.id == "archetype"), "legacy facts lost: {diff:?}");
+    }
+
+    #[test]
+    fn strip_think_spans_utf8_safe_p0() {
+        // Closed span with multi-byte content.
+        assert_eq!(strip_think_spans("a <think>café ☕ réflexion</think> b"), "a  b");
+        // "</think" NOT followed by ">" (multi-byte é right after): not a
+        // full closing tag -> span is unclosed -> dropped to EOF. The old
+        // +8 fallback sliced mid-é and panicked; this must not panic.
+        assert_eq!(strip_think_spans("avant <think>réfléchir </thinké suite"), "avant ");
+        assert_eq!(strip_think_spans("<think>only reasoning, never closed"), "");
+        assert_eq!(strip_think_spans("no tags at all ☕"), "no tags at all ☕");
+        assert_eq!(strip_think_spans("x </think> y"), "x  y", "stray full closing tag dropped");
+        assert_eq!(strip_think_spans("début </thinké suite"), "début </thinké suite", "stray partial tag kept verbatim, no panic");
+    }
+
+    #[test]
+    fn response_usable_judged_on_think_stripped_text_p0_p1_1() {
+        let fin = "You are synthesizing the FINAL specification";
+        // Finalize: raw unclosed <think> reasoning (P0 repro) -> unusable.
+        let raw = format!("<think>We need to produce the final specification {}", "reasoning ".repeat(80));
+        assert!(!response_usable_for_elicitation(fin, &raw), "raw think polish must be unusable");
+        // Finalize: closed think + short prose (<400 after strip) -> unusable.
+        assert!(!response_usable_for_elicitation(fin, "<think>r</think>short"));
+        // Finalize: closed think + >=400 prose -> usable.
+        let good = format!("<think>r</think>{}", "prose sentence here. ".repeat(30));
+        assert!(response_usable_for_elicitation(fin, &good));
+        // Elicitation: directive ONLY inside <think> never counts (P1-1).
+        assert!(!response_usable_for_elicitation("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS", "<think>ARCHETYPE: hidden :: x</think>plain prose only"));
+        assert!(response_usable_for_elicitation("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS", "<think>r</think>ARCHETYPE: Alpha :: works :: trades"));
+    }
+
+    #[test]
+    fn fast_finish_length_think_reply_falls_back_p1_1() {
+        // finish_reason=length + unclosed <think> content on the fast
+        // attempt -> legacy retry (kwargs dropped) must succeed.
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut requests: Vec<String> = Vec::new();
+            let replies = [
+                serde_json::json!({"choices":[{"message":{"role":"assistant","content":"<think>We need to produce the final specification and think for a very long time"},"finish_reason":"length"}]}).to_string(),
+                serde_json::json!({"choices":[{"message":{"role":"assistant","content":"ARCHETYPE: Alpha traybake :: oven traybake served hot :: fastest\nASK: Which cap must hold?"},"finish_reason":"stop"}]}).to_string(),
+            ];
+            for body in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = String::from_utf8_lossy(&read_http_request(&mut stream)).into_owned();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+                requests.push(req);
+            }
+            requests
+        });
+        let provider = LlmProvider::new_with("openai-compat", Some("stub-model".to_string()), Some(format!("http://127.0.0.1:{port}/v1")), None).unwrap().with_pointwise(false);
+        let diff = provider.complete_atomic_or_diff("TURN_T_SOLVER_GROUNDED_PROBE_SYNTHESIS\nGOAL: x", &stub_graph()).unwrap();
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2, "length-truncated fast reply must fall back exactly once: {requests:?}");
+        assert!(requests[0].contains("reasoning_budget"), "fast attempt carries reasoning_budget: {}", requests[0]);
+        assert!(!requests[1].contains("reasoning_budget"), "legacy fallback drops both fast fields: {}", requests[1]);
+        assert!(diff.dimensions_add.iter().any(|d| d.id == "archetype"), "{diff:?}");
     }
 
     #[test]
@@ -2630,9 +2958,9 @@ mod tests {
         let defs = atomic_tool_definitions();
         let names: Vec<&str> = defs.as_array().unwrap().iter().map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or_default()).collect();
         assert_eq!(names, vec!["add_archetype", "add_veto", "set_cap", "reject_option", "add_warrant", "add_lead_time", "add_dimension", "add_foil", "ask_user"]);
-        let no_tools = openai_compat_request_body("m", "p", false);
+        let no_tools = openai_compat_request_body("m", "p", false, false);
         assert!(no_tools.get("tools").is_none());
-        let with_tools = openai_compat_request_body("m", "p", true);
+        let with_tools = openai_compat_request_body("m", "p", true, false);
         assert_eq!(with_tools["tool_choice"], serde_json::json!("auto"));
         assert_eq!(with_tools["tools"].as_array().unwrap().len(), 9);
     }

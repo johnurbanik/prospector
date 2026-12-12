@@ -11,7 +11,7 @@ use prospector_core::brain::{BrainStore, MemoryEntry, MemoryKind, MemoryPatch, M
 use prospector_core::compilers::{OutputFormat, compile_agent_bundle, compile_human_report, render_output_format};
 use prospector_core::domains::{DomainPack, load_domain_packs, parse_domain_pack};
 use prospector_core::elicitation::{
-    ElicitationSessionState, apply_turn, build_solver_brief, build_turn0_prompt_with_priors, build_turn_prompt,
+    ElicitationSessionState, apply_turn, build_final_turn_prompt, build_solver_brief, build_turn0_prompt_with_priors, build_turn_prompt,
     init_session, refresh_session, seed_session_graph,
 };
 use prospector_core::morphology::{
@@ -284,8 +284,8 @@ fn print_usage() {
            prospector demo --check [--json]           Run all solver kernels on the built-in demo\n\
            prospector compile <file.json> [--target human|agent] [--format <...>]\n\
            prospector check <file.json> [--json]      Unified feasibility / conflict / DSM / STNU check\n\
-           prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock|openai-compat> [--model <m>] [--base-url <url>] [--api-key <k>] [--bundle <n>] [--tool-calling] --out <state.json>\n\
-           prospector session step --state <state.json> --answer <text> --provider <...> [--model <m>] [--base-url <url>] [--bundle <n>] [--tool-calling]\n\
+           prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock|openai-compat> [--model <m>] [--base-url <url>] [--api-key <k>] [--bundle <n>] [--tool-calling] [--thinking <off|minimal|low|medium|high|xhigh|max>] --out <state.json>\n\
+           prospector session step --state <state.json> --answer <text> --provider <...> [--model <m>] [--base-url <url>] [--bundle <n>] [--tool-calling] [--thinking <level>] [--final-turn|--no-questions]\n\
            prospector session finalize --state <state.json> --target <human|agent|both> [--format <auto|recipe|shortlist|gdd|slides|spec|decision|agent-bundle|custom:...>] [--polish --provider <...>] [--brain-dir <path> --brain-scope <scope>] (on session init)\n\
            prospector brain list [--dir <path>] [--scope <scope>] [--json]\n\
            prospector brain resolve --scope <scope> [--dir <path>] [--json]\n\
@@ -493,10 +493,10 @@ fn save_state(path: &str, state: &ElicitationSessionState) -> Result<(), String>
 /// Build an LLM provider from CLI flags, falling back to session-stored
 /// provider/model/base_url (session step/finalize inherit init settings).
 fn make_provider(args: &[String], fallback_provider: Option<String>, fallback_model: Option<String>, fallback_base_url: Option<String>) -> Result<LlmProvider, String> {
-    make_provider_tool(args, fallback_provider, fallback_model, fallback_base_url, false, false)
+    make_provider_tool(args, fallback_provider, fallback_model, fallback_base_url, false, false, None)
 }
 
-fn make_provider_tool(args: &[String], fallback_provider: Option<String>, fallback_model: Option<String>, fallback_base_url: Option<String>, fallback_tool_calling: bool, fallback_pointwise: bool) -> Result<LlmProvider, String> {
+fn make_provider_tool(args: &[String], fallback_provider: Option<String>, fallback_model: Option<String>, fallback_base_url: Option<String>, fallback_tool_calling: bool, fallback_pointwise: bool, fallback_thinking: Option<String>) -> Result<LlmProvider, String> {
     let provider_raw = flag_value(args, "--provider").or(fallback_provider).unwrap_or_else(|| "pi".to_string());
     let model = flag_value(args, "--model").or(fallback_model);
     let base_url = flag_value(args, "--base-url").or(fallback_base_url);
@@ -509,7 +509,11 @@ fn make_provider_tool(args: &[String], fallback_provider: Option<String>, fallba
     let tool_calling = provider.tool_calling || fallback_tool_calling || args.iter().any(|a| a == "--tool-calling");
     // --no-pointwise explicitly overrides auto-detection, env, and state.
     let pointwise = if args.iter().any(|a| a == "--no-pointwise") { false } else { provider.pointwise || fallback_pointwise || args.iter().any(|a| a == "--pointwise") };
-    Ok(provider.with_tool_calling(tool_calling).with_pointwise(pointwise))
+    // Iteration 6 adaptive thinking: --thinking flag > env (baked into
+    // the provider) > persisted session state > per-phase defaults.
+    let thinking = flag_value(args, "--thinking").or_else(|| provider.thinking.clone()).or(fallback_thinking);
+    let no_questions = args.iter().any(|a| a == "--final-turn" || a == "--no-questions");
+    Ok(provider.with_tool_calling(tool_calling).with_pointwise(pointwise).with_thinking(thinking).with_no_questions(no_questions))
 }
 
 /// Parse `--bundle <n>` (orthogonal probes per turn, default 3, clamped 1..=5).
@@ -870,7 +874,7 @@ fn session_init(args: &[String]) -> ExitCode {
         Err(e) => return fail(e),
     };
     let canonical = pack.as_ref().map_or_else(|| canonical_domain(&domain_raw), |p| p.id.clone());
-    let provider = match make_provider_tool(args, None, None, None, false, false) { Ok(p) => p, Err(e) => return fail(e) };
+    let provider = match make_provider_tool(args, None, None, None, false, false, None) { Ok(p) => p, Err(e) => return fail(e) };
     let model = provider.model.clone();
     // Phase 2.2: optional ancestor-resolved Personal Brain priors.
     // `--brain-dir` without `--brain-scope` resolves scope `root`.
@@ -905,6 +909,7 @@ fn session_init(args: &[String]) -> ExitCode {
     state.base_url = provider.base_url();
     state.tool_calling = provider.tool_calling;
     state.pointwise = provider.pointwise;
+    state.thinking = provider.thinking.clone();
     if let Some(n) = bundle_size {
         state.probe_bundle_size = n;
         // Re-select the first turn bundle at the requested size.
@@ -934,10 +939,12 @@ fn session_step(args: &[String]) -> ExitCode {
         return emit_selection(&state, turn, &out_path);
     }
     let fallback_provider = if state.provider.is_empty() { None } else { Some(state.provider.clone()) };
-    let provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling, state.pointwise) { Ok(p) => p, Err(e) => return fail(e) };
+    let provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling, state.pointwise, state.thinking.clone()) { Ok(p) => p, Err(e) => return fail(e) };
     let model = provider.model.clone();
     match parse_bundle_size(args) { Ok(Some(n)) => state.probe_bundle_size = n, Ok(None) => {}, Err(e) => return fail(e) }
-    let prompt = build_turn_prompt(&state, &answer);
+    // Iteration 6: --final-turn/--no-questions extracts only the final
+    // facts (no ASK generation, no pointwise Call 2).
+    let prompt = if provider.no_questions { build_final_turn_prompt(&state, &answer) } else { build_turn_prompt(&state, &answer) };
     let diff = match provider.complete_atomic_or_diff_with_state(&prompt, &state.graph, Some(&state)) { Ok(d) => d, Err(e) => return fail(e) };
     let _selection = apply_turn(&mut state, &answer, diff);
     state.provider = provider.kind_name().to_string();
@@ -945,6 +952,7 @@ fn session_step(args: &[String]) -> ExitCode {
     state.base_url = provider.base_url().or_else(|| state.base_url.clone());
     state.tool_calling = provider.tool_calling;
     state.pointwise = provider.pointwise;
+    state.thinking = provider.thinking.clone();
     let out_path = flag_value(args, "--out").unwrap_or_else(|| state_path.clone());
     if let Err(e) = save_state(&out_path, &state) { return fail(e); }
     let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
@@ -957,9 +965,27 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 use prospector_core::compilers::clean_truncate_chars;
 
+/// Iteration 6 (Opus PR #12 P2-1): strip ANY stray Micro-DSL directive
+/// lines (uppercase tags after optional markdown decoration) even when
+/// mixed into otherwise-good polished prose, so directive leakage can
+/// never reach the human document. Ordinary prose lines survive.
+fn strip_micro_dsl_lines(text: &str) -> String {
+    const TAGS: [&str; 9] = ["ARCHETYPE:", "DIM:", "FOIL:", "VETO:", "CAP:", "LEAD:", "REJECT:", "WARRANT:", "ASK:"];
+    text.lines()
+        .filter(|line| {
+            let t = line.trim().trim_start_matches(['#', '*', '-', '`', ' ']);
+            !tags_contains(t, &TAGS)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn tags_contains(t: &str, tags: &[&str]) -> bool { tags.iter().any(|tag| t.starts_with(tag)) }
+
 /// True when a polish reply is raw Micro-DSL rather than a spec
 /// (PR #12 P1-4: a reply made of directive lines like `ASK:` must be
 /// rejected and fall back, never shipped as the human document).
+#[allow(dead_code)] // retained for the regression tests; maybe_polish strips instead
 fn looks_like_micro_dsl(text: &str) -> bool {
     const TAGS: [&str; 9] = ["ARCHETYPE:", "DIM:", "FOIL:", "VETO:", "CAP:", "LEAD:", "REJECT:", "WARRANT:", "ASK:"];
     let mut directive_lines = 0usize;
@@ -1034,6 +1060,16 @@ fn strip_outer_code_fence(s: &str) -> &str {
     }
 }
 
+/// PR #13 P0: validate a polish reply into a usable body. Think spans
+/// are stripped FIRST (a raw unclosed `<think>` reasoning reply capped
+/// at 2048 tokens must never ship as the final spec), then stray
+/// Micro-DSL directive lines (PR #12 P2-1). Returns `Some` only when
+/// at least 400 chars of real prose survive.
+fn usable_polish_body(polished: &str) -> Option<String> {
+    let stripped = strip_micro_dsl_lines(&llm_bridge::strip_think_spans(strip_outer_code_fence(polished)));
+    (stripped.len() >= 400 && !polished.contains("VERIFIED SOLVER GROUND TRUTH")).then_some(stripped)
+}
+
 /// Fallback when live synthesis fails/returns nothing usable: ONE cohesive
 /// deterministic document, cleanly capped at 8,000 chars (front report at
 /// word boundaries + missing-facts delta), never a chopped fragment.
@@ -1070,7 +1106,7 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
         || flag_value(args, "--base-url").is_some();
     if !requested { return clean_truncate_chars(&report, 8000); }
     let fallback_provider = if state.provider.is_empty() { None } else { Some(state.provider.clone()) };
-    let mut provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling, state.pointwise) {
+    let mut provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling, state.pointwise, state.thinking.clone()) {
         Ok(p) => p,
         Err(e) => { eprintln!("warning: finalize synthesis skipped ({e}); using deterministic report"); return capped_fallback_report(&report, state); }
     };
@@ -1089,16 +1125,19 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
         truncate_chars(&report, 24000),
     );
     match provider.complete(&prompt) {
-        Ok(polished) if strip_outer_code_fence(&polished).len() >= 400 && !polished.contains("VERIFIED SOLVER GROUND TRUTH") && !looks_like_micro_dsl(strip_outer_code_fence(&polished)) => {
-            // PR #12 P1-4: ONE cohesive human document <= 8,000 chars.
-            // The LLM body gets a 6,500-char budget (all 4 sections fit);
-            // a compact <=1,400-char missing-facts delta appends only
-            // foils/warrants/vetoes the body never mentioned. No fat
-            // appendix, no chopped Section 4.
-            let body = clean_truncate_chars(strip_outer_code_fence(&polished), 6500);
-            with_missing_delta(&body, &state.graph)
+        Ok(polished) => {
+            if let Some(stripped) = usable_polish_body(&polished) {
+                // PR #12 P1-4: ONE cohesive human document <= 8,000 chars.
+                // The LLM body gets a 6,500-char budget (all 4 sections fit);
+                // a compact <=1,400-char missing-facts delta appends only
+                // foils/warrants/vetoes the body never mentioned. No fat
+                // appendix, no chopped Section 4.
+                let body = clean_truncate_chars(&stripped, 6500);
+                with_missing_delta(&body, &state.graph)
+            } else {
+                capped_fallback_report(&report, state)
+            }
         }
-        Ok(_) => capped_fallback_report(&report, state),
         Err(e) => { eprintln!("warning: finalize synthesis failed ({e}); using deterministic report"); capped_fallback_report(&report, state) }
     }
 }
@@ -1200,7 +1239,7 @@ fn emit_compiled(graph: &ProspectGraph, target: &str, format_raw: Option<String>
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_micro_dsl, missing_facts_delta, sample_hardware_graph, strip_outer_code_fence, with_missing_delta};
+    use super::{looks_like_micro_dsl, missing_facts_delta, sample_hardware_graph, strip_micro_dsl_lines, strip_outer_code_fence, usable_polish_body, with_missing_delta};
     use prospector_core::compilers::clean_truncate_chars;
 
     #[test]
@@ -1226,6 +1265,31 @@ mod tests {
         // Whole document stays <= 8000 with delta appended.
         let doc = with_missing_delta(&"x".repeat(6500), &graph);
         assert!(doc.chars().count() <= 8001, "doc too long: {}", doc.chars().count());
+    }
+
+    #[test]
+    fn strip_micro_dsl_lines_removes_stray_directives_from_prose_p2_1() {
+        let mixed = "# Spec\nGood prose paragraph stays here.\nARCHETYPE: stray :: x :: y\n- VETO: stray veto line\nCAP: budget <= 3 USD HARD\nMore good prose ends the spec.";
+        let stripped = strip_micro_dsl_lines(mixed);
+        assert!(stripped.contains("Good prose paragraph stays"), "{stripped}");
+        assert!(stripped.contains("More good prose ends"), "{stripped}");
+        assert!(!stripped.contains("ARCHETYPE:"), "directive leaked: {stripped}");
+        assert!(!stripped.contains("VETO: stray"), "directive leaked: {stripped}");
+        assert!(!stripped.contains("CAP: budget"), "directive leaked: {stripped}");
+    }
+
+    #[test]
+    fn raw_think_polish_reply_never_usable_p0() {
+        // PR #13 P0 repro: an unclosed <think> reasoning reply (2048-cap
+        // truncation) must yield NO usable polish body (caller falls
+        // back to the deterministic report), never ship as the spec.
+        let raw = format!("<think>We need to produce the final specification in markdown with exactly four sections. {}", "reasoning continues ".repeat(60));
+        assert!(usable_polish_body(&raw).is_none(), "raw <think> shipped as polish body");
+        // Closed think span + >=400 chars of real prose: usable, think gone.
+        let good = format!("<think>draft reasoning</think># Spec\n{}", "Real specification prose sentence follows here. ".repeat(12));
+        let body = usable_polish_body(&good).expect("closed-think + prose must be usable");
+        assert!(!body.contains("<think>"), "think span leaked: {body}");
+        assert!(body.contains("Real specification prose"), "{body}");
     }
 
     #[test]
