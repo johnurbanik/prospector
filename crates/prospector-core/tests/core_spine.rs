@@ -304,7 +304,7 @@ fn simonian_graph_dual_compilers_and_domain_packs() {
             probe_id: "p_cap".into(),
             target_node_ids: vec!["power_mod".into()],
             choice: ExpandedChoice::DeferToSpike,
-            strength: RelativeOddsBand::Noticeable3x,
+            strength: Some(RelativeOddsBand::Noticeable3x),
             depends_condition: None,
             spike_question: Some("Measure hybrid supercap leakage current at 60C.".into()),
             bucket_allocation: None,

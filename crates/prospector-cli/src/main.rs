@@ -11,8 +11,8 @@ use prospector_core::brain::{BrainStore, MemoryEntry, MemoryKind, MemoryPatch, M
 use prospector_core::compilers::{OutputFormat, compile_agent_bundle, compile_human_report, render_output_format};
 use prospector_core::domains::{DomainPack, load_domain_packs, parse_domain_pack};
 use prospector_core::elicitation::{
-    ElicitationSessionState, apply_turn, build_final_turn_prompt, build_solver_brief, build_turn0_prompt_with_priors, build_turn_prompt,
-    init_session, refresh_session, seed_session_graph,
+    ElicitationSessionState, GraphDiff, SessionTurn, apply_turn, build_final_turn_prompt, build_solver_brief, build_turn0_prompt_with_priors, build_turn_prompt,
+    combine_ideas, init_session, refresh_session, seed_session_graph,
 };
 use prospector_core::morphology::{
     ChoiceRef, ConsistencyLayer, CrossConsistencyRule, MorphologicalDimension, MorphologicalField,
@@ -119,7 +119,7 @@ fn sample_hardware_graph() -> ProspectGraph {
             probe_id: "p_cap".into(),
             target_node_ids: vec!["power_mod".into()],
             choice: ExpandedChoice::DeferToSpike,
-            strength: RelativeOddsBand::Noticeable3x,
+            strength: Some(RelativeOddsBand::Noticeable3x),
             depends_condition: None,
             spike_question: Some("Measure hybrid supercap leakage current at 60C.".into()),
             bucket_allocation: None,
@@ -298,7 +298,7 @@ fn print_usage() {
            prospector brain approve --id <id> [--scope <override>] [--dir <path>]\n\
            prospector brain reject --id <id> [--dir <path>]\n\
            prospector mcp                             Native stdio MCP server (JSON-RPC 2.0 over stdin/stdout)\n\
-           prospector serve [file.json] [--port 7432] [--host 127.0.0.1]  Local Visual Studio HTTP server (port 0 = ephemeral)\n\
+           prospector serve [file.json] [--port 7432] [--host 127.0.0.1] [--provider <pi|claude|codex|mock|openai-compat> [--model <m>] [--base-url <url>]] [--domain <id>] [--format <fmt>] [--out <state.json>] [--empty]  Local Visual Studio HTTP server (port 0 = ephemeral; no file = demo placeholder, --empty = blank board)\n\
            prospector share [file.json] --mode <canvas|grill-us|soka> [--tunnel <none|cloudflared|ngrok|zrok>] [--port 7432]  Scoped capability-token link via ephemeral tunnel\n"
     );
 }
@@ -416,7 +416,7 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn canonical_domain(raw: &str) -> String {
+pub(crate) fn canonical_domain(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "hardware_sensor" | "hardware" | "hardware-design" => "hardware-design".to_string(),
         "research_study" | "research" => "research".to_string(),
@@ -449,7 +449,7 @@ fn embedded_domain_pack(canonical_id: &str) -> Option<String> {
     Some(raw.to_string())
 }
 
-fn resolve_domain_pack(raw_id: &str, domains_dir_flag: Option<String>) -> Result<Option<DomainPack>, String> {
+pub(crate) fn resolve_domain_pack(raw_id: &str, domains_dir_flag: Option<String>) -> Result<Option<DomainPack>, String> {
     let canonical = canonical_domain(raw_id);
     if canonical == "general" { return Ok(None); }
     if let Some(dir) = find_domains_dir(domains_dir_flag)
@@ -546,6 +546,194 @@ fn parse_bundle_size(args: &[String]) -> Result<Option<usize>, String> {
             if !(1..=5).contains(&n) { return Err(format!("invalid --bundle {n} (expected 1-5)")); }
             Ok(Some(n))
         }
+    }
+}
+
+/// Provider/model/base-url request shared by the CLI and the host
+/// HTTP session endpoints (`POST /api/session/*`). `None` fields fall
+/// back to session-stored values, then server defaults, then the
+/// CLI-bridge defaults (`pi`) — exactly like `session step` inheritance.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProviderRequest {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_provider_from_request(
+    req: &ProviderRequest,
+    fallback_provider: Option<String>,
+    fallback_model: Option<String>,
+    fallback_base_url: Option<String>,
+    fallback_tool_calling: bool,
+    fallback_pointwise: bool,
+    fallback_thinking: Option<String>,
+    final_turn: bool,
+) -> Result<LlmProvider, String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut push = |flag: &str, value: &Option<String>| {
+        if let Some(v) = value.as_ref().filter(|v| !v.trim().is_empty()) {
+            args.push(flag.to_string());
+            args.push(v.clone());
+        }
+    };
+    push("--provider", &req.provider);
+    push("--model", &req.model);
+    push("--base-url", &req.base_url);
+    push("--api-key", &req.api_key);
+    if final_turn {
+        args.push("--final-turn".to_string());
+    }
+    make_provider_tool(&args, fallback_provider, fallback_model, fallback_base_url, fallback_tool_calling, fallback_pointwise, fallback_thinking)
+}
+
+/// Stamp provider identity onto session state (init + step share this
+/// so the persisted state never drifts between CLI and HTTP hosts).
+pub(crate) fn stamp_provider(state: &mut ElicitationSessionState, provider: &LlmProvider) {
+    state.provider = provider.kind_name().to_string();
+    state.model = provider.model.clone();
+    state.base_url = provider.base_url().or_else(|| state.base_url.clone());
+    state.tool_calling = provider.tool_calling;
+    state.pointwise = provider.pointwise;
+    state.thinking = provider.thinking.clone();
+}
+
+/// Turn-0 core shared by CLI `session init` and the HTTP host
+/// `POST /api/session/start`: resolve pack, build the Turn-0 prompt,
+/// complete the LLM diff, `init_session`, seed Brain priors when
+/// requested, honour `--bundle`, and stamp provider identity.
+/// The LLM call happens inside this function — HTTP callers invoke it
+/// BEFORE taking the workspace mutation lock.
+pub(crate) fn run_session_init_core(
+    goal: &str,
+    domain_raw: &str,
+    provider: &LlmProvider,
+    domains_dir: Option<String>,
+    bundle_size: Option<usize>,
+    brain: Option<(Vec<MemoryEntry>, Option<String>)>,
+) -> Result<ElicitationSessionState, String> {
+    let pack = resolve_domain_pack(domain_raw, domains_dir)?;
+    let canonical = pack.as_ref().map_or_else(|| canonical_domain(domain_raw), |p| p.id.clone());
+    let brain_entries: &[MemoryEntry] = brain.as_ref().map_or(&[], |(entries, _)| entries.as_slice());
+    let prompt = build_turn0_prompt_with_priors(goal, &canonical, pack.as_ref(), brain_entries);
+    let seed_graph = seed_session_graph(pack.as_ref(), &canonical, goal);
+    let seed_state = ElicitationSessionState::new(seed_graph.clone(), goal.to_string());
+    let diff = provider.complete_atomic_or_diff_with_state(&prompt, &seed_graph, Some(&seed_state))?;
+    let mut state = init_session(goal.to_string(), pack, diff)?;
+    if let Some((entries, scope)) = brain {
+        state.seed_memory_priors(&entries);
+        state.brain_scope = scope;
+    }
+    if let Some(n) = bundle_size {
+        state.probe_bundle_size = n;
+        let selection = refresh_session(&mut state);
+        if let Some(last) = state.turn_history.last_mut() {
+            last.recommended_probe_id = selection.probe.as_ref().map(|p| p.id.clone());
+        }
+    }
+    stamp_provider(&mut state, provider);
+    Ok(state)
+}
+
+/// Structural host actions riding along with a step reply (HTTP
+/// `POST /api/session/step` extras; the CLI step passes defaults).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StepExtras {
+    pub combine_options: Vec<String>,
+    pub merged_label: Option<String>,
+    pub decline_borders: Vec<String>,
+    pub ordered_checks: Vec<prospector_core::models::OrderedCheck>,
+}
+
+/// Build the Turn-t prompt for one host reply (final-turn variant
+/// when `final_turn` is set). Pure/deterministic — safe to run on a
+/// snapshot taken under the workspace lock before the LLM call.
+pub(crate) fn build_step_prompt_core(state: &ElicitationSessionState, answer: &str, final_turn: bool) -> String {
+    if final_turn { build_final_turn_prompt(state, answer) } else { build_turn_prompt(state, answer) }
+}
+
+/// Run the LLM completion for one step prompt against a snapshot.
+/// Callers must NOT hold the workspace mutation lock across this.
+pub(crate) fn complete_step_diff_core(provider: &LlmProvider, state: &ElicitationSessionState, prompt: &str) -> Result<GraphDiff, String> {
+    provider.complete_atomic_or_diff_with_state(prompt, &state.graph, Some(state))
+}
+
+/// Apply one host reply + LLM diff to session state (shared by CLI
+/// `session step` and HTTP `POST /api/session/step`): explicit host
+/// structural actions are folded into the diff / graph first
+/// (`combine_ideas` lineage for 2+ parents, declined provisional
+/// borders, wholesale ordered-check sequence), then the core
+/// `apply_turn` records the turn (bumping revision) and refreshes
+/// probes/diagnostics. Host replies apply DIRECTLY here — they never
+/// enter the guest-proposal queue.
+pub(crate) fn apply_step_core(state: &mut ElicitationSessionState, answer: &str, mut diff: GraphDiff, extras: &StepExtras) -> prospector_core::elicitation::ProbeSelection {
+    if extras.combine_options.len() >= 2 {
+        let parents: Vec<&str> = extras.combine_options.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if parents.len() >= 2 {
+            let label = extras.merged_label.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| parents.join(" + "));
+            let desc = answer.trim().to_string();
+            combine_ideas(&mut state.graph, &parents, &label, &desc);
+        }
+    }
+    for id in &extras.decline_borders {
+        let id = id.trim().to_string();
+        if !id.is_empty() && !diff.borders_decline.contains(&id) {
+            diff.borders_decline.push(id);
+        }
+    }
+    if !extras.ordered_checks.is_empty() {
+        diff.ordered_checks_set = Some(extras.ordered_checks.clone());
+    }
+    apply_turn(state, answer, diff)
+}
+
+/// Record a host note verbatim ("Save reply and finish" when a
+/// provider is down): appended to `turn_history` and to the graph's
+/// probe history as a freeform host note (no invented confidence
+/// band beyond even-odds). Bumps the session revision so every
+/// finalize-with-note mutation is revision-guarded too; callers
+/// persist atomically afterwards (CLI) or under the workspace
+/// mutation lock (HTTP host finalize).
+pub(crate) fn record_host_note(state: &mut ElicitationSessionState, note: &str) {
+    let turn_no = state.turn_history.len();
+    state.turn_history.push(SessionTurn {
+        turn: turn_no,
+        user_answer: note.to_string(),
+        probe_id: Some("host-note".to_string()),
+        probe_ids: Vec::new(),
+        probe_kind: None,
+        observation_answer: None,
+        diff_summary: vec!["host_note_saved_verbatim".to_string()],
+        diagnostics_summary: Vec::new(),
+        recommended_probe_id: None,
+    });
+    state.graph.probe_history.push(ProbeResponse {
+        probe_id: "host-note".to_string(),
+        target_node_ids: Vec::new(),
+        choice: ExpandedChoice::FreeformResponse,
+        // Host note is verbatim freeform prose: no fabricated badge
+        // unless the note itself states a strength keyword.
+        strength: prospector_core::elicitation::explicit_strength_from_text(note),
+        depends_condition: None,
+        spike_question: None,
+        bucket_allocation: None,
+        notes: note.to_string(),
+    });
+    state.bump_revision();
+}
+
+/// Deterministic finalize compile shared by CLI `session finalize
+/// --format` and HTTP `POST /api/session/finalize` /
+/// `POST /api/compile`: agent-bundle renders pretty JSON, every
+/// other format renders markdown via the core compilers.
+pub(crate) fn compile_session_format(state: &ElicitationSessionState, format_raw: &str) -> Result<(OutputFormat, String), String> {
+    let format = OutputFormat::parse(format_raw)?;
+    if format == OutputFormat::AgentBundle {
+        Ok((format.clone(), serde_json::to_string_pretty(&compile_agent_bundle(&state.graph)).map_err(|e| e.to_string())?))
+    } else {
+        Ok((format.clone(), render_output_format(&state.graph, &format)))
     }
 }
 
@@ -891,13 +1079,10 @@ fn session_init(args: &[String]) -> ExitCode {
     let Some(goal) = flag_value(args, "--goal") else { return fail("missing --goal <text>"); };
     let out = flag_value(args, "--out").unwrap_or_else(|| "prospector-session.json".to_string());
     let bundle_size = match parse_bundle_size(args) { Ok(b) => b, Err(e) => return fail(e) };
-    let pack = match resolve_domain_pack(&domain_raw, flag_value(args, "--domains-dir")) {
-        Ok(p) => p,
-        Err(e) => return fail(e),
-    };
-    let canonical = pack.as_ref().map_or_else(|| canonical_domain(&domain_raw), |p| p.id.clone());
+    // Fail fast on an unknown domain before any provider/LLM work
+    // (the shared core re-resolves the pack identically).
+    if let Err(e) = resolve_domain_pack(&domain_raw, flag_value(args, "--domains-dir")) { return fail(e); }
     let provider = match make_provider_tool(args, None, None, None, false, false, None) { Ok(p) => p, Err(e) => return fail(e) };
-    let model = provider.model.clone();
     // Phase 2.2: optional ancestor-resolved Personal Brain priors.
     // `--brain-dir` without `--brain-scope` resolves scope `root`.
     let brain_requested = flag_value_any(args, "--brain-dir").is_some() || flag_value_any(args, "--brain-scope").is_some();
@@ -914,31 +1099,10 @@ fn session_init(args: &[String]) -> ExitCode {
             Err(e) => return fail(e),
         }
     }
-    let prompt = build_turn0_prompt_with_priors(&goal, &canonical, pack.as_ref(), &brain_entries);
-    let seed_graph = seed_session_graph(pack.as_ref(), &canonical, &goal);
-    let seed_state = prospector_core::elicitation::ElicitationSessionState::new(seed_graph.clone(), goal.clone());
-    let diff = match provider.complete_atomic_or_diff_with_state(&prompt, &seed_graph, Some(&seed_state)) { Ok(d) => d, Err(e) => return fail(e) };
-    let mut state = match init_session(goal, pack, diff) { Ok(s) => s, Err(e) => return fail(e) };
-    if brain_requested {
-        state.seed_memory_priors(&brain_entries);
-        state.brain_scope = brain_scope;
-    }
+    let brain = brain_requested.then_some((brain_entries, brain_scope));
+    let mut state = match run_session_init_core(&goal, &domain_raw, &provider, flag_value(args, "--domains-dir"), bundle_size, brain) { Ok(s) => s, Err(e) => return fail(e) };
     for ignored_id in collect_flag_values(args, &["--ignore-memory-chip", "--ignore-memory"]) {
         state.ignore_memory_chip(&ignored_id);
-    }
-    state.provider = provider.kind_name().to_string();
-    state.model = model;
-    state.base_url = provider.base_url();
-    state.tool_calling = provider.tool_calling;
-    state.pointwise = provider.pointwise;
-    state.thinking = provider.thinking.clone();
-    if let Some(n) = bundle_size {
-        state.probe_bundle_size = n;
-        // Re-select the first turn bundle at the requested size.
-        let selection = refresh_session(&mut state);
-        if let Some(last) = state.turn_history.last_mut() {
-            last.recommended_probe_id = selection.probe.as_ref().map(|p| p.id.clone());
-        }
     }
     if let Err(e) = save_state(&out, &state) { return fail(e); }
     emit_selection(&state, 0, &out)
@@ -963,19 +1127,14 @@ fn session_step(args: &[String]) -> ExitCode {
     }
     let fallback_provider = if state.provider.is_empty() { None } else { Some(state.provider.clone()) };
     let provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling, state.pointwise, state.thinking.clone()) { Ok(p) => p, Err(e) => return fail(e) };
-    let model = provider.model.clone();
     match parse_bundle_size(args) { Ok(Some(n)) => state.probe_bundle_size = n, Ok(None) => {}, Err(e) => return fail(e) }
     // Iteration 6: --final-turn/--no-questions extracts only the final
-    // facts (no ASK generation, no pointwise Call 2).
-    let prompt = if provider.no_questions { build_final_turn_prompt(&state, &answer) } else { build_turn_prompt(&state, &answer) };
-    let diff = match provider.complete_atomic_or_diff_with_state(&prompt, &state.graph, Some(&state)) { Ok(d) => d, Err(e) => return fail(e) };
-    let _selection = apply_turn(&mut state, &answer, diff);
-    state.provider = provider.kind_name().to_string();
-    state.model = model;
-    state.base_url = provider.base_url().or_else(|| state.base_url.clone());
-    state.tool_calling = provider.tool_calling;
-    state.pointwise = provider.pointwise;
-    state.thinking = provider.thinking.clone();
+    // facts (no ASK generation, no pointwise Call 2). Shared core:
+    // the HTTP host runs the same prompt/complete/apply phases.
+    let prompt = build_step_prompt_core(&state, &answer, provider.no_questions);
+    let diff = match complete_step_diff_core(&provider, &state, &prompt) { Ok(d) => d, Err(e) => return fail(e) };
+    let _selection = apply_step_core(&mut state, &answer, diff, &StepExtras::default());
+    stamp_provider(&mut state, &provider);
     let out_path = flag_value(args, "--out").unwrap_or_else(|| state_path.clone());
     if let Err(e) = save_state(&out_path, &state) { return fail(e); }
     let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
@@ -1133,10 +1292,25 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
         Ok(p) => p,
         Err(e) => { eprintln!("warning: finalize synthesis skipped ({e}); using deterministic report"); return capped_fallback_report(&report, state); }
     };
+    match try_polish_report(&mut provider, state, &report) {
+        Ok(body) => body,
+        Err(e) => { eprintln!("warning: finalize synthesis failed ({e}); using deterministic report"); capped_fallback_report(&report, state) }
+    }
+}
+
+/// One finalize-polish attempt shared by CLI `maybe_polish` and the
+/// HTTP host finalize: builds the grounded synthesis prompt, runs
+/// the provider completion, and validates the reply into a usable
+/// cohesive body. `Err` carries a human-clear reason (provider
+/// failure or unusable reply) so HTTP callers can surface it as
+/// `polish_error` while falling back to the deterministic compile.
+/// The offline mock provider returns the deterministic report
+/// unchanged (callers that need a `polished` flag check the kind).
+pub(crate) fn try_polish_report(provider: &mut LlmProvider, state: &ElicitationSessionState, report: &str) -> Result<String, String> {
     // Prose synthesis must never come back as tool_calls: tools off here
     // even when the elicitation turns used --tool-calling.
     provider.tool_calling = false;
-    if provider.kind_name() == "mock" { return report; }
+    if provider.kind_name() == "mock" { return Ok(report.to_string()); }
     let diag = WorkspaceSolver::new().analyze(&state.graph);
     let brief = build_solver_brief(state, &diag);
     let transcript = session_transcript(state);
@@ -1145,7 +1319,7 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
 - Include a prominent Conflict Ledger section naming: every active conflict with its preferred minimal relaxation (drop exactly the named items), every STNU squeeze with declared contingent window vs allowed/deadline window plus its WAIT/parallel fallback rule, every rejected or rule-eliminated candidate with the exact constraint/veto that killed it, and ALL archetypes ever surfaced (surviving and ruled-out) with why \u{2014} breadth must never collapse after locking.\n- If the transcript states a fact the report missed, include it prominently; if the report contradicts the transcript, follow the transcript and note the correction.\n- Structure (exactly these 4 sections, crisp set-based finalizer): (1) Primary Recommended Architecture + 2 Retained Set-Based Viable Alternatives with exact switch triggers (breadth never collapses to one point); (2) Tempting Foils & Cross-Domain Conflict Ledger (every seductive-but-broken option incl. any infeasible initial user leaning, exact coupled killing constraints, STNU WAIT/parallelisation gates, minimal relaxations); (3) Unspoken Warrants & Day-1 De-Risking Spikes (falsifiable bench/field/prototype checks before locking 1-way doors); (4) Sub-Budget / Scope Allocation & Behavioral Boundary Decision Rules (\u{201c}If <edge case> -> <exact action>\u{201d} for every veto/boundary above, plus the general rule for UNSEEN surprises: re-check any late new ingredient/participant/input against EVERY standing veto and hard ceiling, reject anything vetoed, keep the primary\u{2019}s safe variant; plus whether each sub-component fits inside the total ceiling). Be decisive where the interview decided; be explicit where a spike is still owed.\n- Concise but COMPLETE: under 900 words and under 6500 characters TOTAL. Fit ALL 4 sections cleanly inside that budget (section 2 at most ~2200 characters); Section 4 must be present and finished \u{2014} never truncated mid-sentence, never let the ledger crowd sections 3-4 out. Return ONLY the markdown specification, no preamble, no Micro-DSL directive lines.\n\n=== CONVERSATION TRANSCRIPT ===\n{}\n\n=== SOLVER DIAGNOSTIC BRIEF (5 lines) ===\n{}\n\n=== VERIFIED SOLVER GROUND TRUTH (deterministic report) ===\n{}",
         truncate_chars(&transcript, 8000),
         brief,
-        truncate_chars(&report, 24000),
+        truncate_chars(report, 24000),
     );
     match provider.complete(&prompt) {
         Ok(polished) => {
@@ -1156,12 +1330,12 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
                 // foils/warrants/vetoes the body never mentioned. No fat
                 // appendix, no chopped Section 4.
                 let body = clean_truncate_chars(&stripped, 6500);
-                with_missing_delta(&body, &state.graph)
+                Ok(with_missing_delta(&body, &state.graph))
             } else {
-                capped_fallback_report(&report, state)
+                Err("polish reply was not usable prose (empty, reasoning-only, or Micro-DSL directives)".to_string())
             }
         }
-        Err(e) => { eprintln!("warning: finalize synthesis failed ({e}); using deterministic report"); capped_fallback_report(&report, state) }
+        Err(e) => Err(e),
     }
 }
 
@@ -1174,17 +1348,13 @@ fn session_finalize(args: &[String]) -> ExitCode {
     // over --target; agent-bundle prints the JSON bundle; auto resolves via
     // compilers::detect_output_format (recipe/gdd/slides/spec/decision).
     if let Some(format_raw) = flag_value(args, "--format") {
-        let format = match OutputFormat::parse(&format_raw) { Ok(f) => f, Err(e) => return fail(e) };
-        match format {
-            OutputFormat::AgentBundle => match serde_json::to_string_pretty(&compile_agent_bundle(graph)) {
-                Ok(s) => { println!("{s}"); return ExitCode::SUCCESS; }
-                Err(e) => return fail(e),
-            },
-            other => {
-                print!("{}", maybe_polish(args, &state, render_output_format(graph, &other)));
-                return ExitCode::SUCCESS;
-            }
+        let (format, compiled) = match compile_session_format(&state, &format_raw) { Ok(v) => v, Err(e) => return fail(e) };
+        if format == OutputFormat::AgentBundle {
+            println!("{compiled}");
+        } else {
+            print!("{}", maybe_polish(args, &state, compiled));
         }
+        return ExitCode::SUCCESS;
     }
     match target.as_str() {
         "human" => { print!("{}", maybe_polish(args, &state, compile_human_report(graph))); ExitCode::SUCCESS }

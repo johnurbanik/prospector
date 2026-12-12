@@ -109,8 +109,13 @@ pub struct ProbeResponse {
     #[serde(default)]
     pub target_node_ids: Vec<String>,
     pub choice: ExpandedChoice,
-    #[serde(default = "default_strength")]
-    pub strength: RelativeOddsBand,
+    /// Stated confidence band, when the answer actually carries one.
+    /// `None` for plain freeform prose: free-text answers must never
+    /// be badged with a fabricated `noticeable (3x)` strength.
+    /// Backwards-compatible: legacy JSON with a `strength` field
+    /// still deserializes to `Some(..)`; a missing field is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<RelativeOddsBand>,
     pub depends_condition: Option<String>,
     pub spike_question: Option<String>,
     pub bucket_allocation: Option<BucketAllocation>,
@@ -118,6 +123,3 @@ pub struct ProbeResponse {
     pub notes: String,
 }
 
-fn default_strength() -> RelativeOddsBand {
-    RelativeOddsBand::Noticeable3x
-}
