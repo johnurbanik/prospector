@@ -285,7 +285,7 @@ fn print_usage() {
            prospector compile <file.json> [--target human|agent] [--format <...>]\n\
            prospector check <file.json> [--json]      Unified feasibility / conflict / DSM / STNU check\n\
            prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock|openai-compat> [--model <m>] [--base-url <url>] [--api-key <k>] [--bundle <n>] [--tool-calling] [--thinking <off|minimal|low|medium|high|xhigh|max>] --out <state.json>\n\
-           prospector session step --state <state.json> --answer <text> --provider <...> [--model <m>] [--base-url <url>] [--bundle <n>] [--tool-calling] [--thinking <level>] [--final-turn|--no-questions]\n\
+           prospector session step --state <state.json> --answer <text|--answer -  (stdin, avoids shell $ expansion)> --provider <...> [--model <m>] [--base-url <url>] [--bundle <n>] [--tool-calling] [--thinking <level>] [--final-turn|--no-questions]\n\
            prospector session finalize --state <state.json> --target <human|agent|both> [--format <auto|recipe|shortlist|gdd|slides|spec|decision|agent-bundle|custom:...>] [--polish --provider <...>] [--brain-dir <path> --brain-scope <scope>] (on session init)\n\
            prospector brain list [--dir <path>] [--scope <scope>] [--json]\n\
            prospector brain resolve --scope <scope> [--dir <path>] [--json]\n\
@@ -481,13 +481,34 @@ pub(crate) fn builtin_domain_packs() -> Vec<DomainPack> {
 }
 
 fn load_state(path: &str) -> Result<ElicitationSessionState, String> {
+    // P0: honor the same cross-process `.lock` as the server so a read
+    // never races another process's atomic rename mid-flight.
+    let _lock = server::StateFileLock::acquire(std::path::Path::new(path));
     let content = fs::read_to_string(path).map_err(|e| format!("reading state '{path}': {e}"))?;
     serde_json::from_str::<ElicitationSessionState>(&content).map_err(|e| format!("parsing state '{path}': {e}"))
 }
 
 fn save_state(path: &str, state: &ElicitationSessionState) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-    fs::write(path, format!("{json}\n")).map_err(|e| format!("writing state '{path}': {e}"))
+    // P0: same `.lock` + atomic temp+rename as the server critical
+    // section. Revision was already bumped by apply_turn for steps;
+    // holding the file lock serializes this write against any live
+    // `serve`/`share` process (which reloads disk before its next
+    // revision check, so a CLI bump can never be silently overwritten).
+    let _lock = server::StateFileLock::acquire(std::path::Path::new(path));
+    server::write_session_file(std::path::Path::new(path), state)
+}
+
+/// PR #15: `--answer -` reads the answer from stdin (avoids shell
+/// variable expansion eating `$18,000`-style amounts, e.g. PowerShell).
+fn resolve_answer_arg(raw: String) -> Result<String, String> {
+    if raw == "-" {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).map_err(|e| format!("reading --answer - from stdin: {e}"))?;
+        Ok(buf.trim_end_matches(['\r', '\n']).to_string())
+    } else {
+        Ok(raw)
+    }
 }
 
 /// Build an LLM provider from CLI flags, falling back to session-stored
@@ -544,6 +565,7 @@ fn emit_selection(state: &ElicitationSessionState, turn: usize, state_path: &str
         "ignored_memory_ids": state.ignored_memory_ids,
         "brain_scope": state.brain_scope,
         "state": state_path,
+        "revision": state.revision,
     });
     match serde_json::to_string_pretty(&payload) {
         Ok(s) => { println!("{s}"); ExitCode::SUCCESS }
@@ -924,7 +946,8 @@ fn session_init(args: &[String]) -> ExitCode {
 
 fn session_step(args: &[String]) -> ExitCode {
     let Some(state_path) = flag_value(args, "--state") else { return fail("missing --state <state.json>"); };
-    let Some(answer) = flag_value(args, "--answer") else { return fail("missing --answer <text>"); };
+    let Some(answer_raw) = flag_value(args, "--answer") else { return fail("missing --answer <text> (or --answer - to read stdin)"); };
+    let answer = match resolve_answer_arg(answer_raw) { Ok(a) => a, Err(e) => return fail(e) };
     let mut state = match load_state(&state_path) { Ok(s) => s, Err(e) => return fail(e) };
     // Session-only chip ignores (`--ignore-memory-chip <id>`): applied
     // before the Turn-t prompt is built and persisted in state only;
@@ -970,7 +993,7 @@ use prospector_core::compilers::clean_truncate_chars;
 /// mixed into otherwise-good polished prose, so directive leakage can
 /// never reach the human document. Ordinary prose lines survive.
 fn strip_micro_dsl_lines(text: &str) -> String {
-    const TAGS: [&str; 9] = ["ARCHETYPE:", "DIM:", "FOIL:", "VETO:", "CAP:", "LEAD:", "REJECT:", "WARRANT:", "ASK:"];
+    const TAGS: [&str; 12] = ["ARCHETYPE:", "DIM:", "FOIL:", "VETO:", "CAP:", "COST:", "DRAW:", "INCOMPAT:", "LEAD:", "REJECT:", "WARRANT:", "ASK:"];
     text.lines()
         .filter(|line| {
             let t = line.trim().trim_start_matches(['#', '*', '-', '`', ' ']);
@@ -987,7 +1010,7 @@ fn tags_contains(t: &str, tags: &[&str]) -> bool { tags.iter().any(|tag| t.start
 /// rejected and fall back, never shipped as the human document).
 #[allow(dead_code)] // retained for the regression tests; maybe_polish strips instead
 fn looks_like_micro_dsl(text: &str) -> bool {
-    const TAGS: [&str; 9] = ["ARCHETYPE:", "DIM:", "FOIL:", "VETO:", "CAP:", "LEAD:", "REJECT:", "WARRANT:", "ASK:"];
+    const TAGS: [&str; 12] = ["ARCHETYPE:", "DIM:", "FOIL:", "VETO:", "CAP:", "COST:", "DRAW:", "INCOMPAT:", "LEAD:", "REJECT:", "WARRANT:", "ASK:"];
     let mut directive_lines = 0usize;
     let mut total_lines = 0usize;
     for line in text.lines() {
@@ -1104,7 +1127,7 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
     let requested = args.iter().any(|a| a == "--polish")
         || flag_value(args, "--provider").is_some()
         || flag_value(args, "--base-url").is_some();
-    if !requested { return clean_truncate_chars(&report, 8000); }
+    if !requested { return report; } // PR #15: deterministic exports are complete, never capped
     let fallback_provider = if state.provider.is_empty() { None } else { Some(state.provider.clone()) };
     let mut provider = match make_provider_tool(args, fallback_provider, state.model.clone(), state.base_url.clone(), state.tool_calling, state.pointwise, state.thinking.clone()) {
         Ok(p) => p,
@@ -1113,7 +1136,7 @@ fn maybe_polish(args: &[String], state: &ElicitationSessionState, report: String
     // Prose synthesis must never come back as tool_calls: tools off here
     // even when the elicitation turns used --tool-calling.
     provider.tool_calling = false;
-    if provider.kind_name() == "mock" { return clean_truncate_chars(&report, 8000); }
+    if provider.kind_name() == "mock" { return report; }
     let diag = WorkspaceSolver::new().analyze(&state.graph);
     let brief = build_solver_brief(state, &diag);
     let transcript = session_transcript(state);
@@ -1239,7 +1262,7 @@ fn emit_compiled(graph: &ProspectGraph, target: &str, format_raw: Option<String>
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_micro_dsl, missing_facts_delta, sample_hardware_graph, strip_micro_dsl_lines, strip_outer_code_fence, usable_polish_body, with_missing_delta};
+    use super::{looks_like_micro_dsl, maybe_polish, missing_facts_delta, resolve_answer_arg, sample_hardware_graph, strip_micro_dsl_lines, strip_outer_code_fence, usable_polish_body, with_missing_delta};
     use prospector_core::compilers::clean_truncate_chars;
 
     #[test]
@@ -1296,6 +1319,23 @@ mod tests {
     fn micro_dsl_polish_reply_is_rejected_p1_4() {
         assert!(looks_like_micro_dsl("ASK: why?\nVETO: no x\nCAP: budget <= 3 USD HARD"));
         assert!(!looks_like_micro_dsl("# Spec\n## 1. Primary\nComplete prose here."));
+    }
+
+    #[test]
+    fn answer_arg_passthrough_preserves_dollar_amounts_pr15() {
+        // `--answer -` reads stdin (see resolve_answer_arg); a literal
+        // amount passed through stdin-safe quoting arrives intact.
+        assert_eq!(resolve_answer_arg("the cap is $18,000".to_string()).unwrap(), "the cap is $18,000");
+        assert_eq!(resolve_answer_arg("plain answer".to_string()).unwrap(), "plain answer");
+    }
+
+    #[test]
+    fn deterministic_finalize_is_not_capped_at_8000_pr15() {
+        let state = prospector_core::elicitation::ElicitationSessionState::new(sample_hardware_graph(), "goal");
+        let long = format!("# Spec\n{}", "filler sentence with enough words to matter. ".repeat(400));
+        assert!(long.chars().count() > 8000);
+        let out = maybe_polish(&[], &state, long.clone());
+        assert_eq!(out, long, "unrequested deterministic export must be complete");
     }
 
     #[test]

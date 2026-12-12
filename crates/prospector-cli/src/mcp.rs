@@ -608,6 +608,8 @@ fn session_payload(session_id: String, state: &ElicitationSessionState) -> Value
         "diagnostics_issues": issues,
         "feasible": state.diagnostics.as_ref().map(|d| d.feasible),
         "diagnostics": state.diagnostics,
+        "revision": state.revision,
+        "guest_proposals": state.guest_proposals,
         "memory_chips": state.active_memory_chips,
         "ignored_memory_ids": state.ignored_memory_ids,
         "brain_scope": state.brain_scope,
@@ -711,13 +713,14 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_session_step",
-            "description": "Answer the pending probe of an elicitation session (by session_id, or by round-tripping the returned state) and get the next probe bundle.",
+            "description": "Answer the pending probe of an elicitation session and get the next probe bundle. You MUST identify the session either by session_id (returned by prospect_session_init, kept in-process by this MCP server) OR by round-tripping the inline state object returned by init/step (for stateless clients) \u{2014} one of the two is required, in addition to answer.",
             "inputSchema": {
                 "type": "object",
                 "required": ["answer"],
+                "anyOf": [{"required": ["session_id"]}, {"required": ["state"]}],
                 "properties": {
-                    "session_id": {"type": "string"},
-                    "state": {"type": "object", "description": "ElicitationSessionState returned by init/step (for stateless clients)."},
+                    "session_id": {"type": "string", "description": "session_id from prospect_session_init. Provide session_id OR state (exactly one identification path is required)."},
+                    "state": {"type": "object", "description": "ElicitationSessionState returned by init/step (for stateless clients). Provide state OR session_id."},
                     "answer": {"type": "string"},
                     "provider": {"type": "string"},
                     "model": {"type": "string"},
@@ -733,9 +736,10 @@ fn tool_definitions() -> Vec<Value> {
             "description": "Finalize an elicitation session: compile its graph to a human report (optionally --format spec|recipe|shortlist|gdd|slides|decision|custom:...) or the agent-bundle JSON.",
             "inputSchema": {
                 "type": "object",
+                "anyOf": [{"required": ["session_id"]}, {"required": ["state"]}],
                 "properties": {
-                    "session_id": {"type": "string"},
-                    "state": {"type": "object"},
+                    "session_id": {"type": "string", "description": "session_id from prospect_session_init/step. Provide session_id OR state."},
+                    "state": {"type": "object", "description": "ElicitationSessionState returned by init/step. Provide state OR session_id."},
                     "target": {"type": "string", "enum": ["human", "agent"]},
                     "format": {"type": "string"},
                 },
@@ -780,6 +784,20 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing tool {expected} in {names:?}");
         }
+    }
+
+    #[test]
+    fn session_step_schema_documents_session_id_or_state_anyof_pr15() {
+        let defs = tool_definitions();
+        let step = defs.iter().find(|t| t["name"] == "prospect_session_step").expect("step tool");
+        let schema = &step["inputSchema"];
+        let anyof = schema.get("anyOf").and_then(|v| v.as_array()).expect("anyOf session_id|state required");
+        assert!(anyof.iter().any(|a| a.get("required").and_then(|r| r.as_array()).is_some_and(|r| r.len() == 1 && r[0] == "session_id")), "{schema}");
+        assert!(anyof.iter().any(|a| a.get("required").and_then(|r| r.as_array()).is_some_and(|r| r.len() == 1 && r[0] == "state")), "{schema}");
+        assert!(schema["properties"]["session_id"]["description"].as_str().is_some_and(|d| d.contains("session_id OR state")));
+        assert!(schema["properties"]["state"]["description"].as_str().is_some_and(|d| d.contains("state OR session_id")));
+        let fin = defs.iter().find(|t| t["name"] == "prospect_session_finalize").expect("finalize tool");
+        assert!(fin["inputSchema"].get("anyOf").is_some(), "finalize schema: {}", fin["inputSchema"]);
     }
 
     #[test]

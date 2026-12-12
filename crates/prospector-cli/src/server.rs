@@ -32,12 +32,17 @@ use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prospector_core::compilers::{OutputFormat, compile_agent_bundle, render_output_format};
-use prospector_core::models::ProspectGraph;
-use prospector_core::workspace_solver::WorkspaceSolver;
+use prospector_core::elicitation::{
+    ElicitationSessionState, GuestProposal, ProbeCard, SessionTurn, classify_answer_choice,
+    refresh_session,
+};
+use prospector_core::epistemic::{ExpandedChoice, ProbeResponse, RelativeOddsBand};
+use prospector_core::models::{DecisionStatus, ProspectGraph};
+use prospector_core::workspace_solver::{WorkspaceSolver, refresh_border_label};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -93,7 +98,32 @@ struct Shared {
     /// Actual bound port (after ephemeral-port resolution), used to
     /// validate `Host`/`Origin` headers in Local mode.
     bound_port: u16,
+    /// PR #15 unified session: when `serve` was pointed at a
+    /// `state.json` envelope, the full session lives here and is
+    /// persisted back atomically on every workspace mutation.
+    session: Mutex<Option<ElicitationSessionState>>,
+    state_path: Option<PathBuf>,
+    /// Monotonic graph revision (mirrors `session.revision` when
+    /// session-backed; in-memory only for raw-graph serving).
+    revision: AtomicU64,
+    /// Active tunnel kind (`cloudflared`/...), `None` = local loopback.
+    tunnel: Option<String>,
+    proposal_counter: AtomicU64,
+    guest_proposals: Mutex<Vec<GuestProposal>>,
+    /// PR #15 P0: THE single in-process critical section serializing
+    /// reload-check-mutate-persist for every workspace/proposal write
+    /// (and disk-synced reads). Held together with the cross-process
+    /// `.lock` file guard — revision check and write can never split
+    /// across two lock acquisitions again.
+    mutation_lock: Mutex<()>,
+    /// Per-token/IP proposal submission timestamps for rate limiting.
+    proposal_rate: Mutex<BTreeMap<String, Vec<Instant>>>,
 }
+
+pub(crate) const MAX_PENDING_PROPOSALS: usize = 64;
+pub(crate) const MAX_TOTAL_PROPOSALS: usize = 500;
+pub(crate) const PROPOSAL_RATE_LIMIT: usize = 15;
+pub(crate) const PROPOSAL_RATE_WINDOW: Duration = Duration::from_secs(60);
 
 struct ServerConfig {
     host: String,
@@ -102,6 +132,8 @@ struct ServerConfig {
     token: Option<String>,
     graph: ProspectGraph,
     tunnel: Option<String>,
+    session: Option<ElicitationSessionState>,
+    state_path: Option<PathBuf>,
 }
 
 /// Generate a random 128-bit capability token (32 hex chars) from OS
@@ -155,6 +187,91 @@ fn ct_token_eq(a: &str, b: &str) -> bool {
 // ---------------------------------------------------------------------------
 // CLI entry: `prospector serve` / `prospector share`
 // ---------------------------------------------------------------------------
+
+/// Load a workspace file as either a full session envelope (preferred
+/// when the JSON carries a `graph` field) or a bare ProspectGraph.
+/// Returns `(graph, session, state_path)`; session-backed loads keep
+/// the path for atomic write-back.
+fn load_workspace_file(path: &std::path::Path) -> Result<(ProspectGraph, Option<ElicitationSessionState>, Option<PathBuf>), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading workspace '{}': {e}", path.display()))?;
+    if let Ok(session) = serde_json::from_str::<ElicitationSessionState>(&text) {
+        let graph = session.graph.clone();
+        return Ok((graph, Some(session), Some(path.to_path_buf())));
+    }
+    let graph = serde_json::from_str::<ProspectGraph>(&text)
+        .map_err(|e| format!("parsing workspace '{}': {e}", path.display()))?;
+    Ok((graph, None, None))
+}
+
+/// Cross-process advisory lock on `<state_path>.lock` (PR #15 P0):
+/// shared by every `serve`/`share` server process and by the CLI
+/// `session step`/`finalize` save/load paths, so two processes can
+/// never interleave a read-modify-write of `state.json`. Acquisition
+/// spins briefly, breaks locks stale for >30s (crashed holders), and
+/// times out to unlocked after 10s rather than deadlocking forever
+/// (the in-process mutex still serializes within one process).
+pub(crate) struct StateFileLock {
+    path: Option<PathBuf>,
+}
+
+impl StateFileLock {
+    pub(crate) fn acquire(target: &std::path::Path) -> Self {
+        let lock_path = PathBuf::from(format!("{}.lock", target.display()));
+        let started = Instant::now();
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                Ok(_file) => return Self { path: Some(lock_path) },
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&lock_path)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 30));
+                    if stale {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if started.elapsed() > Duration::from_secs(10) {
+                        return Self { path: None };
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return Self { path: None },
+            }
+        }
+    }
+
+    fn for_shared(shared: &Shared) -> Self {
+        match &shared.state_path {
+            Some(p) => Self::acquire(p),
+            None => Self { path: None },
+        }
+    }
+}
+
+impl Drop for StateFileLock {
+    fn drop(&mut self) {
+        if let Some(p) = &self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Atomically persist a session envelope: write a sibling temp file,
+/// then rename over the destination (with a Windows remove-retry).
+pub(crate) fn write_session_file(path: &std::path::Path, session: &ElicitationSessionState) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(session).map_err(|e| format!("serializing session: {e}"))?;
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::write(&tmp, format!("{json}\n"))
+        .map_err(|e| format!("writing session temp '{}': {e}", tmp.display()))?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+                .map_err(|e| format!("persisting session '{}': {e}", path.display()))
+        }
+    }
+}
 
 fn parse_server_args(
     args: &[String],
@@ -221,14 +338,16 @@ fn parse_server_args(
         ));
     }
 
-    let graph = match &workspace {
+    // PR #15: `serve <file>` accepts BOTH a raw ProspectGraph JSON and
+    // a full ElicitationSessionState envelope (`state.json` with
+    // pending probes / turn history / revision / proposals); the
+    // envelope is kept whole so Studio edits persist back into it.
+    let (graph, session, state_path) = match &workspace {
         Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("reading workspace '{}': {e}", path.display()))?;
-            serde_json::from_str::<ProspectGraph>(&text)
-                .map_err(|e| format!("parsing workspace '{}': {e}", path.display()))?
+            let (g, s, p) = load_workspace_file(path)?;
+            (g, s, p)
         }
-        None => crate::sample_check_graph(),
+        None => (crate::sample_check_graph(), None, None),
     };
 
     let tunnel = match tunnel.as_deref().map(str::trim) {
@@ -257,7 +376,7 @@ fn parse_server_args(
 
     Ok((
         workspace,
-        ServerConfig { host, port, mode, token, graph, tunnel },
+        ServerConfig { host, port, mode, token, graph, tunnel, session, state_path },
     ))
 }
 
@@ -427,11 +546,21 @@ fn run_server(config: &ServerConfig) -> Result<(), String> {
         let _ = std::io::stdout().flush();
     }
 
+    let initial_revision = config.session.as_ref().map_or(0, |s| s.revision);
+    let initial_proposals = config.session.as_ref().map_or_else(Vec::new, |s| s.guest_proposals.clone());
     let shared = Arc::new(Shared {
         graph: Mutex::new(config.graph.clone()),
         mode: config.mode,
         token: config.token.clone(),
         bound_port,
+        session: Mutex::new(config.session.clone()),
+        state_path: config.state_path.clone(),
+        revision: AtomicU64::new(initial_revision),
+        tunnel: config.tunnel.clone(),
+        proposal_counter: AtomicU64::new(0),
+        guest_proposals: Mutex::new(initial_proposals),
+        mutation_lock: Mutex::new(()),
+        proposal_rate: Mutex::new(BTreeMap::new()),
     });
 
     // Cap concurrent connections so a flood of slow/stalled clients cannot
@@ -853,10 +982,11 @@ fn token_valid(req: &Request, shared: &Shared) -> bool {
     }
 }
 
-fn studio_html(mode: ShareMode, token: Option<&str>) -> Vec<u8> {
+fn studio_html(mode: ShareMode, token: Option<&str>, tunnel: Option<&str>) -> Vec<u8> {
     let mode_js = serde_json::to_string(mode.name()).unwrap_or_else(|_| "\"local\"".to_string());
     let token_js = token.map_or_else(|| "\"\"".to_string(), |t| serde_json::to_string(t).unwrap_or_else(|_| "\"\"".to_string()));
-    let inject = format!("window.PROSPECTOR_SHARE_MODE = {mode_js}; window.PROSPECTOR_SHARE_TOKEN = {token_js};");
+    let tunnel_js = tunnel.map_or_else(|| "\"\"".to_string(), |t| serde_json::to_string(t).unwrap_or_else(|_| "\"\"".to_string()));
+    let inject = format!("window.PROSPECTOR_SHARE_MODE = {mode_js}; window.PROSPECTOR_SHARE_TOKEN = {token_js}; window.PROSPECTOR_TUNNEL = {tunnel_js};");
     STUDIO_HTML.replace("/*__PROSPECTOR_SHARE__*/", &inject).into_bytes()
 }
 
@@ -916,6 +1046,221 @@ fn has_json_content_type(req: &Request) -> bool {
         .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("application/json"))
 }
 
+fn workspace_revision(shared: &Shared) -> u64 {
+    shared.revision.load(Ordering::SeqCst)
+}
+
+fn tunnel_info(shared: &Shared) -> serde_json::Value {
+    let active = shared.tunnel.is_some();
+    serde_json::json!({
+        "active": active,
+        "tunnel": shared.tunnel,
+        "badge": if active { "ephemeral tunnel" } else { "local loopback" },
+    })
+}
+
+/// Persist the current graph (+ proposal queue snapshot) after a
+/// mutation. Session-backed servers write the whole envelope
+/// atomically and bump/return the revision; raw-graph servers only
+/// advance the in-memory revision guard. `bump=false` persists the
+/// proposal queue without invalidating a host's held revision.
+fn persist_workspace(shared: &Shared, graph: &ProspectGraph, proposals: Vec<GuestProposal>, bump: bool) -> Result<u64, String> {
+    let Some(path) = &shared.state_path else {
+        if bump {
+            return Ok(shared.revision.fetch_add(1, Ordering::SeqCst) + 1);
+        }
+        return Ok(workspace_revision(shared));
+    };
+    let mut guard = shared.session.lock().map_err(|_| "session lock poisoned".to_string())?;
+    let Some(sess) = guard.as_mut() else {
+        if bump { return Ok(shared.revision.fetch_add(1, Ordering::SeqCst) + 1); }
+        return Ok(workspace_revision(shared));
+    };
+    sess.graph = graph.clone();
+    sess.guest_proposals = proposals;
+    if bump { sess.bump_revision(); }
+    let rev = sess.revision;
+    write_session_file(path, sess)?;
+    shared.revision.store(rev, Ordering::SeqCst);
+    Ok(rev)
+}
+
+/// Reload session/graph/proposals from disk when an external writer
+/// (CLI `session step`, a second server process) advanced the file.
+/// Caller MUST hold `mutation_lock` (via [`lock_workspace`]). A higher
+/// disk revision is adopted wholesale; an equal revision merges the
+/// proposal queue disk-first (cross-process guest proposals written
+/// with `bump=false` share the revision but not the queue). Lower
+/// disk revisions are ignored (this process is ahead).
+fn reload_from_disk(shared: &Shared) {
+    let Some(path) = &shared.state_path else { return };
+    let Ok((disk_graph, Some(disk_sess), _)) = load_workspace_file(path) else { return };
+    let current = workspace_revision(shared);
+    if disk_sess.revision > current {
+        if let Ok(mut g) = shared.graph.lock() { *g = disk_graph; }
+        if let Ok(mut s) = shared.session.lock() { *s = Some(disk_sess.clone()); }
+        if let Ok(mut q) = shared.guest_proposals.lock() { *q = disk_sess.guest_proposals.clone(); }
+        shared.revision.store(disk_sess.revision, Ordering::SeqCst);
+    } else if disk_sess.revision == current {
+        let mut merged = disk_sess.guest_proposals.clone();
+        if let Ok(q) = shared.guest_proposals.lock() {
+            for p in q.iter() {
+                if !merged.iter().any(|x| x.id == p.id) { merged.push(p.clone()); }
+            }
+        }
+        if let Ok(mut q) = shared.guest_proposals.lock() { *q = merged.clone(); }
+        if let Ok(mut s) = shared.session.lock()
+            && let Some(sess) = s.as_mut()
+        {
+            sess.guest_proposals = merged;
+        }
+    }
+}
+
+struct MutationGuard<'a> {
+    _mutex: MutexGuard<'a, ()>,
+    _file: StateFileLock,
+}
+
+/// THE single critical section (P0/P1-1): in-process mutex + cross-
+/// process `.lock` file + disk reload, held across revision check,
+/// mutation and atomic persist. Every workspace/proposal write — and
+/// every disk-synced read — goes through here exactly once.
+fn lock_workspace(shared: &Shared) -> Result<MutationGuard<'_>, String> {
+    let mutex = shared.mutation_lock.lock().map_err(|_| "workspace lock poisoned".to_string())?;
+    let file = StateFileLock::for_shared(shared);
+    reload_from_disk(shared);
+    Ok(MutationGuard { _mutex: mutex, _file: file })
+}
+
+/// Rate-window check (pure core of the proposal rate limiter): prune
+/// timestamps older than the window, then allow+record if under limit.
+fn rate_window_allows(times: &mut Vec<Instant>, now: Instant, limit: usize, window: Duration) -> bool {
+    times.retain(|t| now.saturating_duration_since(*t) < window);
+    if times.len() >= limit { return false; }
+    times.push(now);
+    true
+}
+
+fn pending_proposal_count(queue: &[GuestProposal]) -> usize {
+    queue.iter().filter(|p| p.status == "pending").count()
+}
+
+/// Evict oldest DECIDED proposals until the queue is under the total
+/// cap, so decided history can never permanently lock up submissions.
+fn evict_oldest_decided(queue: &mut Vec<GuestProposal>) {
+    while queue.len() >= MAX_TOTAL_PROPOSALS {
+        match queue.iter().position(|p| p.status != "pending") {
+            Some(pos) => { queue.remove(pos); }
+            None => break,
+        }
+    }
+}
+
+fn proposals_snapshot(shared: &Shared) -> Vec<GuestProposal> {
+    shared.guest_proposals.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn probe_card_public(card: &ProbeCard) -> serde_json::Value {
+    serde_json::json!({
+        "id": card.id,
+        "kind": card.kind,
+        "question": card.question,
+        "natural_question": card.natural_question,
+        "option_a_label": card.option_a_label,
+        "option_b_label": card.option_b_label,
+        "expanded_options": card.expanded_options,
+        "target_ids": card.target_ids,
+        "target_dimension": card.target_dimension,
+    })
+}
+
+/// The unified workspace payload (PR #15): graph (mode-scoped) +
+/// session extras — pending probes, turn history, guest proposals,
+/// revision and tunnel badge — so Studio, guests, CLI and MCP all read
+/// ONE revisioned session instead of diverging snapshots.
+fn workspace_payload(shared: &Shared, graph: &ProspectGraph) -> serde_json::Value {
+    let (pending, turns, session_value) = match shared.session.lock() {
+        Ok(guard) => match &*guard {
+            Some(sess) => (
+                sess.pending_probes(),
+                sess.turn_history.clone(),
+                serde_json::to_value(sess).unwrap_or(serde_json::Value::Null),
+            ),
+            None => (Vec::new(), Vec::new(), serde_json::Value::Null),
+        },
+        Err(_) => (Vec::new(), Vec::new(), serde_json::Value::Null),
+    };
+    let revision = workspace_revision(shared);
+    let tunnel = tunnel_info(shared);
+    match shared.mode {
+        ShareMode::Soka => {
+            let mut v = soka_projection(graph);
+            if let serde_json::Value::Object(map) = &mut v {
+                map.insert("revision".to_string(), serde_json::json!(revision));
+                map.insert("tunnel".to_string(), tunnel);
+            }
+            v
+        }
+        ShareMode::GrillUs => {
+            let mut v = grill_us_projection(graph);
+            if let serde_json::Value::Object(map) = &mut v {
+                map.insert("pending_probes".to_string(), serde_json::json!(pending.iter().map(probe_card_public).collect::<Vec<_>>()));
+                // Guest turn history: structure only (no host answer text).
+                let turns_public: Vec<serde_json::Value> = turns.iter().map(|t| serde_json::json!({
+                    "turn": t.turn, "probe_id": t.probe_id, "probe_ids": t.probe_ids, "probe_kind": t.probe_kind,
+                })).collect();
+                map.insert("turn_history".to_string(), serde_json::json!(turns_public));
+                map.insert("revision".to_string(), serde_json::json!(revision));
+                map.insert("tunnel".to_string(), tunnel);
+            }
+            v
+        }
+        ShareMode::Local | ShareMode::Canvas => {
+            let graph_value = serde_json::to_value(graph).unwrap_or(serde_json::Value::Null);
+            serde_json::json!({
+                "graph": graph_value,
+                "session": session_value,
+                "pending_probes": pending,
+                "turn_history": turns,
+                "guest_proposals": proposals_snapshot(shared),
+                "revision": revision,
+                "tunnel": tunnel,
+                "mode": shared.mode.name(),
+            })
+        }
+    }
+}
+
+/// Validate/size-bound one guest proposal body (PR #15): non-empty
+/// answer, bounded scalar fields, no unbounded free-form payloads.
+fn parse_guest_proposal_body(value: &serde_json::Value, id: String, revision: u64) -> Result<GuestProposal, String> {
+    let obj = value.as_object().ok_or("guest proposal must be a JSON object")?;
+    let answer_raw = obj.get("answer").or_else(|| obj.get("text")).and_then(|v| v.as_str()).unwrap_or("");
+    let answer = answer_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if answer.is_empty() { return Err("guest proposal requires a non-empty 'answer'".to_string()); }
+    if answer.chars().count() > 2000 { return Err("guest proposal 'answer' exceeds 2000 characters".to_string()); }
+    let bounded = |key: &str, max: usize| -> Result<Option<String>, String> {
+        match obj.get(key).and_then(|v| v.as_str()) {
+            None => Ok(None),
+            Some(s) => {
+                let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                if s.chars().count() > max { Err(format!("guest proposal '{key}' exceeds {max} characters")) } else { Ok((!s.is_empty()).then_some(s)) }
+            }
+        }
+    };
+    Ok(GuestProposal {
+        id,
+        probe_id: bounded("probe_id", 200)?,
+        decision_id: bounded("decision_id", 200)?,
+        answer,
+        choice: bounded("choice", 200)?,
+        proposer: bounded("proposer", 120)?,
+        status: "pending".to_string(),
+        submitted_at_revision: revision,
+    })
+}
+
 fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
     let method = req.method.as_str();
     let path = req.path.as_str();
@@ -949,7 +1294,7 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
                 return error_json(405, "method not allowed");
             }
             if ct_token_eq(token_part, expected) {
-                return (200, "text/html; charset=utf-8", studio_html(shared.mode, shared.token.as_deref()));
+                return (200, "text/html; charset=utf-8", studio_html(shared.mode, shared.token.as_deref(), shared.tunnel.as_deref()));
             }
             return error_json(403, "invalid or missing capability token");
         }
@@ -964,7 +1309,7 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
     // CSRF / media-type guards on every POST route: JSON Content-Type is
     // required in all modes; in Local mode a present Origin must also be
     // this server's own origin (cross-origin browser POSTs get 403).
-    if method == "POST" && matches!(path, "/api/graph" | "/api/analyze" | "/api/compile") {
+    if method == "POST" && (matches!(path, "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals") || path.starts_with("/api/guest-proposals/")) {
         if shared.mode == ShareMode::Local && !origin_allowed(req, shared) {
             return error_json(403, "cross-origin POST rejected in local mode");
         }
@@ -973,8 +1318,22 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
         }
     }
 
+    // PR #15 proposal decisions: POST /api/guest-proposals/<id>/<accept|reject>
+    // plus POST /api/guest-proposals/clear-decided (host housekeeping).
+    if method == "POST" && path.starts_with("/api/guest-proposals/") {
+        let rest = &path["/api/guest-proposals/".len()..];
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() == 1 && parts[0] == "clear-decided" {
+            return post_clear_decided_proposals(shared);
+        }
+        if parts.len() == 2 && matches!(parts[1], "accept" | "reject") {
+            return post_guest_proposal_decision(shared, parts[0], parts[1] == "accept");
+        }
+        return error_json(404, "not found");
+    }
+
     match path {
-        "/" if is_get => (200, "text/html; charset=utf-8", studio_html(shared.mode, shared.token.as_deref())),
+        "/" if is_get => (200, "text/html; charset=utf-8", studio_html(shared.mode, shared.token.as_deref(), shared.tunnel.as_deref())),
         "/api/health" if is_get => {
             let graph = shared.graph.lock().map(|g| g.id.clone()).unwrap_or_default();
             (
@@ -988,6 +1347,8 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
                     "sharing": shared.mode.is_share(),
                     "workspace_id": graph,
                     "token_required": shared.token.is_some(),
+                    "revision": workspace_revision(shared),
+                    "tunnel": tunnel_info(shared),
                 })),
             )
         }
@@ -997,6 +1358,8 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
             json_bytes(&serde_json::json!({"domains": crate::builtin_domain_packs()})),
         ),
         "/api/graph" if is_get => {
+            // P0: disk-synced read (external CLI/server writes visible now).
+            let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
             let graph = shared.graph.lock().map(|g| g.clone());
             match graph {
                 Ok(g) => {
@@ -1015,10 +1378,28 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
                 Err(_) => error_json(500, "workspace lock poisoned"),
             }
         }
+        "/api/workspace" if is_get => {
+            let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+            let graph = shared.graph.lock().map(|g| g.clone());
+            match graph {
+                Ok(g) => (200, "application/json", json_bytes(&workspace_payload(shared, &g))),
+                Err(_) => error_json(500, "workspace lock poisoned"),
+            }
+        }
+        "/api/workspace" if method == "POST" => post_workspace(req, shared),
+        "/api/guest-proposals" if is_get => {
+            if matches!(shared.mode, ShareMode::Local | ShareMode::Canvas) {
+                let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+                (200, "application/json", json_bytes(&serde_json::json!({"guest_proposals": proposals_snapshot(shared), "revision": workspace_revision(shared)})))
+            } else {
+                error_json(403, "the proposal queue is host-only (facilitator review)")
+            }
+        }
+        "/api/guest-proposals" if method == "POST" => post_guest_proposal(req, shared),
         "/api/graph" if method == "POST" => post_graph(req, shared),
         "/api/analyze" if method == "POST" => post_analyze(req, shared),
         "/api/compile" if method == "POST" => post_compile(req, shared),
-        "/api/health" | "/api/domains" | "/api/graph" | "/api/analyze" | "/api/compile" => {
+        "/api/health" | "/api/domains" | "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals" => {
             error_json(405, "method not allowed")
         }
         _ => error_json(404, "not found"),
@@ -1049,7 +1430,12 @@ fn graph_from_value(value: &serde_json::Value) -> Result<ProspectGraph, String> 
     } else {
         value.clone()
     };
-    serde_json::from_value::<ProspectGraph>(candidate).map_err(|e| e.to_string())
+    let mut graph: ProspectGraph = serde_json::from_value(candidate).map_err(|e| e.to_string())?;
+    // P2-1: canonicalize any stale "<= <old>" border labels on ingest.
+    for b in &mut graph.resource_borders {
+        b.label = refresh_border_label(&b.label, b.ceiling, b.ceiling);
+    }
+    Ok(graph)
 }
 
 fn diagnostics_with_graph(graph: &ProspectGraph) -> serde_json::Value {
@@ -1170,6 +1556,322 @@ fn soka_projection(g: &ProspectGraph) -> serde_json::Value {
     })
 }
 
+/// PR #15 revisioned workspace write: `POST /api/workspace` with
+/// `{graph, revision}` (or a bare graph + `X-Prospector-Revision`).
+/// A stale revision is a 409 — never a silent overwrite of newer work.
+/// P0: revision check, mutation and persist happen inside ONE critical
+/// section (mutation mutex + cross-process `.lock` + disk reload), so
+/// N concurrent writers at the same revision yield exactly one 200.
+fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    if !shared.mode.allows_graph_mutation() {
+        return error_json(403, &format!("mode '{}' is read-only: guests submit proposals via POST /api/guest-proposals instead", shared.mode.name()));
+    }
+    let text = match std::str::from_utf8(&req.body) {
+        Ok(t) => t,
+        Err(_) => return error_json(400, "request body is not valid UTF-8"),
+    };
+    let value: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => return error_json(400, &format!("invalid JSON body: {e}")),
+    };
+    let (graph_value, expected): (serde_json::Value, Option<u64>) = if value.get("graph").is_some() && value.get("modules").is_none() {
+        let exp = value.get("revision").or_else(|| value.get("expected_revision")).or_else(|| value.get("base_revision")).and_then(|v| v.as_u64());
+        (value.get("graph").cloned().unwrap_or(serde_json::Value::Null), exp)
+    } else {
+        let exp = req.headers.get("x-prospector-revision").and_then(|v| v.trim().parse::<u64>().ok());
+        (value.clone(), exp)
+    };
+    let mut graph: ProspectGraph = match serde_json::from_value(graph_value) {
+        Ok(g) => g,
+        Err(e) => return error_json(400, &format!("invalid ProspectGraph: {e}")),
+    };
+    for b in &mut graph.resource_borders {
+        b.label = refresh_border_label(&b.label, b.ceiling, b.ceiling);
+    }
+    // Single critical section: disk reload -> revision check -> mutate
+    // -> persist. The guard lives until this handler returns.
+    let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+    let current = workspace_revision(shared);
+    if let Some(exp) = expected && exp != current {
+        return (409, "application/json", json_bytes(&serde_json::json!({
+            "error": format!("stale revision {exp}: workspace is at revision {current} (re-load before writing)"),
+            "revision": current,
+        })));
+    }
+    {
+        let mut slot = match shared.graph.lock() { Ok(g) => g, Err(_) => return error_json(500, "workspace lock poisoned") };
+        *slot = graph.clone();
+    }
+    let revision = match persist_workspace(shared, &graph, proposals_snapshot(shared), true) {
+        Ok(r) => r,
+        Err(e) => return error_json(500, &format!("persisting workspace: {e}")),
+    };
+    let mut payload = diagnostics_with_graph(&graph);
+    if let serde_json::Value::Object(map) = &mut payload {
+        map.insert("revision".to_string(), serde_json::json!(revision));
+        map.insert("guest_proposals".to_string(), serde_json::json!(proposals_snapshot(shared)));
+        map.insert("tunnel".to_string(), tunnel_info(shared));
+        if let Ok(guard) = shared.session.lock()
+            && let Some(sess) = &*guard
+        {
+            map.insert("pending_probes".to_string(), serde_json::json!(sess.pending_probes()));
+            map.insert("turn_history".to_string(), serde_json::json!(sess.turn_history));
+        }
+    }
+    (200, "application/json", json_bytes(&payload))
+}
+
+/// PR #15 safe guest proposal intake: token-scoped (share modes),
+/// CSRF-guarded (route), size-bounded (body cap + field caps),
+/// queued ONLY — host state is never mutated here.
+fn post_guest_proposal(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    // P1-4: soka guests are blinded mirrors — they may NOT submit proposals.
+    if shared.mode == ShareMode::Soka {
+        return error_json(403, "soka guests cannot submit proposals (grill-us guests and the host may)");
+    }
+    let text = match std::str::from_utf8(&req.body) {
+        Ok(t) => t,
+        Err(_) => return error_json(400, "request body is not valid UTF-8"),
+    };
+    let value: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => return error_json(400, &format!("invalid JSON body: {e}")),
+    };
+    // P0/P1-4: disk-sync first (another process's proposals are visible
+    // and preserved), then rate-limit, then pending/total caps with
+    // decided-eviction — all inside the single critical section.
+    let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+    let rate_key = presented_token(req).unwrap_or_else(|| "local-host".to_string());
+    {
+        let mut rates = match shared.proposal_rate.lock() { Ok(r) => r, Err(_) => return error_json(500, "rate limiter lock poisoned") };
+        let times = rates.entry(rate_key).or_default();
+        if !rate_window_allows(times, Instant::now(), PROPOSAL_RATE_LIMIT, PROPOSAL_RATE_WINDOW) {
+            return (429, "application/json", json_bytes(&serde_json::json!({"error": format!("guest proposal rate limit exceeded (max {} per {}s per token)", PROPOSAL_RATE_LIMIT, PROPOSAL_RATE_WINDOW.as_secs())})));
+        }
+    }
+    let n = shared.proposal_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    let id = format!("gp-{n}-{}", &mint_capability_token()[..6]);
+    let proposal = match parse_guest_proposal_body(&value, id, workspace_revision(shared)) {
+        Ok(p) => p,
+        Err(e) => return error_json(400, &e),
+    };
+    {
+        let mut queue = match shared.guest_proposals.lock() { Ok(q) => q, Err(_) => return error_json(500, "proposal queue lock poisoned") };
+        evict_oldest_decided(&mut queue);
+        if pending_proposal_count(&queue) >= MAX_PENDING_PROPOSALS {
+            return error_json(409, &format!("guest proposal pending cap reached ({MAX_PENDING_PROPOSALS} pending; facilitator must accept/reject or clear decided items)"));
+        }
+        queue.push(proposal.clone());
+    }
+    // Persist the queue into the session envelope WITHOUT a revision
+    // bump (the graph did not change; a host mid-edit must not 409).
+    if shared.state_path.is_some()
+        && let Ok(g) = shared.graph.lock().map(|g| g.clone())
+    {
+        let _ = persist_workspace(shared, &g, proposals_snapshot(shared), false);
+    }
+    (201, "application/json", json_bytes(&serde_json::json!({
+        "proposal": proposal,
+        "queued": true,
+        "revision": workspace_revision(shared),
+    })))
+}
+
+fn apply_proposal_to_graph(graph: &mut ProspectGraph, proposal: &GuestProposal, pending: Option<&ProbeCard>) {
+    // Decision-targeted proposals select the matched candidate.
+    if let Some(decision_id) = &proposal.decision_id {
+        let wanted: Vec<String> = [proposal.choice.clone(), Some(proposal.answer.clone())].into_iter().flatten().collect();
+        for module in &mut graph.modules {
+            for dec in &mut module.decisions {
+                if &dec.id == decision_id
+                    && let Some(cand) = wanted.iter().flat_map(|w| dec.candidates.iter().find(|c| c.eq_ignore_ascii_case(w)).cloned()).next()
+                {
+                    dec.selected = Some(cand);
+                    dec.status = DecisionStatus::Tentative;
+                }
+            }
+        }
+        return;
+    }
+    // `dim=opt` structured choices lock that literal when valid.
+    if let Some(choice) = &proposal.choice
+        && let Some((dim, opt)) = choice.split_once('=')
+        && graph.morphology.as_ref().is_some_and(|f| f.dimensions.iter().any(|d| d.id == dim && d.options.iter().any(|o| o == opt)))
+    {
+        graph.morphology_commitments.locked.insert(dim.to_string(), opt.to_string());
+        return;
+    }
+    // Pending-probe proposals: classify against the probe's own sides.
+    let Some(probe) = pending else { return };
+    let classify_text = proposal.choice.clone().unwrap_or_else(|| proposal.answer.clone());
+    let choice = classify_answer_choice(&classify_text, Some(probe));
+    if matches!(choice, ExpandedChoice::PreferA | ExpandedChoice::PreferB)
+        && let Some(dim) = &probe.target_dimension
+    {
+        let side_label = if choice == ExpandedChoice::PreferA { &probe.option_a_label } else { &probe.option_b_label };
+        let valid: Vec<String> = graph.morphology.as_ref()
+            .and_then(|f| f.dimensions.iter().find(|d| &d.id == dim))
+            .map(|d| side_label.split(" / ").map(str::trim).filter(|o| d.options.iter().any(|x| x == o)).map(str::to_string).collect())
+            .unwrap_or_default();
+        if valid.len() == 1 {
+            graph.morphology_commitments.locked.insert(dim.clone(), valid[0].clone());
+        } else if valid.len() > 1 {
+            // Set-based narrowing: eliminate the unchosen side (no lock).
+            if let Some(field) = &graph.morphology {
+                let chosen_set: std::collections::BTreeSet<&str> = valid.iter().map(String::as_str).collect();
+                if let Some(d) = field.dimensions.iter().find(|d| &d.id == dim) {
+                    for opt in &d.options {
+                        if !chosen_set.contains(opt.as_str()) && !valid.contains(opt) {
+                            let ng = prospector_core::morphology::NaryIncompatibility {
+                                options: vec![prospector_core::morphology::ChoiceRef { dimension: dim.clone(), option: opt.clone() }],
+                                layer: prospector_core::morphology::ConsistencyLayer::Empirical,
+                                reason: format!("Eliminated by accepted guest proposal {}", proposal.id),
+                            };
+                            if !graph.morphology_commitments.nogoods.contains(&ng) {
+                                graph.morphology_commitments.nogoods.push(ng);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (depends, spike) = match choice {
+        ExpandedChoice::DependsOn | ExpandedChoice::FreeformResponse => (Some(proposal.answer.clone()), None),
+        ExpandedChoice::DeferToSpike => (None, Some(proposal.answer.clone())),
+        _ => (None, None),
+    };
+    graph.probe_history.push(ProbeResponse {
+        probe_id: probe.id.clone(),
+        target_node_ids: probe.target_ids.clone(),
+        choice,
+        strength: RelativeOddsBand::Noticeable3x,
+        depends_condition: depends,
+        spike_question: spike,
+        bucket_allocation: None,
+        notes: proposal.answer.clone(),
+    });
+}
+
+/// P1-4 host housekeeping: drop all decided proposals (pending stay).
+fn post_clear_decided_proposals(shared: &Shared) -> (u16, &'static str, Vec<u8>) {
+    if !matches!(shared.mode, ShareMode::Local | ShareMode::Canvas) {
+        return error_json(403, "only the facilitator (local/canvas host) may clear decided proposals");
+    }
+    let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+    let cleared = {
+        let mut queue = match shared.guest_proposals.lock() { Ok(q) => q, Err(_) => return error_json(500, "proposal queue lock poisoned") };
+        let before = queue.len();
+        queue.retain(|p| p.status == "pending");
+        before - queue.len()
+    };
+    if shared.state_path.is_some()
+        && let Ok(g) = shared.graph.lock().map(|g| g.clone())
+    {
+        let _ = persist_workspace(shared, &g, proposals_snapshot(shared), false);
+    }
+    (200, "application/json", json_bytes(&serde_json::json!({
+        "cleared": cleared,
+        "guest_proposals": proposals_snapshot(shared),
+        "revision": workspace_revision(shared),
+    })))
+}
+
+fn post_guest_proposal_decision(shared: &Shared, id: &str, accept: bool) -> (u16, &'static str, Vec<u8>) {
+    if !matches!(shared.mode, ShareMode::Local | ShareMode::Canvas) {
+        return error_json(403, "only the facilitator (local/canvas host) may accept or reject guest proposals");
+    }
+    // P0: reload + decide + apply + persist in the single critical section.
+    let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+    let proposal = {
+        let mut queue = match shared.guest_proposals.lock() { Ok(q) => q, Err(_) => return error_json(500, "proposal queue lock poisoned") };
+        let Some(p) = queue.iter_mut().find(|p| p.id == id) else {
+            return error_json(404, &format!("unknown guest proposal '{id}'"));
+        };
+        if p.status != "pending" {
+            return error_json(409, &format!("guest proposal '{id}' already decided ({})", p.status));
+        }
+        p.status = if accept { "accepted".to_string() } else { "rejected".to_string() };
+        p.clone()
+    };
+    if !accept {
+        if shared.state_path.is_some()
+            && let Ok(g) = shared.graph.lock().map(|g| g.clone())
+        {
+            let _ = persist_workspace(shared, &g, proposals_snapshot(shared), false);
+        }
+        return (200, "application/json", json_bytes(&serde_json::json!({"proposal": proposal, "revision": workspace_revision(shared)})));
+    }
+    // Accept: snapshot the pending probe (if this proposal answers it),
+    // apply deterministically, record the turn in the session, persist
+    // atomically with a revision bump.
+    let pending_snapshot: Option<ProbeCard> = {
+        let guard = shared.session.lock().ok();
+        guard.and_then(|g| g.as_ref().and_then(|s| {
+            s.pending_probes().into_iter().find(|p| proposal.probe_id.as_deref() == Some(&p.id))
+        }))
+    };
+    let mut graph = match shared.graph.lock() { Ok(g) => g.clone(), Err(_) => return error_json(500, "workspace lock poisoned") };
+    apply_proposal_to_graph(&mut graph, &proposal, pending_snapshot.as_ref());
+    {
+        let mut slot = match shared.graph.lock() { Ok(g) => g, Err(_) => return error_json(500, "workspace lock poisoned") };
+        *slot = graph.clone();
+    }
+    let snapshot = proposals_snapshot(shared);
+    let revision = if shared.state_path.is_some() {
+        let mut guard = match shared.session.lock() { Ok(g) => g, Err(_) => return error_json(500, "session lock poisoned") };
+        match guard.as_mut() {
+            Some(sess) => {
+                sess.graph = graph.clone();
+                sess.guest_proposals = snapshot;
+                if let Some(probe) = &pending_snapshot {
+                    let classify_text = proposal.choice.clone().unwrap_or_else(|| proposal.answer.clone());
+                    let choice = classify_answer_choice(&classify_text, Some(probe));
+                    let observation = match (probe.kind, choice) {
+                        (_, ExpandedChoice::PreferA) => Some("side_a".to_string()),
+                        (_, ExpandedChoice::PreferB) => Some("side_b".to_string()),
+                        _ => None,
+                    };
+                    let turn_no = sess.turn_history.len();
+                    sess.turn_history.push(SessionTurn {
+                        turn: turn_no,
+                        user_answer: proposal.answer.clone(),
+                        probe_id: Some(probe.id.clone()),
+                        probe_ids: vec![probe.id.clone()],
+                        probe_kind: Some(probe.kind),
+                        observation_answer: observation,
+                        diff_summary: vec![format!("guest_proposal_accepted {}", proposal.id)],
+                        diagnostics_summary: vec![],
+                        recommended_probe_id: None,
+                    });
+                    let _ = refresh_session(sess);
+                }
+                sess.bump_revision();
+                let rev = sess.revision;
+                match write_session_file(shared.state_path.as_deref().expect("state_path checked"), sess) {
+                    Ok(()) => { shared.revision.store(rev, Ordering::SeqCst); rev }
+                    Err(e) => return error_json(500, &format!("persisting accepted proposal: {e}")),
+                }
+            }
+            None => match persist_workspace(shared, &graph, proposals_snapshot(shared), true) {
+                Ok(r) => r,
+                Err(e) => return error_json(500, &e),
+            },
+        }
+    } else {
+        match persist_workspace(shared, &graph, snapshot, true) {
+            Ok(r) => r,
+            Err(e) => return error_json(500, &e),
+        }
+    };
+    let mut payload = diagnostics_with_graph(&graph);
+    if let serde_json::Value::Object(map) = &mut payload {
+        map.insert("proposal".to_string(), serde_json::json!(proposal));
+        map.insert("revision".to_string(), serde_json::json!(revision));
+    }
+    (200, "application/json", json_bytes(&payload))
+}
+
 fn post_graph(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
     if !shared.mode.allows_graph_mutation() {
         return error_json(
@@ -1180,6 +1882,9 @@ fn post_graph(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
             ),
         );
     }
+    // P0: legacy writes also run reload+mutate+persist in the single
+    // critical section (disk revision is re-read before overwriting).
+    let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
     let graph = match graph_from_body(req, shared) {
         Ok(g) => g,
         Err(e) => return e,
@@ -1191,7 +1896,18 @@ fn post_graph(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
         };
         *slot = graph.clone();
     }
-    (200, "application/json", json_bytes(&diagnostics_with_graph(&graph)))
+    // PR #15: legacy graph writes also persist into a backed state.json
+    // (and advance the shared revision), so reopening it in the CLI
+    // immediately reflects Studio edits.
+    let revision = match persist_workspace(shared, &graph, proposals_snapshot(shared), true) {
+        Ok(r) => r,
+        Err(e) => return error_json(500, &format!("persisting workspace: {e}")),
+    };
+    let mut payload = diagnostics_with_graph(&graph);
+    if let serde_json::Value::Object(map) = &mut payload {
+        map.insert("revision".to_string(), serde_json::json!(revision));
+    }
+    (200, "application/json", json_bytes(&payload))
 }
 
 fn post_analyze(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
@@ -1355,9 +2071,143 @@ mod tests {
         // Regression guard for the Studio UX dogfood pass: the embedded UI
         // must ship the SOKA mirror view, Grill-Us probe dock and grouped
         // diagnostic-card rendering (not the old raw issues dump).
-        for marker in ["sokaView", "probePanel", "diag-card", "buildDiagnosticCards", "mirror-card"] {
+        for marker in ["sokaView", "probePanel", "diag-card", "buildDiagnosticCards", "mirror-card", "inspectorDrawer", "evidenceStrip", "openInspector", "fitToContent", "proposalPanel", "guest-proposals", "local loopback", "lead-bar-row"] {
             assert!(STUDIO_HTML.contains(marker), "studio HTML missing '{marker}'");
         }
+    }
+
+    #[test]
+    fn serve_loads_both_state_envelope_and_raw_graph_pr15() {
+        let unique = format!("pr15-{}-{}", std::process::id(), &mint_capability_token()[..8]);
+        let state_path = std::env::temp_dir().join(format!("prospector-{unique}-state.json"));
+        let graph_path = std::env::temp_dir().join(format!("prospector-{unique}-graph.json"));
+        let graph = crate::sample_check_graph();
+        let mut sess = ElicitationSessionState::new(graph.clone(), "sensor goal");
+        sess.revision = 3;
+        std::fs::write(&state_path, serde_json::to_string(&sess).unwrap()).unwrap();
+        std::fs::write(&graph_path, serde_json::to_string(&graph).unwrap()).unwrap();
+        let (g1, s1, p1) = load_workspace_file(&state_path).expect("state envelope loads");
+        assert_eq!(g1.id, graph.id);
+        assert_eq!(s1.expect("session kept").revision, 3);
+        assert_eq!(p1, Some(state_path.clone()));
+        let (g2, s2, p2) = load_workspace_file(&graph_path).expect("raw graph loads");
+        assert_eq!(g2.id, graph.id);
+        assert!(s2.is_none() && p2.is_none());
+        let _ = std::fs::remove_file(&state_path);
+        let _ = std::fs::remove_file(&graph_path);
+    }
+
+    #[test]
+    fn guest_proposal_body_is_bounded_pr15() {
+        let ok = parse_guest_proposal_body(&serde_json::json!({"answer":"  Alpha   please  ","probe_id":"p1","choice":"Alpha"}), "gp-1".into(), 4).expect("ok proposal");
+        assert_eq!(ok.answer, "Alpha please");
+        assert_eq!(ok.status, "pending");
+        assert_eq!(ok.submitted_at_revision, 4);
+        assert!(parse_guest_proposal_body(&serde_json::json!({"answer":"  "}), "gp-2".into(), 0).is_err());
+        let long = "x".repeat(2001);
+        assert!(parse_guest_proposal_body(&serde_json::json!({"answer": long}), "gp-3".into(), 0).is_err());
+        let long_choice = "y".repeat(201);
+        assert!(parse_guest_proposal_body(&serde_json::json!({"answer":"ok","choice": long_choice}), "gp-4".into(), 0).is_err());
+    }
+
+    #[test]
+    fn grill_workspace_payload_exposes_pending_probes_and_loopback_badge_pr15() {
+        let graph = crate::sample_check_graph();
+        let card: ProbeCard = serde_json::from_value(serde_json::json!({"id":"p1","kind":"space_splitter","question":"Which direction?"})).expect("card");
+        let mut sess = ElicitationSessionState::new(graph.clone(), "goal");
+        sess.revision = 7;
+        sess.pending_probe = Some(card.clone());
+        sess.pending_probe_bundle = vec![card];
+        sess.turn_history.push(SessionTurn {
+            turn: 0, user_answer: "host secret answer".to_string(), probe_id: Some("p0".to_string()),
+            probe_ids: vec!["p0".to_string()], probe_kind: None, observation_answer: None,
+            diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None,
+        });
+        let mut shared = Shared {
+            graph: Mutex::new(graph.clone()), mode: ShareMode::GrillUs, token: None, bound_port: 7432,
+            session: Mutex::new(Some(sess)), state_path: None, revision: AtomicU64::new(7),
+            tunnel: None, proposal_counter: AtomicU64::new(0), guest_proposals: Mutex::new(vec![]), mutation_lock: Mutex::new(()), proposal_rate: Mutex::new(BTreeMap::new()),
+        };
+        let payload = workspace_payload(&shared, &graph);
+        assert_eq!(payload["pending_probes"].as_array().map(|a| a.len()), Some(1), "{payload}");
+        assert_eq!(payload["pending_probes"][0]["question"], "Which direction?");
+        assert!(payload["turn_history"][0].get("user_answer").is_none(), "grill guests must not see host answer text: {payload}");
+        assert_eq!(payload["tunnel"]["badge"], "local loopback");
+        assert_eq!(payload["revision"], 7);
+        shared.tunnel = Some("cloudflared".to_string());
+        let payload2 = workspace_payload(&shared, &graph);
+        assert_eq!(payload2["tunnel"]["badge"], "ephemeral tunnel");
+        assert_eq!(payload2["tunnel"]["tunnel"], "cloudflared");
+    }
+
+    #[test]
+    fn proposal_rate_window_and_decided_eviction_p1_4() {
+        let now = Instant::now();
+        let mut times: Vec<Instant> = Vec::new();
+        for _ in 0..PROPOSAL_RATE_LIMIT {
+            assert!(rate_window_allows(&mut times, now, PROPOSAL_RATE_LIMIT, PROPOSAL_RATE_WINDOW));
+        }
+        assert!(!rate_window_allows(&mut times, now, PROPOSAL_RATE_LIMIT, PROPOSAL_RATE_WINDOW), "16th within window must be denied");
+        let later = now + Duration::from_secs(61);
+        assert!(rate_window_allows(&mut times, later, PROPOSAL_RATE_LIMIT, PROPOSAL_RATE_WINDOW), "window expiry reopens");
+        // Eviction: oldest decided goes first; pending never evicted.
+        let mk = |id: &str, status: &str| GuestProposal { id: id.to_string(), probe_id: None, decision_id: None, answer: "x".to_string(), choice: None, proposer: None, status: status.to_string(), submitted_at_revision: 0 };
+        let mut queue: Vec<GuestProposal> = (0..500).map(|i| mk(&format!("gp-old-{i}"), "accepted")).collect();
+        assert_eq!(pending_proposal_count(&queue), 0);
+        evict_oldest_decided(&mut queue);
+        assert_eq!(queue.len(), 499);
+        assert!(!queue.iter().any(|p| p.id == "gp-old-0"));
+        queue.push(mk("gp-pending-1", "pending"));
+        evict_oldest_decided(&mut queue);
+        assert!(queue.iter().any(|p| p.id == "gp-pending-1"), "pending must survive eviction");
+    }
+
+    #[test]
+    fn state_file_lock_acquire_and_release_pr15_p0() {
+        let unique = format!("lock-{}-{}", std::process::id(), &mint_capability_token()[..8]);
+        let target = std::env::temp_dir().join(format!("prospector-{unique}-state.json"));
+        let lock_path = PathBuf::from(format!("{}.lock", target.display()));
+        {
+            let _guard = StateFileLock::acquire(&target);
+            assert!(lock_path.exists(), "lock file created");
+        }
+        assert!(!lock_path.exists(), "lock file removed on drop");
+    }
+
+    #[test]
+    fn reload_from_disk_adopts_external_revision_and_merges_proposals_p0() {
+        let unique = format!("reload-{}-{}", std::process::id(), &mint_capability_token()[..8]);
+        let path = std::env::temp_dir().join(format!("prospector-{unique}-state.json"));
+        let mk_shared = |sess: ElicitationSessionState, rev: u64| Shared {
+            graph: Mutex::new(sess.graph.clone()), mode: ShareMode::Local, token: None, bound_port: 7432,
+            session: Mutex::new(Some(sess.clone())), state_path: Some(path.clone()), revision: AtomicU64::new(rev),
+            tunnel: None, proposal_counter: AtomicU64::new(0), guest_proposals: Mutex::new(sess.guest_proposals.clone()), mutation_lock: Mutex::new(()), proposal_rate: Mutex::new(BTreeMap::new()),
+        };
+        // External writer advanced disk to rev 9 with a new graph+proposal.
+        let mut external = ElicitationSessionState::new(crate::sample_check_graph(), "external");
+        external.graph.title = "External Title".to_string();
+        external.revision = 9;
+        external.guest_proposals.push(GuestProposal { id: "gp-ext".to_string(), probe_id: None, decision_id: None, answer: "Beta".to_string(), choice: Some("Beta".to_string()), proposer: Some("other-process".to_string()), status: "pending".to_string(), submitted_at_revision: 9 });
+        write_session_file(&path, &external).expect("write external state");
+        let mut mine = ElicitationSessionState::new(crate::sample_check_graph(), "mine");
+        mine.revision = 3;
+        let shared = mk_shared(mine, 3);
+        reload_from_disk(&shared);
+        assert_eq!(workspace_revision(&shared), 9);
+        assert_eq!(shared.graph.lock().unwrap().title, "External Title");
+        assert_eq!(shared.guest_proposals.lock().unwrap().len(), 1);
+        // Equal revision: disk proposals merge with in-memory extras.
+        let shared2 = mk_shared(ElicitationSessionState::new(crate::sample_check_graph(), "same-rev"), 9);
+        shared2.revision.store(9, Ordering::SeqCst);
+        {
+            let mut q = shared2.guest_proposals.lock().unwrap();
+            q.push(GuestProposal { id: "gp-mine".to_string(), probe_id: None, decision_id: None, answer: "Alpha".to_string(), choice: None, proposer: None, status: "pending".to_string(), submitted_at_revision: 9 });
+        }
+        reload_from_disk(&shared2);
+        let merged = shared2.guest_proposals.lock().unwrap();
+        assert_eq!(merged.len(), 2, "disk + in-memory proposals merge: {merged:?}");
+        assert!(merged.iter().any(|p| p.id == "gp-ext") && merged.iter().any(|p| p.id == "gp-mine"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -67,6 +67,32 @@
   .b-state.overrun{color:#fda4af;border-color:#881337}
   .b-state.stretch{color:#93c5fd;border-color:#1e40af}
   .b-state.undetermined{color:var(--muted)}
+  .b-state.unaccounted{color:#fcd34d;border-color:#92400e;background:#451a03;font-weight:700}
+  /* ------- evidence strip / inspector / lead bars / proposals ------- */
+  #evidenceStrip{display:flex;gap:8px;overflow-x:auto;padding:7px 12px;border-top:1px solid var(--line2);background:var(--panel2);min-height:34px;align-items:center}
+  #evidenceStrip .ev-title{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);white-space:nowrap;flex:none}
+  .evidence-card{flex:none;max-width:340px;border:1px solid var(--line);border-radius:9px;background:var(--panel);padding:6px 10px;font-size:11.5px;cursor:pointer;line-height:1.4}
+  .evidence-card:hover{border-color:var(--accent)}
+  .evidence-card b{color:#e0f2fe}
+  .evidence-card .ev-sub{display:block;color:var(--muted);font-size:11px}
+  #inspectorDrawer{position:absolute;top:10px;right:10px;width:min(380px,92%);max-height:calc(100% - 20px);overflow-y:auto;background:rgba(13,21,38,.97);border:1px solid var(--accent);border-radius:12px;padding:12px 14px;z-index:6;box-shadow:0 12px 32px rgba(0,0,0,.55)}
+  #inspectorDrawer[hidden]{display:none}
+  #inspectorDrawer h3{margin:0 24px 4px 0;font-size:15px;line-height:1.3}
+  #inspectorDrawer .insp-close{position:absolute;top:8px;right:8px;padding:2px 9px}
+  #inspectorDrawer .insp-sec{margin-top:10px}
+  #inspectorDrawer .insp-sec h4{margin:0 0 4px;font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--accent)}
+  #inspectorDrawer .insp-sec p,#inspectorDrawer .insp-sec li{font-size:12.5px;line-height:1.5;color:#dbeafe}
+  #inspectorDrawer .insp-sec .lbl{color:var(--muted);font-weight:700}
+  .lead-bar-row{display:grid;grid-template-columns:118px 1fr 92px;gap:8px;align-items:center;margin:5px 0;font-size:11px}
+  .lead-bar-row .lb-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#e2e8f0}
+  .lead-track{position:relative;height:14px;background:#1e293b;border:1px solid var(--line2);border-radius:7px;overflow:hidden}
+  .lead-declared{position:absolute;top:2px;height:8px;border-radius:4px;background:#f59e0b;opacity:.85}
+  .lead-allowed{position:absolute;top:2px;height:8px;border-radius:4px;background:#34d399}
+  .lead-allowed.squeezed{background:#fb7185}
+  .lead-deadline{position:absolute;top:0;width:2px;height:100%;background:#fda4af}
+  .proposal-card{border:1px solid #92400e;background:#1c1917;border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:12px}
+  .proposal-card .p-ans{font-weight:650;color:#fde68a;margin-bottom:3px}
+  .proposal-card .p-meta{color:var(--muted);font-size:11.5px;margin-bottom:6px}
   /* ------- canvas ------- */
   #canvasWrap{position:relative;flex:1;min-height:0}
   #spatialCanvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
@@ -211,11 +237,11 @@
     <button id="phaseCommitment" type="button">Commitment Space</button>
   </div>
   <span class="pill" id="feasPill"><span class="dot" id="feasDot"></span><span id="feasText">analyzing&hellip;</span></span>
-  <span class="pill" id="modePill">local</span>
+  <span class="pill" id="modePill">local loopback</span>
 </header>
 
 <div id="guestBanner" role="note">
-  <b id="guestBannerLead">You joined a scoped guest session</b> via an ephemeral tunnel link &mdash; mode:
+  <b id="guestBannerLead">You joined a scoped guest session</b> <span id="guestVia">via an ephemeral tunnel link</span> &mdash; mode:
   <b id="guestMode">canvas</b>. <span id="guestBannerText">You can explore this shared workspace and run
   live analysis, but host files and personal Brain data are never exposed here.</span>
 </div>
@@ -259,6 +285,11 @@
       <p class="hint">Probes already answered are summarized here. Picking an option previews the solver ripple live &mdash; nothing is saved to the host workspace.</p>
     </div>
 
+    <div class="panel" id="proposalPanel" hidden>
+      <h2>&#129309; Guest Proposals <span class="tag">facilitator review &middot; nothing applies until you accept</span></h2>
+      <div id="proposalList"><p class="empty">No guest proposals queued.</p></div>
+    </div>
+
     <div class="panel" id="conflictPanel">
       <h2>&#9889; QuickXplain <span class="tag">minimal conflicts &amp; 1-click relaxations</span></h2>
       <div id="conflicts"><p class="empty">No conflicts detected.</p></div>
@@ -286,12 +317,14 @@
       <div class="canvas-hud">
         <button id="zoomOut" type="button" title="Zoom out">&minus;</button>
         <button id="zoomIn" type="button" title="Zoom in">+</button>
-        <button id="zoomReset" type="button" title="Reset view">Reset</button>
+        <button id="zoomReset" type="button" title="Fit the whole graph to the canvas">Fit</button>
         <button id="clearFocus" type="button" hidden>Clear focus</button>
-        <span>drag to pan &middot; scroll to zoom &middot; double-click a module to focus</span>
+        <span>drag a card header to move it &middot; drag empty canvas to pan &middot; click a card to inspect &middot; double-click to focus</span>
       </div>
       <div id="canvasTip" hidden></div>
+      <div id="inspectorDrawer" hidden role="dialog" aria-label="Module inspector"></div>
     </div>
+    <div id="evidenceStrip" aria-label="Evidence, warrants and foils"><span class="ev-title">Evidence, Warrants &amp; Foils</span><span class="empty">No evidence modules yet</span></div>
     <div id="canvasStats">&mdash;</div>
   </section>
 
@@ -346,8 +379,21 @@ function niceCeil(x){
   if(v < 10) return Math.ceil(v*2)/2;
   return Math.ceil(v);
 }
-function raiseTarget(status){ /* generous head-room so the raised ceiling actually holds */
+function exactRaiseTarget(status){
+  /* PR #15: the exact minimum SAT ceiling computed server-side
+     (locks kept, caps excluded, verified by simulation). This is the
+     ONLY target a 1-click repair may offer when present — a blind
+     +10% bump can still leave the booked total over the ceiling. */
   if(!status) return null;
+  var ex = (typeof status.exact_minimum_ceiling==="number" && isFinite(status.exact_minimum_ceiling)) ? status.exact_minimum_ceiling : null;
+  if(ex!=null && status.ceiling!=null && ex > status.ceiling) return ex;
+  if(ex!=null && status.ceiling==null) return ex;
+  return null;
+}
+function raiseTarget(status){ /* exact verified ceiling when available, else generous head-room */
+  if(!status) return null;
+  var exact = exactRaiseTarget(status);
+  if(exact!=null) return exact;
   var base = status.min_feasible_upper!=null ? status.min_feasible_upper : (status.upper_at_min!=null ? status.upper_at_min : status.min_feasible_lower);
   if(base==null) base = Math.max(status.ceiling||0, status.fixed_upper||0);
   var t = niceCeil(base*1.1);
@@ -469,7 +515,8 @@ function relaxationDescriptor(m, g, d, idx){
     if(curCeil!=null && !(target > curCeil)) target = niceCeil(curCeil*1.1 + 1);
     if(curCeil!=null && !(target > curCeil)) target = curCeil + 1;
     var blab = idx.borders[bid] || (b&&b.label) || prettyToken(bid);
-    return { label:"Raise " + blab + " ceiling to " + fmtNum(target) + " " + ((b&&b.unit)||""), kind:"raise-border", borderId:bid, target:target,
+    var exactTag = exactRaiseTarget(st)!=null ? " (exact minimum \u2014 solver-verified)" : "";
+    return { label:"Raise " + blab + " ceiling to " + fmtNum(target) + " " + ((b&&b.unit)||"") + exactTag, kind:"raise-border", borderId:bid, target:target,
       apply:function(copy){ (copy.resource_borders||[]).forEach(function(cb){ if(cb.id===bid){ cb.ceiling = target; if(cb.stretch_ceiling!=null) cb.stretch_ceiling = Math.max(cb.stretch_ceiling, target); } }); } };
   }
   if((mm = id.match(/^lock:(.+)$/))){
@@ -518,19 +565,25 @@ function detectShare(){
     var saved = sessionStorage.getItem("prospector-token");
     if(saved && !token){ token = saved; if(mode==="local") mode = "canvas"; }
   }catch(e){ /* storage unavailable: injected token above still applies */ }
-  return { mode: mode, token: token };
+  var tunnel = (typeof window.PROSPECTOR_TUNNEL === "string") ? window.PROSPECTOR_TUNNEL : "";
+  return { mode: mode, token: token, tunnel: tunnel };
 }
 var share = detectShare();
+function tunnelActive(){ return !!(share && share.tunnel); }
+function tunnelBadge(){ return tunnelActive() ? ("ephemeral tunnel\u00b7" + share.tunnel) : "local loopback"; }
 var state = {
   graph: null, previewGraph: null, diagnostics: null, lastOutput: "",
   viewPhase: "possibility_space", analyzing: false, borderTimer: null,
-  focusIds: {}, sokaAnswers: {}, guestMode: "", index: null
+  focusIds: {}, sokaAnswers: {}, guestMode: "", index: null,
+  revision: null, pendingProbes: [], turnHistory: [], guestProposals: [], cardPos: {}, zoomedOnce: false
 };
 function currentGraph(){ return state.previewGraph || state.graph; }
 function persistAllowed(){ return share.mode==="local" || share.mode==="canvas"; }
 
 function applyGuestBanner(mode){
   var banner = $("guestBanner");
+  var via = $("guestVia");
+  if(via) via.textContent = tunnelActive() ? "via an ephemeral tunnel link" : "via a scoped guest link on local loopback";
   if(mode==="soka"){
     banner.className = "show soka";
     $("guestBannerLead").textContent = "SOKA guest session";
@@ -549,9 +602,9 @@ function applyGuestBanner(mode){
 if(share.mode!=="local" && share.mode!==""){
   applyGuestBanner(share.mode);
   state.guestMode = share.mode;
-  $("modePill").textContent = "guest \u00b7 " + share.mode;
+  $("modePill").textContent = tunnelBadge() + " \u00b7 guest " + share.mode;
 } else {
-  $("modePill").textContent = "local";
+  $("modePill").textContent = tunnelBadge();
 }
 
 var toastTimer = null;
@@ -569,7 +622,7 @@ function api(path, opts){
   return fetch(path, init).then(function(res){
     return res.text().then(function(txt){
       var data = null; try{ data = JSON.parse(txt); }catch(e){ data = txt; }
-      if(!res.ok){ var msg = (data && data.error) ? data.error : ("request failed ("+res.status+")"); throw new Error(msg); }
+      if(!res.ok){ var msg = (data && data.error) ? data.error : ("request failed ("+res.status+")"); var err = new Error(msg); err.status = res.status; err.data = data; throw err; }
       return data;
     });
   });
@@ -586,14 +639,46 @@ function fitCanvas(){
   ctx.setTransform(dpr,0,0,dpr,0,0);
   drawCanvas();
 }
+var META_MODULE_IDS = { rejected_options:true, warrants_and_spikes:true, design_constraints:true };
+function isMetaModule(m){
+  if(!m) return false;
+  if(META_MODULE_IDS[m.id]) return true;
+  var n = String(m.name||"").toLowerCase();
+  return n==="rejected options" || n==="warrants & spikes" || n==="warrants and spikes" || n==="design constraints";
+}
 function modulePositions(g){
-  var pos = {}, mods = (g && g.modules) || [];
+  var pos = {}, mods = ((g && g.modules) || []).filter(function(m){ return !isMetaModule(m); });
   var cols = Math.max(1, Math.ceil(Math.sqrt(mods.length)||1));
   mods.forEach(function(m,i){
     var cx = (i%cols), cy = Math.floor(i/cols);
-    pos[m.id] = { x: 30 + cx*330, y: 30 + cy*232, w: 290, h: 205, module: m };
+    var custom = state.cardPos && state.cardPos[m.id];
+    pos[m.id] = { x: custom ? custom.x : 30 + cx*330, y: custom ? custom.y : 30 + cy*232, w: 290, h: 205, module: m };
   });
   return pos;
+}
+function canvasModules(g){ return ((g && g.modules) || []).filter(function(m){ return !isMetaModule(m); }); }
+function fitToContent(){
+  var g = currentGraph(); if(!g || !canvas.clientWidth) return;
+  var pos = modulePositions(g), ids = Object.keys(pos);
+  if(!ids.length){ view = {x:24,y:20,scale:1}; drawCanvas(); return; }
+  var minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
+  ids.forEach(function(id){ var p=pos[id]; minx=Math.min(minx,p.x); miny=Math.min(miny,p.y); maxx=Math.max(maxx,p.x+p.w); maxy=Math.max(maxy,p.y+p.h); });
+  var W=canvas.clientWidth, H=canvas.clientHeight;
+  var s = Math.min((W-32)/Math.max(1,(maxx-minx)), (H-32)/Math.max(1,(maxy-miny)));
+  view.scale = Math.min(1.5, Math.max(.2, s));
+  view.x = (W-(maxx-minx)*view.scale)/2 - minx*view.scale;
+  view.y = (H-(maxy-miny)*view.scale)/2 - miny*view.scale;
+  drawCanvas();
+}
+function wrapByWidth(text, maxWidth){
+  var words = String(text||"").split(/\s+/).filter(Boolean), lines = [], cur = "";
+  words.forEach(function(w){
+    var trial = cur ? cur + " " + w : w;
+    var width = (ctx && ctx.measureText) ? ctx.measureText(trial).width : trial.length*6;
+    if(width > maxWidth && cur){ lines.push(cur); cur = w; } else { cur = trial; }
+  });
+  if(cur) lines.push(cur);
+  return lines.length ? lines : [];
 }
 function wrapText(text, maxChars){
   var words = String(text||"").split(/\s+/).filter(Boolean), lines = [], cur = "";
@@ -639,6 +724,88 @@ function focusModules(ids, label){
   if(label) toast(label);
 }
 function clearFocus(){ state.focusIds = {}; var cf=$("clearFocus"); if(cf) cf.hidden=true; var tip=$("canvasTip"); if(tip) tip.hidden=true; drawCanvas(); }
+function closeInspector(){ var d=$("inspectorDrawer"); if(d){ d.hidden=true; d.innerHTML=""; } }
+/* PR #15: click a card (or an evidence-strip entry) to inspect its full
+   Toulmin structure — Claim / Grounds / Warrant / Undercutters. */
+function openInspector(moduleId){
+  var g = currentGraph(); if(!g) return;
+  var m = (g.modules||[]).filter(function(x){ return x.id===moduleId; })[0];
+  if(!m) return;
+  var d = $("inspectorDrawer"); if(!d) return;
+  var html = '<button type="button" class="insp-close" id="inspClose" aria-label="Close inspector">&times;</button>';
+  html += '<h3>'+esc(m.name||m.id)+'</h3>';
+  html += '<div style="color:var(--muted);font-size:11.5px">'+esc(m.phase==="commitment_space"?"Commitment Space":"Possibility Space")+' &middot; <span class="id-pill">'+esc(m.id)+"</span></div>";
+  if(m.purpose) html += '<div class="insp-sec"><h4>Purpose</h4><p>'+esc(m.purpose)+"</p></div>";
+  var decs = m.decisions||[];
+  if(decs.length){
+    html += '<div class="insp-sec"><h4>Decisions</h4><ul style="margin:0;padding-left:18px">';
+    decs.forEach(function(dec){
+      html += '<li><span class="lbl">'+esc(dec.title||dec.id)+":</span> "+esc(dec.selected||"(unresolved)")+" <span class=\"id-pill\">"+esc(dec.status||"")+"</span>";
+      if(dec.rationale) html += '<span class="chip-sub" style="display:block;color:var(--muted)">'+esc(dec.rationale)+"</span>";
+      html += "</li>";
+    });
+    html += "</ul></div>";
+  }
+  var args = m.arguments||[];
+  if(args.length){
+    html += '<div class="insp-sec"><h4>Arguments &mdash; why?</h4>';
+    args.forEach(function(a){
+      html += '<div style="border-top:1px solid var(--line2);padding-top:8px;margin-top:8px">';
+      html += '<p><span class="lbl">Claim:</span> '+esc(a.claim||"(no claim)")+"</p>";
+      html += '<p><span class="lbl">Grounds:</span> '+esc((a.grounds&&a.grounds.length)?a.grounds.join("; "):"(none recorded)")+"</p>";
+      html += '<p><span class="lbl">Warrant:</span> '+esc(a.warrant||"(none recorded)")+"</p>";
+      if(a.rebutters && a.rebutters.length) html += '<p><span class="lbl">Rebutters:</span> '+esc(a.rebutters.join("; "))+"</p>";
+      if(a.undercutters && a.undercutters.length) html += '<p><span class="lbl">Undercutters / spikes:</span> '+esc(a.undercutters.join("; "))+"</p>";
+      if(a.supports && a.supports.length){
+        var sup = a.supports.map(function(s){ return typeof s==="string" ? s : (s.dimension+"="+s.option); }).join(", ");
+        html += '<p><span class="lbl">Supports:</span> '+esc(sup)+"</p>";
+      }
+      html += "</div>";
+    });
+    html += "</div>";
+  }
+  var drawKeys = Object.keys(m.resource_draws||{});
+  if(drawKeys.length){
+    var idx = buildIndex(g);
+    html += '<div class="insp-sec"><h4>Resource draws</h4><ul style="margin:0;padding-left:18px">';
+    drawKeys.forEach(function(k){ var dv=m.resource_draws[k]; html += '<li>'+esc(idx.borders[k]||k)+": "+fmtNum(dv.lower)+"\u2013"+fmtNum(dv.upper)+" "+esc(dv.unit||"")+"</li>"; });
+    html += "</ul></div>";
+  }
+  if(!decs.length && !args.length) html += '<p class="empty" style="margin-top:10px">No decisions or arguments recorded for this module.</p>';
+  d.innerHTML = html; d.hidden = false;
+  var close = $("inspClose"); if(close) close.addEventListener("click", closeInspector);
+}
+/* PR #15: meta-containers (Rejected Options / Warrants & Spikes /
+   Design Constraints) live OUT of the architecture grid, in this
+   dedicated evidence strip under the canvas. */
+function renderEvidenceStrip(){
+  var g = currentGraph(), host = $("evidenceStrip"); if(!g || !host) return;
+  var metas = (g.modules||[]).filter(isMetaModule);
+  var cards = [];
+  metas.forEach(function(m){
+    (m.arguments||[]).forEach(function(a){
+      cards.push({ module:m, arg:a });
+    });
+    if(!(m.arguments||[]).length && m.purpose) cards.push({ module:m, arg:null });
+  });
+  if(!cards.length){
+    host.innerHTML = '<span class="ev-title">Evidence, Warrants &amp; Foils</span><span class="empty">No evidence modules yet</span>';
+    return;
+  }
+  var html = '<span class="ev-title">Evidence, Warrants &amp; Foils</span>';
+  cards.slice(0,24).forEach(function(c, ci){
+    var a = c.arg;
+    var title = a ? (a.claim||"Argument") : (c.module.name||c.module.id);
+    var sub = a && a.warrant ? ("Warrant: "+a.warrant) : (a && a.undercutters && a.undercutters.length ? a.undercutters[0] : (c.module.name||""));
+    html += '<div class="evidence-card" data-evidence="'+ci+'" tabindex="0" role="button" title="Inspect '+esc(c.module.name||c.module.id)+'"><b>'+esc(truncate(title, 90))+'</b>'+(sub?'<span class="ev-sub">'+esc(truncate(sub, 140))+"</span>":"")+"</div>";
+  });
+  host.innerHTML = html;
+  host.querySelectorAll("[data-evidence]").forEach(function(el){
+    function open(){ var c = cards[parseInt(el.getAttribute("data-evidence"),10)]; if(c) openInspector(c.module.id); }
+    el.addEventListener("click", open);
+    el.addEventListener("keydown", function(e){ if(e.key==="Enter" || e.key===" "){ e.preventDefault(); open(); } });
+  });
+}
 function drawCanvas(){
   if(!ctx || !currentGraph() || state.guestMode==="soka") return;
   var g = currentGraph(), d = state.diagnostics || {};
@@ -699,40 +866,53 @@ function drawCanvas(){
     ctx.strokeStyle = isFocused ? "#38bdf8" : (inConflict ? "#fb7185" : (m.phase==="commitment_space" ? "#38bdf8" : "#24344d"));
     ctx.lineWidth = isFocused ? 3 : (inConflict ? 2.6 : 1.4); ctx.stroke();
     if(cyclic[id]){ ctx.strokeStyle="rgba(251,113,133,.45)"; ctx.lineWidth=5; ctx.stroke(); }
-    var tx = p.x+14, ty = p.y+15;
-    ctx.fillStyle = "#f1f5f9"; ctx.font = "700 15px system-ui,sans-serif";
-    var titleLines = wrapText(String(m.name||id), 30).slice(0,2);
-    titleLines.forEach(function(ln){ ctx.fillText(ln, tx, ty+6); ty += 18; });
+    /* PR #15: text is measured, wrapped by PIXEL width, laid out on
+       distinct baselines and CLIPPED to the card — summary/claim/
+       warrant lines can never overlap or paint outside the card. */
+    ctx.save(); roundRect(p.x,p.y,p.w,p.h,12); ctx.clip();
+    var tx = p.x+14, ty = p.y+22, maxW = p.w-28, bottom = p.y+p.h-10;
+    function drawWrapped(text, font, color, maxLines, lineHeight){
+      ctx.font = font; ctx.fillStyle = color;
+      wrapByWidth(text, maxW).slice(0, maxLines).forEach(function(ln){
+        if(ty + lineHeight > bottom + lineHeight) return;
+        if(ty > bottom) return;
+        ctx.fillText(ln, tx, ty); ty += lineHeight;
+      });
+    }
+    drawWrapped(String(m.name||id), "700 15px system-ui,sans-serif", "#f1f5f9", 2, 19); ty += 1;
     ctx.fillStyle = "#94a3b8"; ctx.font = "10.5px system-ui,sans-serif";
-    ctx.fillText((m.phase==="commitment_space"?"COMMITMENT":"POSSIBILITY")+(cyclic[id]?" \u00b7 \u21bb DSM cycle":"")+(isFocused?" \u00b7 focused":""), tx, ty); ty += 16;
+    if(ty <= bottom){ ctx.fillText((m.phase==="commitment_space"?"COMMITMENT":"POSSIBILITY")+(cyclic[id]?" \u00b7 \u21bb DSM cycle":"")+(isFocused?" \u00b7 focused":""), tx, ty); } ty += 17;
     /* aggregate thermometer (ty is always the next text baseline) */
     var locked = (m.decisions||[]).filter(function(x){return x.status==="locked";}).length;
     var tot = Math.max(1,(m.decisions||[]).length);
     var frac = m.phase==="commitment_space" ? Math.max(.45, locked/tot) : Math.min(.6, .25 + .35*(locked/tot));
     ctx.fillStyle="#1e293b"; roundRect(tx, ty, p.w-28, 8, 4); ctx.fill();
     ctx.fillStyle = inConflict ? "#fb7185" : "#34d399";
-    roundRect(tx, ty, Math.max(10,(p.w-28)*frac), 8, 4); ctx.fill(); ty += 8;
-    ctx.fillStyle="#7d8aa0"; ctx.font="10.5px system-ui,sans-serif";
-    wrapText(m.aggregate_summary||"no aggregate summary", 42).slice(0,2).forEach(function(ln){ ty += 13; ctx.fillText(ln, tx, ty); });
-    ty += 6;
-    ctx.font = "12px system-ui,sans-serif";
+    roundRect(tx, ty, Math.max(10,(p.w-28)*frac), 8, 4); ctx.fill(); ty += 19;
+    /* NEVER render a placeholder summary: empty means no summary line. */
+    if(m.aggregate_summary){ drawWrapped(m.aggregate_summary, "10.5px system-ui,sans-serif", "#7d8aa0", 2, 14); ty += 5; }
     (m.decisions||[]).slice(0,2).forEach(function(dec){
       var statusLab = dec.status==="locked"?"locked":(dec.status==="tentative"?"tentative":"open");
-      ctx.fillStyle = dec.status==="locked" ? "#7dd3fc" : "#cbd5e1";
       var line = "\u25aa " + (dec.title||"") + (dec.selected?": "+dec.selected:"") + "  [" + statusLab + "]";
-      wrapText(line, 40).slice(0,2).forEach(function(ln){ ctx.fillText(truncate(ln,44), tx, ty); ty += 15; });
+      drawWrapped(line, "12px system-ui,sans-serif", dec.status==="locked" ? "#7dd3fc" : "#cbd5e1", 2, 15);
     });
     (m.arguments||[]).slice(0,1).forEach(function(a){
-      ctx.fillStyle="#a5b4fc";
-      wrapText("\u2696 " + (a.claim || ""), 40).slice(0,2).forEach(function(ln){ ctx.fillText(truncate(ln,46), tx, ty); ty += 15; });
+      if(ty <= bottom) drawWrapped("\u2696 " + (a.claim || ""), "12px system-ui,sans-serif", "#a5b4fc", 2, 15);
+      if(a.warrant && ty <= bottom) drawWrapped("Warrant: " + a.warrant, "italic 11px system-ui,sans-serif", "#c4b5fd", 2, 14);
     });
     var draws = Object.keys(m.resource_draws||{});
     ctx.fillStyle="#94a3b8"; ctx.font="11px system-ui,sans-serif";
     draws.slice(0,2).forEach(function(k){
       var dv = m.resource_draws[k];
-      ctx.fillText((idx.borders[k]||k)+": "+fmtNum(dv.lower)+"\u2013"+fmtNum(dv.upper)+" "+(dv.unit||""), tx, ty); ty += 14;
+      if(ty > bottom) return;
+      ctx.font = "11px system-ui,sans-serif"; ctx.fillStyle = "#94a3b8";
+      ctx.fillText(truncate((idx.borders[k]||k)+": "+fmtNum(dv.lower)+"\u2013"+fmtNum(dv.upper)+" "+(dv.unit||""), 46), tx, ty); ty += 14;
     });
-    if(inConflict){ ctx.fillStyle="#fda4af"; ctx.font="600 11px system-ui,sans-serif"; ctx.fillText("\u26a0 in QuickXplain conflict", tx, ty+4); }
+    if(inConflict && ty <= bottom){ ctx.fillStyle="#fda4af"; ctx.font="600 11px system-ui,sans-serif"; ctx.fillText("\u26a0 in QuickXplain conflict", tx, ty); }
+    ctx.restore(); /* close clip */
+    roundRect(p.x,p.y,p.w,p.h,12);
+    ctx.strokeStyle = isFocused ? "#38bdf8" : (inConflict ? "#fb7185" : (m.phase==="commitment_space" ? "#38bdf8" : "#24344d"));
+    ctx.lineWidth = isFocused ? 3 : (inConflict ? 2.6 : 1.4); ctx.stroke();
     ctx.restore();
   });
 
@@ -765,10 +945,30 @@ function moduleAt(e){
   for(var i=ids.length-1;i>=0;i--){ var p=pos[ids[i]]; if(w.x>=p.x && w.x<=p.x+p.w && w.y>=p.y && w.y<=p.y+p.h) return { id:ids[i], module:p.module, pos:p, world:w }; }
   return null;
 }
-canvas.addEventListener("pointerdown", function(e){ drag={x:e.clientX,y:e.clientY}; canvas.setPointerCapture(e.pointerId); var tip=$("canvasTip"); if(tip) tip.hidden=true; });
+canvas.addEventListener("pointerdown", function(e){
+  var hit = moduleAt(e);
+  var w = canvasWorld(e);
+  /* PR #15: pointer-down on a card HEADER drags that card alone;
+     empty canvas (or card body) pans the view. */
+  if(hit && w.y >= hit.pos.y && w.y <= hit.pos.y + 46){
+    drag = { cardId: hit.id, offX: w.x - hit.pos.x, offY: w.y - hit.pos.y, moved: false, sx: e.clientX, sy: e.clientY };
+  } else {
+    drag = { x: e.clientX, y: e.clientY, moved: false, sx: e.clientX, sy: e.clientY, hitId: hit ? hit.id : null };
+  }
+  canvas.setPointerCapture(e.pointerId);
+  var tip=$("canvasTip"); if(tip) tip.hidden=true;
+});
 canvas.addEventListener("pointermove", function(e){
   if(drag){
-    view.x += e.clientX-drag.x; view.y += e.clientY-drag.y; drag={x:e.clientX,y:e.clientY}; drawCanvas(); return;
+    if(Math.abs(e.clientX-drag.sx) + Math.abs(e.clientY-drag.sy) > 4) drag.moved = true;
+    if(drag.cardId){
+      var w = canvasWorld(e);
+      state.cardPos = state.cardPos || {};
+      state.cardPos[drag.cardId] = { x: w.x - drag.offX, y: w.y - drag.offY };
+    } else {
+      view.x += e.clientX-drag.x; view.y += e.clientY-drag.y; drag.x = e.clientX; drag.y = e.clientY;
+    }
+    drawCanvas(); return;
   }
   var hit = moduleAt(e), tip = $("canvasTip");
   if(!tip) return;
@@ -785,7 +985,15 @@ canvas.addEventListener("pointermove", function(e){
   var ly = Math.min(hit.world.py+14, Math.max(8, wr.height-150));
   tip.style.left = lx+"px"; tip.style.top = ly+"px";
 });
-canvas.addEventListener("pointerup", function(){ drag=null; });
+canvas.addEventListener("pointerup", function(e){
+  var wasDrag = drag;
+  drag = null;
+  /* Click (no meaningful movement) on a card inspects it. */
+  if(wasDrag && !wasDrag.moved){
+    var hitId = wasDrag.cardId || wasDrag.hitId;
+    if(hitId && moduleAt(e)) openInspector(hitId);
+  }
+});
 canvas.addEventListener("pointerleave", function(){ var tip=$("canvasTip"); if(tip) tip.hidden=true; });
 canvas.addEventListener("dblclick", function(e){ var hit=moduleAt(e); if(hit) focusModules([hit.id], "Focused "+(hit.module.name||hit.id)+" \u2014 everything else dimmed."); });
 var clearFocusBtn = $("clearFocus"); if(clearFocusBtn) clearFocusBtn.addEventListener("click", clearFocus);
@@ -801,7 +1009,7 @@ canvas.addEventListener("wheel", function(e){
 }, { passive:false });
 $("zoomIn").addEventListener("click", function(){ view.scale=Math.min(3,view.scale*1.2); drawCanvas(); });
 $("zoomOut").addEventListener("click", function(){ view.scale=Math.max(.25,view.scale/1.2); drawCanvas(); });
-$("zoomReset").addEventListener("click", function(){ view={x:24,y:20,scale:1}; drawCanvas(); });
+$("zoomReset").addEventListener("click", function(){ fitToContent(); });
 window.addEventListener("resize", fitCanvas);
 
 /* ---------- phase toggle ---------- */
@@ -838,6 +1046,47 @@ function refreshAll(){
     return refreshCompile();
   }).catch(function(e){ toast("Analysis failed: "+e.message, true); });
 }
+/* PR #15 unified revisioned persistence: every host mutation posts
+   {graph, revision} to /api/workspace; the server persists state.json
+   atomically and returns the new revision. A 409 reloads the current
+   workspace instead of silently overwriting newer work. */
+function storeWorkspacePayload(data){
+  if(!data || typeof data!=="object") return null;
+  if(isSokaPayload(data)) return data;
+  var g = data.graph || data;
+  state.graph = g; state.previewGraph = null;
+  if(typeof data.revision==="number") state.revision = data.revision;
+  state.pendingProbes = Array.isArray(data.pending_probes) ? data.pending_probes : [];
+  state.turnHistory = Array.isArray(data.turn_history) ? data.turn_history : [];
+  state.guestProposals = Array.isArray(data.guest_proposals) ? data.guest_proposals : [];
+  return g;
+}
+function fetchWorkspace(){
+  return api("/api/workspace").then(function(data){
+    if(isSokaPayload(data) || share.mode==="soka") return data;
+    return storeWorkspacePayload(data);
+  }).catch(function(e){
+    /* older server shape fallback */
+    return api("/api/graph").then(function(g){ storeWorkspacePayload({graph:g}); return g; });
+  });
+}
+function persistWorkspaceGraph(copy){
+  var body = { graph: copy };
+  if(state.revision!=null) body.revision = state.revision;
+  return api("/api/workspace", { method:"POST", body: body }).then(function(data){
+    if(data && typeof data.revision==="number") state.revision = data.revision;
+    state.graph = (data && data.graph) ? data.graph : deepClone(copy);
+    state.previewGraph = null;
+    if(data && Array.isArray(data.guest_proposals)) state.guestProposals = data.guest_proposals;
+    return data;
+  }).catch(function(e){
+    if(e && e.status===409){
+      toast("Workspace changed elsewhere \u2014 reloading latest revision\u2026", true);
+      return fetchWorkspace().then(function(){ state.previewGraph = null; return refreshAll(); }).then(function(){ return e; });
+    }
+    throw e;
+  });
+}
 function mutate(fn, persist){
   var copy = deepClone(currentGraph());
   fn(copy);
@@ -846,9 +1095,7 @@ function mutate(fn, persist){
     renderAll();
     var chain = Promise.resolve();
     if(persist && persistAllowed()){
-      chain = api("/api/graph", { method:"POST", body:copy }).then(function(){
-        state.graph = deepClone(copy); state.previewGraph = null;
-      }).catch(function(e){ toast("Preview only (not saved): "+e.message, true); });
+      chain = persistWorkspaceGraph(copy).catch(function(e){ toast("Preview only (not saved): "+e.message, true); });
     } else if(persist){
       toast("Guest preview \u2014 graph edits are not saved to the host (mode: "+share.mode+")");
     }
@@ -867,6 +1114,37 @@ function fixedDraw(g, borderId){
   (g.modules||[]).forEach(function(m){ var dv=(m.resource_draws||{})[borderId]; if(dv){ lo+=dv.lower||0; hi+=dv.upper||0; } });
   return { lo:lo, hi:hi };
 }
+/* PR #15 ONE accounting truth: solver BorderStatus fields when present
+   (fixed_draw/option_draw/total_draw/slack from the lock-preserving
+   robust assignment), else a locked-choices manual fallback. */
+function borderAccounting(g, b, st){
+  var fd = fixedDraw(g, b.id);
+  var eff = b.hard_limit ? b.ceiling : (b.stretch_ceiling!=null ? b.stretch_ceiling : b.ceiling);
+  if(st && typeof st.total_draw==="number"){
+    return { fixed:st.fixed_draw||0, option:st.option_draw||0, total:st.total_draw, totalLower:(typeof st.total_lower==="number"?st.total_lower:st.total_draw), slack:(typeof st.slack==="number"?st.slack:eff-st.total_draw), eff:eff, unaccounted:!!st.unaccounted, exact:(typeof st.exact_minimum_ceiling==="number"?st.exact_minimum_ceiling:null) };
+  }
+  var locked = ((g.morphology_commitments||{}).locked)||{};
+  var costs = (((g.morphology_commitments||{}).option_costs)||[]).filter(function(c){ return c.border_id===b.id; });
+  var option = 0;
+  costs.forEach(function(c){ if(locked[c.dimension]===c.option) option += c.upper||0; });
+  var costSumAll = costs.reduce(function(s,c){ return s+(c.upper||0); }, 0);
+  var total = fd.hi + option;
+  return { fixed:fd.hi, option:option, total:total, totalLower:fd.lo+option, slack:eff-total, eff:eff, unaccounted:(fd.hi<=0 && costSumAll<=0), exact:null };
+}
+function borderDisplayState(b, st, acct){
+  if(acct && acct.unaccounted) return { cls:"unaccounted", label:"unaccounted (0 booked)" };
+  if(st && acct && acct.total > acct.eff + 1e-9 && st.state==="within") return { cls:"overrun", label:"overrun" };
+  if(st) return { cls:st.state, label:st.state };
+  return null;
+}
+function accountingText(b, st, acct){
+  if(acct.unaccounted) return "unaccounted (0 booked fixed+option)";
+  return "fixed " + fmtNum(acct.fixed) + " + option " + fmtNum(acct.option) + " = total " + fmtNum(acct.total) + " " + (b.unit||"") + " vs " + fmtNum(acct.eff) + " (slack " + fmtNum(acct.slack) + ")";
+}
+function wantExactFix(st, acct){
+  if(!st || !acct || acct.unaccounted) return false;
+  return st.state==="tail_risk" || st.state==="overrun" || st.state==="stretch" || acct.total > acct.eff + 1e-9;
+}
 function renderBorders(rebuild){
   var g = currentGraph(); if(!g) return;
   var host = $("borderRows");
@@ -883,8 +1161,9 @@ function renderBorders(rebuild){
     if(matches){
       borders.forEach(function(b, idx){
         var row = rows[idx], st = borderStateFor(b.id), fd = fixedDraw(g, b.id);
+        var acct = borderAccounting(g, b, st);
         var small = row.querySelector(".b-label small");
-        if(small) small.textContent = "draw " + fd.lo.toFixed(1) + "\u2013" + fd.hi.toFixed(1) + " " + (b.unit||"");
+        if(small) small.textContent = accountingText(b, st, acct);
         var input = row.querySelector("input");
         var out = row.querySelector(".b-out");
         if(input){
@@ -898,17 +1177,19 @@ function renderBorders(rebuild){
         var val = row.querySelector(".b-val");
         if(val){
           var pill = val.querySelector(".b-state");
-          if(st){
+          var disp = borderDisplayState(b, st, acct);
+          if(disp){
             if(!pill){ pill = document.createElement("span"); val.appendChild(pill); }
-            pill.className = "b-state " + st.state;
-            pill.textContent = st.state;
+            pill.className = "b-state " + disp.cls;
+            pill.textContent = disp.label;
           } else if(pill){ pill.remove(); }
           var fb = val.querySelector(".fix-btn");
-          var wantFix = st && (st.state==="tail_risk"||st.state==="overrun"||st.state==="stretch");
+          var wantFix = wantExactFix(st, acct);
           if(wantFix && !fb){
             var tgt = raiseTarget(st);
             fb = document.createElement("button"); fb.type="button"; fb.className="fix-btn";
-            fb.textContent = "raise to " + fmtNum(tgt);
+            fb.textContent = "raise to " + fmtNum(tgt) + (exactRaiseTarget(st)!=null ? " (exact)" : "");
+            fb.title = exactRaiseTarget(st)!=null ? "Exact minimum feasible ceiling (solver-verified)" : "Raise this ceiling";
             (function(borderId, target){ fb.addEventListener("click", function(){ mutate(function(copy){ (copy.resource_borders||[]).forEach(function(cb){ if(cb.id===borderId) cb.ceiling=target; }); }, true); }); })(b.id, tgt);
             val.appendChild(fb);
           } else if(!wantFix && fb){ fb.remove(); }
@@ -919,13 +1200,13 @@ function renderBorders(rebuild){
   }
   host.innerHTML = "";
   borders.forEach(function(b){
-    var st = borderStateFor(b.id), fd = fixedDraw(g, b.id);
+    var st = borderStateFor(b.id), fd = fixedDraw(g, b.id), acct = borderAccounting(g, b, st), disp = borderDisplayState(b, st, acct);
     var row = document.createElement("div"); row.className = "border-row"; row.setAttribute("data-border-id", b.id);
-    var max = Math.max(b.ceiling*2, b.ceiling+10, fd.hi*1.5, 1);
+    var max = Math.max(b.ceiling*2, b.ceiling+10, acct.total*1.5, 1);
     row.innerHTML =
-      '<div class="b-label">'+esc(b.label||b.id)+'<small>draw '+fd.lo.toFixed(1)+"\u2013"+fd.hi.toFixed(1)+' '+(esc(b.unit||""))+'</small></div>'+
+      '<div class="b-label">'+esc(b.label||b.id)+'<small>'+esc(accountingText(b, st, acct))+'</small></div>'+
       '<input type="range" min="0" max="'+max+'" step="0.5" value="'+b.ceiling+'" aria-label="Ceiling for '+esc(b.label||b.id)+'">'+
-      '<div class="b-val"><span class="b-out">\u2264 '+b.ceiling+' '+(esc(b.unit||""))+'</span>'+(st?'<span class="b-state '+esc(st.state)+'">'+esc(st.state)+"</span>":"")+"</div>";
+      '<div class="b-val"><span class="b-out">\u2264 '+b.ceiling+' '+(esc(b.unit||""))+'</span>'+(disp?'<span class="b-state '+esc(disp.cls)+'">'+esc(disp.label)+"</span>":"")+"</div>";
     var input = row.querySelector("input"), out = row.querySelector(".b-out");
     input.addEventListener("input", function(){
       var v = parseFloat(input.value);
@@ -937,17 +1218,17 @@ function renderBorders(rebuild){
         }, false);
       }, 140);
     });
-    if(st && (st.state==="tail_risk"||st.state==="overrun"||st.state==="stretch")){
-      var fb2 = document.createElement("button"); fb2.type="button"; fb2.className="fix-btn"; fb2.title="Raise this ceiling so the safe envelope fits";
-      fb2.textContent = "raise to " + fmtNum(raiseTarget(st));
+    if(wantExactFix(st, acct)){
+      var fb2 = document.createElement("button"); fb2.type="button"; fb2.className="fix-btn"; fb2.title = exactRaiseTarget(st)!=null ? "Exact minimum feasible ceiling (solver-verified)" : "Raise this ceiling so the safe envelope fits";
+      fb2.textContent = "raise to " + fmtNum(raiseTarget(st)) + (exactRaiseTarget(st)!=null ? " (exact)" : "");
       (function(borderId, target){ fb2.addEventListener("click", function(){ mutate(function(copy){ (copy.resource_borders||[]).forEach(function(cb){ if(cb.id===borderId) cb.ceiling=target; }); }, true); toast("Ceiling raised \u2014 re-analyzing\u2026"); }); })(b.id, raiseTarget(st));
       var bv = row.querySelector(".b-val"); if(bv) bv.appendChild(fb2);
     }
     input.addEventListener("change", function(){
       var v = parseFloat(input.value);
       if(persistAllowed()){
-        api("/api/graph", { method:"POST", body: deepClone(currentGraph()) })
-          .then(function(){ state.graph = deepClone(currentGraph()); state.previewGraph = null; toast("Ceiling saved: "+(b.label||b.id)+" \u2264 "+v+" "+(b.unit||"")); })
+        persistWorkspaceGraph(deepClone(currentGraph()))
+          .then(function(){ toast("Ceiling saved: "+(b.label||b.id)+" \u2264 "+v+" "+(b.unit||"")); })
           .catch(function(e){ toast("Ceiling preview only: "+e.message, true); });
       }
     });
@@ -1088,23 +1369,40 @@ function buildDiagnosticCards(g, d){
       subtitle:"These " + bullets.length + " constraints cannot all hold at once. Relax any one \u2014 the solver marks its preferred fix.",
       severity:"high", bullets:bullets, meta:doms?[("domains: "+doms)]:[], actions:actions });
   });
-  /* Resource borders */
+  /* Resource borders \u2014 PR #15: SAME fixed+option=total reconciliation
+     as the top bars and the compiled memo; unaccounted borders get
+     their own card instead of a misleading green pass. */
   (d.resource_borders||[]).forEach(function(st){
-    if(!st.state || st.state==="within") return;
     var blab = idx.borders[st.id] || st.label || prettyToken(st.id);
-    var title = st.state==="tail_risk" ? "Budget Tail Risk \u2014 " + blab : st.state==="overrun" ? "Budget Overrun \u2014 " + blab : st.state==="stretch" ? "Budget Stretch \u2014 " + blab : blab;
+    var borderObj = (g.resource_borders||[]).filter(function(x){ return x.id===st.id; })[0] || st;
+    var acct = borderAccounting(g, borderObj, st);
+    if(acct.unaccounted){
+      cards.push({ group:"border", title:"Unaccounted Border \u2014 " + blab,
+        subtitle:"Zero fixed+option draws are booked against this cap, so the solver cannot verify it \u2014 \"within\" would be fiction.",
+        severity:"med",
+        bullets:[
+          { text:"Booked: fixed " + fmtNum(acct.fixed) + " + option " + fmtNum(acct.option) + " = total " + fmtNum(acct.total) + " " + (st.unit||""), sub:"Nothing is booked yet", id:st.id },
+          { text:"Ceiling is " + fmtNum(st.ceiling) + " " + (st.unit||""), sub:"Ask the team for the missing COST/DRAW estimates", id:st.id }
+        ], meta:[], actions:[] });
+      return;
+    }
+    var overBooked = acct.total > acct.eff + 1e-9;
+    if((!st.state || st.state==="within") && !overBooked) return;
+    var title = st.state==="tail_risk" ? "Budget Tail Risk \u2014 " + blab : st.state==="overrun" ? "Budget Overrun \u2014 " + blab : st.state==="stretch" ? "Budget Stretch \u2014 " + blab : "Budget Overrun \u2014 " + blab;
     var bullets = [];
+    bullets.push({ text:"Booked: fixed " + fmtNum(acct.fixed) + " + option " + fmtNum(acct.option) + " = total " + fmtNum(acct.total) + " " + (st.unit||""), sub:"Slack " + fmtNum(acct.slack) + " " + (st.unit||""), id:st.id });
     if(st.min_feasible_upper!=null) bullets.push({ text:"Even the cheapest safe plan tops out at " + fmtNum(st.min_feasible_upper) + " " + (st.unit||""), sub:"Upper envelope across feasible choices", id:st.id });
     else if(st.min_feasible_lower!=null) bullets.push({ text:"Cheapest feasible plan needs at least " + fmtNum(st.min_feasible_lower) + " " + (st.unit||""), id:st.id });
     bullets.push({ text:"Ceiling is " + fmtNum(st.ceiling) + " " + (st.unit||"") + (st.hard_limit?" (hard limit)":(st.stretch_ceiling!=null?" (stretch ceiling " + fmtNum(st.stretch_ceiling) + ")":" (preferred target)")), id:st.id });
-    bullets.push({ text:"Modules draw " + fmtNum(st.fixed_lower) + "\u2013" + fmtNum(st.fixed_upper) + " " + (st.unit||""), sub:"Before any morphological option costs", id:st.id });
+    if(acct.exact!=null && overBooked) bullets.push({ text:"Exact minimum feasible ceiling: " + fmtNum(acct.exact) + " " + (st.unit||""), sub:"Solver-verified \u2014 raising to this resolves this border", id:st.id });
+    bullets.push({ text:"Modules draw " + fmtNum(st.fixed_lower) + "\u2013" + fmtNum(st.fixed_upper) + " " + (st.unit||""), sub:"Fixed component draws (before option costs)", id:st.id });
     var actions = [];
     var desc = relaxationDescriptor({ id:"cap:"+st.id }, g, d, idx);
     if(desc) actions.push({ label:desc.label, desc:desc, primary:true });
     var drawMods = (g.modules||[]).filter(function(m){ return m.resource_draws && m.resource_draws[st.id]; })
       .sort(function(a,b){ return (b.resource_draws[st.id].upper||0)-(a.resource_draws[st.id].upper||0); }).slice(0,2).map(function(m){ return m.id; });
     if(drawMods.length) actions.push({ label:"Focus biggest draws on canvas", kind:"focus", ids:drawMods });
-    cards.push({ group:"border", title:title, subtitle:st.state==="tail_risk"?"A feasible plan exists, but only just \u2014 the safe upper envelope crosses the ceiling.":"The cheapest feasible plan already crosses this ceiling.", severity:st.state==="overrun"?"high":"med", bullets:bullets, meta:[], actions:actions });
+    cards.push({ group:"border", title:title, subtitle:st.state==="tail_risk"?"A feasible plan exists, but only just \u2014 the safe upper envelope crosses the ceiling.":"The booked total already crosses this ceiling.", severity:(st.state==="overrun"||overBooked)?"high":"med", bullets:bullets, meta:[], actions:actions });
   });
   /* Arguments */
   var argNode = {}; (g.modules||[]).forEach(function(m){ (m.arguments||[]).forEach(function(a){ argNode[a.id] = { node:a, module:m }; }); });
@@ -1211,6 +1509,34 @@ function renderStnu(){
   (t.squeezed_contingencies||[]).forEach(function(s){
     html += '<div class="wait-rule" style="border-color:#fb7185">Squeezed contingency <b>'+esc(s.link_id)+"</b>: declared ["+esc((s.declared||[])[0])+", "+esc((s.declared||[])[1])+"], only ["+esc((s.allowed||[])[0])+", "+esc((s.allowed||[])[1])+"] is safe.</div>";
   });
+  /* PR #15 visual lead-time vs deadline bars per contingent link:
+     amber = declared window, green/red = allowed after deadline
+     binding, pink tick = deadline bound. */
+  var gNow = currentGraph();
+  var contingentLinks = ((gNow && gNow.temporal_links)||[]).filter(function(l){ return l.kind==="contingent"; });
+  if(contingentLinks.length){
+    var squeezedById = {};
+    (t.squeezed_contingencies||[]).forEach(function(s){ squeezedById[s.link_id] = s; });
+    var maxScale = 1;
+    contingentLinks.forEach(function(l){
+      maxScale = Math.max(maxScale, l.upper||0);
+      var sq = squeezedById[l.id];
+      if(sq && sq.allowed) maxScale = Math.max(maxScale, sq.allowed[1]||0);
+      if(sq && sq.declared) maxScale = Math.max(maxScale, sq.declared[1]||0);
+    });
+    html += '<div style="margin:2px 0 8px"><div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin-bottom:4px">Lead-time vs deadline</div>';
+    contingentLinks.forEach(function(l){
+      var sq = squeezedById[l.id];
+      var declared = sq && sq.declared ? sq.declared : [l.lower, l.upper];
+      var allowed = sq && sq.allowed ? sq.allowed : null;
+      var pct = function(v){ return Math.min(100, Math.max(0, 100*(v||0)/maxScale)); };
+      html += '<div class="lead-bar-row"><span class="lb-name" title="'+esc(l.source_event+' \u2192 '+l.target_event)+'"><b>'+esc(l.id)+'</b></span><span class="lead-track">'+
+        '<span class="lead-declared" style="left:'+pct(declared[0])+'%;width:'+Math.max(1,pct(declared[1])-pct(declared[0]))+'%"></span>'+
+        (allowed ? '<span class="lead-allowed'+(sq?' squeezed':'')+'" style="left:'+pct(allowed[0])+'%;width:'+Math.max(1,pct(allowed[1])-pct(allowed[0]))+'%"></span><span class="lead-deadline" style="left:'+pct(allowed[1])+'%"></span>' : '')+
+        '</span><span>'+fmtNum(declared[0])+'\u2013'+fmtNum(declared[1])+(allowed ? ' \u2192 deadline '+fmtNum(allowed[1]) : '')+'</span></div>';
+    });
+    html += '<div class="hint">Amber = declared lead window'+(Object.keys(squeezedById).length?' \u00b7 red = squeezed to the deadline bound':'')+'.</div></div>';
+  }
   if(t.violation_reason) html += '<p class="issue">'+esc(t.violation_reason)+"</p>";
   if(!(t.wait_rules||[]).length && !(t.squeezed_contingencies||[]).length && t.dynamically_controllable)
     html += '<p class="ok-note">\u2713 Schedule is dynamically controllable with no wait gates.</p>';
@@ -1279,8 +1605,8 @@ function renderStats(){
 }
 function renderAll(){
   state.index = buildIndex(currentGraph());
-  renderHeader(); renderBorders(); renderZwicky(); renderConflicts(); renderStnu(); renderIssues(); renderStats(); drawCanvas();
-  if(state.guestMode==="grill-us") renderProbeDock(currentGraph());
+  renderHeader(); renderBorders(); renderZwicky(); renderConflicts(); renderStnu(); renderIssues(); renderStats(); drawCanvas(); renderEvidenceStrip(); renderProposals();
+  if(state.guestMode==="grill-us" || (state.pendingProbes||[]).length) renderProbeDock(currentGraph());
 }
 
 /* ---------- blueprint actions ---------- */
@@ -1372,7 +1698,7 @@ function enterSoka(g){
   state.guestMode = "soka"; state.graph = g||{}; state.previewGraph = null;
   document.body.classList.add("soka-mode");
   applyGuestBanner("soka");
-  $("modePill").textContent = "guest \u00b7 soka";
+  $("modePill").textContent = tunnelBadge() + " \u00b7 guest soka";
   var pt = document.querySelector(".phase-toggle"); if(pt) pt.style.display = "none";
   var pill = $("feasPill"); if(pill){ pill.className = "pill warn"; var ft=$("feasText"); if(ft) ft.textContent = "blinded mirror"; var fd=$("feasDot"); if(fd) fd.className="dot"; }
   if(g && g.title){ $("workspaceSub").textContent = g.title + " \u00b7 SOKA mirror"; document.title = "SOKA Mirror \u2014 " + g.title; }
@@ -1388,29 +1714,90 @@ function enterSoka(g){
   }
 }
 /* ---------- Grill-Us probe focus ---------- */
-var CHOICE_LABEL = { prefer_a:"Prefer A", prefer_b:"Prefer B", roughly_equal:"Roughly equal", depends_on:"Depends on context", defer_to_spike:"Deferred to a spike", noticeable3x:"noticeable (3\u00d7)", even1x:"even", strong10x:"strong (10\u00d7)", decisive30x_plus:"decisive (30\u00d7+)" };
+var CHOICE_LABEL = { prefer_a:"Prefer A", prefer_b:"Prefer B", roughly_equal:"Roughly equal", freeform_response:"Free-form answer", depends_on:"Depends on context", defer_to_spike:"Deferred to a spike", noticeable3x:"noticeable (3\u00d7)", even1x:"even", strong10x:"strong (10\u00d7)", decisive30x_plus:"decisive (30\u00d7+)" };
 function humanChoice(v){ var s=String(v||""); return CHOICE_LABEL[s] || prettyToken(s); }
 function enterGrillAware(g){
   state.guestMode = "grill-us";
   applyGuestBanner("grill-us");
-  $("modePill").textContent = "guest \u00b7 grill-us";
+  $("modePill").textContent = tunnelBadge() + " \u00b7 guest grill-us";
   var opt = $("fmtAgentBundle");
   if(opt){ opt.hidden = true; opt.disabled = true; opt.style.display = "none"; }
   var sel = $("formatSelect"); if(sel && sel.value==="agent-bundle") sel.value = "spec";
   var panel = $("probePanel"); if(panel) panel.hidden = false;
   renderProbeDock(g);
 }
+function pendingProbeOptions(p){
+  if(p && Array.isArray(p.expanded_options) && p.expanded_options.length) return p.expanded_options;
+  var out = [];
+  if(p && p.option_a_label) out.push({ choice:"prefer_a", label:p.option_a_label });
+  if(p && p.option_b_label) out.push({ choice:"prefer_b", label:p.option_b_label });
+  return out;
+}
+function submitGuestProposal(payload){
+  return api("/api/guest-proposals", { method:"POST", body: payload }).then(function(data){
+    toast("Proposal queued for the facilitator \u2014 nothing changes until they accept it");
+    return data;
+  });
+}
+/* PR #15 host review queue: pending guest proposals with 1-click
+   accept (applies deterministically server-side) / reject. */
+function renderProposals(){
+  var panel = $("proposalPanel"), host = $("proposalList");
+  if(!panel || !host) return;
+  if(!persistAllowed()){ panel.hidden = true; return; }
+  var pending = (state.guestProposals||[]).filter(function(p){ return p.status==="pending"; });
+  if(!pending.length){ panel.hidden = true; host.innerHTML = '<p class="empty">No guest proposals queued.</p>'; return; }
+  panel.hidden = false;
+  var html = "";
+  pending.forEach(function(p){
+    html += '<div class="proposal-card"><div class="p-ans">'+esc(p.answer||"")+'</div>'+
+      '<div class="p-meta">'+esc(p.proposer||"guest")+' &middot; probe: '+esc(p.probe_id||"\u2014")+(p.choice?' &middot; choice: '+esc(p.choice):"")+' &middot; <span class="id-pill">'+esc(p.id||"")+"</span></div>"+
+      '<div class="dc-actions" style="margin-top:2px">'+
+      '<button type="button" class="btn-primary" data-prop-accept="'+esc(p.id)+'">Accept &amp; apply</button>'+
+      '<button type="button" class="btn-ghost" data-prop-reject="'+esc(p.id)+'">Reject</button></div></div>';
+  });
+  host.innerHTML = html;
+  function decide(id, action){
+    return api("/api/guest-proposals/"+encodeURIComponent(id)+"/"+action, { method:"POST", body:{} })
+      .then(function(data){
+        if(data && data.graph) state.graph = data.graph;
+        if(data && typeof data.revision==="number") state.revision = data.revision;
+        toast(action==="accept" ? "Proposal accepted \u2014 applied to the workspace" : "Proposal rejected");
+        return fetchWorkspace().then(function(){ return refreshAll(); });
+      })
+      .catch(function(e){ toast("Proposal decision failed: "+e.message, true); });
+  }
+  host.querySelectorAll("[data-prop-accept]").forEach(function(btn){ btn.addEventListener("click", function(){ decide(btn.getAttribute("data-prop-accept"), "accept"); }); });
+  host.querySelectorAll("[data-prop-reject]").forEach(function(btn){ btn.addEventListener("click", function(){ decide(btn.getAttribute("data-prop-reject"), "reject"); }); });
+}
 function renderProbeDock(g){
   var host = $("probeDock"); if(!host || !g) return;
   var panel = $("probePanel"); if(panel) panel.hidden = false;
   var idx = buildIndex(g), html = "";
+  /* PR #15: REAL pending probes first (session pending_probe+bundle
+     exposed via /api/workspace) — decision cards are only a fallback
+     when the session has no pending probe. */
+  var pending = state.pendingProbes || [];
+  if(pending.length) html += '<div class="diag-group-title" style="margin-top:2px">Live questions from the host<span class="count">'+pending.length+"</span></div>";
+  pending.forEach(function(p, pi){
+    var q = p.natural_question || p.question || "";
+    html += '<div class="probe-card"><div class="p-meta">'+esc(prettyToken(p.kind||"probe"))+(p.target_dimension?" &middot; "+esc(p.target_dimension):"")+'</div>'+
+      '<div class="p-title">'+esc(q)+'</div><div class="cand-row">';
+    pendingProbeOptions(p).forEach(function(opt, oi){
+      html += '<button type="button" data-pending-choice="'+pi+":"+oi+'">'+esc(opt.label||opt.choice||"")+"</button>";
+    });
+    html += "</div>"+
+      '<div style="display:flex;gap:6px;margin-top:8px"><input type="text" data-probe-freeform="'+pi+'" placeholder="Or propose your own answer\u2026" aria-label="Proposed answer" style="flex:1;min-width:0;background:#1e293b;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:5px 9px;font:inherit;font-size:12.5px">'+
+      '<button type="button" data-probe-send="'+pi+'">Send proposal</button></div>'+
+      '<div class="hint" data-probe-note="'+pi+'" hidden>Queued \u2014 waiting for the facilitator to accept.</div></div>';
+  });
   (g.probe_history||[]).forEach(function(p){
     var targets = (p.target_node_ids||[]).map(function(id){ return '<span class="choice-chip">'+esc(idx.modules[id]||idx.decisions[id]||prettyToken(id))+"</span>"; }).join("");
     html += '<div class="probe-card"><div class="p-title">Answered probe</div><div class="p-meta">'+targets+'</div>'+
       '<div><span class="choice-chip">'+esc(humanChoice(p.choice))+"</span>"+(p.strength?'<span class="choice-chip">'+esc(humanChoice(p.strength))+"</span>":"")+'</div></div>';
   });
   var live = [];
-  (g.modules||[]).forEach(function(m){ (m.decisions||[]).forEach(function(dec){ if(String(dec.status||"").toLowerCase()!=="locked") live.push({ m:m, dec:dec }); }); });
+  if(!pending.length) (g.modules||[]).forEach(function(m){ (m.decisions||[]).forEach(function(dec){ if(String(dec.status||"").toLowerCase()!=="locked") live.push({ m:m, dec:dec }); }); });
   if(live.length) html += '<div class="diag-group-title" style="margin-top:4px">Live questions for you<span class="count">'+live.length+"</span></div>";
   live.forEach(function(it, li){
     html += '<div class="probe-card"><div class="p-meta">'+esc(idx.modules[it.m.id]||it.m.id)+"</div>"+
@@ -1421,8 +1808,32 @@ function renderProbeDock(g){
     });
     html += "</div></div>";
   });
-  if(!(g.probe_history||[]).length && !live.length) html = '<p class="empty">No live probes right now.</p>';
+  if(!pending.length && !(g.probe_history||[]).length && !live.length) html = '<p class="empty">No live probes right now.</p>';
   host.innerHTML = html;
+  host.querySelectorAll("button[data-pending-choice]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      var parts = btn.getAttribute("data-pending-choice").split(":");
+      var p = pending[parseInt(parts[0],10)]; var opt = p && pendingProbeOptions(p)[parseInt(parts[1],10)];
+      if(!p || !opt) return;
+      btn.disabled = true;
+      submitGuestProposal({ probe_id: p.id, choice: opt.choice, answer: opt.label }).then(function(){
+        var note = host.querySelector('[data-probe-note="'+parts[0]+'"]'); if(note) note.hidden = false;
+      }).catch(function(e){ btn.disabled = false; toast("Could not send proposal: "+e.message, true); });
+    });
+  });
+  host.querySelectorAll("button[data-probe-send]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      var pi = btn.getAttribute("data-probe-send");
+      var p = pending[parseInt(pi,10)]; if(!p) return;
+      var input = host.querySelector('[data-probe-freeform="'+pi+'"]');
+      var answer = input ? input.value.trim() : "";
+      if(!answer){ toast("Type a proposed answer first", true); return; }
+      submitGuestProposal({ probe_id: p.id, answer: answer }).then(function(){
+        var note = host.querySelector('[data-probe-note="'+pi+'"]'); if(note) note.hidden = false;
+        if(input) input.value = "";
+      }).catch(function(e){ toast("Could not send proposal: "+e.message, true); });
+    });
+  });
   host.querySelectorAll("button[data-probe-cand]").forEach(function(btn){
     btn.addEventListener("click", function(){
       var parts = btn.getAttribute("data-probe-cand").split(":");
@@ -1434,16 +1845,15 @@ function renderProbeDock(g){
   });
 }
 /* test/automation hook (pure helpers; harmless in production) */
-window.__PROSPECTOR_STUDIO__ = { buildIndex:buildIndex, buildDiagnosticCards:buildDiagnosticCards, humanizeMember:humanizeMember, humanizeText:humanizeText, prettyToken:prettyToken, dimOptText:dimOptText, relaxationDescriptor:relaxationDescriptor, applyRelaxationMembers:applyRelaxationMembers, raiseTarget:raiseTarget, isSokaPayload:isSokaPayload, enterSoka:enterSoka, enterGrillAware:enterGrillAware, DIAG_GROUPS:DIAG_GROUPS, state:state };
+window.__PROSPECTOR_STUDIO__ = { buildIndex:buildIndex, buildDiagnosticCards:buildDiagnosticCards, humanizeMember:humanizeMember, humanizeText:humanizeText, prettyToken:prettyToken, dimOptText:dimOptText, relaxationDescriptor:relaxationDescriptor, applyRelaxationMembers:applyRelaxationMembers, raiseTarget:raiseTarget, exactRaiseTarget:exactRaiseTarget, borderAccounting:borderAccounting, accountingText:accountingText, isMetaModule:isMetaModule, openInspector:openInspector, fitToContent:fitToContent, isSokaPayload:isSokaPayload, enterSoka:enterSoka, enterGrillAware:enterGrillAware, DIAG_GROUPS:DIAG_GROUPS, state:state };
 
 /* ---------- boot ---------- */
 fitCanvas();
-api("/api/graph").then(function(g){
+fetchWorkspace().then(function(g){
   if(isSokaPayload(g) || share.mode==="soka"){ enterSoka(g||{}); return; }
-  state.graph = g; state.previewGraph = null;
   if(g && g.mode==="grill-us") enterGrillAware(g);
   if(g && g.phase) setPhase(String(g.phase).indexOf("commitment")>=0 ? "commitment_space" : "possibility_space");
-  return refreshAll();
+  return refreshAll().then(function(){ fitToContent(); });
 }).catch(function(e){
   if(share.mode==="soka"){ enterSoka({ mirror_prompts:[], loadError:e.message }); return; }
   $("workspaceSub").textContent = "failed to load workspace";

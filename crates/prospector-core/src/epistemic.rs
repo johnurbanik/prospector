@@ -26,6 +26,12 @@ pub enum ExpandedChoice {
     RoughlyEqual,
     DependsOn,
     DeferToSpike,
+    /// PR #15: unrecognized free-text answer that carries no explicit
+    /// preference signal. Distinct from `RoughlyEqual` (the user actually
+    /// said both are acceptable): collapsing unknown prose into
+    /// indifference fabricated a preference the user never stated
+    /// (Astra audit: "I lean toward X" rendered as "Roughly equal").
+    FreeformResponse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
