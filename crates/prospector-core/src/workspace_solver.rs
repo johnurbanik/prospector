@@ -99,6 +99,36 @@ pub struct BorderStatus {
     /// minimum fits the (effective) ceiling.
     pub min_feasible_upper: Option<f64>,
     pub state: BorderState,
+    // ---- PR #15 unified accounting (ONE truth everywhere) ----
+    /// Booked drawing on the *robust accounting assignment* (locks kept,
+    /// border caps excluded): fixed module draws at their upper envelope.
+    /// `fixed_draw + option_draw == total_draw` holds by construction.
+    #[serde(default)]
+    pub fixed_draw: f64,
+    /// Option-cost upper sum for the choices in that same assignment.
+    #[serde(default)]
+    pub option_draw: f64,
+    /// `fixed_draw + option_draw` (upper envelope at the accounting assignment).
+    #[serde(default)]
+    pub total_draw: f64,
+    /// Lower-envelope companions (`fixed_lower + option_lower`).
+    #[serde(default)]
+    pub option_lower: f64,
+    #[serde(default)]
+    pub total_lower: f64,
+    /// Effective ceiling minus `total_draw` (negative when booked over).
+    #[serde(default)]
+    pub slack: f64,
+    /// Exact minimum ceiling (robust, locks/rules kept, caps excluded) that
+    /// makes this border fit — the verified 1-click repair target. `None`
+    /// when no configuration satisfies the non-cap constraints at all.
+    #[serde(default)]
+    pub exact_minimum_ceiling: Option<f64>,
+    /// True when ZERO fixed or option draws are booked against this border:
+    /// the solver has no executable evidence for the cap, so a green
+    /// "within" would be misleading (Astra: green workspace, $0 booked).
+    #[serde(default)]
+    pub unaccounted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,8 +358,101 @@ impl WorkspaceSolver {
                 None => (None, None),
             };
             let min_upper = robust_optimum.as_ref().map(|o| o.min_upper);
+            // PR #15 unified accounting: the robust optimum over the
+            // lock-preserving, ALL-caps-excluded assumption set. This is
+            // the same assignment behind fixed/option/total/slack and the
+            // exact minimum repair ceiling everywhere (bar, cards, memo),
+            // unlike `optimum` above which drops the preferred relaxation
+            // (often the lock itself) and could report a cheap unlocked
+            // configuration while a locked $10k option books $21k total.
+            let robust_accounting = {
+                let cap_ids: BTreeSet<String> =
+                    graph.resource_borders.iter().map(|x| cap_id(&x.id)).collect();
+                let mut accounting_set: Vec<ConstraintId> = hard.clone();
+                accounting_set.extend(
+                    soft.iter()
+                        .filter(|id| !cap_ids.contains(id.as_str()))
+                        .cloned(),
+                );
+                store.min_border_usage_upper(&accounting_set, &b.id).ok().flatten()
+            };
+            let accounting_robust = robust_accounting.is_some();
+            let accounting_assignment: Option<BTreeMap<String, String>> = robust_accounting
+                .map(|o| o.assignment)
+                .or_else(|| optimum.as_ref().map(|o| o.assignment.clone()));
+            let (mut option_draw, mut option_lower) = (0.0f64, 0.0f64);
+            let costs = &graph.morphology_commitments.option_costs;
+            if let Some(assignment) = &accounting_assignment {
+                for c in costs.iter().filter(|c| c.border_id == b.id) {
+                    if assignment.get(&c.dimension).is_some_and(|o| o == &c.option) {
+                        option_lower += c.lower;
+                        option_draw += c.upper;
+                    }
+                }
+            } else {
+                // No model satisfies the non-cap constraints: fall back to
+                // the locked choices' booked costs so the reconciliation
+                // still names what the locks book.
+                for c in costs.iter().filter(|c| c.border_id == b.id) {
+                    if graph
+                        .morphology_commitments
+                        .locked
+                        .get(&c.dimension)
+                        .is_some_and(|o| o == &c.option)
+                    {
+                        option_lower += c.lower;
+                        option_draw += c.upper;
+                    }
+                }
+            }
+            let fixed_draw = fixed_upper;
+            let total_draw = fixed_draw + option_draw;
+            let total_lower = fixed_lower + option_lower;
+            let booked_upper_all: f64 = graph
+                .modules
+                .iter()
+                .filter_map(|m| m.resource_draws.get(&b.id))
+                .filter(|d| d.lower.is_finite() && d.upper.is_finite() && d.lower <= d.upper)
+                .map(|d| d.upper)
+                .sum::<f64>()
+                + costs
+                    .iter()
+                    .filter(|c| c.border_id == b.id && c.lower.is_finite() && c.upper.is_finite() && c.lower <= c.upper)
+                    .map(|c| c.upper)
+                    .sum::<f64>();
+            let unaccounted = booked_upper_all <= 0.0;
+            // P2-2: an unaccounted (0,0) border has no meaningful exact
+            // repair ceiling — omit it instead of advertising 0.
+            let exact_minimum_ceiling =
+                if unaccounted && total_draw == 0.0 && total_lower == 0.0 {
+                    None
+                } else if accounting_assignment.is_some() {
+                    Some(total_draw)
+                } else {
+                    min_upper.or_else(|| optimum.as_ref().map(|o| o.upper_at_min))
+                };
+            let slack = effective_ceiling - total_draw;
+            // P1-2: state MUST reflect the lock-respecting booked total
+            // (total_lower..total_draw), not the preferred-relaxation
+            // optimum that drops the lock. Fallback to the old
+            // optimum-based derivation only when no lock-respecting
+            // robust model exists at all.
             let state = if border_invalid {
                 BorderState::Undetermined
+            } else if accounting_robust && !unaccounted {
+                if total_lower > effective_ceiling + 1e-9 {
+                    BorderState::Overrun
+                } else if !b.hard_limit && total_lower > b.ceiling + 1e-9 {
+                    BorderState::Stretch
+                } else if total_draw > effective_ceiling + 1e-9 {
+                    BorderState::TailRisk
+                } else if !b.hard_limit && total_draw > b.ceiling + 1e-9 {
+                    BorderState::Stretch
+                } else {
+                    BorderState::Within
+                }
+            } else if accounting_robust {
+                BorderState::Within // unaccounted (0,0) fits numerically; flag carries the signal
             } else {
                 match &optimum {
                     None => BorderState::Undetermined,
@@ -346,30 +469,53 @@ impl WorkspaceSolver {
                     Some(_) => BorderState::Within,
                 }
             };
+            let booked_issue = accounting_robust && !unaccounted;
             match state {
-                BorderState::Overrun => issues.push(format!(
-                    "Border '{}' overrun: cheapest feasible configuration needs {:.2} {} > {:.2} (effective ceiling).",
-                    b.label,
-                    optimum.as_ref().map_or(0.0, |o| o.min_lower),
-                    b.unit,
-                    effective_ceiling
-                )),
-                BorderState::Stretch => issues.push(format!(
-                    "Border '{}' exceeds its preferred ceiling ({:.2} {}) but fits within its stretch ceiling ({:.2} {}).",
-                    b.label, b.ceiling, b.unit, effective_ceiling, b.unit
-                )),
-                BorderState::TailRisk => issues.push(format!(
-                    "Border '{}' tail risk: no feasible configuration fits at its upper envelope (minimum upper {:.2} {} exceeds ceiling {:.2}).",
-                    b.label,
-                    min_upper.unwrap_or_else(|| optimum.as_ref().map_or(0.0, |o| o.upper_at_min)),
-                    b.unit,
-                    effective_ceiling
-                )),
+                BorderState::Overrun => issues.push(if booked_issue {
+                    format!(
+                        "Border '{}' overrun: booked fixed {:.2} + option {:.2} = total [{:.2}, {:.2}] {} exceeds effective ceiling {:.2}.",
+                        b.label, fixed_draw, option_draw, total_lower, total_draw, b.unit, effective_ceiling
+                    )
+                } else {
+                    format!(
+                        "Border '{}' overrun: cheapest feasible configuration needs {:.2} {} > {:.2} (effective ceiling).",
+                        b.label,
+                        optimum.as_ref().map_or(0.0, |o| o.min_lower),
+                        b.unit,
+                        effective_ceiling
+                    )
+                }),
+                BorderState::Stretch => issues.push(if booked_issue {
+                    format!(
+                        "Border '{}' exceeds its preferred ceiling ({:.2} {}) but fits within its stretch ceiling ({:.2} {}): booked total [{:.2}, {:.2}] {} (fixed {:.2} + option {:.2}).",
+                        b.label, b.ceiling, b.unit, effective_ceiling, b.unit, total_lower, total_draw, b.unit, fixed_draw, option_draw
+                    )
+                } else {
+                    format!(
+                        "Border '{}' exceeds its preferred ceiling ({:.2} {}) but fits within its stretch ceiling ({:.2} {}).",
+                        b.label, b.ceiling, b.unit, effective_ceiling, b.unit
+                    )
+                }),
+                BorderState::TailRisk => issues.push(if booked_issue {
+                    format!(
+                        "Border '{}' tail risk: booked total [{:.2}, {:.2}] {} exceeds effective ceiling {:.2} at its upper envelope (fixed {:.2} + option {:.2}).",
+                        b.label, total_lower, total_draw, b.unit, effective_ceiling, fixed_draw, option_draw
+                    )
+                } else {
+                    format!(
+                        "Border '{}' tail risk: no feasible configuration fits at its upper envelope (minimum upper {:.2} {} exceeds ceiling {:.2}).",
+                        b.label,
+                        min_upper.unwrap_or_else(|| optimum.as_ref().map_or(0.0, |o| o.upper_at_min)),
+                        b.unit,
+                        effective_ceiling
+                    )
+                }),
                 _ => {}
             }
             resource_borders.push(BorderStatus {
                 id: b.id.clone(),
-                label: b.label.clone(),
+                // P2-1: never surface a stale "<= <old number>" label.
+                label: refresh_border_label(&b.label, b.ceiling, b.ceiling),
                 unit: b.unit.clone(),
                 ceiling: b.ceiling,
                 hard_limit: b.hard_limit,
@@ -380,6 +526,14 @@ impl WorkspaceSolver {
                 upper_at_min: optimum.as_ref().map(|o| o.upper_at_min),
                 min_feasible_upper: min_upper,
                 state,
+                fixed_draw,
+                option_draw,
+                total_draw,
+                option_lower,
+                total_lower,
+                slack,
+                exact_minimum_ceiling,
+                unaccounted,
             });
         }
 
@@ -510,7 +664,7 @@ impl WorkspaceSolver {
         let temporal = if graph.temporal_links.is_empty() {
             None
         } else {
-            match check_dynamic_controllability(&graph.temporal_links) {
+            match check_dynamic_controllability(&effective_temporal_links(graph)) {
                 Ok(r) => {
                     if !r.dynamically_controllable {
                         issues.push(format!(
@@ -571,6 +725,296 @@ fn report(members: Vec<ConflictMember>) -> ConflictReport {
 
 fn cap_id(border: &str) -> String {
     format!("cap:{border}")
+}
+
+/// P2-1: a border label minted from cap prose often embeds the ceiling
+/// it was created with (`"deployment deadline <= 9 weeks HARD"`). When
+/// the ceiling is later updated, rewrite that embedded number so no
+/// surface (status, memo, bar) shows a stale ceiling. Labels without
+/// an embedded `<= <num>`, or already carrying the current ceiling,
+/// are returned unchanged.
+pub fn refresh_border_label(label: &str, _previous_ceiling: f64, ceiling: f64) -> String {
+    let Some(le) = label.find("<=") else { return label.to_string() };
+    let after = &label[le + 2..];
+    let trimmed = after.trim_start();
+    let dollar = trimmed.starts_with('$');
+    let num_src = if dollar { &trimmed[1..] } else { trimmed };
+    let num_len = num_src
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_digit() || matches!(c, '.' | ','))
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    if num_len == 0 { return label.to_string(); }
+    let num_text = &num_src[..num_len];
+    let suffix = num_src[num_len..].chars().next();
+    let scale = match suffix {
+        Some('k' | 'K') => 1000.0,
+        Some('M') => 1_000_000.0,
+        _ => 1.0,
+    };
+    let Ok(parsed) = num_text.replace(',', "").parse::<f64>() else { return label.to_string() };
+    let embedded = parsed * scale;
+    if (embedded - ceiling).abs() <= 1e-9 * ceiling.abs().max(1.0) {
+        return label.to_string();
+    }
+    let formatted = if ceiling.fract() == 0.0 && ceiling.abs() < 1e15 {
+        format!("{ceiling:.0}")
+    } else {
+        format!("{ceiling:.4}").trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    let start = label.len() - after.len() + (after.len() - trimmed.len()) + if dollar { 1 } else { 0 };
+    let span_len = num_len + if matches!(suffix, Some('k' | 'K' | 'M')) { 1 } else { 0 };
+    format!("{}{}{}", &label[..start], formatted, &label[start + span_len..])
+}
+
+// ---------------------------------------------------------------------------
+// PR #15: STNU deadline binding + exact-ceiling repair verification
+// ---------------------------------------------------------------------------
+
+/// Days per one unit of a *duration* unit (`None` for non-durations such
+/// as `hours/week`, a rate, or money). Months use a conventional 30 days.
+fn time_unit_days_factor(unit: &str) -> Option<f64> {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "minutes" | "minute" | "mins" | "min" => Some(1.0 / 1440.0),
+        "hours" | "hour" | "hrs" | "hr" => Some(1.0 / 24.0),
+        "days" | "day" | "d" => Some(1.0),
+        "weeks" | "week" | "wks" | "wk" => Some(7.0),
+        "months" | "month" | "mo" => Some(30.0),
+        _ => None,
+    }
+}
+
+fn infer_link_days_factor(link: &crate::solvers::stnu::TemporalLink) -> Option<f64> {
+    let hay = format!("{} {} {}", link.id, link.source_event, link.target_event).to_ascii_lowercase();
+    for token in hay.split(|c: char| !c.is_ascii_alphabetic() && c != '_') {
+        if let Some(f) = time_unit_days_factor(token.trim_matches('_')) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+fn looks_like_deadline_border(b: &crate::models::ResourceBorder) -> bool {
+    let hay = format!("{} {}", b.id, b.label).to_ascii_lowercase();
+    ["schedule", "deadline", "timeline", "pilot", "horizon", "milestone", "checkpoint", "delivery", "bring", "ship", "go_live", "go-live"]
+        .iter().any(|k| hay.contains(k))
+}
+
+/// The temporal links the solver actually reasons over: the graph's links
+/// plus PR #15 synthesized deadline bindings. Whenever a contingent
+/// (lead-time) link exists AND a schedule/deadline duration border exists,
+/// an end-to-end `start -> deadline` Requirement `[0, ceiling]` is
+/// synthesized (unless already present), together with a
+/// `activation -> contingent-target` Requirement `[0, ceiling]` per
+/// contingent lead (skipped when an existing requirement already bounds
+/// that window at or below the ceiling) — so a lead window that cannot
+/// finish inside the deadline shows up as an STNU squeeze instead of a
+/// green "dynamically controllable". Units are normalized: links whose
+/// unit can be inferred (id/event tokens) and whose factor differs from
+/// the border's force a conversion of the whole network (and the ceiling)
+/// into days; otherwise everything stays in the border's native unit.
+/// Links without any unit token assume the border's unit.
+fn slug_text_generic(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_us = true;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_us = false;
+        } else if !last_us {
+            out.push('_');
+            last_us = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Options eliminated by a sibling lock (morphology commitments +
+/// locked decisions naming a dimension) or a singleton nogood (P1-3).
+fn eliminated_options(graph: &ProspectGraph) -> BTreeSet<(String, String)> {
+    let mut out: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some(field) = &graph.morphology {
+        let mut locks: BTreeMap<String, String> = graph.morphology_commitments.locked.clone();
+        for module in &graph.modules {
+            for dec in &module.decisions {
+                if dec.status == crate::models::DecisionStatus::Locked
+                    && field.dimensions.iter().any(|d| d.id == dec.id)
+                    && let Some(sel) = &dec.selected
+                {
+                    locks.entry(dec.id.clone()).or_insert_with(|| sel.clone());
+                }
+            }
+        }
+        for dim in &field.dimensions {
+            if let Some(locked_opt) = locks.get(&dim.id) {
+                for opt in &dim.options {
+                    if opt != locked_opt {
+                        out.insert((dim.id.clone(), opt.clone()));
+                    }
+                }
+            }
+        }
+    }
+    for ng in &graph.morphology_commitments.nogoods {
+        if ng.options.len() == 1 {
+            out.insert((ng.options[0].dimension.clone(), ng.options[0].option.clone()));
+        }
+    }
+    out
+}
+
+fn link_mentions_option(link: &crate::solvers::stnu::TemporalLink, option: &str) -> bool {
+    let hay = format!("{} {} {}", link.id, link.source_event, link.target_event);
+    let hay_slug = slug_text_generic(&hay);
+    let opt_slug = slug_text_generic(option);
+    if !opt_slug.is_empty() && hay_slug.contains(&opt_slug) { return true; }
+    let hay_tokens: BTreeSet<String> = hay_slug.split('_').filter(|t| t.len() >= 3).map(str::to_string).collect();
+    let opt_tokens: Vec<String> = opt_slug.split('_').filter(|t| t.len() >= 3).map(str::to_string).collect();
+    if opt_tokens.is_empty() { return false; }
+    let covered = opt_tokens.iter().filter(|t| hay_tokens.contains(*t)).count();
+    covered == opt_tokens.len() || (covered >= 2 && covered as f64 / opt_tokens.len() as f64 >= 0.6)
+}
+
+/// P1-3: a temporal link associated with a specific morphological
+/// option (its id/event text names that option) is INACTIVE once every
+/// option it names is eliminated — e.g. the Full-rollout 11-week lead
+/// must not squeeze the deadline after the user locks Staged pilot.
+fn temporal_link_active(graph: &ProspectGraph, link: &crate::solvers::stnu::TemporalLink, eliminated: &BTreeSet<(String, String)>) -> bool {
+    let Some(field) = &graph.morphology else { return true };
+    let mut associated: Vec<(String, String)> = Vec::new();
+    for dim in &field.dimensions {
+        for opt in &dim.options {
+            if link_mentions_option(link, opt) {
+                associated.push((dim.id.clone(), opt.clone()));
+            }
+        }
+    }
+    if associated.is_empty() { return true; }
+    associated.iter().any(|pair| !eliminated.contains(pair))
+}
+
+pub fn effective_temporal_links(graph: &ProspectGraph) -> Vec<crate::solvers::stnu::TemporalLink> {
+    use crate::solvers::stnu::{LinkKind as LK, TemporalLink};
+    let eliminated = eliminated_options(graph);
+    let active_links: Vec<TemporalLink> = graph
+        .temporal_links
+        .iter()
+        .filter(|l| temporal_link_active(graph, l, &eliminated))
+        .cloned()
+        .collect();
+    if !active_links.iter().any(|l| l.kind == LK::Contingent) {
+        return active_links;
+    }
+    let time_borders: Vec<&crate::models::ResourceBorder> = graph
+        .resource_borders
+        .iter()
+        .filter(|b| b.ceiling.is_finite() && b.ceiling > 0.0 && time_unit_days_factor(&b.unit).is_some())
+        .collect();
+    if time_borders.is_empty() { return active_links; }
+    // Primary end-to-end deadline: a schedule-like border when one exists
+    // (the latest such ceiling, so an early checkpoint never masquerades
+    // as the project deadline), else the largest duration ceiling.
+    let schedule_like: Vec<&&crate::models::ResourceBorder> =
+        time_borders.iter().filter(|b| looks_like_deadline_border(b)).collect();
+    let border: &crate::models::ResourceBorder = if !schedule_like.is_empty() {
+        schedule_like.iter().max_by(|a, b| {
+            let da = a.ceiling * time_unit_days_factor(&a.unit).unwrap_or(1.0);
+            let db = b.ceiling * time_unit_days_factor(&b.unit).unwrap_or(1.0);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        }).expect("non-empty schedule-like borders")
+    } else {
+        time_borders.iter().max_by(|a, b| {
+            let da = a.ceiling * time_unit_days_factor(&a.unit).unwrap_or(1.0);
+            let db = b.ceiling * time_unit_days_factor(&b.unit).unwrap_or(1.0);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        }).expect("non-empty time borders")
+    };
+    let border_factor = time_unit_days_factor(&border.unit).unwrap_or(1.0);
+    let factor_of = |l: &TemporalLink| infer_link_days_factor(l).unwrap_or(border_factor);
+    let native = active_links.iter().all(|l| (factor_of(l) - border_factor).abs() < 1e-12);
+    let mut links: Vec<TemporalLink> = if native {
+        active_links.clone()
+    } else {
+        active_links.iter().map(|l| TemporalLink {
+            lower: l.lower * factor_of(l),
+            upper: l.upper * factor_of(l),
+            ..l.clone()
+        }).collect()
+    };
+    let ceiling = if native { border.ceiling } else { border.ceiling * border_factor };
+    let already_bound = |links: &[TemporalLink], from: &str, to: &str| links.iter().any(|l| {
+        l.kind == LK::Requirement && l.source_event == from && l.target_event == to && l.upper <= ceiling + 1e-9
+    });
+    let deadline_id = format!("deadline:{}", border.id);
+    if !already_bound(&links, "start", "deadline") && !links.iter().any(|l| l.id == deadline_id) {
+        links.push(TemporalLink {
+            id: deadline_id.clone(),
+            source_event: "start".to_string(),
+            target_event: "deadline".to_string(),
+            lower: 0.0,
+            upper: ceiling,
+            kind: LK::Requirement,
+        });
+    }
+    let contingents: Vec<TemporalLink> =
+        links.iter().filter(|l| l.kind == LK::Contingent).cloned().collect();
+    for c in &contingents {
+        let bind_id = format!("deadline_bind:{}:{}", border.id, c.id);
+        if links.iter().any(|l| l.id == bind_id) { continue; }
+        if already_bound(&links, &c.source_event, &c.target_event) { continue; }
+        links.push(TemporalLink {
+            id: bind_id,
+            source_event: c.source_event.clone(),
+            target_event: c.target_event.clone(),
+            lower: 0.0,
+            upper: ceiling,
+            kind: LK::Requirement,
+        });
+    }
+    links
+}
+
+/// Only the PR #15 synthesized deadline links (see [`effective_temporal_links`]).
+pub fn synthesized_deadline_links(graph: &ProspectGraph) -> Vec<crate::solvers::stnu::TemporalLink> {
+    effective_temporal_links(graph)
+        .into_iter()
+        .filter(|l| l.id.starts_with("deadline:") || l.id.starts_with("deadline_bind:"))
+        .collect()
+}
+
+/// Exact minimum feasible ceiling for one border: the robust (upper-
+/// envelope) optimum holding locks, rules, justifications and temporal
+/// requirements fixed while excluding every border cap — i.e. the
+/// smallest ceiling at which this border's cap stops conflicting.
+/// (`None` when the non-cap constraints admit no model at all.)
+pub fn exact_minimum_ceiling(graph: &ProspectGraph, border_id: &str) -> Option<f64> {
+    let compiled = compile_workspace(graph);
+    let cap_ids: BTreeSet<String> =
+        graph.resource_borders.iter().map(|x| cap_id(&x.id)).collect();
+    let mut set: Vec<ConstraintId> = compiled.hard.clone();
+    set.extend(compiled.soft.iter().filter(|id| !cap_ids.contains(id.as_str())).cloned());
+    compiled.store.min_border_usage_upper(&set, border_id).ok().flatten().map(|o| o.min_upper)
+}
+
+/// Verify an offered ceiling repair by exact simulation: clone the graph,
+/// raise this border's ceiling (and stretch ceiling) to `candidate`,
+/// re-analyze, and confirm the booked total now fits inside it on that
+/// border. Other conflicts (e.g. a separate schedule squeeze) may remain;
+/// this verifies only that THIS repair resolves THIS border.
+pub fn verify_exact_ceiling_repair(graph: &ProspectGraph, border_id: &str, candidate: f64) -> bool {
+    if !candidate.is_finite() { return false; }
+    let mut copy = graph.clone();
+    for b in &mut copy.resource_borders {
+        if b.id == border_id {
+            b.ceiling = candidate;
+            if let Some(s) = b.stretch_ceiling { b.stretch_ceiling = Some(s.max(candidate)); }
+        }
+    }
+    let d = WorkspaceSolver::new().analyze(&copy);
+    d.resource_borders.iter()
+        .find(|s| s.id == border_id)
+        .is_some_and(|s| s.total_draw <= candidate + 1e-9 && !s.unaccounted)
 }
 
 /// Compile a graph into the unified Kernel-1 store. Malformed references become warnings.
@@ -860,7 +1304,11 @@ pub fn compile_workspace(graph: &ProspectGraph) -> CompiledWorkspace {
     }
 
     // Temporal difference constraints (plain STN consistency; DC is checked by Kernel 3).
-    for l in &graph.temporal_links {
+    // PR #15: reasoning runs over the effective network including the
+    // synthesized start->deadline bindings, so lead-time squeezes surface
+    // as ordinary store conflicts too.
+    let effective_links = effective_temporal_links(graph);
+    for l in &effective_links {
         if !l.lower.is_finite() || !l.upper.is_finite() {
             warnings.push(format!(
                 "Temporal link '{}' has non-finite bounds [{}, {}]; rejected.",
@@ -929,10 +1377,14 @@ pub fn render_diagnostics(d: &WorkspaceDiagnostics) -> String {
             } else {
                 b.stretch_ceiling.unwrap_or(b.ceiling)
             };
+            // PR #15: ONE reconciliation everywhere — fixed + option =
+            // total vs ceiling, slack, exact repair, unaccounted flag.
+            let exact_txt = b.exact_minimum_ceiling.map_or_else(String::new, |v| format!("; exact minimum feasible ceiling {v:.2} {}", b.unit));
+            let unacct_txt = if b.unaccounted { "; UNACCOUNTED (0 booked fixed+option draws — cap unverifiable)" } else { "" };
             let _ = writeln!(
                 out,
-                "- {} [{:?}]: cheapest feasible {min} (upper {up}, robust min upper {robust}) vs effective ceiling {:.2} {} (fixed module draws {:.2}..{:.2})",
-                b.label, b.state, effective, b.unit, b.fixed_lower, b.fixed_upper
+                "- {} [{:?}]: fixed {:.2} + option {:.2} = total {:.2} {} (lower total {:.2}) vs effective ceiling {:.2} {} — slack {:.2}{exact_txt}{unacct_txt}; cheapest feasible {min} (upper {up}, robust min upper {robust}); fixed module draws {:.2}..{:.2}",
+                b.label, b.state, b.fixed_draw, b.option_draw, b.total_draw, b.unit, b.total_lower, effective, b.unit, b.slack, b.fixed_lower, b.fixed_upper
             );
         }
     }
@@ -1252,7 +1704,12 @@ mod tests {
         assert_eq!(m.eliminated["cell"], vec!["lisocl2".to_string(), "coin".to_string()]);
 
         let bom = &d.resource_borders[0];
-        assert_eq!(bom.state, BorderState::TailRisk);
+        // P1-2: state now reflects the lock-respecting booked total
+        // (fixed 26 + lisocl2/lora option lower 6.5 = 30.5 > 30), even
+        // though the preferred-relaxation optimum (29.0, dropping the
+        // lipo justification) would tail-risk. min_feasible_* semantics
+        // are unchanged.
+        assert_eq!(bom.state, BorderState::Overrun);
         assert!((bom.min_feasible_lower.unwrap() - 29.0).abs() < 1e-9);
 
         let a = d.arguments.iter().find(|a| a.id == "a_lipo").unwrap();
@@ -1279,6 +1736,193 @@ mod tests {
         assert!(d.conflicts.is_empty() && d.preferred_relaxation.is_empty());
         assert_eq!(d.resource_borders[0].state, BorderState::Within);
         assert!(d.is_healthy(), "{:?}", d.issues);
+    }
+
+    /// PR #15 Astra regression: $11,000 fixed draw + Rollout scope
+    /// (Staged pilot $6,000/8w vs Full rollout $10,000/11w) against an
+    /// $18,000 cap and a 9-week deadline, Full rollout locked.
+    fn astra_graph() -> ProspectGraph {
+        let mut g = empty_astra_graph();
+        g.morphology_commitments.locked.insert("rollout_scope".to_string(), "Full rollout".to_string());
+        g
+    }
+
+    fn empty_astra_graph() -> ProspectGraph {
+        let dim = MorphologicalDimension {
+            id: "rollout_scope".to_string(),
+            label: "Rollout scope".to_string(),
+            options: vec!["Staged pilot".to_string(), "Full rollout".to_string()],
+        };
+        let cost = |option: &str, border: &str, v: f64| OptionCost {
+            dimension: "rollout_scope".to_string(),
+            option: option.to_string(),
+            border_id: border.to_string(),
+            lower: v,
+            upper: v,
+        };
+        ProspectGraph {
+            id: "astra-regression".to_string(),
+            title: "Astra regression".to_string(),
+            domain_id: "general".to_string(),
+            vision_statement: String::new(),
+            non_goals: vec![],
+            phase: WorkspacePhase::PossibilitySpace,
+            modules: vec![Module {
+                id: "common_kit".to_string(),
+                name: "Common kit".to_string(),
+                purpose: "Shared fixed draw".to_string(),
+                aggregate_summary: String::new(),
+                phase: WorkspacePhase::PossibilitySpace,
+                decisions: vec![],
+                arguments: vec![],
+                resource_draws: BTreeMap::from([(
+                    "budget_usd".to_string(),
+                    CredalInterval::new(11_000.0, 11_000.0, "USD").unwrap(),
+                )]),
+            }],
+            seams: vec![],
+            resource_borders: vec![
+                ResourceBorder { provisional: false, id: "budget_usd".to_string(), label: "Grant cap".to_string(), ceiling: 18_000.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None },
+                ResourceBorder { provisional: false, id: "schedule_weeks".to_string(), label: "Deployment deadline".to_string(), ceiling: 9.0, unit: "weeks".to_string(), hard_limit: true, stretch_ceiling: None },
+            ],
+            morphology: Some(MorphologicalField { dimensions: vec![dim], incompatibilities: vec![] }),
+            morphology_commitments: MorphologyCommitments {
+                locked: BTreeMap::new(),
+                nogoods: vec![],
+                option_costs: vec![
+                    cost("Staged pilot", "budget_usd", 6_000.0),
+                    cost("Staged pilot", "schedule_weeks", 8.0),
+                    cost("Full rollout", "budget_usd", 10_000.0),
+                    cost("Full rollout", "schedule_weeks", 11.0),
+                ],
+            },
+            temporal_links: vec![TemporalLink {
+                id: "full_rollout_lead".to_string(),
+                source_event: "start".to_string(),
+                target_event: "rollout_complete".to_string(),
+                lower: 8.0,
+                upper: 11.0,
+                kind: LinkKind::Contingent,
+            }],
+            scenarios: vec![],
+            probe_history: vec![],
+        }
+    }
+
+    #[test]
+    fn astra_regression_unified_accounting_and_exact_repair() {
+        let g = astra_graph();
+        let d = WorkspaceSolver::new().analyze(&g);
+        assert!(!d.feasible, "{:?}", d.issues);
+        let budget = d.resource_borders.iter().find(|b| b.id == "budget_usd").unwrap();
+        assert!((budget.fixed_draw - 11_000.0).abs() < 1e-9, "{budget:?}");
+        assert!((budget.option_draw - 10_000.0).abs() < 1e-9, "{budget:?}");
+        assert!((budget.total_draw - 21_000.0).abs() < 1e-9, "{budget:?}");
+        assert!((budget.slack - (-3_000.0)).abs() < 1e-9, "{budget:?}");
+        assert!(!budget.unaccounted);
+        assert_eq!(budget.exact_minimum_ceiling, Some(21_000.0));
+        // P1-2: state reflects the lock-respecting booked total.
+        assert_eq!(budget.state, BorderState::Overrun, "{budget:?}");
+        let sched = d.resource_borders.iter().find(|b| b.id == "schedule_weeks").unwrap();
+        assert!((sched.total_draw - 11.0).abs() < 1e-9 && (sched.slack + 2.0).abs() < 1e-9, "{sched:?}");
+        assert_eq!(sched.exact_minimum_ceiling, Some(11.0));
+        assert_eq!(sched.state, BorderState::Overrun, "{sched:?}");
+        // Exact SAT-ceiling repair: $21,000 verified, blind $18,700 rejected.
+        assert_eq!(exact_minimum_ceiling(&g, "budget_usd"), Some(21_000.0));
+        assert!(verify_exact_ceiling_repair(&g, "budget_usd", 21_000.0));
+        assert!(!verify_exact_ceiling_repair(&g, "budget_usd", 18_700.0));
+        // One reconciliation in the rendered diagnostics too.
+        let text = render_diagnostics(&d);
+        assert!(text.contains("fixed 11000.00 + option 10000.00 = total 21000.00"), "{text}");
+        assert!(text.contains("exact minimum feasible ceiling 21000.00 USD"), "{text}");
+        // STNU deadline binding: synthesized start->deadline [0,9] and a
+        // squeeze on the 8..11 lead.
+        let synth = synthesized_deadline_links(&g);
+        assert!(synth.iter().any(|l| l.source_event == "start" && l.target_event == "deadline" && l.upper == 9.0), "{synth:?}");
+        let t = d.temporal.as_ref().expect("temporal diagnostics");
+        assert!(t.squeezed_contingencies.iter().any(|s| s.link_id == "full_rollout_lead"), "{:?}", t.squeezed_contingencies);
+        // Unlocking to the staged pilot books $17,000 (the other side of
+        // the Astra $21K-vs-$17K regression).
+        let mut staged = empty_astra_graph();
+        staged.morphology_commitments.locked.insert("rollout_scope".to_string(), "Staged pilot".to_string());
+        let d2 = WorkspaceSolver::new().analyze(&staged);
+        let b2 = d2.resource_borders.iter().find(|b| b.id == "budget_usd").unwrap();
+        assert!((b2.fixed_draw - 11_000.0).abs() < 1e-9 && (b2.option_draw - 6_000.0).abs() < 1e-9, "{b2:?}");
+        assert!((b2.total_draw - 17_000.0).abs() < 1e-9, "{b2:?}");
+        assert_eq!(b2.exact_minimum_ceiling, Some(17_000.0));
+    }
+
+    #[test]
+    fn unaccounted_border_flagged_when_zero_booked() {
+        let mut g = empty_astra_graph();
+        g.modules.clear();
+        g.morphology_commitments.option_costs.clear();
+        let d = WorkspaceSolver::new().analyze(&g);
+        for b in &d.resource_borders {
+            assert!(b.unaccounted, "{b:?}");
+            assert!((b.total_draw).abs() < 1e-9, "{b:?}");
+            // P2-2: no exact repair ceiling for a (0,0) unaccounted border.
+            assert_eq!(b.exact_minimum_ceiling, None, "{b:?}");
+        }
+        let text = render_diagnostics(&d);
+        assert!(text.contains("UNACCOUNTED (0 booked"), "{text}");
+    }
+
+    #[test]
+    fn refresh_border_label_rewrites_stale_embedded_ceiling_p2_1() {
+        assert_eq!(refresh_border_label("deployment deadline <= 9 weeks HARD", 9.0, 12.0), "deployment deadline <= 12 weeks HARD");
+        assert_eq!(refresh_border_label("deployment deadline <= 12 weeks HARD", 9.0, 12.0), "deployment deadline <= 12 weeks HARD");
+        assert_eq!(refresh_border_label("Grant cap", 18_000.0, 21_000.0), "Grant cap");
+        assert_eq!(refresh_border_label("net cap <= $15,000 USD HARD", 15_000.0, 18_000.0), "net cap <= $18000 USD HARD");
+        assert_eq!(refresh_border_label("budget <= 15k USD HARD", 15_000.0, 18_000.0), "budget <= 18000 USD HARD");
+    }
+
+    #[test]
+    fn option_scoped_stnu_deadline_binding_p1_3() {
+        let staged_link = TemporalLink {
+            id: "staged_pilot_lead".to_string(),
+            source_event: "start".to_string(),
+            target_event: "staged_complete".to_string(),
+            lower: 8.0,
+            upper: 8.0,
+            kind: LinkKind::Contingent,
+        };
+        // Full rollout locked: its 8..11 lead binds to the 9-week deadline
+        // and squeezes (infeasible overall: money + schedule + STNU).
+        let mut full = astra_graph();
+        full.temporal_links.push(staged_link.clone());
+        let d = WorkspaceSolver::new().analyze(&full);
+        assert!(!d.feasible, "{:?}", d.issues);
+        let t = d.temporal.as_ref().expect("temporal");
+        assert!(t.squeezed_contingencies.iter().any(|s| s.link_id == "full_rollout_lead"), "{:?}", t.squeezed_contingencies);
+        assert!(effective_temporal_links(&full).iter().any(|l| l.id == "full_rollout_lead"));
+        assert!(!effective_temporal_links(&full).iter().any(|l| l.id == "staged_pilot_lead"), "eliminated staged lead must be inactive");
+        // Staged pilot locked (preferred unlock): the Full-rollout lead is
+        // eliminated by the sibling lock and must NOT squeeze anything.
+        let mut staged = empty_astra_graph();
+        staged.morphology_commitments.locked.insert("rollout_scope".to_string(), "Staged pilot".to_string());
+        staged.temporal_links.push(staged_link.clone());
+        let eff = effective_temporal_links(&staged);
+        assert!(!eff.iter().any(|l| l.id == "full_rollout_lead"), "eliminated full lead must be skipped: {eff:?}");
+        assert!(!eff.iter().any(|l| l.id.contains("full_rollout")), "no deadline_bind for eliminated lead: {eff:?}");
+        let d2 = WorkspaceSolver::new().analyze(&staged);
+        assert!(d2.feasible, "staged lock must be feasible: {:?} conflicts={:?}", d2.issues, d2.conflicts);
+        let t2 = d2.temporal.as_ref().expect("temporal");
+        assert!(t2.dynamically_controllable, "{:?}", t2.violation_reason);
+        assert!(t2.squeezed_contingencies.is_empty(), "{:?}", t2.squeezed_contingencies);
+        assert_eq!(d2.resource_borders.iter().find(|b| b.id == "budget_usd").map(|b| b.state), Some(BorderState::Within));
+        // Singleton nogood eliminating Full rollout also deactivates it.
+        let mut nogood = empty_astra_graph();
+        nogood.morphology_commitments.nogoods.push(crate::morphology::NaryIncompatibility {
+            options: vec![ChoiceRef { dimension: "rollout_scope".to_string(), option: "Full rollout".to_string() }],
+            layer: ConsistencyLayer::Empirical,
+            reason: "full rollout eliminated".to_string(),
+        });
+        nogood.temporal_links.push(staged_link);
+        let eff3 = effective_temporal_links(&nogood);
+        assert!(!eff3.iter().any(|l| l.id == "full_rollout_lead"), "nogood-eliminated lead must be skipped: {eff3:?}");
+        let d3 = WorkspaceSolver::new().analyze(&nogood);
+        assert!(d3.temporal.as_ref().is_some_and(|t| t.dynamically_controllable));
     }
 
     #[test]

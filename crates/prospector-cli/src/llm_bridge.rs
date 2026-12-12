@@ -7,6 +7,65 @@
 //! one deterministic validate-and-repair round is attempted.
 
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// PR #15 stderr progress tick for long LLM calls: every 5s while a
+/// call is in flight, one clean line on STDERR (stdout stays pure for
+/// `--json` consumers; an 84s silent turn is no longer acceptable).
+/// Silent for fast calls (first tick at 5s). `PROSPECTOR_NO_PROGRESS=1`
+/// disables it.
+pub fn progress_message(kind: &str, elapsed_secs: u64) -> Option<String> {
+    if elapsed_secs >= 5 && elapsed_secs.is_multiple_of(5) {
+        Some(format!("waiting for LLM ({kind})\u{2026} {elapsed_secs}s elapsed"))
+    } else {
+        None
+    }
+}
+
+struct ProgressGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProgressGuard {
+    fn start(kind: &str) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        if std::env::var_os("PROSPECTOR_NO_PROGRESS").is_some() {
+            return Self { stop, handle: None };
+        }
+        let stop2 = Arc::clone(&stop);
+        let kind = kind.to_string();
+        let handle = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut next_report_at: u64 = 5;
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                if stop2.load(Ordering::Relaxed) { break; }
+                let elapsed = started.elapsed().as_secs();
+                if elapsed >= next_report_at {
+                    if let Some(msg) = progress_message(&kind, elapsed) {
+                        eprintln!("{msg}");
+                    } else {
+                        eprintln!("waiting for LLM ({kind})\u{2026} {elapsed}s elapsed");
+                    }
+                    next_report_at = elapsed + 5;
+                }
+            }
+        });
+        Self { stop, handle: Some(handle) }
+    }
+}
+
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
 
 /// Resolve a CLI binary on PATH the way Windows shells do: honour PATHEXT
 /// (`.EXE/.CMD/.BAT/...`) so npm shims like `pi.CMD` are found, not just
@@ -257,6 +316,24 @@ pub fn atomic_tool_definitions() -> serde_json::Value {
             "option": {"type": "string", "description": "Tempting candidate"},
             "reason": {"type": "string", "description": "Exact coupled constraints that kill it"}
         }), &["option", "reason"]),
+        tool("set_option_cost", "Record one option's draw on a resource border (executable accounting). amount format: <lower>..<upper> <unit> [on <border>] or a single <num> <unit>.", serde_json::json!({
+            "dimension": {"type": "string", "description": "Dimension id or name, e.g. rollout_scope"},
+            "option": {"type": "string", "description": "Option name, e.g. Full rollout"},
+            "amount": {"type": "string", "description": "<lower>..<upper> <unit> or <num> <unit>"},
+            "border": {"type": "string", "description": "Optional border id/metric this draw books against"}
+        }), &["dimension", "option", "amount"]),
+        tool("add_draw", "Record one fixed component/module draw every option pays (executable accounting). amount format: <lower>..<upper> <unit> [on <border>] or a single <num> <unit>.", serde_json::json!({
+            "component": {"type": "string", "description": "Fixed component or module name"},
+            "amount": {"type": "string", "description": "<lower>..<upper> <unit> or <num> <unit>"},
+            "border": {"type": "string", "description": "Optional border id/metric this draw books against"}
+        }), &["component", "amount"]),
+        tool("add_incompatibility", "Record two options that cannot co-exist (executable incompatibility).", serde_json::json!({
+            "dimension_a": {"type": "string"},
+            "option_a": {"type": "string"},
+            "dimension_b": {"type": "string"},
+            "option_b": {"type": "string"},
+            "reason": {"type": "string", "description": "Why this pair cannot co-exist"}
+        }), &["dimension_a", "option_a", "dimension_b", "option_b"]),
         tool("ask_user", "Ask the user one crisp high-leverage question.", serde_json::json!({
             "question": {"type": "string", "description": "One sharp natural question"}
         }), &["question"]),
@@ -343,7 +420,8 @@ fn parse_tool_arguments(raw: &str) -> serde_json::Value {
     const KEYS: &[&str] = &[
         "name", "description", "desc", "text", "requirement", "constraint", "veto", "metric", "cap",
         "option", "candidate", "reason", "why", "claim", "assumption", "assumes", "task", "window",
-        "range", "question", "unit", "label", "title",
+        "range", "question", "unit", "label", "title", "dimension", "dimension_a", "dimension_b",
+        "option_a", "option_b", "component", "module", "border", "border_id", "on",
     ];
     let mut map = serde_json::Map::new();
     for key in KEYS {
@@ -357,6 +435,32 @@ fn parse_tool_arguments(raw: &str) -> serde_json::Value {
         }
     }
     serde_json::Value::Object(map)
+}
+
+/// Amount text for COST/DRAW tools: an explicit amount string wins;
+/// otherwise lower/upper (or a single value) + unit are composed.
+/// A separate `border` argument appends ` on <border>` when the amount
+/// does not already carry one.
+fn tool_amount_text(args: &serde_json::Value) -> Option<String> {
+    let border = tool_arg_str(args, &["border", "border_id", "on"]);
+    let with_border = |amount: String| -> String {
+        match &border {
+            Some(b) if !amount.to_ascii_lowercase().contains(" on ") => format!("{amount} on {b}"),
+            _ => amount,
+        }
+    };
+    if let Some(amount) = tool_arg_str(args, &["amount", "cost_amount", "draw_amount"]) {
+        return Some(with_border(amount));
+    }
+    let unit = tool_arg_str(args, &["unit"]).unwrap_or_default();
+    let lo = tool_arg_f64(args, &["lower", "min", "minimum", "min_value", "lower_bound"]);
+    let hi = tool_arg_f64(args, &["upper", "max", "maximum", "max_value", "upper_bound"]);
+    let composed = match (lo, hi) {
+        (Some(l), Some(h)) => format!("{}..{} {}", fmt_tool_number(l), fmt_tool_number(h), unit),
+        (Some(v), None) | (None, Some(v)) => format!("{} {}", fmt_tool_number(v), unit),
+        (None, None) => tool_arg_f64(args, &["value", "cost_value", "draw_value"]).map(|v| format!("{} {}", fmt_tool_number(v), unit))?,
+    };
+    Some(with_border(composed.trim().to_string()))
 }
 
 /// Convert one native tool call into one Micro-DSL directive line.
@@ -502,6 +606,25 @@ pub fn tool_call_to_micro_dsl(name: &str, args: &serde_json::Value) -> Option<St
                 (None, None) => return None,
             }
         }
+        "set_option_cost" | "option_cost" | "add_cost" | "cost" => {
+            let dim = tool_arg_str(args, &["dimension", "dim", "axis"])?;
+            let opt = tool_arg_str(args, &["option", "value", "choice", "name"])?;
+            let amount = tool_amount_text(args)?;
+            format!("{dim}={opt} :: {amount}")
+        }
+        "add_draw" | "draw" | "fixed_draw" | "add_fixed_draw" => {
+            let comp = tool_arg_str(args, &["component", "module", "name", "fixed_component", "text"])?;
+            let amount = tool_amount_text(args)?;
+            format!("{comp} :: {amount}")
+        }
+        "add_incompatibility" | "incompatibility" | "incompat" | "add_incompat" => {
+            let da = tool_arg_str(args, &["dimension_a", "dim_a", "dimension", "dim"]) ?;
+            let oa = tool_arg_str(args, &["option_a", "opt_a", "option", "value_a"])?;
+            let db = tool_arg_str(args, &["dimension_b", "dim_b", "dimension2"])?;
+            let ob = tool_arg_str(args, &["option_b", "opt_b", "value_b"])?;
+            let reason = tool_arg_str(args, &["reason", "why", "description"]).unwrap_or_else(|| "incompatible".to_string());
+            format!("{da}={oa} :: {db}={ob} :: {reason}")
+        }
         "ask_user" | "ask" | "add_question" | "question" => {
             tool_arg_str(args, &["question", "text"])?
         }
@@ -516,6 +639,9 @@ pub fn tool_call_to_micro_dsl(name: &str, args: &serde_json::Value) -> Option<St
         "add_lead_time" | "lead_time" | "lead" | "add_lead" => "LEAD",
         "add_dimension" | "dimension" | "dim" | "add_dim" => "DIM",
         "add_foil" | "foil" => "FOIL",
+        "set_option_cost" | "option_cost" | "add_cost" | "cost" => "COST",
+        "add_draw" | "draw" | "fixed_draw" | "add_fixed_draw" => "DRAW",
+        "add_incompatibility" | "incompatibility" | "incompat" | "add_incompat" => "INCOMPAT",
         _ => "ASK",
     };
     let line = clean_tool_text(&line);
@@ -763,6 +889,7 @@ impl LlmProvider {
         let (bin, args) = self.command_for(prompt).expect("non-mock command");
         let resolved = resolve_binary(&bin);
         let stdin_data = if self.kind == LlmProviderKind::Pi { Some(prompt) } else { None };
+        let _progress = ProgressGuard::start(self.kind_name());
         let output = run_resolved(&resolved, &args, stdin_data)
             .map_err(|e| format!("failed to launch '{bin}' ({e}); is it installed and authenticated on PATH?"))?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -801,6 +928,7 @@ impl LlmProvider {
     }
 
     fn complete_openai_compat_inner(&self, prompt: &str, use_tools: bool) -> Result<String, String> {
+        let _progress = ProgressGuard::start("openai-compat");
         let (base_url, api_key) = match &self.kind {
             LlmProviderKind::OpenAiCompat { base_url, api_key } => (base_url.clone(), api_key.clone()),
             _ => unreachable!("complete_openai_compat on non-compat provider"),
@@ -2019,7 +2147,7 @@ fn normalize_value(v: &mut serde_json::Value) {
 /// delta lines (or native tool calls), not JSON. The generic
 /// `repair_prompt` JSON wording stays for `complete_json` callers.
 pub fn repair_atomic_prompt(original: &str, error: &str, bad_output: &str) -> String {
-    format!("REPAIR: your previous reply had no usable elicitation facts.\nVALIDATION_ERROR: {}\n\nORIGINAL_REQUEST:\n{}\n\nINVALID_REPLY:\n{}\n\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts), or native tool calls if tools are available:\nARCHETYPE: <name> :: <how it works> :: <tradeoff>\nVETO: <non-negotiable requirement>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <option> :: <why it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nASK: <crisp question>\nNo JSON, no prose, no markdown fences.", error, truncate(original, 9000), truncate(bad_output, 12000))
+    format!("REPAIR: your previous reply had no usable elicitation facts.\nVALIDATION_ERROR: {}\n\nORIGINAL_REQUEST:\n{}\n\nINVALID_REPLY:\n{}\n\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts), or native tool calls if tools are available:\nARCHETYPE: <name> :: <how it works> :: <tradeoff>\nVETO: <non-negotiable requirement>\nCAP: <metric> <= <num> <unit> HARD\nCOST: <dim>=<option> :: <lower>..<upper> <unit> [on <border>]\nDRAW: <fixed component> :: <lower>..<upper> <unit> [on <border>]\nINCOMPAT: <dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason>\nLEAD: <task> <min>..<max> <unit>\nREJECT: <option> :: <why it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nASK: <crisp question>\nNo JSON, no prose, no markdown fences.", error, truncate(original, 9000), truncate(bad_output, 12000))
 }
 
 pub fn repair_prompt(original: &str, error: &str, bad_output: &str) -> String {
@@ -2036,7 +2164,7 @@ fn pointwise_extractor_prompt(prompt: &str) -> String {
     let end = cut.min(instructions).min(prompt.len());
     let excerpt = truncate(&prompt[..end], 7000);
     format!(
-        "POINTWISE CALL 1/2 \u{2014} STATE EXTRACTOR. Emit ONLY fact lines, NO questions:\nARCHETYPE: <name> :: <how it works> :: <tradeoff>\nDIM: <dimension> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <non-negotiable requirement>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <option> :: <why it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nRules: facts the user stated are settled (record them, never question them); a volunteered user idea becomes an ARCHETYPE line; a broken initial leaning becomes a FOIL line. A WARRANT is never a restated user-stated veto reason \u{2014} name only unspoken physical, operational, safety, timing, or resource/scope bridge assumptions that could fail under stated conditions, paired with a concrete empirical check. Ignore any ASK/question instructions in the excerpt below \u{2014} questions are written by Call 2. One short line per fact, DELTA ONLY, no prose.\n\nEXCERPT:\n{excerpt}"
+        "POINTWISE CALL 1/2 \u{2014} STATE EXTRACTOR. Emit ONLY fact lines, NO questions:\nARCHETYPE: <name> :: <how it works> :: <tradeoff>\nDIM: <dimension> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <non-negotiable requirement>\nCAP: <metric> <= <num> <unit> HARD\nCOST: <dim>=<option> :: <lower>..<upper> <unit> [on <border>]\nDRAW: <fixed component> :: <lower>..<upper> <unit> [on <border>]\nINCOMPAT: <dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason>\nLEAD: <task> <min>..<max> <unit>\nREJECT: <option> :: <why it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nRules: facts the user stated are settled (record them, never question them); a volunteered user idea becomes an ARCHETYPE line; a broken initial leaning becomes a FOIL line. A WARRANT is never a restated user-stated veto reason \u{2014} name only unspoken physical, operational, safety, timing, or resource/scope bridge assumptions that could fail under stated conditions, paired with a concrete empirical check. Ignore any ASK/question instructions in the excerpt below \u{2014} questions are written by Call 2. One short line per fact, DELTA ONLY, no prose.\n\nEXCERPT:\n{excerpt}"
     )
 }
 
@@ -2053,6 +2181,9 @@ fn pointwise_questioner_prompt(brief: &str, facts: &prospector_core::elicitation
         ("CAP", &facts.caps_or_borders),
         ("REJECT", &facts.rejected_with_reason),
         ("WARRANT", &facts.unspoken_warrants),
+        ("COST", &facts.costs),
+        ("DRAW", &facts.draws),
+        ("INCOMPAT", &facts.incompatibilities),
     ] {
         for item in items.iter().take(6) {
             summary.push_str(&format!("{label}: {}\n", truncate(item, 220)));
@@ -2088,8 +2219,22 @@ fn pointwise_ask_lines(raw: &str) -> Vec<String> {
 /// byte-length preserving, so offsets from `lower` align with `text`.
 pub fn strip_think_spans(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
+    // PR #15 (Opus P2-2): a `</think>` BEFORE any `<think>` means a
+    // prefilled-think template (Qwen3/R1-style chat templates end the
+    // prompt inside a think block) \u{2014} everything up to and including
+    // that leading closing tag is reasoning and is stripped wholesale,
+    // not merely the tag itself.
+    let mut start = 0usize;
+    {
+        let first_open = lower.find("<think");
+        if let Some(c) = lower.find("</think>")
+            && first_open.is_none_or(|o| c < o)
+        {
+            start = c + "</think>".len();
+        }
+    }
+    let mut out = String::with_capacity(text.len() - start);
+    let mut i = start;
     while i < text.len() {
         let open = lower[i..].find("<think").map(|o| i + o);
         let close = lower[i..].find("</think>").map(|o| i + o);
@@ -2132,7 +2277,7 @@ fn response_usable_for_elicitation(prompt: &str, combined: &str) -> bool {
         return stripped.trim().len() >= 400;
     }
     if stripped.trim().is_empty() { return false; }
-    const TAGS: [&str; 9] = ["ARCHETYPE:", "DIM:", "FOIL:", "VETO:", "CAP:", "LEAD:", "REJECT:", "WARRANT:", "ASK:"];
+    const TAGS: [&str; 12] = ["ARCHETYPE:", "DIM:", "FOIL:", "VETO:", "CAP:", "COST:", "DRAW:", "INCOMPAT:", "LEAD:", "REJECT:", "WARRANT:", "ASK:"];
     TAGS.iter().any(|t| stripped.contains(t)) || stripped.contains('{')
 }
 
@@ -2665,7 +2810,14 @@ mod tests {
         assert_eq!(strip_think_spans("avant <think>réfléchir </thinké suite"), "avant ");
         assert_eq!(strip_think_spans("<think>only reasoning, never closed"), "");
         assert_eq!(strip_think_spans("no tags at all ☕"), "no tags at all ☕");
-        assert_eq!(strip_think_spans("x </think> y"), "x  y", "stray full closing tag dropped");
+        assert_eq!(strip_think_spans("x </think> y"), " y", "leading </think> (prefilled think) strips everything through it (PR #15 P2-2)");
+        assert_eq!(strip_think_spans("deep reasoning about the problem\nmore reasoning</think>\nARCHETYPE: Alpha :: works :: fast"), "\nARCHETYPE: Alpha :: works :: fast", "prefilled-think preamble dropped wholesale");
+        assert_eq!(strip_think_spans("</think>answer"), "answer");
+        assert_eq!(progress_message("codex", 0), None);
+        assert_eq!(progress_message("codex", 4), None);
+        assert_eq!(progress_message("codex", 5).as_deref(), Some("waiting for LLM (codex)\u{2026} 5s elapsed"));
+        assert_eq!(progress_message("codex", 7), None);
+        assert!(progress_message("codex", 10).is_some());
         assert_eq!(strip_think_spans("début </thinké suite"), "début </thinké suite", "stray partial tag kept verbatim, no panic");
     }
 
@@ -2957,12 +3109,12 @@ mod tests {
         assert!(tool_calls_to_micro_dsl(&serde_json::json!({"choices":[{"message":{"function_call":{"name":"functions.add_veto","arguments":"not json at all"}}}]})).is_none());
         let defs = atomic_tool_definitions();
         let names: Vec<&str> = defs.as_array().unwrap().iter().map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or_default()).collect();
-        assert_eq!(names, vec!["add_archetype", "add_veto", "set_cap", "reject_option", "add_warrant", "add_lead_time", "add_dimension", "add_foil", "ask_user"]);
+        assert_eq!(names, vec!["add_archetype", "add_veto", "set_cap", "reject_option", "add_warrant", "add_lead_time", "add_dimension", "add_foil", "set_option_cost", "add_draw", "add_incompatibility", "ask_user"]);
         let no_tools = openai_compat_request_body("m", "p", false, false);
         assert!(no_tools.get("tools").is_none());
         let with_tools = openai_compat_request_body("m", "p", true, false);
         assert_eq!(with_tools["tool_choice"], serde_json::json!("auto"));
-        assert_eq!(with_tools["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(with_tools["tools"].as_array().unwrap().len(), 12);
     }
 
     #[test]
@@ -3087,6 +3239,26 @@ mod tests {
         let line = tool_call_to_micro_dsl("set_cap", &serde_json::json!({"metric":"weekly time","cap":"4 hours/week","hard":"soft"})).unwrap();
         let facts = prospector_core::elicitation::parse_micro_dsl(&line).expect("tool line parses as Micro-DSL");
         assert_eq!(facts.caps_or_borders, vec!["weekly time <= 4 hours/week SOFT".to_string()]);
+    }
+
+    #[test]
+    fn accounting_tools_convert_to_cost_draw_incompat_directives_pr15() {
+        assert_eq!(
+            tool_call_to_micro_dsl("set_option_cost", &serde_json::json!({"dimension":"rollout_scope","option":"Full rollout","amount":"9000..10000 USD","border":"budget_usd"})),
+            Some("COST: rollout_scope=Full rollout :: 9000..10000 USD on budget_usd".to_string()));
+        assert_eq!(
+            tool_call_to_micro_dsl("set_option_cost", &serde_json::json!({"dimension":"rollout_scope","option":"Full rollout","lower":10000,"upper":10000,"unit":"USD"})),
+            Some("COST: rollout_scope=Full rollout :: 10000..10000 USD".to_string()));
+        assert_eq!(
+            tool_call_to_micro_dsl("add_draw", &serde_json::json!({"component":"Common kit","amount":"11000 USD"})),
+            Some("DRAW: Common kit :: 11000 USD".to_string()));
+        assert_eq!(
+            tool_call_to_micro_dsl("add_incompatibility", &serde_json::json!({"dimension_a":"rollout_scope","option_a":"Full rollout","dimension_b":"radio","option_b":"direct","reason":"cannot forward"})),
+            Some("INCOMPAT: rollout_scope=Full rollout :: radio=direct :: cannot forward".to_string()));
+        // And the generated lines parse back into AtomicFacts accounting.
+        let line = tool_call_to_micro_dsl("set_option_cost", &serde_json::json!({"dimension":"rollout_scope","option":"Full rollout","amount":"10000 USD"})).unwrap();
+        let facts = prospector_core::elicitation::parse_micro_dsl(&line).expect("cost line parses");
+        assert_eq!(facts.costs, vec!["rollout_scope=Full rollout :: 10000 USD".to_string()]);
     }
 
     #[test]

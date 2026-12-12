@@ -512,3 +512,183 @@ fn scoped_guest_projections_strip_private_data() {
     assert_eq!(status, 200, "grill-us human-format preview allowed: {body}");
     grill.shutdown();
 }
+
+fn pr15_state_fixture(proposals_json: &str) -> (std::path::PathBuf, String) {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let uniq = format!("{}-{}-{n}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0));
+    let state_path = std::env::temp_dir().join(format!("prospector-pr15-{uniq}-state.json"));
+    let graph_json = r#"{"id":"pr15-ws","title":"PR15 Workspace","domain_id":"general","vision_statement":"","non_goals":[],"phase":"possibility_space","modules":[{"id":"core_mod","name":"Core","purpose":"core purpose","aggregate_summary":"","phase":"possibility_space","decisions":[{"id":"d1","title":"Pick direction","door_kind":"one_way","status":"unprobed","candidates":["Alpha","Beta"],"selected":null,"rationale":"","volatility_rank":1,"priority_rank":1,"veto_condition":null}],"arguments":[],"resource_draws":{}}],"seams":[],"resource_borders":[{"id":"budget_usd","label":"Budget","ceiling":1000,"unit":"USD","hard_limit":true,"stretch_ceiling":null,"provisional":false}],"morphology":null,"temporal_links":[],"scenarios":[],"probe_history":[]}"#;
+    let envelope = format!(r#"{{"graph":{graph_json},"hypotheses":[],"turn_history":[{{"turn":0,"user_answer":"goal answer","probe_id":"p1","probe_ids":["p1"],"probe_kind":"space_splitter","observation_answer":null,"diff_summary":[],"diagnostics_summary":[],"recommended_probe_id":null}}],"diagnostics":null,"domain_pack":null,"goal":"test goal","provider":"","model":null,"base_url":null,"pending_probe":{{"id":"p1","kind":"space_splitter","question":"Alpha or Beta?","rationale":"r","option_a_label":"Alpha","option_b_label":"Beta","expanded_options":[],"target_ids":["d1"],"target_dimension":null,"cognitive_cost":1,"solver_evidence":[]}},"pending_probe_bundle":[],"probe_bundle_size":3,"candidate_probes":[],"stopped":false,"confirmed_scenario_ids":[],"stop_reason":null,"active_memory_chips":[],"ignored_memory_ids":[],"revision":3,"guest_proposals":[{proposals_json}]}}"#);
+    std::fs::write(&state_path, &envelope).expect("write state fixture");
+    (state_path, graph_json.to_string())
+}
+
+#[test]
+fn serve_state_json_roundtrip_guest_proposal_and_loopback_badge_pr15() {
+    // PR #15: `serve state.json` loads the full session envelope (not a
+    // bare graph), persists Studio edits back atomically behind a
+    // revision guard, queues guest proposals for facilitator accept,
+    // and badges local loopback (no tunnel).
+    let (state_path, graph_json) = pr15_state_fixture("");
+    let path_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", &path_str, "--port", "0", "--tunnel", "none"], &[]);
+    let port = server.port;
+
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"pending_probes\""), "pending probes exposed: {body}");
+    assert!(body.contains("Alpha or Beta?"), "pending probe question: {body}");
+    assert!(body.contains("\"revision\":3"), "revision 3: {body}");
+    assert!(body.contains("local loopback"), "tunnel-none badge: {body}");
+    assert!(!body.contains("ephemeral tunnel"), "no tunnel active: {body}");
+
+    // Stale revision -> 409; current revision -> persisted bump to 4.
+    let updated_graph = graph_json.replace("PR15 Workspace", "PR15 Updated");
+    let stale = format!(r#"{{"graph":{updated_graph},"revision":2}}"#);
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(stale.as_bytes()));
+    assert_eq!(status, 409, "stale revision must conflict: {body}");
+    let fresh = format!(r#"{{"graph":{updated_graph},"revision":3}}"#);
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(fresh.as_bytes()));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"revision\":4"), "bumped revision: {body}");
+    let on_disk = std::fs::read_to_string(&state_path).expect("state file persisted");
+    assert!(on_disk.contains("PR15 Updated"), "Studio edit persisted to state.json: {on_disk}");
+    assert!(on_disk.contains("\"revision\": 4"), "revision persisted: {on_disk}");
+
+    // Guest proposal queues (no direct mutation), facilitator accepts.
+    let (status, _, body) = http(port, "POST", "/api/guest-proposals", &[], Some(br#"{"probe_id":"p1","decision_id":"d1","choice":"Alpha","answer":"Alpha"}"#));
+    assert_eq!(status, 201, "{body}");
+    let gp_id = body.split("\"id\":\"").nth(1).and_then(|s| s.split('"').next()).expect("proposal id");
+    assert!(gp_id.starts_with("gp-"), "proposal id: {body}");
+    let (status, _, body) = http(port, "GET", "/api/graph", &[], None);
+    assert_eq!(status, 200);
+    assert!(!body.contains("\"selected\":\"Alpha\""), "guest proposal must NOT mutate directly: {body}");
+    let accept_path = format!("/api/guest-proposals/{gp_id}/accept");
+    let (status, _, body) = http(port, "POST", &accept_path, &[], Some(b"{}"));
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(port, "GET", "/api/graph", &[], None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"selected\":\"Alpha\""), "accepted proposal applied: {body}");
+    let on_disk = std::fs::read_to_string(&state_path).expect("state file after accept");
+    assert!(on_disk.contains("\"status\": \"accepted\""), "proposal decision persisted: {on_disk}");
+
+    server.shutdown();
+    let _ = std::fs::remove_file(&state_path);
+}
+
+#[test]
+fn serve_concurrent_workspace_posts_exactly_one_wins_p0() {
+    // P0/P1-1 regression: 16 concurrent writers at the same revision
+    // inside ONE critical section -> exactly 1x200 + 15x409.
+    let (state_path, graph_json) = pr15_state_fixture("");
+    let path_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", &path_str, "--port", "0", "--tunnel", "none"], &[]);
+    let port = server.port;
+    let statuses: Vec<u16> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..16).map(|i| {
+            let graph = graph_json.replace("PR15 Workspace", &format!("PR15 Writer {i}"));
+            scope.spawn(move || {
+                let body = format!(r#"{{"graph":{graph},"revision":3}}"#);
+                http(port, "POST", "/api/workspace", &[], Some(body.as_bytes())).0
+            })
+        }).collect();
+        handles.into_iter().map(|h| h.join().expect("writer thread")).collect()
+    });
+    let wins = statuses.iter().filter(|s| **s == 200).count();
+    let conflicts = statuses.iter().filter(|s| **s == 409).count();
+    assert_eq!(wins, 1, "exactly one writer may win: {statuses:?}");
+    assert_eq!(conflicts, 15, "all others must 409: {statuses:?}");
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"revision\":4"), "single bump to 4: {body}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&state_path);
+}
+
+#[test]
+fn serve_external_disk_update_visible_and_blocks_stale_post_p0() {
+    // P0 regression: an external writer (CLI session step / second
+    // process) advances state.json on disk while the server runs;
+    // host GETs must reflect it immediately and stale POSTs must 409
+    // instead of overwriting the external turn/proposal.
+    let (state_path, graph_json) = pr15_state_fixture("");
+    let path_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", &path_str, "--port", "0", "--tunnel", "none"], &[]);
+    let port = server.port;
+    let (status, _, _) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200);
+    // Simulate the external process: rewrite the file at rev 4 with a
+    // new title + a guest proposal from the other process.
+    let mut on_disk = std::fs::read_to_string(&state_path).expect("read fixture");
+    on_disk = on_disk.replace("PR15 Workspace", "External Title");
+    on_disk = on_disk.replace("\"revision\":3", "\"revision\":4");
+    on_disk = on_disk.replace("\"guest_proposals\":[]", "\"guest_proposals\":[{\"id\":\"gp-ext-1\",\"probe_id\":\"p1\",\"decision_id\":\"d1\",\"answer\":\"Beta\",\"choice\":\"Beta\",\"proposer\":\"other-process\",\"status\":\"pending\",\"submitted_at_revision\":3}]");
+    std::fs::write(&state_path, &on_disk).expect("external write");
+    // Host GETs see it immediately (graph + workspace + proposals).
+    let (status, _, body) = http(port, "GET", "/api/workspace", &[], None);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("External Title"), "external graph visible: {body}");
+    assert!(body.contains("gp-ext-1"), "external proposal visible: {body}");
+    assert!(body.contains("\"revision\":4"), "external revision visible: {body}");
+    let (status, _, body) = http(port, "GET", "/api/guest-proposals", &[], None);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("gp-ext-1"), "proposal queue synced: {body}");
+    // Stale Studio POST (rev 3) must 409 and NOT overwrite the file.
+    let stale_body = format!(r#"{{"graph":{graph_json},"revision":3}}"#);
+    let (status, _, body) = http(port, "POST", "/api/workspace", &[], Some(stale_body.as_bytes()));
+    assert_eq!(status, 409, "stale writer must conflict: {body}");
+    let after = std::fs::read_to_string(&state_path).expect("reread");
+    assert!(after.contains("External Title"), "external write preserved: {after}");
+    assert!(after.contains("gp-ext-1"), "external proposal preserved: {after}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&state_path);
+}
+
+#[test]
+fn proposal_role_rate_limit_and_decided_eviction_p1_4() {
+    // Soka tokens may NOT submit proposals.
+    let mut soka = Server::spawn(&["share", "--mode", "soka", "--port", "0"], &[]);
+    let token = soka.token();
+    let (status, _, body) = http(soka.port, "POST", "/api/guest-proposals", &[("X-Prospector-Token", &token)], Some(br#"{"answer":"Alpha"}"#));
+    assert_eq!(status, 403, "soka proposal must be forbidden: {body}");
+    soka.shutdown();
+
+    // Rate limit: 15 per 60s per token/host -> 16th is 429.
+    let (state_path, _graph) = pr15_state_fixture("");
+    let path_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", &path_str, "--port", "0", "--tunnel", "none"], &[]);
+    let port = server.port;
+    for i in 0..15 {
+        let body = format!(r#"{{"answer":"proposal {i}"}}"#);
+        let (status, _, resp) = http(port, "POST", "/api/guest-proposals", &[], Some(body.as_bytes()));
+        assert_eq!(status, 201, "proposal {i}: {resp}");
+    }
+    let (status, _, body) = http(port, "POST", "/api/guest-proposals", &[], Some(br#"{"answer":"one too many"}"#));
+    assert_eq!(status, 429, "16th proposal in window must rate-limit: {body}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&state_path);
+
+    // Decided-eviction liveness + host clear-decided: 500 decided
+    // proposals on disk must not lock the queue forever.
+    let decided: Vec<String> = (0..500).map(|i| format!(r#"{{"id":"gp-old-{i}","answer":"old {i}","status":"accepted"}}"#)).collect();
+    let (state_path, _graph) = pr15_state_fixture(&decided.join(","));
+    let path_str = state_path.to_string_lossy().into_owned();
+    let mut server = Server::spawn(&["serve", &path_str, "--port", "0", "--tunnel", "none"], &[]);
+    let port = server.port;
+    let (status, _, body) = http(port, "POST", "/api/guest-proposals", &[], Some(br#"{"answer":"fresh proposal"}"#));
+    assert_eq!(status, 201, "decided history must not lock the queue: {body}");
+    let (status, _, body) = http(port, "GET", "/api/guest-proposals", &[], None);
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("gp-old-0"), "oldest decided evicted: {body}");
+    assert_eq!(body.matches("\"id\":").count(), 500, "queue stays capped at 500: {body}");
+    let (status, _, body) = http(port, "POST", "/api/guest-proposals/clear-decided", &[], Some(b"{}"));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"cleared\":499"), "clear-decided count: {body}");
+    let (status, _, body) = http(port, "GET", "/api/guest-proposals", &[], None);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("fresh proposal"), "pending survives clear: {body}");
+    assert!(!body.contains("gp-old-1"), "decided cleared: {body}");
+    server.shutdown();
+    let _ = std::fs::remove_file(&state_path);
+}

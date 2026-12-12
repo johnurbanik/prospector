@@ -53,10 +53,16 @@ pub struct AgentExecutionBundle {
 pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
     let mut module_tasks = Vec::new();
     let mut spikes = Vec::new();
+    // PR #15: a global (module-less) veto/scenario must appear ONCE in
+    // the bundle, not once per module (one camera veto ID repeated 20x).
+    let mut seen_global_scenarios: BTreeSet<String> = BTreeSet::new();
 
     for module in &graph.modules {
         let mut locked = BTreeMap::new();
         let mut vetoes = Vec::new();
+        let push_veto = |vetoes: &mut Vec<String>, v: String| {
+            if !vetoes.contains(&v) { vetoes.push(v); }
+        };
         for dec in &module.decisions {
             if dec.status == DecisionStatus::Locked
                 && let Some(sel) = &dec.selected
@@ -64,7 +70,8 @@ pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
                 locked.insert(dec.title.clone(), sel.clone());
             }
             if let Some(veto) = &dec.veto_condition {
-                vetoes.push(veto.clone());
+                let v = veto.clone();
+                push_veto(&mut vetoes, v);
             }
             if dec.status == DecisionStatus::DeferredToSpike {
                 spikes.push(SpikeTask {
@@ -90,16 +97,22 @@ pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
         let acceptance_scenarios: Vec<ScenarioTest> = graph
             .scenarios
             .iter()
-            .filter(|sc| sc.module_id.as_deref().is_none_or(|m| m == module.id))
+            .filter(|sc| match &sc.module_id {
+                Some(m) => m == &module.id,
+                // Global scenarios attach to the FIRST module task only.
+                None => seen_global_scenarios.insert(sc.id.clone()),
+            })
             .cloned()
             .collect();
+        // Dedupe repeated scenario ids within this task as well.
+        let mut seen_scen: BTreeSet<String> = BTreeSet::new();
+        let acceptance_scenarios: Vec<ScenarioTest> = acceptance_scenarios
+            .into_iter().filter(|sc| seen_scen.insert(sc.id.clone())).collect();
 
         for sc in &acceptance_scenarios {
             if sc.is_veto_invariant {
-                vetoes.push(format!(
-                    "Scenario '{}': {} => {}",
-                    sc.id, sc.stimulus, sc.expected_outcome
-                ));
+                let v = format!("Scenario '{}': {} => {}", sc.id, sc.stimulus, sc.expected_outcome);
+                push_veto(&mut vetoes, v);
             }
         }
 
@@ -133,6 +146,10 @@ pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
             });
         }
     }
+
+    // Dedupe spikes by (source, question) preserving order.
+    let mut seen_spikes: BTreeSet<(String, String)> = BTreeSet::new();
+    spikes.retain(|s| seen_spikes.insert((s.source_id.clone(), s.question.clone())));
 
     AgentExecutionBundle {
         workspace_id: graph.id.clone(),
@@ -929,14 +946,18 @@ pub fn synthesis_lines_with_survival(
     }
     out.push("### Active Gates / Wait Rules".to_string());
     out.push(String::new());
+    // PR #15: gates carry the same fixed+option=total reconciliation.
+    let acct_diag = ledger_diag(graph);
+    let acct_status = |bid: &str| acct_diag.as_ref().and_then(|d| d.resource_borders.iter().find(|s| s.id == bid));
     let mut gates: Vec<String> = Vec::new();
     for b in &graph.resource_borders {
+        let suffix = accounting_suffix(graph, b, acct_status(&b.id));
         if b.hard_limit {
-            gates.push(format!("- Hard gate: **{}** <= {} {} (`{}`)", b.label, b.ceiling, b.unit, b.id));
+            gates.push(format!("- Hard gate: **{}** <= {} {} (`{}`){}", b.label, b.ceiling, b.unit, b.id, suffix));
         } else if let Some(stretch) = b.stretch_ceiling {
-            gates.push(format!("- Elastic gate: **{}** <= {} {} (stretch {}) (`{}`)", b.label, b.ceiling, b.unit, stretch, b.id));
+            gates.push(format!("- Elastic gate: **{}** <= {} {} (stretch {}) (`{}`){}", b.label, b.ceiling, b.unit, stretch, b.id, suffix));
         } else {
-            gates.push(format!("- Target gate: **{}** <= {} {} (`{}`)", b.label, b.ceiling, b.unit, b.id));
+            gates.push(format!("- Target gate: **{}** <= {} {} (`{}`){}", b.label, b.ceiling, b.unit, b.id, suffix));
         }
     }
     for link in &graph.temporal_links {
@@ -969,8 +990,9 @@ pub fn synthesis_lines_with_survival(
                     parts.push(format!("{} [{:.2},{:.2}] {}", m.name, draw.lower, draw.upper, draw.unit));
                 }
             }
-            if !parts.is_empty() {
-                alloc.push(format!("- **{}** <= {} {}: components [{}] \u{2014} upper sum {:.2}, headroom {:.2}.", b.label, b.ceiling, b.unit, parts.join("; "), upper_sum, b.ceiling - upper_sum));
+            let acct = border_accounting(graph, b, acct_status(&b.id));
+            if !parts.is_empty() || acct.unaccounted || acct.option_upper > 0.0 || acct.fixed_upper > 0.0 {
+                alloc.push(format!("- **{}** <= {} {}: components [{}] \u{2014} fixed upper sum {:.2}{}.", b.label, b.ceiling, b.unit, parts.join("; "), upper_sum, accounting_suffix(graph, b, acct_status(&b.id))));
             }
         }
         for sc in graph.scenarios.iter().filter(|s| s.is_veto_invariant) {
@@ -1058,10 +1080,104 @@ fn dimension_lines(graph: &ProspectGraph, survival: Option<&MorphologicalPropaga
     lines
 }
 
+fn fmt_amt(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 { format!("{v:.0}") } else { format!("{v:.2}") }
+}
+
+/// PR #15 ONE accounting truth for compiled exports: fixed module draws
+/// plus option draws (locked/accounting assignment) equals total, vs
+/// the effective ceiling, with slack, exact repair and unaccounted flags.
+///
+/// Solver BorderStatus is preferred; the manual fallback (oversized
+/// fields where the full pass is skipped) books locked choices only.
+#[allow(dead_code)] // lower-envelope fields retained for range-faithful callers
+struct BorderAccounting {
+    fixed_lower: f64,
+    fixed_upper: f64,
+    option_lower: f64,
+    option_upper: f64,
+    total_lower: f64,
+    total_upper: f64,
+    effective_ceiling: f64,
+    slack: f64,
+    unaccounted: bool,
+    exact_minimum_ceiling: Option<f64>,
+}
+
+fn border_accounting(graph: &ProspectGraph, border: &crate::models::ResourceBorder, status: Option<&crate::workspace_solver::BorderStatus>) -> BorderAccounting {
+    let effective_ceiling = if border.hard_limit { border.ceiling } else { border.stretch_ceiling.unwrap_or(border.ceiling) };
+    if let Some(s) = status {
+        return BorderAccounting {
+            fixed_lower: s.fixed_lower,
+            fixed_upper: s.fixed_upper,
+            option_lower: s.option_lower,
+            option_upper: s.option_draw,
+            total_lower: s.total_lower,
+            total_upper: s.total_draw,
+            effective_ceiling,
+            slack: s.slack,
+            unaccounted: s.unaccounted,
+            exact_minimum_ceiling: s.exact_minimum_ceiling,
+        };
+    }
+    let mut fixed_lower = 0.0f64;
+    let mut fixed_upper = 0.0f64;
+    for m in &graph.modules {
+        if let Some(d) = m.resource_draws.get(&border.id) {
+            fixed_lower += d.lower;
+            fixed_upper += d.upper;
+        }
+    }
+    let (mut option_lower, mut option_upper) = (0.0f64, 0.0f64);
+    for c in &graph.morphology_commitments.option_costs {
+        if c.border_id == border.id
+            && graph.morphology_commitments.locked.get(&c.dimension).is_some_and(|o| o == &c.option)
+        {
+            option_lower += c.lower;
+            option_upper += c.upper;
+        }
+    }
+    let booked_all: f64 = fixed_upper
+        + graph.morphology_commitments.option_costs.iter().filter(|c| c.border_id == border.id).map(|c| c.upper).sum::<f64>();
+    BorderAccounting {
+        fixed_lower,
+        fixed_upper,
+        option_lower,
+        option_upper,
+        total_lower: fixed_lower + option_lower,
+        total_upper: fixed_upper + option_upper,
+        effective_ceiling,
+        slack: effective_ceiling - (fixed_upper + option_upper),
+        unaccounted: booked_all <= 0.0,
+        exact_minimum_ceiling: None,
+    }
+}
+
+fn accounting_suffix(graph: &ProspectGraph, border: &crate::models::ResourceBorder, status: Option<&crate::workspace_solver::BorderStatus>) -> String {
+    let a = border_accounting(graph, border, status);
+    if a.unaccounted {
+        return " \u{2014} UNACCOUNTED (0 booked fixed+option draws; solver cannot verify this cap)".to_string();
+    }
+    let range_txt = if (a.total_lower - a.total_upper).abs() > 1e-9 {
+        format!(" (lower total {} {})", fmt_amt(a.total_lower), border.unit)
+    } else { String::new() };
+    let exact_txt = match a.exact_minimum_ceiling {
+        Some(ex) if a.total_upper > a.effective_ceiling + 1e-9 => format!(" \u{2014} exact minimum feasible ceiling {} {}", fmt_amt(ex), border.unit),
+        _ => String::new(),
+    };
+    format!(
+        " \u{2014} booked: fixed {} + option {} = total {} {}{} vs effective ceiling {} {} (slack {}){}",
+        fmt_amt(a.fixed_upper), fmt_amt(a.option_upper), fmt_amt(a.total_upper), border.unit, range_txt,
+        fmt_amt(a.effective_ceiling), border.unit, fmt_amt(a.slack), exact_txt,
+    )
+}
+
 fn border_lines(graph: &ProspectGraph) -> Vec<String> {
+    let diag = ledger_diag(graph);
     graph.resource_borders.iter().map(|b| {
         let kind = if b.hard_limit { "Hard Cap" } else { "Elastic Target" };
-        format!("- **{}:** <= {} {} (*{}*)", b.label, b.ceiling, b.unit, kind)
+        let status = diag.as_ref().and_then(|d| d.resource_borders.iter().find(|s| s.id == b.id));
+        format!("- **{}:** <= {} {} (*{}*){}", b.label, b.ceiling, b.unit, kind, accounting_suffix(graph, b, status))
     }).collect()
 }
 
@@ -1077,10 +1193,14 @@ fn top_configuration_lines(graph: &ProspectGraph, limit: usize, survival: Option
         let mut line = format!("{}. `{}`", i + 1, c.signature());
         if !c.border_upper.is_empty() {
             let draws: Vec<String> = c.border_upper.iter().map(|(bid, up)| {
+                // PR #15: never show the option draw alone — always the
+                // full fixed + option = total reconciliation vs ceiling.
+                let fixed: f64 = graph.modules.iter().filter_map(|m| m.resource_draws.get(bid)).map(|d| d.upper).sum();
+                let total = fixed + up;
                 let b = graph.resource_borders.iter().find(|x| &x.id == bid);
                 match b {
-                    Some(b) => format!("{bid} upper {up:.2} {} (ceiling {})", b.unit, b.ceiling),
-                    None => format!("{bid} upper {up:.2}"),
+                    Some(b) => format!("{bid} fixed {fixed:.2} + option {up:.2} = total {total:.2} {} (ceiling {})", b.unit, b.ceiling),
+                    None => format!("{bid} fixed {fixed:.2} + option {up:.2} = total {total:.2}"),
                 }
             }).collect();
             line.push_str(&format!(" — border draws: {}", draws.join("; ")));
@@ -1107,9 +1227,11 @@ pub fn clean_truncate_chars(s: &str, max: usize) -> String {
 }
 
 fn finish(lines: Vec<String>) -> String {
-    // Deterministic human synthesis is capped cleanly at 8,000 chars
-    // (PR #12 P1-4) \u{2014} no mid-word cuts, no unbounded dumps.
-    clean_truncate_chars(lines.join("\n").trim(), 8000) + "\n"
+    // PR #15: user exports are NEVER truncated (the old hardcoded
+    // 8,000-char cap cut specs mid-list before Warrants & Spikes).
+    // Bounded/preview budgets live only in the CLI polish helper
+    // (`clean_truncate_chars` callers that explicitly request them).
+    format!("{}\n", lines.join("\n").trim())
 }
 
 fn render_recipe(graph: &ProspectGraph, survival: Option<&MorphologicalPropagationResult>) -> String {
@@ -1568,10 +1690,7 @@ pub fn compile_human_report(graph: &ProspectGraph) -> String {
         lines.push(String::new());
         lines.push("## Global Resource Borders".to_string());
         lines.push(String::new());
-        for b in &graph.resource_borders {
-            let kind = if b.hard_limit { "Hard Cap" } else { "Elastic Target" };
-            lines.push(format!("- **{}:** <= {} {} (*{}*)", b.label, b.ceiling, b.unit, kind));
-        }
+        lines.extend(border_lines(graph));
         for w in warnings {
             lines.push(format!("  - WARNING: {w}"));
         }
@@ -1668,7 +1787,8 @@ pub fn compile_human_report(graph: &ProspectGraph) -> String {
         }
     }
 
-    clean_truncate_chars(lines.join("\n").trim(), 8000) + "\n"
+    // PR #15: complete user export — no 8,000-char truncation.
+    format!("{}\n", lines.join("\n").trim())
 }
 
 #[cfg(test)]
@@ -1973,15 +2093,79 @@ mod tests {
         let human_elapsed = started.elapsed();
         assert!(human_elapsed < std::time::Duration::from_millis(100), "compile_human_report took {human_elapsed:?}");
         assert!(report.contains("## Synthesis"), "{report}");
-        // PR #12 P1-4: deterministic human synthesis is cleanly capped at
-        // 8,000 chars (word-boundary cut); the deep-tail infeasibility
-        // count may fall past the cap on giant fields.
-        assert!(report.chars().count() <= 8001, "report exceeds crisp cap: {}", report.chars().count());
+        // PR #15: exports are complete — the tail sections (Warrants &
+        // Spikes / Research Spikes) are never cut off by a char cap.
+        assert!(report.contains("### Unspoken Warrants & Spikes") || report.contains("### Research Spikes"), "tail sections truncated: {}", report.chars().count());
         let started = std::time::Instant::now();
         let shortlist = compile_human_report_with_format(&g, &OutputFormat::Shortlist);
         let shortlist_elapsed = started.elapsed();
         assert!(shortlist_elapsed < std::time::Duration::from_millis(100), "shortlist took {shortlist_elapsed:?}");
         assert!(shortlist.contains("## Ranked Picks"), "{shortlist}");
-        assert!(shortlist.chars().count() <= 8001, "shortlist exceeds crisp cap: {}", shortlist.chars().count());
+        assert!(shortlist.contains("### Research Spikes"), "shortlist tail truncated: {}", shortlist.chars().count());
+    }
+
+    #[test]
+    fn compiled_memo_shows_fixed_plus_option_equals_total_pr15() {
+        let mut g = sample_graph();
+        g.modules[0].resource_draws.insert("bom".to_string(), crate::epistemic::CredalInterval::new(11.0, 11.0, "USD").unwrap());
+        let memo = render_output_format(&g, &OutputFormat::Decision);
+        assert!(memo.contains("fixed 11.00 + option 11.00 = total 22.00"), "top-config reconciliation missing:\n{memo}");
+        assert!(memo.contains("booked: fixed 11 + option 11 = total 22 USD"), "border reconciliation missing:\n{memo}");
+        let report = compile_human_report(&g);
+        assert!(report.contains("booked: fixed 11 + option 11 = total 22 USD"), "human report reconciliation missing:\n{report}");
+    }
+
+    #[test]
+    fn user_exports_never_truncated_at_8000_pr15() {
+        let mut g = sample_graph();
+        for i in 0..30 {
+            g.modules.push(Module {
+                id: format!("pad{i}"), name: format!("Padding Module {i}"),
+                purpose: format!("Padding purpose {i} with a reasonably long descriptive sentence to swell the export."),
+                aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace,
+                decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(),
+            });
+        }
+        g.modules.push(Module {
+            id: "rejected_options".to_string(), name: "Rejected Options".to_string(), purpose: "Ruled out.".to_string(),
+            aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![],
+            arguments: (0..5).map(|i| ArgumentNode {
+                id: format!("rej{i}"), claim: format!("Rejected: Bad Option {i} \u{2014} fails the winter test"),
+                grounds: vec!["winter test".to_string()], warrant: String::new(), rebutters: vec![], undercutters: vec![], supports: vec![],
+            }).collect(),
+            resource_draws: BTreeMap::new(),
+        });
+        let spec = render_output_format(&g, &OutputFormat::Spec);
+        assert!(spec.chars().count() > 8000, "fixture should exceed the old cap: {}", spec.chars().count());
+        assert!(spec.contains("Bad Option 4"), "last rejected option cut off:\n{}", &spec[spec.len().saturating_sub(2000)..]);
+        assert!(spec.contains("### Research Spikes"), "tail section cut off");
+        let human = compile_human_report(&g);
+        assert!(human.contains("Bad Option 4") && human.contains("### Research Spikes"), "human export truncated");
+    }
+
+    #[test]
+    fn agent_bundle_dedupes_global_veto_scenario_pr15() {
+        let mut g = sample_graph();
+        for i in 0..3 {
+            g.modules.push(Module {
+                id: format!("extra{i}"), name: format!("Extra {i}"), purpose: "Extra module.".to_string(),
+                aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace,
+                decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(),
+            });
+        }
+        g.modules[0].decisions[0].veto_condition = Some("Must not overheat".to_string());
+        let dup_dec = g.modules[0].decisions[0].clone();
+        g.modules[0].decisions.push(dup_dec);
+        let bundle = compile_agent_bundle(&g);
+        let veto_hits = bundle.module_tasks.iter().flat_map(|t| &t.veto_invariants).filter(|v| v.contains("sc_cold")).count();
+        assert_eq!(veto_hits, 1, "global veto repeated across tasks: {:?}", bundle.module_tasks.iter().map(|t| &t.veto_invariants).collect::<Vec<_>>());
+        let scen_hits = bundle.module_tasks.iter().flat_map(|t| &t.acceptance_scenarios).filter(|s| s.id == "sc_cold").count();
+        assert_eq!(scen_hits, 1);
+        for t in &bundle.module_tasks {
+            let mut uniq = t.veto_invariants.clone();
+            let n = uniq.len();
+            uniq.dedup();
+            assert_eq!(uniq.len(), n, "duplicate veto strings in {}: {:?}", t.module_id, t.veto_invariants);
+        }
     }
 }

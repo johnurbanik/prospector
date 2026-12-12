@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::brain::{MemoryChip, MemoryEntry, chips_from_entries, format_chips_for_turn0, format_priors_for_turn0};
 use crate::domains::{DomainPack, effective_crux_checklist};
-use crate::epistemic::{ExpandedChoice, ProbeResponse, RelativeOddsBand};
+use crate::epistemic::{CredalInterval, ExpandedChoice, ProbeResponse, RelativeOddsBand};
 use crate::models::{
     ArgumentNode, DecisionStatus, Module, ProspectGraph, ResourceBorder, ScenarioTest, Seam,
     WorkspacePhase,
@@ -48,7 +48,7 @@ use crate::solvers::eig::{
 };
 use crate::solvers::quickxplain::ConflictMember;
 use crate::solvers::stnu::{LinkKind, TemporalLink};
-use crate::workspace_solver::{BorderState, BorderStatus, WorkspaceDiagnostics, WorkspaceSolver};
+use crate::workspace_solver::{BorderState, BorderStatus, WorkspaceDiagnostics, WorkspaceSolver, refresh_border_label};
 
 /// Minimum Plan-Decision EIG (bits) for a probe to be worth asking.
 pub const MIN_PLAN_EIG_BITS: f64 = 1e-6;
@@ -299,6 +299,19 @@ pub struct AtomicFacts {
     /// Razor-sharp natural questions for the user (2-3 per turn).
     #[serde(default, alias = "next_question")]
     pub next_questions: Vec<String>,
+    /// PR #15 executable accounting: per-option border draws,
+    /// `"<dim>=<option> :: <lower>..<upper> <unit> [on <border>]"`
+    /// (a single `<num> <unit>` means lower == upper).
+    #[serde(default, alias = "cost", alias = "option_costs")]
+    pub costs: Vec<String>,
+    /// PR #15 executable accounting: fixed component/module draws,
+    /// `"<component> :: <lower>..<upper> <unit> [on <border>]"`.
+    #[serde(default, alias = "draw", alias = "fixed_draws")]
+    pub draws: Vec<String>,
+    /// PR #15 executable incompatibilities,
+    /// `"<dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason>"`.
+    #[serde(default, alias = "incompat", alias = "incompatibility")]
+    pub incompatibilities: Vec<String>,
 }
 
 impl AtomicFacts {
@@ -312,6 +325,9 @@ impl AtomicFacts {
             && self.dimensions.is_empty()
             && self.foils.is_empty()
             && self.next_questions.is_empty()
+            && self.costs.is_empty()
+            && self.draws.is_empty()
+            && self.incompatibilities.is_empty()
     }
     /// Total number of fact strings across all six fields.
     pub fn fact_count(&self) -> usize {
@@ -323,6 +339,9 @@ impl AtomicFacts {
             + self.dimensions.len()
             + self.foils.len()
             + self.next_questions.len()
+            + self.costs.len()
+            + self.draws.len()
+            + self.incompatibilities.len()
     }
 }
 
@@ -342,6 +361,19 @@ fn strip_micro_leading_decor(s: &str) -> &str {
 /// unclosed-to-EOF) so directives quoted inside reasoning can never inject
 /// hallucinated facts into the graph.
 fn strip_think_blocks(raw: &str) -> String {
+    // PR #15 (Opus P2-2): a closing tag BEFORE any opening tag means a
+    // prefilled-think template (Qwen3/R1-style) — everything up to and
+    // including that leading `</think>` is reasoning, never facts.
+    {
+        let lower0 = raw.to_ascii_lowercase();
+        let first_open = lower0.find("<think");
+        if let Some(close_rel) = lower0.find("</think")
+            && first_open.is_none_or(|o| close_rel < o)
+        {
+            let end = close_rel + lower0[close_rel..].find('>').map(|p| p + 1).unwrap_or(8);
+            return strip_think_blocks(&raw[end..]);
+        }
+    }
     let lower = raw.to_ascii_lowercase();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
@@ -413,6 +445,9 @@ fn micro_directive(line: &str) -> Option<(&'static str, String)> {
         "LEAD" | "lead" => "LEAD",
         "DIM" | "dim" => "DIM",
         "FOIL" | "foil" => "FOIL",
+        "COST" | "cost" => "COST",
+        "DRAW" | "draw" => "DRAW",
+        "INCOMPAT" | "incompat" | "INCOMPATIBILITY" => "INCOMPAT",
         "ASK" | "ask" | "QUESTION" => "ASK",
         _ => return None,
     };
@@ -619,6 +654,9 @@ pub fn parse_micro_dsl(raw: &str) -> Option<AtomicFacts> {
             }
             "DIM" => facts.dimensions.push(value),
             "FOIL" => facts.foils.push(value),
+            "COST" => facts.costs.push(value),
+            "DRAW" => facts.draws.push(value),
+            "INCOMPAT" => facts.incompatibilities.push(value),
             "ASK" => facts.next_questions.push(value),
             _ => {}
         }
@@ -985,6 +1023,38 @@ fn cap_metric_slug(cap_text: &str) -> String {
     if slug.is_empty() || slug == "item" { "cap".to_string() } else { slug }
 }
 
+/// Distinctive milestone qualifiers of a cap metric (PR #15): the
+/// content tokens before `<=` minus units/generic cap words/numbers.
+/// "quote checkpoint <= 2 weeks" -> {quote, checkpoint}; "deployment
+/// deadline <= 9 weeks" -> {deployment, deadline}. Disjoint qualifier
+/// sets are DIFFERENT milestones and must never share one border id
+/// (the old unit-based `schedule_weeks` fallback let a week-2 purchase
+/// checkpoint silently overwrite the 9-week deployment deadline).
+fn cap_milestone_qualifiers(text: &str) -> BTreeSet<String> {
+    const STOP: &[&str] = &[
+        "cap", "max", "maximum", "hard", "soft", "limit", "ceiling", "target",
+        "weeks", "week", "days", "day", "months", "month", "hours", "hour",
+        "minutes", "minute", "usd", "dollars", "dollar", "total", "net",
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    ];
+    let before = text.split("<=").next().unwrap_or(text);
+    before.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty() && !t.chars().all(|c| c.is_ascii_digit()) && !STOP.contains(t))
+        .map(str::to_string)
+        .collect()
+}
+
+fn milestone_qualifiers_disjoint(a_text: &str, b_text: &str) -> bool {
+    // Only two explicit `<=` caps can be distinct milestones — a seeded
+    // pack border label ("Bring-Up Horizon", no `<=`) is a provisional
+    // placeholder the user's cap is meant to calibrate by unit.
+    if !a_text.contains("<=") || !b_text.contains("<=") { return false; }
+    let a = cap_milestone_qualifiers(a_text);
+    let b = cap_milestone_qualifiers(b_text);
+    !a.is_empty() && !b.is_empty() && a.intersection(&b).next().is_none()
+}
+
 fn deterministic_border_id(unit: &str, text_lower: &str) -> String {
     match unit.to_ascii_lowercase().as_str() {
         "usd" => if text_lower.contains("bom") || text_lower.contains("unit") { "unit_bom_usd".to_string() } else { "budget_usd".to_string() },
@@ -1110,6 +1180,180 @@ fn is_valid_archetype_name(name: &str) -> bool {
     !matches!(trimmed.to_ascii_lowercase().as_str(), "null" | "true" | "false" | "none" | "{}" | "[]" | "n/a" | "na")
 }
 
+/// Parsed `<lower>..<upper> <unit> [on <border>]` accounting amount
+/// (PR #15). A single `<num> <unit>` yields lower == upper.
+#[derive(Debug, Clone)]
+struct ParsedAccounting {
+    lower: f64,
+    upper: f64,
+    unit: String,
+    on: Option<String>,
+}
+
+fn parse_accounting_amount(text: &str) -> Option<ParsedAccounting> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() { return None; }
+    // Split a trailing " on <border_or_metric>" (short tail only, so
+    // prose containing "on" elsewhere cannot swallow the amount).
+    let lower_text = trimmed.to_ascii_lowercase();
+    let mut amount_part = trimmed.to_string();
+    let mut on_part: Option<String> = None;
+    let mut search_from = 0usize;
+    while let Some(rel) = lower_text[search_from..].find(" on ") {
+        let idx = search_from + rel;
+        let tail = trimmed[idx + 4..].trim();
+        if !tail.is_empty() && tail.split_whitespace().count() <= 5 {
+            amount_part = trimmed[..idx].trim().to_string();
+            on_part = Some(tail.trim_matches(|c: char| matches!(c, '.' | ',' | ';')).to_string());
+            break;
+        }
+        search_from = idx + 4;
+    }
+    let had_dollar = amount_part.contains('$');
+    let norm = amount_part.replace("..", " .. ");
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    let num_at = |i: usize| -> Option<(f64, String)> {
+        let (v, suffix, range_hi) = parse_leading_number(tokens[i])?;
+        if range_hi.is_some() || !v.is_finite() || v < 0.0 { return None; }
+        Some((v, suffix))
+    };
+    let mut first: Option<usize> = None;
+    for i in 0..tokens.len() {
+        if num_at(i).is_some() { first = Some(i); break; }
+    }
+    let i = first?;
+    let (v1, suffix1) = num_at(i)?;
+    let (lower_v, upper_v, unit_idx) =
+        if tokens.get(i + 1).is_some_and(|t| *t == "..") && tokens.get(i + 2).is_some_and(|_| true) && num_at(i + 2).is_some() {
+            let (v2, _) = num_at(i + 2)?;
+            (v1.min(v2), v1.max(v2), i + 3)
+        } else {
+            (v1, v1, i + 1)
+        };
+    // Unit: attached suffix on the (last) number token, else the next
+    // token, else `$`/`on`-text inference. A missing unit means the line
+    // was truncated — drop it rather than guess a currency.
+    let last_num_token = unit_idx - 1;
+    let last_suffix = num_at(last_num_token).map(|(_, s)| s).unwrap_or_default();
+    let following: Vec<String> = tokens.iter().skip(unit_idx).take(3).map(|s| s.to_string()).collect();
+    let lower_now = amount_part.to_ascii_lowercase();
+    let mut unit = if !last_suffix.is_empty() {
+        normalize_unit_token(&last_suffix, &last_suffix, &following, &lower_now, tokens[last_num_token].contains('$') || had_dollar)
+    } else { None };
+    if unit.is_none() && !suffix1.is_empty() && !last_suffix.is_empty() {
+        unit = normalize_unit_token(&suffix1, &suffix1, &following, &lower_now, had_dollar);
+    }
+    if unit.is_none()
+        && let Some(next) = tokens.get(unit_idx)
+    {
+        unit = normalize_unit_token(next, "", &following, &lower_now, tokens[last_num_token].contains('$') || had_dollar);
+    }
+    if unit.is_none() && had_dollar { unit = Some("USD".to_string()); }
+    if unit.is_none()
+        && let Some(on) = &on_part
+    {
+        for part in on.split(['_', '-', ' ']) {
+            if let Some(u) = normalize_unit_token(part, "", &[], &lower_now, false) { unit = Some(u); break; }
+            if let Some(u) = normalize_time_unit_token(part) { unit = Some(u); break; }
+        }
+    }
+    let unit = unit?;
+    Some(ParsedAccounting { lower: lower_v, upper: upper_v, unit, on: on_part })
+}
+
+fn parse_choice_literal_text(text: &str) -> Option<(String, String)> {
+    let (dim, opt) = text.trim().split_once('=')?;
+    let dim = dim.trim();
+    let opt = opt.trim().trim_matches(|c: char| matches!(c, '.' | ',' | ';'));
+    if dim.is_empty() || opt.is_empty() { return None; }
+    Some((dim.to_string(), opt.to_string()))
+}
+
+/// Resolve a `(dim, option)` spelling from a COST/INCOMPAT line onto a
+/// known candidate dimension/option (by slug, label, or option alone),
+/// falling back to a slugified dimension id for genuinely new pairs.
+fn resolve_choice_literal(dim_text: &str, opt_text: &str, candidates: &[(String, String)]) -> (String, String) {
+    let dim_slug = slugify(dim_text);
+    let opt_slug = slugify(opt_text);
+    let opt_matches = |opt: &str| slugify(opt) == opt_slug || opt.eq_ignore_ascii_case(opt_text);
+    for (dim, opt) in candidates {
+        if (slugify(dim) == dim_slug || dim.eq_ignore_ascii_case(dim_text)) && opt_matches(opt) {
+            return (dim.clone(), opt.clone());
+        }
+    }
+    for (dim, opt) in candidates {
+        if opt_matches(opt) { return (dim.clone(), opt.clone()); }
+    }
+    (slug_truncate(dim_text, 40), opt_text.trim().to_string())
+}
+
+/// Resolve the border a COST/DRAW amount books against: an explicit
+/// `on <border_or_metric>` first, then same-unit borders, then the
+/// deterministic unit id.
+fn resolve_accounting_border(graph: &ProspectGraph, new_borders: &[ResourceBorder], unit: &str, on: Option<&str>) -> String {
+    let all: Vec<&ResourceBorder> = graph.resource_borders.iter().chain(new_borders.iter()).collect();
+    if let Some(on_text) = on.map(str::trim).filter(|s| !s.is_empty()) {
+        let on_slug = slugify(on_text);
+        for b in &all {
+            if b.id.eq_ignore_ascii_case(on_text) || slugify(&b.id) == on_slug { return b.id.clone(); }
+        }
+        for b in &all {
+            let id_slug = slugify(&b.id);
+            let label_slug = slugify(&b.label);
+            if (!on_slug.is_empty() && (id_slug.contains(&on_slug) || on_slug.contains(&id_slug) || label_slug.contains(&on_slug)))
+                || b.label.eq_ignore_ascii_case(on_text)
+            {
+                return b.id.clone();
+            }
+        }
+        // Token-overlap match (prefer same-unit borders).
+        let on_tokens = fact_token_set(on_text);
+        let mut best: Option<(&ResourceBorder, usize, bool)> = None;
+        for b in &all {
+            let hay = format!("{} {}", b.id, b.label);
+            let overlap = on_tokens.intersection(&fact_token_set(&hay)).count();
+            let same_unit = b.unit.eq_ignore_ascii_case(unit);
+            if overlap > 0 && best.is_none_or(|(_, s, su)| overlap > s || (overlap == s && same_unit && !su)) {
+                best = Some((b, overlap, same_unit));
+            }
+        }
+        if let Some((b, _, _)) = best { return b.id.clone(); }
+    }
+    let same_unit: Vec<&&ResourceBorder> = all.iter().filter(|b| b.unit.eq_ignore_ascii_case(unit)).collect();
+    if same_unit.len() == 1 { return same_unit[0].id.clone(); }
+    if !same_unit.is_empty() {
+        let det = deterministic_border_id(unit, &on.unwrap_or_default().to_ascii_lowercase());
+        if let Some(b) = same_unit.iter().find(|b| b.id == det) { return b.id.clone(); }
+        return same_unit[0].id.clone();
+    }
+    deterministic_border_id(unit, &on.unwrap_or_default().to_ascii_lowercase())
+}
+
+fn parse_cost_directive(value: &str) -> Option<(String, String, ParsedAccounting)> {
+    let (left, right) = value.split_once("::")?;
+    let (dim, opt) = parse_choice_literal_text(left)?;
+    let amt = parse_accounting_amount(right)?;
+    Some((dim, opt, amt))
+}
+
+fn parse_draw_directive(value: &str) -> Option<(String, ParsedAccounting)> {
+    let (left, right) = value.split_once("::")?;
+    let component = left.trim();
+    if component.is_empty() { return None; }
+    Some((component.to_string(), parse_accounting_amount(right)?))
+}
+
+type ChoicePair = (String, String);
+
+fn parse_incompat_directive(value: &str) -> Option<(ChoicePair, ChoicePair, String)> {
+    let parts: Vec<&str> = value.split("::").collect();
+    if parts.len() < 3 { return None; }
+    let a = parse_choice_literal_text(parts[0])?;
+    let b = parse_choice_literal_text(parts[1])?;
+    let reason = parts[2..].join("::").trim().to_string();
+    Some((a, b, reason))
+}
+
 /// Deterministically translate flat [`AtomicFacts`] into a [`GraphDiff`]
 /// against `graph` (the seeded graph at Turn 0, the live graph at Turn t):
 ///
@@ -1164,16 +1408,29 @@ pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
             let clash = new_borders.iter().find(|b| b.id == id)
                 .is_some_and(|existing| cap_metric_slug(&existing.label) != metric)
                 || graph.resource_borders.iter().find(|b| b.id == id)
-                    .is_some_and(|existing| !existing.provisional && cap_metric_slug(&existing.label) != metric);
+                    .is_some_and(|existing| cap_metric_slug(&existing.label) != metric
+                        && (!existing.provisional || milestone_qualifiers_disjoint(cap, &existing.label)));
             if clash {
-                let mut candidate = metric.clone();
-                let mut n = 2usize;
-                while graph.resource_borders.iter().chain(new_borders.iter()).any(|b| b.id == candidate) {
-                    candidate = format!("{metric}-{n}");
-                    n += 1;
+                // Reuse a border already minted for this exact metric
+                // (a restated milestone cap across turns) if one exists;
+                // otherwise mint this metric's own border id.
+                if let Some(existing) = new_borders.iter().chain(graph.resource_borders.iter()).find(|b| b.unit.eq_ignore_ascii_case(&parsed.unit) && cap_metric_slug(&b.label) == metric) {
+                    id = existing.id.clone();
+                } else {
+                    let mut candidate = metric.clone();
+                    let mut n = 2usize;
+                    while graph.resource_borders.iter().chain(new_borders.iter()).any(|b| b.id == candidate) {
+                        candidate = format!("{metric}-{n}");
+                        n += 1;
+                    }
+                    id = candidate;
                 }
-                id = candidate;
             }
+        }
+        // PR #15: deduplicate identical caps in one batch (the same
+        // $15,000 net cap stated twice must become ONE border).
+        if new_borders.iter().any(|b| b.id == id && b.ceiling == parsed.value && b.unit.eq_ignore_ascii_case(&parsed.unit)) {
+            continue;
         }
         let border = ResourceBorder {
             provisional: true, id: id.clone(), label: truncate(cap, 80), ceiling: parsed.value,
@@ -1276,6 +1533,76 @@ pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
         for opt in opts {
             let pair = (dim_id.clone(), opt.clone());
             if !candidates.contains(&pair) { candidates.push(pair); }
+        }
+    }
+
+    // PR #15 executable accounting (COST / DRAW / INCOMPAT): stated
+    // estimates become solver evidence (OptionCost / module draws /
+    // CrossConsistencyRule) instead of prose the solver never sees —
+    // the Astra "green workspace with $0 booked" failure.
+    for raw in clean_fact_list(&facts.costs) {
+        match parse_cost_directive(&raw) {
+            Some((dim_t, opt_t, amt)) => {
+                let (dimension, option) = resolve_choice_literal(&dim_t, &opt_t, &candidates);
+                let border_id = resolve_accounting_border(graph, &new_borders, &amt.unit, amt.on.as_deref());
+                if let Some(existing) = diff.option_costs_add.iter_mut().find(|c| c.dimension == dimension && c.option == option && c.border_id == border_id) {
+                    existing.lower = amt.lower;
+                    existing.upper = amt.upper;
+                } else {
+                    diff.option_costs_add.push(OptionCost { dimension, option, border_id, lower: amt.lower, upper: amt.upper });
+                }
+            }
+            None => diff.notes.push(format!("unparseable COST (recorded for prose only): {}", truncate(&raw, 160))),
+        }
+    }
+    for raw in clean_fact_list(&facts.draws) {
+        match parse_draw_directive(&raw) {
+            Some((component, amt)) => {
+                let border_id = resolve_accounting_border(graph, &new_borders, &amt.unit, amt.on.as_deref());
+                let comp_slug = slugify(&component);
+                let matched_graph = graph.modules.iter().find(|m| slugify(&m.id) == comp_slug || slugify(&m.name) == comp_slug || m.name.eq_ignore_ascii_case(&component));
+                let matched_diff_idx = diff.modules_add.iter().position(|m| slugify(&m.id) == comp_slug || slugify(&m.name) == comp_slug || m.name.eq_ignore_ascii_case(&component));
+                let module_id = matched_diff_idx.map(|i| diff.modules_add[i].id.clone())
+                    .or_else(|| matched_graph.map(|m| m.id.clone()))
+                    .unwrap_or_else(|| slug_truncate(&component, 44));
+                let draw = CredalInterval::new(amt.lower, amt.upper, amt.unit.clone()).unwrap_or(CredalInterval { lower: amt.lower, median: None, upper: amt.upper, unit: amt.unit.clone(), provenance: "human_prior".to_string() });
+                if let Some(idx) = matched_diff_idx {
+                    diff.modules_add[idx].resource_draws.insert(border_id, draw);
+                } else if let Some(existing) = matched_graph {
+                    // Merge stub: empty purpose/summary so apply preserves
+                    // the existing module's prose; only the draw lands.
+                    diff.modules_add.push(Module {
+                        id: existing.id.clone(), name: existing.name.clone(), purpose: String::new(),
+                        aggregate_summary: String::new(), phase: existing.phase,
+                        decisions: vec![], arguments: vec![],
+                        resource_draws: BTreeMap::from([(border_id, draw)]),
+                    });
+                } else {
+                    diff.modules_add.push(Module {
+                        id: module_id, name: truncate(&component, 90), purpose: truncate(&raw, 300),
+                        aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace,
+                        decisions: vec![], arguments: vec![],
+                        resource_draws: BTreeMap::from([(border_id, draw)]),
+                    });
+                }
+            }
+            None => diff.notes.push(format!("unparseable DRAW (recorded for prose only): {}", truncate(&raw, 160))),
+        }
+    }
+    for raw in clean_fact_list(&facts.incompatibilities) {
+        match parse_incompat_directive(&raw) {
+            Some(((da_t, oa_t), (db_t, ob_t), reason)) => {
+                let (dim_a, opt_a) = resolve_choice_literal(&da_t, &oa_t, &candidates);
+                let (dim_b, opt_b) = resolve_choice_literal(&db_t, &ob_t, &candidates);
+                let rule = CrossConsistencyRule {
+                    dim_a, opt_a, dim_b, opt_b,
+                    layer: ConsistencyLayer::Empirical,
+                    reason: truncate(if reason.is_empty() { &raw } else { &reason }, 170),
+                };
+                let dup = diff.incompatibilities_add.iter().any(|r| (r.dim_a == rule.dim_a && r.opt_a == rule.opt_a && r.dim_b == rule.dim_b && r.opt_b == rule.opt_b) || (r.dim_a == rule.dim_b && r.opt_a == rule.opt_b && r.dim_b == rule.dim_a && r.opt_b == rule.opt_a));
+                if !dup { diff.incompatibilities_add.push(rule); }
+            }
+            None => diff.notes.push(format!("unparseable INCOMPAT (recorded for prose only): {}", truncate(&raw, 160))),
         }
     }
 
@@ -1768,11 +2095,18 @@ pub fn build_solver_brief(state: &ElicitationSessionState, diag: &WorkspaceDiagn
     let line2 = {
         let at_risk: Vec<&BorderStatus> = diag.resource_borders.iter().filter(|b| b.state != BorderState::Within).collect();
         let provisional: Vec<String> = graph.resource_borders.iter().filter(|b| !border_effectively_confirmed(state, b)).map(|b| b.id.clone()).collect();
-        let mut s = if at_risk.is_empty() {
+        // PR #15: a border with $0 booked is UNACCOUNTED, never a
+        // reassuring "within" — name it on line 2 so the LLM asks for
+        // the missing draws instead of reporting headroom on air.
+        let unaccounted: Vec<String> = diag.resource_borders.iter().filter(|b| b.unaccounted).map(|b| b.id.clone()).collect();
+        let mut s = if at_risk.is_empty() && unaccounted.is_empty() {
             "Borders: all within ceilings".to_string()
         } else {
-            format!("Borders: {}", at_risk.iter().map(|b| format!("{} {:?}: min_upper={} vs ceiling {:.2} {}", b.label, b.state, fmt_opt_f64_ctx(b.min_feasible_upper.or(b.upper_at_min)), b.ceiling, b.unit)).collect::<Vec<_>>().join("; "))
+            let mut parts: Vec<String> = at_risk.iter().map(|b| format!("{} {:?}: fixed {:.2} + option {:.2} = total {:.2} vs ceiling {:.2} {} (slack {:.2}; min_upper={})", b.label, b.state, b.fixed_draw, b.option_draw, b.total_draw, b.ceiling, b.unit, b.slack, fmt_opt_f64_ctx(b.min_feasible_upper.or(b.upper_at_min)))).collect();
+            if parts.is_empty() { parts.push("all accounted borders within ceilings".to_string()); }
+            format!("Borders: {}", parts.join("; "))
         };
+        if !unaccounted.is_empty() { s.push_str(&format!("; UNACCOUNTED (0 booked fixed+option draws, cap unverifiable): [{}] \u{2014} ask for the missing COST/DRAW estimates", unaccounted.join(", "))); }
         if !provisional.is_empty() { s.push_str(&format!("; provisional unconfirmed: [{}]", provisional.join(", "))); }
         // Iteration 5 subsystem pre-mortem: do the sub-components actually
         // fit inside the user's total ceiling? Sum module draws per border
@@ -1879,6 +2213,35 @@ pub struct SessionTurn {
     #[serde(default)] pub recommended_probe_id: Option<String>,
 }
 
+/// PR #15: one scoped-guest proposal queued for the facilitator.
+/// Guests (`grill-us`/`soka`) submit these over the server; they NEVER
+/// mutate host state directly — the host accepts/rejects each one in
+/// Studio (1-click), and only acceptance applies it to the graph.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuestProposal {
+    pub id: String,
+    #[serde(default)]
+    pub probe_id: Option<String>,
+    #[serde(default)]
+    pub decision_id: Option<String>,
+    /// Free-text proposed answer (the guest's own words).
+    #[serde(default)]
+    pub answer: String,
+    /// Optional structured choice key (`prefer_a`, `dim=opt`, ...).
+    #[serde(default)]
+    pub choice: Option<String>,
+    #[serde(default)]
+    pub proposer: Option<String>,
+    /// `pending` | `accepted` | `rejected`.
+    #[serde(default = "default_proposal_status")]
+    pub status: String,
+    /// Session revision at submission time (informational).
+    #[serde(default)]
+    pub submitted_at_revision: u64,
+}
+
+fn default_proposal_status() -> String { "pending".to_string() }
+
 /// Full headless elicitation session: graph + hypothesis particle set +
 /// turn history + latest solver diagnostics. Serialises to a single
 /// `state.json` the CLI (`session init|step|finalize`) round-trips.
@@ -1934,6 +2297,15 @@ pub struct ElicitationSessionState {
     #[serde(default)] pub ignored_memory_ids: Vec<String>,
     /// Brain scope these chips were resolved from, when seeded.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub brain_scope: Option<String>,
+    /// PR #15 monotonic revision: optimistic-concurrency guard shared by
+    /// CLI, Studio (`/api/workspace`) and MCP. Every graph/session
+    /// mutation persisted through the server bumps it; a writer holding
+    /// a stale revision gets a 409 instead of silently overwriting.
+    #[serde(default)] pub revision: u64,
+    /// PR #15 guest proposals queued by scoped guests, awaiting explicit
+    /// facilitator accept/reject in Studio. Persisted inside the session
+    /// envelope so reopening `state.json` shows the queue.
+    #[serde(default)] pub guest_proposals: Vec<GuestProposal>,
 }
 
 impl ElicitationSessionState {
@@ -1941,7 +2313,7 @@ impl ElicitationSessionState {
         Self {
             graph, hypotheses: Vec::new(), turn_history: Vec::new(), diagnostics: None,
             domain_pack: None, goal: goal.into(), provider: String::new(), model: None, base_url: None, tool_calling: false, pointwise: false, thinking: None,
-            pending_probe: None, pending_probe_bundle: Vec::new(), probe_bundle_size: DEFAULT_PROBE_BUNDLE_SIZE, candidate_probes: Vec::new(), stopped: false, confirmed_scenario_ids: Vec::new(), stop_reason: None, divergence: None, active_memory_chips: Vec::new(), ignored_memory_ids: Vec::new(), brain_scope: None,
+            pending_probe: None, pending_probe_bundle: Vec::new(), probe_bundle_size: DEFAULT_PROBE_BUNDLE_SIZE, candidate_probes: Vec::new(), stopped: false, confirmed_scenario_ids: Vec::new(), stop_reason: None, divergence: None, active_memory_chips: Vec::new(), ignored_memory_ids: Vec::new(), brain_scope: None, revision: 0, guest_proposals: Vec::new(),
         }
     }
 
@@ -1977,6 +2349,25 @@ impl ElicitationSessionState {
     /// Chips currently in effect (active and not ignored this session).
     pub fn visible_memory_chips(&self) -> Vec<MemoryChip> {
         self.active_memory_chips.iter().filter(|c| !self.ignored_memory_ids.contains(&c.memory_id)).cloned().collect()
+    }
+
+    /// Bump the monotonic revision after a persisted mutation (PR #15).
+    pub fn bump_revision(&mut self) -> u64 {
+        self.revision = self.revision.saturating_add(1);
+        self.revision
+    }
+
+    /// Pending probes for this session: the primary pending probe plus
+    /// its orthogonal bundle (deduped, primary first). Empty when the
+    /// interview has stopped or nothing is pending.
+    pub fn pending_probes(&self) -> Vec<ProbeCard> {
+        let mut out: Vec<ProbeCard> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        if let Some(p) = &self.pending_probe && seen.insert(p.id.clone()) { out.push(p.clone()); }
+        for p in &self.pending_probe_bundle {
+            if seen.insert(p.id.clone()) { out.push(p.clone()); }
+        }
+        out
     }
 
     /// Observations for the `eig` filter derived from recorded turns.
@@ -2268,7 +2659,10 @@ fn apply_graph_diff_inner(graph: &mut ProspectGraph, raw: &GraphDiff, turn0: boo
             continue;
         }
         if let Some(existing) = graph.resource_borders.iter_mut().find(|x| x.id == b.id) {
-            existing.label = b.label.clone(); existing.ceiling = b.ceiling; existing.unit = b.unit.clone(); existing.hard_limit = b.hard_limit; existing.stretch_ceiling = b.stretch_ceiling; existing.provisional = b.provisional;
+            // P2-1: a label embedding the OLD ceiling number ("<= 9 weeks")
+            // must be rewritten when the ceiling changes.
+            let refreshed_label = refresh_border_label(&b.label, existing.ceiling, b.ceiling);
+            existing.label = refreshed_label; existing.ceiling = b.ceiling; existing.unit = b.unit.clone(); existing.hard_limit = b.hard_limit; existing.stretch_ceiling = b.stretch_ceiling; existing.provisional = b.provisional;
             summary.push(format!("border~ {} ceiling {:.2} {}", b.id, b.ceiling, b.unit));
         } else { graph.resource_borders.push(b.clone()); summary.push(format!("border+ {} {} <= {:.2} {}", b.id, b.label, b.ceiling, b.unit)); }
     }
@@ -2551,7 +2945,7 @@ fn micro_dsl_schema_hint() -> &'static str {
     // surfaced in an unrelated game-design interview (PR #9 red-team).
     // Elicitation v3: one directive per line, zero JSON braces/quoting \u{2014}
     // roughly 5x fewer output tokens than the v2 AtomicFacts JSON blob.
-    "Micro-DSL lines (one directive per line, NOTHING else):\nARCHETYPE: <concrete option A> :: <how it works> :: <main tradeoff>\nARCHETYPE: <concrete option B> :: <how it works> :: <main tradeoff>\nDIM: <dimension name> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <hard limit or veto, one line>\nCAP: <metric> <= <num> <unit> HARD\nLEAD: <task> <min>..<max> <unit>\nREJECT: <candidate> :: <reason it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nASK: <sharp question?>\nOmit any line kind with nothing new. Numbers appear ONLY inside CAP and LEAD lines."
+    "Micro-DSL lines (one directive per line, NOTHING else):\nARCHETYPE: <concrete option A> :: <how it works> :: <main tradeoff>\nARCHETYPE: <concrete option B> :: <how it works> :: <main tradeoff>\nDIM: <dimension name> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <hard limit or veto, one line>\nCAP: <metric> <= <num> <unit> HARD\nCOST: <dim>=<option> :: <lower>..<upper> <unit> [on <border_or_metric>] (a single <num> <unit> is also accepted)\nDRAW: <fixed component or module> :: <lower>..<upper> <unit> [on <border_or_metric>]\nINCOMPAT: <dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason>\nLEAD: <task> <min>..<max> <unit>\nREJECT: <candidate> :: <reason it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nASK: <sharp question?>\nOmit any line kind with nothing new. Numbers appear ONLY inside CAP, LEAD, COST and DRAW lines. Whenever the user states what an option or a fixed component costs/takes, emit COST/DRAW lines (never leave estimates as prose the solver cannot book); whenever two named options cannot co-exist, emit INCOMPAT."
 }
 
 /// Backwards-compatible alias kept for internal callers/tests that still
@@ -2606,6 +3000,7 @@ pub fn build_turn0_prompt(goal: &str, domain_id: &str, pack: Option<&DomainPack>
     let _ = writeln!(out, "- VETO: every hard limit, veto, non-negotiable and explicit exclusion stated in or clearly implied by the goal, one plain sentence per entry (e.g. \"No X because Y\", \"Must survive Z\"). Facts the goal itself states are SETTLED user-confirmed facts \u{2014} record them here and never spend an ASK re-confirming them. Include operating-environment extremes and schedule/equipment limits when the goal implies them. Numbers belong here only as part of a sentence; Pure numeric caps go in CAP lines.");
     let _ = writeln!(out, "- CAP: numeric caps only, one CAP line each, ALWAYS <metric> <= <num> <unit> HARD (or SOFT). A numeric limit the goal itself states is a SETTLED cap (record it, never ask to confirm it). Add a provisional cap for every DEFAULT_BORDER above only when the goal does NOT state that number and you are guessing a plausible ceiling to be calibrated later; Lead/prep/fabrication windows use LEAD lines (next bullet).");
     let _ = writeln!(out, "- LEAD: lead/prep/fabrication windows, LEAD: <task> <min>..<max> <unit>, one line per window.");
+    let _ = writeln!(out, "- COST (PR #15 accounting): whenever an option's cost/duration is stated or estimable from the goal, COST: <dim>=<option> :: <lower>..<upper> <unit> [on <border>] (single <num> <unit> accepted) \u{2014} costs stated only in prose book $0 in the solver and can never trigger a border conflict. DRAW: <fixed component/module> :: <lower>..<upper> <unit> [on <border>] for fixed draws every option pays. INCOMPAT: <dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason> for option pairs that cannot co-exist.");
     let _ = writeln!(out, "- REJECT: obvious tempting candidates that already fail a stated constraint, \"<candidate> :: <reason it fails>\" (e.g. budget bust, environment impossibility, schedule squeeze). Omit REJECT lines if none is clear yet \u{2014} do not invent rejections.");
     let _ = writeln!(out, "- WARRANT (2-4 lines): hidden bridge assumptions that must hold for the archetypes to actually work, WARRANT: <claim> :: assumes <unspoken assumption or what could break it> ; spike: <concrete Day-1 empirical/bench check>. A WARRANT must name an UNSPOKEN physical, operational, safety, timing, or resource/scope bridge assumption that could fail under the user's stated conditions \u{2014} never restate a reason the user already stated for a veto (a stated \"because ...\" reason is the veto itself, not a warrant), and never a generic risk. Pair each warrant with a concrete Day-1 check that could falsify it before irreversible choices lock.");
     let _ = writeln!(out, "- ASK (2-3 lines): sharp, natural opening questions for the human that MUST funnel from broad to specific: (a) draw out the user's initial gut leaning \u{2014} their tempting 'obvious' plan, personal creative seed ideas, or first instinct before analysis (latent biases and creative fantasies surface early, while they can still be adopted as archetypes or recorded as foils); (b) ask for their reaction to the contrasting concrete sketches you just proposed (which feels closer, what would make them switch); (c) sweep broadly for hidden stakeholder/environmental/operational dealbreakers, hidden vetoes / non-negotiables / environment extremes, and any DOMAIN CRUX CHECKLIST item above the goal does not already settle \u{2014} plus the #1 unspoken warrant. NEVER ask the user to confirm a limit their own goal already states. Ask about concrete things (\u{201c}does anyone have allergies or dietary restrictions?\u{201d}, \u{201c}what temperature range must this survive?\u{201d}), never abstract labels (genre, style, \u{201c}what do you prefer?\u{201d}).");
@@ -2781,7 +3176,7 @@ fn build_turn_prompt_inner(state: &ElicitationSessionState, last_answer: &str, f
     let _ = writeln!(out, "## UNCONFIRMED CRUXES");
     let _ = writeln!(out, "- {}", brief_line(4));
     let _ = writeln!(out, "\nINSTRUCTIONS:");
-    let _ = writeln!(out, "- Convert ONLY what the user just stated (USER_ANSWER, in light of ASKED_THIS_TURN and the transcript) into Micro-DSL delta lines \u{2014} never leave a stated fact as prose only: vetoes/non-negotiables/allergy-style prohibitions and environment extremes the user states => VETO (one line each, \"No X because Y\") \u{2014} these are USER-CONFIRMED immediately, never provisional; numeric budget/schedule/time caps the user states or confirms => CAP (<metric> <= <num> <unit> HARD) \u{2014} likewise settled, never re-asked; lead/prep/bake/build windows => LEAD (<task> <min>..<max> <unit>); candidates the user rules out or that fail a stated constraint => REJECT (<candidate> :: <reason>); tempting candidates killed by coupled constraints => FOIL (<candidate> :: <exact killing constraints>); a newly revealed orthogonal axis => DIM (<name> :: <opt1> | <opt2> | <opt3>); hidden assumptions the answer reveals => WARRANT (<claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>). A WARRANT is never a restated user-stated veto reason (\"because ...\" is the veto itself) and never a generic risk \u{2014} it must name an unspoken physical, operational, safety, timing, or resource/scope bridge assumption that could fail under stated conditions, paired with a concrete empirical check. DYNAMIC RE-CENTERING: if the user volunteers their own creative seed, idea, or initial leaning, adopt a viable version of it as an ARCHETYPE line in their own words, and record a broken initial leaning as an explicit FOIL/REJECT entry with the exact constraint that broke it \u{2014} never silently drop the user's own idea. If the user clearly CHOSE one named archetype over another, emit ONLY the chosen archetype (exact earlier name) as an ARCHETYPE line and each beaten alternative as a REJECT line \"<alternative> :: user chose <chosen> instead\". If the answer says roughly-equal/depends/defer/not sure, do NOT force a choice and do NOT re-ask the abstract label \u{2014} instead surface concrete contrasting archetypes or boundary scenarios in ASK lines (and ARCHETYPE lines when a genuinely new concrete option emerges) so latent preferences surface through concrete choices.");
+    let _ = writeln!(out, "- Convert ONLY what the user just stated (USER_ANSWER, in light of ASKED_THIS_TURN and the transcript) into Micro-DSL delta lines \u{2014} never leave a stated fact as prose only: vetoes/non-negotiables/allergy-style prohibitions and environment extremes the user states => VETO (one line each, \"No X because Y\") \u{2014} these are USER-CONFIRMED immediately, never provisional; numeric budget/schedule/time caps the user states or confirms => CAP (<metric> <= <num> <unit> HARD) \u{2014} likewise settled, never re-asked; lead/prep/bake/build windows => LEAD (<task> <min>..<max> <unit>); per-option cost/time estimates the user states => COST (<dim>=<option> :: <lower>..<upper> <unit> [on <border>], single <num> <unit> accepted) and fixed component draws every option pays => DRAW (<component> :: <lower>..<upper> <unit> [on <border>]) \u{2014} never leave a stated estimate as prose only, or the solver books $0 against the cap; option pairs that cannot co-exist => INCOMPAT (<dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason>); candidates the user rules out or that fail a stated constraint => REJECT (<candidate> :: <reason>); tempting candidates killed by coupled constraints => FOIL (<candidate> :: <exact killing constraints>); a newly revealed orthogonal axis => DIM (<name> :: <opt1> | <opt2> | <opt3>); hidden assumptions the answer reveals => WARRANT (<claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>). A WARRANT is never a restated user-stated veto reason (\"because ...\" is the veto itself) and never a generic risk \u{2014} it must name an unspoken physical, operational, safety, timing, or resource/scope bridge assumption that could fail under stated conditions, paired with a concrete empirical check. DYNAMIC RE-CENTERING: if the user volunteers their own creative seed, idea, or initial leaning, adopt a viable version of it as an ARCHETYPE line in their own words, and record a broken initial leaning as an explicit FOIL/REJECT entry with the exact constraint that broke it \u{2014} never silently drop the user's own idea. If the user clearly CHOSE one named archetype over another, emit ONLY the chosen archetype (exact earlier name) as an ARCHETYPE line and each beaten alternative as a REJECT line \"<alternative> :: user chose <chosen> instead\". If the answer says roughly-equal/depends/defer/not sure, do NOT force a choice and do NOT re-ask the abstract label \u{2014} instead surface concrete contrasting archetypes or boundary scenarios in ASK lines (and ARCHETYPE lines when a genuinely new concrete option emerges) so latent preferences surface through concrete choices.");
     let _ = writeln!(out, "- NEVER ask the user to confirm a veto, cap, budget, time, scope or equipment limit that the opening goal or any earlier answer already states \u{2014} those are USER-CONFIRMED settled facts, not probes (provenance is tracked deterministically; re-asking them wastes the whole budget). Spend 100% of questions on genuine unknowns, solver conflicts (brief lines 1-3), warrants (line 4), unspoken user leanings/seeds, and unprobed cruxes (line 5) that the user has NOT already answered.");
     let _ = writeln!(out, "- SUBSYSTEM PRE-MORTEM (always): ask whether the sub-components / scope pieces actually fit inside the user's total money/time/calendar ceiling (brief line 2 subsystem rollup \u{2014} name the border and headroom), and what physical, safety, or operational extreme breaks the leading mechanism at its worst moment. If the rollup shows negative or thin headroom, make that your sharpest question; never let a hidden component cost/scope blowup pass silently.");
     if final_turn {
@@ -2789,7 +3184,7 @@ fn build_turn_prompt_inner(state: &ElicitationSessionState, last_answer: &str, f
     } else {
         let _ = writeln!(out, "- ASK (1-2 lines): the sharpest grill-style follow-ups, each grounded in BOTH the transcript and the Solver Diagnostic Brief and naming the exact evidence: (a) resolve any detected conflict/tension, border tail-risk or STNU squeeze from brief lines 1-3 (name the exact members, ceilings or squeezed link from the brief \u{2014} never a generic question); (b) explicitly challenge the #1 unspoken assumption/warrant or blind spot from brief line 4 (\u{201c}what if <assumption> is false \u{2014} would you still pick X?\u{201d}); (c) run the subsystem pre-mortem from brief line 2 (do the pieces fit the total ceiling? what extreme breaks the leading mechanism?); (d) probe the first unaddressed DOMAIN CRUX CHECKLIST item and the unprobed cruxes from brief line 5 that are NOT already user-stated (still-provisional caps the user has not given a number for, wide-open dimensions) with concrete contrasting archetypes or boundary cases at their worst realistic moment (\u{201c}what happens if \u{2026}?\u{201d}). Whenever the user is unsure or roughly equal, offer concrete contrasting archetypes by full name/description instead of an abstract label. Reference concrete names, numbers and ceilings from the brief/transcript; never ask abstract genre/style/category labels and never ask the user to re-confirm a limit already stated.");
     }
-    let _ = writeln!(out, "- DELTA ONLY: never repeat facts already recorded in earlier turns unless the user restated or corrected them; omit a directive entirely when nothing new was stated (ASK lines for the next probe are still expected). One short line per fact, no numbers except inside CAP/LEAD lines.");
+    let _ = writeln!(out, "- DELTA ONLY: never repeat facts already recorded in earlier turns unless the user restated or corrected them; omit a directive entirely when nothing new was stated (ASK lines for the next probe are still expected). One short line per fact, no numbers except inside CAP/LEAD/COST/DRAW lines.");
     let _ = writeln!(out, "OUTPUT FORMAT:\n{}\nReturn ONLY Micro-DSL lines (one directive per line, DELTA ONLY - never repeat unchanged facts). No JSON, no prose, no markdown fences.", atomic_schema_hint());
     out
 }
@@ -3673,21 +4068,86 @@ pub fn refresh_session(state: &mut ElicitationSessionState) -> ProbeSelection {
     select_next_probe(state)
 }
 
+#[allow(dead_code)] // exercised by unit tests; production paths use the probe-aware form
 fn derive_choice(answer: &str) -> (ExpandedChoice, Option<String>, Option<String>) {
+    derive_choice_with_probe(answer, None)
+}
+
+/// Public classifier (PR #15): map a free-text answer to its expanded
+/// choice, using the pending probe's option labels when available so
+/// "I lean toward <option>" matches the specific side instead of
+/// collapsing into indifference.
+pub fn classify_answer_choice(answer: &str, probe: Option<&ProbeCard>) -> ExpandedChoice {
+    derive_choice_with_probe(answer, probe).0
+}
+
+fn probe_side_labels(label: &str) -> Vec<String> {
+    label.split(" / ").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+fn label_match_score(text: &str, label: &str) -> f64 {
+    if option_mentioned_in(text, label) { return 100.0; }
+    let label_tokens = significant_fact_tokens(label);
+    if label_tokens.is_empty() { return 0.0; }
+    let text_tokens = fact_token_set(text);
+    let covered = label_tokens.iter().filter(|t| text_tokens.contains(*t)).count();
+    if covered == 0 { 0.0 } else { covered as f64 / label_tokens.len() as f64 * 10.0 }
+}
+
+fn derive_choice_with_probe(answer: &str, probe: Option<&ProbeCard>) -> (ExpandedChoice, Option<String>, Option<String>) {
     let lower = answer.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
     let prefers = |letter: &str| -> bool {
         tokens.windows(2).any(|w| w[0] == "prefer" && w[1] == letter)
             || tokens.iter().any(|t| **t == format!("prefer{letter}"))
     };
-    if lower.contains("roughly equal") || lower.contains("both acceptable") { (ExpandedChoice::RoughlyEqual, None, None) }
-    else if lower.contains("depends") { (ExpandedChoice::DependsOn, Some(answer.to_string()), None) }
-    else if lower.contains("defer") || lower.contains("don't know") || lower.contains("do not know") || lower.contains("spike") { (ExpandedChoice::DeferToSpike, None, Some(answer.to_string())) }
-    else if prefers("b") { (ExpandedChoice::PreferB, None, None) }
-    else if prefers("a") { (ExpandedChoice::PreferA, None, None) }
-    // Explicit fallback: unparseable free text must NOT be fabricated into
-    // a preference. RoughlyEqual records "no usable signal" honestly.
-    else { (ExpandedChoice::RoughlyEqual, None, None) }
+    if lower.contains("roughly equal") || lower.contains("both acceptable") || lower.contains("both fine") || lower.contains("either is fine") { return (ExpandedChoice::RoughlyEqual, None, None); }
+    if lower.contains("depends") { return (ExpandedChoice::DependsOn, Some(answer.to_string()), None); }
+    if lower.contains("defer") || lower.contains("don't know") || lower.contains("do not know") || lower.contains("spike") { return (ExpandedChoice::DeferToSpike, None, Some(answer.to_string())); }
+    if prefers("b") { return (ExpandedChoice::PreferB, None, None); }
+    if prefers("a") { return (ExpandedChoice::PreferA, None, None); }
+    // PR #15 lean/choice verbs + option-name tokens: "I lean toward
+    // the redundant relay design" must name THAT option (PreferA/B when
+    // the pending probe carries it as a side), never "Roughly equal".
+    if let Some(p) = probe {
+        let side_score = |text: &str, label: &str| -> f64 {
+            probe_side_labels(label).iter().map(|l| label_match_score(text, l)).fold(0.0f64, f64::max)
+        };
+        const LEAN_PHRASES: &[&str] = &["lean toward", "lean towards", "leaning toward", "leaning towards", "leaning to", "lean to", "leaning", "lean", "favoring", "favouring", "favor", "favour", "prefer", "choose", "choosing", "pick", "go with", "going with", "opt for", "opting for", "settle on", "side with"];
+        let mut best_lean: Option<(usize, usize)> = None; // (byte idx, phrase len)
+        for phrase in LEAN_PHRASES {
+            if let Some(idx) = lower.find(phrase) && best_lean.is_none_or(|(b, _)| idx < b) {
+                best_lean = Some((idx, phrase.len()));
+            }
+        }
+        let score_pair = |text: &str| (side_score(text, &p.option_a_label), side_score(text, &p.option_b_label));
+        let pick = |sa: f64, sb: f64| -> Option<ExpandedChoice> {
+            if sa > sb && sa >= 6.0 { Some(ExpandedChoice::PreferA) }
+            else if sb > sa && sb >= 6.0 { Some(ExpandedChoice::PreferB) }
+            else { None }
+        };
+        if let Some((idx, len)) = best_lean {
+            let tail = &lower[idx + len..];
+            let tail = tail.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '\u{2014}'));
+            let mut end = tail.len();
+            for sep in [".", ";", " over ", " rather than ", " instead of ", " instead", " vs ", " versus "] {
+                if let Some(pos) = tail.find(sep) { end = end.min(pos); }
+            }
+            let leaned = tail[..end].trim();
+            let (sa, sb) = score_pair(leaned);
+            if let Some(choice) = pick(sa, sb) { return (choice, None, None); }
+        }
+        // Bare option-name mention anywhere in the answer.
+        let (sa, sb) = score_pair(&lower);
+        if let Some(choice) = pick(sa, sb) { return (choice, None, None); }
+    }
+    // PR #15 fallback: unrecognized free text is FREEFORM (raw answer
+    // preserved), never fabricated into "Roughly equal" indifference.
+    if answer.trim().is_empty() {
+        (ExpandedChoice::FreeformResponse, None, None)
+    } else {
+        (ExpandedChoice::FreeformResponse, Some(answer.to_string()), None)
+    }
 }
 
 fn derive_observation(pending: &Option<ProbeCard>, answer: &str, diff: &GraphDiff) -> Option<String> {
@@ -3707,7 +4167,7 @@ fn derive_observation(pending: &Option<ProbeCard>, answer: &str, diff: &GraphDif
         ElicitationMoveKind::ExpandedTradeoff => ("keep_ceiling", "raise_ceiling"),
         ElicitationMoveKind::BoundaryScenario => ("must_hold", "depends"),
     };
-    let (choice, _, _) = derive_choice(answer);
+    let (choice, _, _) = derive_choice_with_probe(answer, Some(probe));
     match choice {
         ExpandedChoice::PreferA => return Some(pair.0.to_string()),
         ExpandedChoice::PreferB => return Some(pair.1.to_string()),
@@ -3918,7 +4378,7 @@ pub fn apply_turn(state: &mut ElicitationSessionState, answer: &str, mut diff: G
         if pending.as_ref().is_some_and(|p| p.id == probe.id) { continue; }
         if bundle_probe_addressed(probe, answer, &diff) { bundle_ids.push(probe.id.clone()); }
     }
-    let (choice, depends, spike) = derive_choice(answer);
+    let (choice, depends, spike) = derive_choice_with_probe(answer, pending.as_ref());
     // Set-based narrowing (SBCE): a PreferA/PreferB answer to a splitter
     // with a multi-option side must not be collapsed to a premature single
     // lock by the LLM diff. Strip any such lock and narrow deterministically.
@@ -3929,6 +4389,9 @@ pub fn apply_turn(state: &mut ElicitationSessionState, answer: &str, mut diff: G
         let probe_id = pending.as_ref().map(|p| p.id.as_str()).unwrap_or("splitter");
         summary.extend(apply_splitter_narrowing(state, dim, chosen, other, probe_id));
     }
+    // PR #15: every applied turn is a persisted session mutation and
+    // advances the shared revision guard (CLI/Studio/MCP continuity).
+    state.bump_revision();
     // A PreferA/PreferB answer to a border tradeoff confirms that ceiling:
     // clear its provisional flag even if the LLM diff forgot to upsert it.
     if pending.as_ref().is_some_and(|p| p.kind == ElicitationMoveKind::ExpandedTradeoff)
@@ -4121,7 +4584,9 @@ mod tests {
         assert!(prompt.contains("QUICKXPLAIN CONFLICTS"), "{prompt}");
         for m in &diag.conflicts[0].members { assert!(prompt.contains(&m.label), "missing member {} in:\n{prompt}", m.label); }
         assert!(prompt.contains("RESOURCE BORDER TAIL RISKS"), "{prompt}");
-        assert!(prompt.contains("TailRisk"), "{prompt}");
+        // P1-2: brief line 2 state derives from the lock-respecting booked
+        // total (30.5 lower > 30 ceiling) -> Overrun, not TailRisk.
+        assert!(prompt.contains("Overrun"), "{prompt}");
         assert!(prompt.contains("STNU WAIT / SQUEEZE ALERTS"), "{prompt}");
         let wait = &diag.temporal.as_ref().unwrap().wait_rules[0];
         assert!(prompt.contains("WAIT"), "{prompt}");
@@ -4349,8 +4814,10 @@ mod tests {
         // SpaceSplitter: bare PreferA (no option names) still maps to side_a.
         let splitter = mk(ElicitationMoveKind::SpaceSplitter, "opt_a", "opt_b", BTreeMap::new());
         assert_eq!(derive_observation(&splitter, "PreferA", &GraphDiff::default()).as_deref(), Some("side_a"));
-        // P2: unparseable free text is never fabricated into PreferA.
-        assert_eq!(derive_choice("the flux capacitor looks shiny").0, ExpandedChoice::RoughlyEqual);
+        // P2/PR #15: unparseable free text is never fabricated into
+        // PreferA — nor into fake indifference; it is FREEFORM.
+        assert_eq!(derive_choice("the flux capacitor looks shiny").0, ExpandedChoice::FreeformResponse);
+        assert_eq!(derive_choice("I lean toward the redundant relay design").0, ExpandedChoice::FreeformResponse, "no probe context: lean stays freeform, not roughly-equal");
         assert_eq!(derive_choice("PreferA").0, ExpandedChoice::PreferA);
         assert_eq!(derive_choice("PreferB").0, ExpandedChoice::PreferB);
     }
@@ -4647,6 +5114,7 @@ mod tests {
                 "What temperature extremes must the node survive?".to_string(),
                 "Which matters more, keeping the $30 budget or hitting the deadline?".to_string(),
             ],
+            costs: vec![], draws: vec![], incompatibilities: vec![],
         }
     }
 
@@ -4722,6 +5190,7 @@ mod tests {
             unspoken_warrants: vec![],
             dimensions: vec![], foils: vec![],
             next_questions: vec!["Does anyone else have a hard dietary veto?".to_string()],
+            costs: vec![], draws: vec![], incompatibilities: vec![],
         };
         let diff2 = facts_to_diff(&facts2, &state.graph);
         let _ = apply_turn(&mut state, answer, diff2);
@@ -5308,5 +5777,125 @@ mod tests {
         assert!(!tp.contains("GRAPH_MODULES"), "verbose module dump retained: {tp}");
         assert!(!tp.contains("## ISSUES"), "verbose issue dump retained: {tp}");
         assert!(tp.contains("Day-1 empirical check"), "warrant guidance not sharpened: {tp}");
+    }
+
+    #[test]
+    fn micro_dsl_cost_draw_incompat_become_solver_evidence_pr15() {
+        let raw = "DIM: Rollout scope :: Staged pilot | Full rollout\nDIM: Radio path :: Direct radio | Relay mesh\nCAP: grant budget <= 18000 USD HARD\nCAP: deployment deadline <= 9 weeks HARD\nCOST: Rollout scope=Full rollout :: 10000 USD on budget_usd\nCOST: Rollout scope=Staged pilot :: 5000..6000 USD\nCOST: rollout_scope=Full rollout :: 11 weeks\nDRAW: Common kit :: 11000 USD on budget_usd\nINCOMPAT: Rollout scope=Full rollout :: Radio path=Direct radio :: direct radio cannot forward the rollout traffic";
+        let facts = parse_micro_dsl(raw).expect("accounting micro-dsl");
+        assert_eq!(facts.costs.len(), 3, "{facts:?}");
+        assert_eq!(facts.draws.len(), 1);
+        assert_eq!(facts.incompatibilities.len(), 1);
+        let diff = facts_to_diff(&facts, &empty_graph());
+        let find_cost = |dim: &str, opt: &str, border: &str| diff.option_costs_add.iter().find(|c| c.dimension == dim && c.option == opt && c.border_id == border);
+        let full_usd = find_cost("rollout_scope", "Full rollout", "budget_usd").expect("full USD cost");
+        assert_eq!((full_usd.lower, full_usd.upper), (10_000.0, 10_000.0), "single-number COST must book lower==upper");
+        let staged = find_cost("rollout_scope", "Staged pilot", "budget_usd").expect("staged USD cost");
+        assert_eq!((staged.lower, staged.upper), (5_000.0, 6_000.0));
+        let full_wk = find_cost("rollout_scope", "Full rollout", "schedule_weeks").expect("full weeks cost");
+        assert_eq!((full_wk.lower, full_wk.upper), (11.0, 11.0));
+        let kit = diff.modules_add.iter().find(|m| m.name == "Common kit").expect("draw module");
+        assert_eq!(kit.resource_draws.get("budget_usd").map(|d| (d.lower, d.upper)), Some((11_000.0, 11_000.0)));
+        assert!(diff.incompatibilities_add.iter().any(|r| r.dim_a == "rollout_scope" && r.opt_a == "Full rollout" && r.dim_b == "radio_path" && r.opt_b == "Direct radio"), "{:?}", diff.incompatibilities_add);
+        // Applied: the solver now BOOKS the draws (no more $0 green).
+        let mut state = ElicitationSessionState::new(empty_graph(), "goal");
+        let _ = apply_diff(&mut state, &diff);
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        let budget = diag.resource_borders.iter().find(|b| b.id == "budget_usd").expect("budget border");
+        assert!(!budget.unaccounted, "{budget:?}");
+        assert!((budget.fixed_draw - 11_000.0).abs() < 1e-9, "{budget:?}");
+        assert!((budget.total_draw - 17_000.0).abs() < 1e-9, "cheapest robust (staged upper) books 17k: {budget:?}");
+        assert!((budget.total_lower - 16_000.0).abs() < 1e-9, "{budget:?}");
+    }
+
+    #[test]
+    fn milestone_caps_get_distinct_ids_and_identical_caps_dedupe_pr15() {
+        let mk = |caps: &[&str]| AtomicFacts { caps_or_borders: caps.iter().map(|s| s.to_string()).collect(), ..AtomicFacts::default() };
+        let diff = facts_to_diff(&mk(&["quote checkpoint <= 2 weeks HARD", "deployment deadline <= 9 weeks HARD"]), &empty_graph());
+        assert_eq!(diff.borders_add.len(), 2, "distinct milestones must not share schedule_weeks: {:?}", diff.borders_add);
+        let mut ceilings: Vec<f64> = diff.borders_add.iter().map(|b| b.ceiling).collect();
+        ceilings.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(ceilings, vec![2.0, 9.0]);
+        assert!(diff.borders_add.iter().any(|b| b.ceiling == 9.0 && b.id.contains("deadline")), "the 9-week deployment deadline needs its own border: {:?}", diff.borders_add);
+        assert!(diff.borders_add.iter().any(|b| b.ceiling == 2.0 && !b.id.contains("deadline")), "the 2-week checkpoint keeps a distinct border: {:?}", diff.borders_add);
+        // Identical cap restated (same metric/value/unit, $-phrasing) dedupes.
+        let diff2 = facts_to_diff(&mk(&["net cap <= 15000 USD HARD", "net cap <= $15,000 USD HARD"]), &empty_graph());
+        assert_eq!(diff2.borders_add.len(), 1, "identical $15k cap twice must dedupe: {:?}", diff2.borders_add);
+        // Across turns: a provisional checkpoint border must not absorb
+        // the deployment deadline.
+        let mut state = ElicitationSessionState::new(empty_graph(), "goal");
+        let _ = apply_diff(&mut state, &diff);
+        let diff3 = facts_to_diff(&mk(&["deployment deadline <= 9 weeks HARD"]), &state.graph);
+        assert!(diff3.borders_add.iter().all(|b| !b.id.contains("checkpoint")), "{:?}", diff3.borders_add);
+    }
+
+    #[test]
+    fn lean_toward_option_classifies_to_that_side_pr15() {
+        let probe = base_probe(
+            "p-lean".to_string(), ElicitationMoveKind::SpaceSplitter, "Which direction?".to_string(), "r".to_string(),
+            "Redundant relay design", "Direct satellite design", vec![], Some("archetype".to_string()), 1.0, vec![], BTreeMap::new(),
+        );
+        assert_eq!(derive_choice_with_probe("I lean toward the redundant relay design", Some(&probe)).0, ExpandedChoice::PreferA);
+        assert_eq!(derive_choice_with_probe("I lean toward the direct satellite design", Some(&probe)).0, ExpandedChoice::PreferB);
+        assert_eq!(derive_choice_with_probe("the redundant relay design", Some(&probe)).0, ExpandedChoice::PreferA);
+        assert_eq!(derive_choice_with_probe("I lean toward something entirely new", Some(&probe)).0, ExpandedChoice::FreeformResponse);
+        assert_eq!(classify_answer_choice("Preferring direct satellite design", Some(&probe)), ExpandedChoice::PreferB);
+        // apply_turn records the lean (never "Roughly equal") + bumps revision.
+        let mut g = empty_graph();
+        g.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".into(), label: "Archetype".into(), options: vec!["Redundant relay design".into(), "Direct satellite design".into()] }], incompatibilities: vec![] });
+        let mut state = ElicitationSessionState::new(g, "relay pilot");
+        state.pending_probe = Some(probe);
+        let before = state.revision;
+        let _ = apply_turn(&mut state, "I lean toward the redundant relay design", GraphDiff::default());
+        assert_eq!(state.graph.probe_history.last().map(|p| p.choice), Some(ExpandedChoice::PreferA), "{:?}", state.graph.probe_history);
+        assert_eq!(state.revision, before + 1);
+    }
+
+    #[test]
+    fn solver_brief_flags_lock_respecting_border_overrun_p1_2() {
+        // $11,000 fixed + $10,000 locked option = $21,000 booked vs an
+        // $18,000 cap: BorderStatus.state must be Overrun and the brief
+        // must say so (never "all accounted borders within ceilings").
+        let mut g = empty_graph();
+        g.resource_borders.push(ResourceBorder { provisional: false, id: "budget_usd".into(), label: "Grant cap <= 18000 USD".into(), ceiling: 18_000.0, unit: "USD".into(), hard_limit: true, stretch_ceiling: None });
+        g.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "rollout_scope".into(), label: "Rollout scope".into(), options: vec!["Staged pilot".into(), "Full rollout".into()] }], incompatibilities: vec![] });
+        g.morphology_commitments.locked.insert("rollout_scope".to_string(), "Full rollout".to_string());
+        g.morphology_commitments.option_costs = vec![
+            OptionCost { dimension: "rollout_scope".into(), option: "Full rollout".into(), border_id: "budget_usd".into(), lower: 10_000.0, upper: 10_000.0 },
+            OptionCost { dimension: "rollout_scope".into(), option: "Staged pilot".into(), border_id: "budget_usd".into(), lower: 6_000.0, upper: 6_000.0 },
+        ];
+        g.modules.push(Module { id: "common_kit".into(), name: "Common kit".into(), purpose: "fixed".into(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::from([("budget_usd".to_string(), CredalInterval::new(11_000.0, 11_000.0, "USD").unwrap())]) });
+        let state = ElicitationSessionState::new(g, "goal");
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        let b = &diag.resource_borders[0];
+        assert_eq!(b.state, BorderState::Overrun, "{b:?}");
+        assert!((b.total_draw - 21_000.0).abs() < 1e-9, "{b:?}");
+        let brief = build_solver_brief(&state, &diag);
+        let line2 = brief.lines().nth(1).unwrap_or_default();
+        assert!(line2.contains("Overrun"), "brief line2 must flag the overrun: {line2}");
+        assert!(line2.contains("21000"), "brief line2 must book the total: {line2}");
+        assert!(!line2.contains("all accounted borders within"), "brief must not reassure: {line2}");
+    }
+
+    #[test]
+    fn solver_brief_names_unaccounted_borders_pr15() {
+        let mut g = empty_graph();
+        g.resource_borders.push(ResourceBorder { provisional: false, id: "budget_usd".into(), label: "Grant cap".into(), ceiling: 18_000.0, unit: "USD".into(), hard_limit: true, stretch_ceiling: None });
+        let state = ElicitationSessionState::new(g, "goal");
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        let brief = build_solver_brief(&state, &diag);
+        let line2 = brief.lines().nth(1).unwrap_or_default();
+        assert!(line2.contains("UNACCOUNTED (0 booked"), "line2: {line2}");
+    }
+
+    #[test]
+    fn prefilled_think_prefix_stripped_in_micro_dsl_pr15() {
+        // Qwen3/R1-style prefilled think: reasoning (incl. directive-
+        // looking lines) precedes the first </think> and must not inject.
+        let raw = "thinking through VETO: bogus reasoning veto\nARCHETYPE: Bogus reasoning archetype :: x :: y\n</think>\nCAP: budget <= 10 USD HARD";
+        let facts = parse_micro_dsl(raw).expect("facts after leading think");
+        assert!(facts.constraints_or_vetoes.is_empty(), "reasoning veto leaked: {:?}", facts.constraints_or_vetoes);
+        assert!(facts.archetypes.is_empty(), "reasoning archetype leaked: {:?}", facts.archetypes);
+        assert_eq!(facts.caps_or_borders.len(), 1);
     }
 }

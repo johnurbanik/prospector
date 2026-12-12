@@ -46,7 +46,9 @@ fn demo_check_json_emits_structured_diagnostics() {
     assert!(text.contains("\"workspace_id\": \"hw-sensor-rev1\""), "{text}");
     assert!(text.contains("\"feasible\": false"), "{text}");
     assert!(text.contains("\"cross_domain\": true"), "{text}");
-    assert!(text.contains("\"state\": \"tail_risk\""), "{text}");
+    // P1-2: state derives from the lock-respecting booked total
+    // (24.5 fixed lower + option lower 6.5 = 31 > 30 ceiling) -> overrun.
+    assert!(text.contains("\"state\": \"overrun\""), "{text}");
 }
 
 const HEALTHY_GRAPH: &str = r#"{
