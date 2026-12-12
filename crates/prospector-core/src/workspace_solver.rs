@@ -17,6 +17,7 @@
 //! | contingent temporal link | `Difference` | hard background |
 //! | requirement temporal link | `Difference` | relaxable |
 //! | locked option / locked decision | `Assign` | relaxable |
+//! | ordered check (step sequence) | `Exclude` (incompatible options) + `Assign` (singleton requires) | relaxable (empirical tier, ahead of locks) |
 //!
 //! Relaxable constraints are ordered most-important-first:
 //! hard caps > empirical rules > temporal requirements > locks > justifications > elastic caps.
@@ -539,7 +540,11 @@ impl WorkspaceSolver {
 
         // Morphology survival (cross-domain brave/cautious).
         let morphology = graph.morphology.as_ref().map(|field| {
-            let nogoods = &graph.morphology_commitments.nogoods;
+            // Task-1: ordered-check exclusions count here too, so the
+            // pure-field census agrees with the unified store brave sets.
+            let mut nogoods_with_ordered = graph.morphology_commitments.nogoods.clone();
+            nogoods_with_ordered.extend(graph.ordered_check_nogoods());
+            let nogoods = &nogoods_with_ordered;
             // Bounded counts: component-wise counting / SAT searches inside
             // MorphologyField, never exhaustive enumeration of large fields.
             let feas = field.count_configurations(false, nogoods);
@@ -835,7 +840,12 @@ fn slug_text_generic(text: &str) -> String {
 fn eliminated_options(graph: &ProspectGraph) -> BTreeSet<(String, String)> {
     let mut out: BTreeSet<(String, String)> = BTreeSet::new();
     if let Some(field) = &graph.morphology {
+        // Ordered-check multi-option dimensions supersede single locks
+        // (P1-1); Normative singleton nogoods are soft disfavor, never
+        // eliminations (P1-3).
+        let ordered_multi_dims = graph.ordered_multi_option_dimensions();
         let mut locks: BTreeMap<String, String> = graph.morphology_commitments.locked.clone();
+        locks.retain(|dim, _| !ordered_multi_dims.contains(dim));
         for module in &graph.modules {
             for dec in &module.decisions {
                 if dec.status == crate::models::DecisionStatus::Locked
@@ -846,6 +856,7 @@ fn eliminated_options(graph: &ProspectGraph) -> BTreeSet<(String, String)> {
                 }
             }
         }
+        locks.retain(|dim, _| !ordered_multi_dims.contains(dim));
         for dim in &field.dimensions {
             if let Some(locked_opt) = locks.get(&dim.id) {
                 for opt in &dim.options {
@@ -857,7 +868,7 @@ fn eliminated_options(graph: &ProspectGraph) -> BTreeSet<(String, String)> {
         }
     }
     for ng in &graph.morphology_commitments.nogoods {
-        if ng.options.len() == 1 {
+        if ng.options.len() == 1 && ng.layer != ConsistencyLayer::Normative {
             out.insert((ng.options[0].dimension.clone(), ng.options[0].option.clone()));
         }
     }
@@ -1101,8 +1112,88 @@ pub fn compile_workspace(graph: &ProspectGraph) -> CompiledWorkspace {
         }
     }
 
+    // Task-1 ordered checks: an explicitly ordered step sequence is a
+    // plan commitment, enforced ahead of locks (empirical tier) so a
+    // previewed incompatible option conflicts cleanly and the preferred
+    // relaxation drops the preview lock — restoring the compatible
+    // option — rather than dropping the check step. Explicit
+    // `incompatible_options` become `Exclude`s; `requires_options`
+    // become `Assign`s only on dimensions where all steps agree on one
+    // option (a dimension two steps disagree on is the single-choice
+    // modelling bug ordered checks fix — forcing either value would
+    // cross out the other step). A time/history-shuffle step also
+    // automatically excludes every static-snapshot option.
+    {
+        let requires_singletons = graph.ordered_requires_singletons();
+        let var_exists = |store: &ConstraintStore, dim: &str, opt: &str| {
+            store.variables().iter().any(|v| v.id == dim && v.domain.iter().any(|o| o == opt))
+        };
+        let mut seen_excludes: BTreeSet<(String, String)> = BTreeSet::new();
+        for (idx, check) in graph.ordered_checks.iter().enumerate() {
+            let step = idx + 1;
+            for req in &check.requires_options {
+                if requires_singletons.get(&req.dimension) == Some(&req.option)
+                    && var_exists(&store, &req.dimension, &req.option)
+                    && let Some(id) = add(
+                        &mut store,
+                        &mut warnings,
+                        format!("ordered_check:{}:requires:{}={}", check.id, req.dimension, req.option),
+                        format!("Ordered check {} '{}' requires {}={}", step, check.label, req.dimension, req.option),
+                        ConstraintKind::Assign { choice: Literal::new(&req.dimension, &req.option) },
+                    )
+                {
+                    tiers[t_empirical].push(id);
+                }
+            }
+            let mut targets: Vec<(String, String, String)> = Vec::new();
+            for inc in &check.incompatible_options {
+                targets.push((
+                    inc.dimension.clone(),
+                    inc.option.clone(),
+                    format!("is incompatible with {}={}", inc.dimension, inc.option),
+                ));
+            }
+            if check.involves_time_shuffle()
+                && let Some(field) = &graph.morphology
+            {
+                for dim in &field.dimensions {
+                    for opt in &dim.options {
+                        if crate::models::option_is_static_snapshot(opt)
+                            && !targets.iter().any(|(d, o, _)| *d == dim.id && *o == *opt)
+                        {
+                            targets.push((
+                                dim.id.clone(),
+                                opt.clone(),
+                                format!("(time/history shuffle) is incompatible with static snapshot option {}={}", dim.id, opt),
+                            ));
+                        }
+                    }
+                }
+            }
+            for (dim, opt, why) in targets {
+                if !var_exists(&store, &dim, &opt) || !seen_excludes.insert((dim.clone(), opt.clone())) {
+                    continue;
+                }
+                if let Some(id) = add(
+                    &mut store,
+                    &mut warnings,
+                    format!("ordered_check:{}:incompatible:{}={}", check.id, dim, opt),
+                    format!("Ordered check {} '{}' {}", step, check.label, why),
+                    ConstraintKind::Exclude { choice: Literal::new(&dim, &opt) },
+                ) {
+                    tiers[t_empirical].push(id);
+                }
+            }
+        }
+    }
+
     // Locks: explicit commitments + locked decisions whose id names a dimension.
+    // Task-1 P1-1: a lock on a dimension the ordered checks span with
+    // 2+ options is superseded by the sequence (compiling it would
+    // cross out every other step in the brave set).
+    let ordered_multi_dims = graph.ordered_multi_option_dimensions();
     let mut locks: BTreeMap<String, String> = commitments.locked.clone();
+    locks.retain(|dim, _| !ordered_multi_dims.contains(dim));
     for module in &graph.modules {
         for dec in &module.decisions {
             if dec.status == DecisionStatus::Locked
@@ -1113,6 +1204,7 @@ pub fn compile_workspace(graph: &ProspectGraph) -> CompiledWorkspace {
             }
         }
     }
+    locks.retain(|dim, _| !ordered_multi_dims.contains(dim));
     for (dim, opt) in &locks {
         let kind = ConstraintKind::Assign {
             choice: Literal::new(dim, opt),
@@ -1557,7 +1649,7 @@ mod tests {
             resource_draws: BTreeMap::from([(
                 "bom".to_string(),
                 CredalInterval::new(draw, draw + 1.0, "USD").unwrap(),
-            )]),
+            )]), parent_ideas: vec![], 
         };
         let arg = |id: &str, und: &[&str], supports: Vec<ChoiceRef>| ArgumentNode {
             id: id.into(),
@@ -1668,7 +1760,7 @@ mod tests {
                 },
             ],
             scenarios: vec![],
-            probe_history: vec![],
+            probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
         }
     }
 
@@ -1778,7 +1870,7 @@ mod tests {
                 resource_draws: BTreeMap::from([(
                     "budget_usd".to_string(),
                     CredalInterval::new(11_000.0, 11_000.0, "USD").unwrap(),
-                )]),
+                )]), parent_ideas: vec![], 
             }],
             seams: vec![],
             resource_borders: vec![
@@ -1805,7 +1897,7 @@ mod tests {
                 kind: LinkKind::Contingent,
             }],
             scenarios: vec![],
-            probe_history: vec![],
+            probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
         }
     }
 

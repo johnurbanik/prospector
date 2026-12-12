@@ -80,7 +80,7 @@ fn sample_hardware_graph() -> ProspectGraph {
                 resource_draws: BTreeMap::from([(
                     "bom_usd".into(),
                     CredalInterval::new(6.5, 9.0, "USD").unwrap(),
-                )]),
+                )]), parent_ideas: vec![], 
             },
             Module {
                 id: "rf_mod".into(),
@@ -93,7 +93,7 @@ fn sample_hardware_graph() -> ProspectGraph {
                 resource_draws: BTreeMap::from([(
                     "bom_usd".into(),
                     CredalInterval::new(18.0, 24.0, "USD").unwrap(),
-                )]),
+                )]), parent_ideas: vec![], 
             },
         ],
         seams: vec![Seam {
@@ -124,7 +124,7 @@ fn sample_hardware_graph() -> ProspectGraph {
             spike_question: Some("Measure hybrid supercap leakage current at 60C.".into()),
             bucket_allocation: None,
             notes: String::new(),
-        }],
+        }], ordered_checks: vec![], declined_border_ids: Default::default(), 
     }
 }
 
@@ -243,7 +243,7 @@ fn sample_check_graph() -> ProspectGraph {
         phase: WorkspacePhase::PossibilitySpace,
         decisions: vec![],
         arguments: vec![],
-        resource_draws: BTreeMap::new(),
+        resource_draws: BTreeMap::new(), parent_ideas: vec![], 
     });
     let seam = |id: &str, a: &str, b: &str, strength: &str, contract: &str| Seam {
         id: id.into(),

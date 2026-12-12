@@ -2568,7 +2568,7 @@ mod tests {
         // complete_atomic_or_diff happy path through the mock provider:
         // flat facts translate into an archetype dimension + hypotheses.
         let provider = LlmProvider { kind: LlmProviderKind::Mock, model: None, tool_calling: false, pointwise: false, thinking: None, no_questions: false };
-        let graph = prospector_core::models::ProspectGraph { id: "g".into(), title: "G".into(), domain_id: "hardware-design".into(), vision_statement: String::new(), non_goals: vec![], phase: prospector_core::models::WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![] };
+        let graph = prospector_core::models::ProspectGraph { id: "g".into(), title: "G".into(), domain_id: "hardware-design".into(), vision_statement: String::new(), non_goals: vec![], phase: prospector_core::models::WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default()  };
         let diff = provider.complete_atomic_or_diff(t0, &graph).unwrap();
         assert!(diff.dimensions_add.iter().any(|d| d.id == "archetype" && d.options.len() == 3), "{diff:?}");
         assert_eq!(diff.hypotheses_add.len(), 3);
@@ -3035,7 +3035,7 @@ mod tests {
     }
 
     fn stub_graph() -> prospector_core::models::ProspectGraph {
-        prospector_core::models::ProspectGraph { id: "g".into(), title: "G".into(), domain_id: "general".into(), vision_statement: String::new(), non_goals: vec![], phase: prospector_core::models::WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![] }
+        prospector_core::models::ProspectGraph { id: "g".into(), title: "G".into(), domain_id: "general".into(), vision_statement: String::new(), non_goals: vec![], phase: prospector_core::models::WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default()  }
     }
 
     #[test]
