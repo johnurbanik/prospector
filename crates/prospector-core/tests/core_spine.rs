@@ -309,7 +309,7 @@ fn simonian_graph_dual_compilers_and_domain_packs() {
             spike_question: Some("Measure hybrid supercap leakage current at 60C.".into()),
             bucket_allocation: None,
             notes: String::new(),
-        }], ordered_checks: vec![], declined_border_ids: Default::default(), 
+        }], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
     };
 
     let bundle = compile_agent_bundle(&graph);

@@ -35,8 +35,9 @@ use crate::brain::{MemoryChip, MemoryEntry, chips_from_entries, format_chips_for
 use crate::domains::{DomainPack, effective_crux_checklist};
 use crate::epistemic::{CredalInterval, ExpandedChoice, ProbeResponse, RelativeOddsBand};
 use crate::models::{
-    ArgumentNode, DecisionStatus, Module, OrderedCheck, ProspectGraph, ResourceBorder,
-    ScenarioTest, Seam, WorkspacePhase,
+    ArgumentNode, BoardEdge, BoardEdgeKind, BoardNode, BoardNodeKind, BoardNodeState,
+    DecisionStatus, Module, OrderedCheck, ProspectGraph, ResourceBorder, ScenarioTest, Seam,
+    WorkspacePhase,
 };
 use crate::morphology::{
     ChoiceRef, ConsistencyLayer, CrossConsistencyRule, MorphologicalDimension, MorphologicalField,
@@ -2127,7 +2128,1613 @@ pub fn combine_ideas(graph: &mut ProspectGraph, parents: &[&str], merged_label: 
             parent_ideas: lineage,
         });
     }
+    // Task 3: the merged idea lands on the board immediately, with
+    // `Join` edges from its parents (parent coordinates preserved).
+    sync_board_from_graph(graph);
     module_id
+}
+
+// ---------------------------------------------------------------------------
+// Task 3: unified ProspectGraph <-> spatial sticky-board sync
+// ---------------------------------------------------------------------------
+
+const BOARD_DROP_REASON_PREFIX: &str = "Ruled out on the board";
+const BOARD_PARK_REASON_PREFIX: &str = "Set aside on the board";
+
+fn board_next_position(nodes: &[BoardNode]) -> (f64, f64) {
+    let idx = nodes.len();
+    let x = (idx % 3) as f64 * 320.0;
+    let mut y = (idx / 3) as f64 * 214.0;
+    while nodes.iter().any(|n| (n.x - x).abs() < 264.0 && (n.y - y).abs() < 180.0) {
+        y += 214.0;
+    }
+    (x, y)
+}
+
+/// Merge a graph-derived state into an existing board node's state:
+/// only an `Open` node adopts the computed state, so manual board
+/// gestures (`Lead`/`Park`/`Drop`) are never clobbered by a re-sync.
+fn board_merged_state(existing: BoardNodeState, computed: BoardNodeState) -> BoardNodeState {
+    if existing == BoardNodeState::Open { computed } else { existing }
+}
+
+fn board_upsert_node(
+    graph: &mut ProspectGraph,
+    expected_sources: &mut BTreeSet<String>,
+    source_ref: &str,
+    kind: BoardNodeKind,
+    computed_state: BoardNodeState,
+    text: &str,
+    detail: &str,
+) -> String {
+    expected_sources.insert(source_ref.to_string());
+    let text = text.trim();
+    // Match by source_ref, else adopt an identical manual note.
+    let existing_idx = graph
+        .board_nodes
+        .iter()
+        .position(|n| n.source_ref.as_deref() == Some(source_ref))
+        .or_else(|| {
+            if text.is_empty() {
+                return None;
+            }
+            graph.board_nodes.iter().position(|n| {
+                n.source_ref.is_none() && n.kind == kind && slugify(&n.text) == slugify(text)
+            })
+        });
+    if let Some(idx) = existing_idx {
+        let node = &mut graph.board_nodes[idx];
+        if node.source_ref.is_none() {
+            node.source_ref = Some(source_ref.to_string());
+        }
+        node.state = board_merged_state(node.state, computed_state);
+        if node.text.trim().is_empty() {
+            node.text = text.to_string();
+        }
+        if node.detail.trim().is_empty() {
+            node.detail = detail.trim().to_string();
+        }
+        return node.id.clone();
+    }
+    let mut id = slugify(source_ref);
+    if graph.board_nodes.iter().any(|n| n.id == id) {
+        let mut suffix = 2usize;
+        while graph.board_nodes.iter().any(|n| n.id == format!("{id}-{suffix}")) {
+            suffix += 1;
+        }
+        id = format!("{id}-{suffix}");
+    }
+    let (x, y) = board_next_position(&graph.board_nodes);
+    graph.board_nodes.push(BoardNode {
+        id: id.clone(),
+        kind,
+        state: computed_state,
+        text: text.to_string(),
+        detail: detail.trim().to_string(),
+        x,
+        y,
+        source_ref: Some(source_ref.to_string()),
+    });
+    id
+}
+
+fn board_upsert_edge(graph: &mut ProspectGraph, a: &str, b: &str, kind: BoardEdgeKind) {
+    if a.is_empty() || b.is_empty() {
+        return;
+    }
+    let exists = graph.board_edges.iter().any(|e| {
+        (e.a == a && e.b == b && e.kind == kind)
+            || (kind == BoardEdgeKind::Clash && e.a == b && e.b == a && e.kind == kind)
+    });
+    if !exists {
+        graph.board_edges.push(BoardEdge { a: a.to_string(), b: b.to_string(), kind });
+    }
+}
+
+fn board_is_draw_only_stub(module: &Module) -> bool {
+    if module.id.starts_with("arch-")
+        || !module.decisions.is_empty()
+        || !module.arguments.is_empty()
+        || !module.parent_ideas.is_empty()
+        || !module.aggregate_summary.trim().is_empty()
+        || module.resource_draws.is_empty()
+    {
+        return false;
+    }
+    let purpose = module.purpose.trim();
+    if purpose.starts_with("DRAW:") {
+        return true;
+    }
+    // A DRAW directive minted a module whose purpose is the raw
+    // "<component> :: <amount> <unit>" expense line and nothing else.
+    purpose.starts_with(&format!("{} ::", module.name.trim()))
+        && purpose.chars().any(|c| c.is_ascii_digit())
+}
+
+fn board_text_has_uncertainty(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "i don't know",
+        "i do not know",
+        "don't know",
+        "do not know",
+        "not sure",
+        "unsure",
+        "depends",
+        "need to check",
+        "need to verify",
+        "verify",
+        "no idea",
+        "unknown",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn board_norm_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// One `ProspectGraph` for both chat gestures and the spatial board:
+/// derive `board_nodes`/`board_edges` from the semantic graph.
+///
+/// - Physical/candidate modules and archetypes (excluding the meta
+///   buckets `warrants_and_spikes` / `rejected_options` /
+///   `design_constraints` and pure `DRAW:` expense-only stubs) become
+///   `Idea` notes; a locked archetype is `Lead`, a hard-eliminated
+///   foil/nogood is `Drop`, a normatively disfavored idea is `Park`,
+///   and `parent_ideas` lineage becomes `Join` edges.
+/// - Confirmed vetoes/scenarios, design-constraint arguments,
+///   decision veto conditions, `non_goals`, and non-declined confirmed
+///   resource borders become `Rule` notes (declined borders never
+///   reappear).
+/// - Factual unknowns (`DeferToSpike`/uncertain answers, open
+///   warrants/spikes, deferred decisions) and `ordered_checks` become
+///   `Check` notes, with ordered steps chained by `Need` edges.
+/// - Grounded evidence arguments become `Fact` notes, and
+///   Logical/Empirical incompatibilities between mapped notes become
+///   `Clash` edges.
+///
+/// Existing board notes are preserved (user text/detail/coordinates
+/// and non-`Open` states win); only brand-new notes are auto-laid-out
+/// on the 320x214 grid. Derived notes whose graph source vanished
+/// (e.g. a declined border) are pruned with their edges.
+pub fn sync_board_from_graph(graph: &mut ProspectGraph) {
+    let modules = graph.modules.clone();
+    let scenarios = graph.scenarios.clone();
+    let borders = graph.resource_borders.clone();
+    let ordered_checks = graph.ordered_checks.clone();
+    let probe_history = graph.probe_history.clone();
+    let morphology = graph.morphology.clone();
+    let commitments = graph.morphology_commitments.clone();
+    let declined = graph.declined_border_ids.clone();
+    let mut expected_sources: BTreeSet<String> = BTreeSet::new();
+
+    // --- idea state signals -------------------------------------------------
+    let locked_slugs: BTreeSet<String> = commitments.locked.values().map(|v| slugify(v)).collect();
+    let mut hard_singleton_slugs: BTreeSet<String> = BTreeSet::new();
+    let mut soft_singleton_slugs: BTreeSet<String> = BTreeSet::new();
+    for ng in &commitments.nogoods {
+        if ng.options.len() == 1 {
+            let slug = slugify(&ng.options[0].option);
+            match ng.layer {
+                ConsistencyLayer::Normative => { soft_singleton_slugs.insert(slug); }
+                _ => { hard_singleton_slugs.insert(slug); }
+            }
+        }
+    }
+    let border_ids: BTreeSet<String> = borders.iter().map(|b| b.id.clone()).chain(declined.iter().cloned()).collect();
+    let mut rejected_slugs: BTreeSet<String> = BTreeSet::new();
+    for module in &modules {
+        if module.id == "rejected_options" {
+            for arg in &module.arguments {
+                let rest = arg
+                    .claim
+                    .strip_prefix("Rejected:")
+                    .or_else(|| arg.claim.strip_prefix("Foil:"))
+                    .unwrap_or(&arg.claim)
+                    .trim()
+                    .to_string();
+                let name = rest.split(" \u{2014} ").next().unwrap_or(&rest).trim();
+                // Round-2 P1-4: a rejected *provisional border* ("provisional
+                // compute_or_assay_cost_usd ceiling — I did not set this
+                // budget") is the user declining a guessed limit, never a
+                // ruled-out idea.
+                if !name.is_empty() && !board_is_provisional_border_reject(name, &border_ids) {
+                    rejected_slugs.insert(slugify(name));
+                }
+            }
+        }
+    }
+    for sc in &scenarios {
+        if sc.context == "Explicitly rejected candidate" && !board_is_provisional_border_reject(&sc.stimulus, &border_ids) {
+            rejected_slugs.insert(slugify(&sc.stimulus));
+        }
+    }
+    let idea_state = |name: &str| -> BoardNodeState {
+        let slug = slugify(name);
+        if hard_singleton_slugs.contains(&slug) || rejected_slugs.contains(&slug) {
+            BoardNodeState::Drop
+        } else if locked_slugs.contains(&slug) {
+            BoardNodeState::Lead
+        } else if soft_singleton_slugs.contains(&slug) {
+            BoardNodeState::Park
+        } else {
+            BoardNodeState::Open
+        }
+    };
+
+    let mut idea_id_by_name: BTreeMap<String, String> = BTreeMap::new();
+
+    // --- ideas from modules ---------------------------------------------------
+    for module in &modules {
+        if matches!(module.id.as_str(), "warrants_and_spikes" | "rejected_options" | "design_constraints") {
+            continue;
+        }
+        if board_is_draw_only_stub(module) {
+            continue;
+        }
+        let name = if module.name.trim().is_empty() { module.id.trim() } else { module.name.trim() };
+        if name.is_empty() {
+            continue;
+        }
+        let purpose = module.purpose.trim();
+        let stripped = purpose
+            .strip_prefix(&format!("{name} :: "))
+            .or_else(|| purpose.strip_prefix(&format!("{name} ::")))
+            .map(str::trim)
+            .unwrap_or(purpose);
+        let detail = if !stripped.is_empty() && stripped != name {
+            stripped
+        } else if !module.aggregate_summary.trim().is_empty() {
+            module.aggregate_summary.trim()
+        } else if purpose != name {
+            purpose
+        } else {
+            ""
+        };
+        let source_ref = format!("module:{}", module.id);
+        let id = board_upsert_node(graph, &mut expected_sources, &source_ref, BoardNodeKind::Idea, idea_state(name), name, detail);
+        idea_id_by_name.insert(slugify(name), id.clone());
+        idea_id_by_name.insert(slugify(&module.id), id);
+    }
+
+    // --- ideas from archetype options without a module ------------------------
+    if let Some(field) = &morphology {
+        for dim in &field.dimensions {
+            if dim.id != "archetype" {
+                continue;
+            }
+            for opt in &dim.options {
+                if idea_id_by_name.contains_key(&slugify(opt)) {
+                    continue;
+                }
+                let source_ref = format!("archetype:{dim}:{opt}", dim = dim.id);
+                let id = board_upsert_node(graph, &mut expected_sources, &source_ref, BoardNodeKind::Idea, idea_state(opt), opt, "");
+                idea_id_by_name.insert(slugify(opt), id);
+            }
+        }
+    }
+
+    // --- Join edges from combine lineage --------------------------------------
+    for module in &modules {
+        if module.parent_ideas.is_empty() {
+            continue;
+        }
+        let Some(combined_id) = idea_id_by_name.get(&slugify(&module.name)).cloned() else { continue };
+        for parent in &module.parent_ideas {
+            if let Some(parent_id) = idea_id_by_name.get(&slugify(parent)).cloned()
+                && parent_id != combined_id
+            {
+                board_upsert_edge(graph, &parent_id, &combined_id, BoardEdgeKind::Join);
+            }
+        }
+    }
+
+    // --- rules ------------------------------------------------------------------
+    let mut seen_rule_texts: BTreeSet<String> = BTreeSet::new();
+    let mut upsert_rule = |graph: &mut ProspectGraph, source: String, text: &str, detail: &str| {
+        if text.trim().is_empty() || !seen_rule_texts.insert(board_norm_text(text)) {
+            return;
+        }
+        board_upsert_node(graph, &mut expected_sources, &source, BoardNodeKind::Rule, BoardNodeState::Open, text, detail);
+    };
+    for ng in &graph.non_goals.clone() {
+        upsert_rule(graph, format!("non_goal:{}", slug_truncate(ng, 48)), ng, "");
+    }
+    for sc in &scenarios {
+        if !sc.is_veto_invariant || sc.context == "Explicitly rejected candidate" {
+            continue;
+        }
+        let expected = sc.expected_outcome.trim();
+        let detail = if expected.is_empty()
+            || expected == sc.stimulus.trim()
+            || expected.strip_prefix("Veto \u{2014} must hold:").is_some_and(|rest| rest.trim() == sc.stimulus.trim())
+        {
+            ""
+        } else {
+            expected
+        };
+        upsert_rule(graph, format!("scenario:{}", sc.id), &sc.stimulus, detail);
+    }
+    for module in &modules {
+        if module.id == "design_constraints" {
+            for arg in &module.arguments {
+                upsert_rule(graph, format!("argument:{}", arg.id), &arg.claim, &arg.grounds.join("; "));
+            }
+        }
+        for dec in &module.decisions {
+            if let Some(veto) = &dec.veto_condition {
+                upsert_rule(graph, format!("decision_veto:{}:{}", module.id, dec.id), veto, &dec.title);
+            }
+        }
+    }
+    for border in &borders {
+        if declined.contains(&border.id) || border.provisional {
+            continue;
+        }
+        let ceiling = if border.ceiling.fract() == 0.0 && border.ceiling.abs() < 1e15 {
+            format!("{:.0}", border.ceiling)
+        } else {
+            format!("{}", border.ceiling)
+        };
+        upsert_rule(graph, format!("border:{}", border.id), &border.label, &format!("<= {ceiling} {}", border.unit));
+    }
+
+    // --- checks -------------------------------------------------------------------
+    let mut ordered_node_ids: Vec<String> = Vec::new();
+    for check in &ordered_checks {
+        let id = board_upsert_node(graph, &mut expected_sources, &format!("ordered_check:{}", check.id), BoardNodeKind::Check, BoardNodeState::Open, &check.label, &check.rationale);
+        ordered_node_ids.push(id);
+    }
+    for pair in ordered_node_ids.windows(2) {
+        board_upsert_edge(graph, &pair[0], &pair[1], BoardEdgeKind::Need);
+    }
+    for (idx, resp) in probe_history.iter().enumerate() {
+        let uncertain = resp.choice == ExpandedChoice::DeferToSpike
+            || resp.depends_condition.is_some()
+            || resp.spike_question.is_some()
+            || board_text_has_uncertainty(&resp.notes);
+        if !uncertain {
+            continue;
+        }
+        let text = resp
+            .spike_question
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| resp.depends_condition.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or(resp.notes.trim());
+        if text.is_empty() {
+            continue;
+        }
+        let detail = if resp.notes.trim() != text { resp.notes.trim() } else { "" };
+        board_upsert_node(graph, &mut expected_sources, &format!("probe:{}:{idx}", resp.probe_id), BoardNodeKind::Check, BoardNodeState::Open, text, detail);
+    }
+    let known_arg_ids: BTreeSet<String> = modules.iter().flat_map(|m| &m.arguments).map(|a| a.id.clone()).collect();
+    for module in &modules {
+        // Open warrants/spikes: every argument carrying a warrant or a
+        // free-text undercutter (the `warrants_and_spikes` bucket is the
+        // canonical home, but grounded modules surface spikes the same
+        // way; undercutters naming a known argument are structural
+        // defeaters, not open checks).
+        for arg in &module.arguments {
+            let has_open_spike = arg.undercutters.iter().any(|u| !u.trim().is_empty() && !known_arg_ids.contains(u.trim()));
+            if arg.warrant.trim().is_empty() && !has_open_spike {
+                continue;
+            }
+            if arg.claim.starts_with("Rejected:") || arg.claim.starts_with("Foil:") {
+                continue;
+            }
+            let text = if !arg.claim.trim().is_empty() { arg.claim.trim() } else { arg.warrant.trim() };
+            let mut parts: Vec<&str> = Vec::new();
+            if !arg.warrant.trim().is_empty() {
+                parts.push(arg.warrant.trim());
+            }
+            parts.extend(arg.undercutters.iter().map(|u| u.trim()).filter(|u| !u.is_empty()));
+            board_upsert_node(graph, &mut expected_sources, &format!("warrant:{}", arg.id), BoardNodeKind::Check, BoardNodeState::Open, text, &parts.join(" \u{2014} "));
+        }
+        for dec in &module.decisions {
+            if dec.status == DecisionStatus::DeferredToSpike {
+                board_upsert_node(graph, &mut expected_sources, &format!("decision:{}:{}", module.id, dec.id), BoardNodeKind::Check, BoardNodeState::Open, &dec.title, &dec.rationale);
+            }
+        }
+    }
+
+    // --- facts (grounded evidence arguments) ---------------------------------------
+    // (`warrants_and_spikes` arguments normally carry no grounds, so
+    // they still derive only Check notes; a grounded argument minted
+    // there for a manual Fact sticky derives its Fact note here.)
+    for module in &modules {
+        if matches!(module.id.as_str(), "rejected_options" | "design_constraints") {
+            continue;
+        }
+        for arg in &module.arguments {
+            if arg.grounds.is_empty() || arg.claim.starts_with("Rejected:") || arg.claim.starts_with("Foil:") {
+                continue;
+            }
+            board_upsert_node(graph, &mut expected_sources, &format!("argument:{}", arg.id), BoardNodeKind::Fact, BoardNodeState::Open, &arg.claim, &arg.grounds.join("; "));
+        }
+    }
+
+    // --- rejected / foil candidates as ruled-out ideas ------------------------------
+    for module in &modules {
+        if module.id != "rejected_options" {
+            continue;
+        }
+        for arg in &module.arguments {
+            let rest = arg.claim.strip_prefix("Rejected:").or_else(|| arg.claim.strip_prefix("Foil:")).unwrap_or(&arg.claim).trim();
+            let (name, reason) = match rest.split_once(" \u{2014} ") {
+                Some((n, r)) => (n.trim(), r.trim()),
+                None => (rest.split("::").next().unwrap_or(rest).trim(), ""),
+            };
+            if name.is_empty() || board_is_provisional_border_reject(name, &border_ids) {
+                continue;
+            }
+            let detail_owned;
+            let detail = if !reason.is_empty() { reason } else { detail_owned = arg.grounds.join("; "); &detail_owned };
+            let source_ref = format!("rejected:{}", slugify(name));
+            expected_sources.insert(source_ref.clone());
+            if let Some(existing) = idea_id_by_name.get(&slugify(name)).cloned() {
+                if let Some(node) = graph.board_nodes.iter_mut().find(|n| n.id == existing) {
+                    if node.state == BoardNodeState::Open {
+                        node.state = BoardNodeState::Drop;
+                    }
+                    if node.detail.trim().is_empty() {
+                        node.detail = detail.to_string();
+                    }
+                }
+            } else {
+                let id = board_upsert_node(graph, &mut expected_sources, &source_ref, BoardNodeKind::Idea, BoardNodeState::Drop, name, detail);
+                idea_id_by_name.insert(slugify(name), id);
+            }
+        }
+    }
+
+    // --- Clash edges from cross-consistency rules between mapped notes --------------
+    {
+        let mut option_node: BTreeMap<(String, String), String> = BTreeMap::new();
+        if let Some(field) = &morphology {
+            for dim in &field.dimensions {
+                for opt in &dim.options {
+                    if let Some(id) = idea_id_by_name.get(&slugify(opt)) {
+                        option_node.insert((dim.id.clone(), opt.clone()), id.clone());
+                    }
+                }
+            }
+        }
+        let resolve = |dim: &str, opt: &str| -> Option<String> {
+            option_node.get(&(dim.to_string(), opt.to_string())).cloned().or_else(|| idea_id_by_name.get(&slugify(opt)).cloned())
+        };
+        if let Some(field) = &morphology {
+            for rule in &field.incompatibilities {
+                if rule.layer == ConsistencyLayer::Normative {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (resolve(&rule.dim_a, &rule.opt_a), resolve(&rule.dim_b, &rule.opt_b)) && a != b {
+                    board_upsert_edge(graph, &a, &b, BoardEdgeKind::Clash);
+                }
+            }
+        }
+        for ng in &commitments.nogoods {
+            if ng.layer == ConsistencyLayer::Normative || ng.options.len() != 2 {
+                continue;
+            }
+            let (x, y) = (&ng.options[0], &ng.options[1]);
+            if let (Some(a), Some(b)) = (resolve(&x.dimension, &x.option), resolve(&y.dimension, &y.option)) && a != b {
+                board_upsert_edge(graph, &a, &b, BoardEdgeKind::Clash);
+            }
+        }
+    }
+
+    // --- prune derived notes whose graph source vanished ---------------------------
+    graph.board_nodes.retain(|n| match &n.source_ref {
+        None => true,
+        Some(source) => source.starts_with("manual:") || expected_sources.contains(source),
+    });
+    let live_ids: BTreeSet<String> = graph.board_nodes.iter().map(|n| n.id.clone()).collect();
+    graph.board_edges.retain(|e| live_ids.contains(&e.a) && live_ids.contains(&e.b));
+    // Task 3 Round-2 (P1-2): remember this sync so a later sticky
+    // deletion (tracked source vanishing from `board_nodes`) can be
+    // told apart from a newly derived graph entity.
+    graph.board_initialized = true;
+    graph.board_synced_sources = expected_sources;
+    graph.board_synced_states = graph
+        .board_nodes
+        .iter()
+        .filter_map(|n| n.source_ref.clone().map(|s| (s, n.state)))
+        .collect();
+}
+
+/// Populate `board_nodes` from the graph when a loaded graph was never
+/// board-synced (legacy sessions, hand-written fixtures). A graph the
+/// user deliberately emptied (`board_initialized` with no notes) is
+/// left empty.
+pub fn ensure_board_populated(graph: &mut ProspectGraph) {
+    if !graph.board_initialized {
+        sync_board_from_graph(graph);
+    } else if graph.board_synced_states.is_empty() {
+        // Legacy initialized graph (pre-transition-tracking): record
+        // the states as they stand so the next gesture is measurable.
+        graph.board_synced_states = graph
+            .board_nodes
+            .iter()
+            .filter_map(|n| n.source_ref.clone().map(|s| (s, n.state)))
+            .collect();
+    }
+}
+
+/// Graph-implied board state for one linked option (mirrors the
+/// derivation precedence in `sync_board_from_graph`).
+fn board_implied_state(graph: &ProspectGraph, dim: &str, opt: &str) -> BoardNodeState {
+    let singleton = |layer_normative: bool| {
+        graph.morphology_commitments.nogoods.iter().any(|ng| {
+            ng.options.len() == 1 && ng.options[0].dimension == dim && ng.options[0].option == opt && (ng.layer == ConsistencyLayer::Normative) == layer_normative
+        })
+    };
+    if singleton(false) {
+        BoardNodeState::Drop
+    } else if graph.morphology_commitments.locked.get(dim).is_some_and(|v| v == opt) {
+        BoardNodeState::Lead
+    } else if singleton(true) {
+        BoardNodeState::Park
+    } else {
+        BoardNodeState::Open
+    }
+}
+
+/// True when `text` names a declined/provisional resource border
+/// rather than a genuine ruled-out candidate (Round-2 P1-4):
+/// `provisional <border_id> ceiling`, a known border id with a
+/// ceiling/limit phrasing, or a `<metric>_usd|_days|_weeks ceiling` slug.
+pub fn board_is_provisional_border_reject(text: &str, border_ids: &BTreeSet<String>) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("provisional") && lower.contains("ceiling") {
+        return true;
+    }
+    if (lower.contains("ceiling") || lower.contains("limit"))
+        && border_ids.iter().any(|id| !id.is_empty() && lower.contains(&id.to_ascii_lowercase()))
+    {
+        return true;
+    }
+    ["_usd ceiling", "_days ceiling", "_weeks ceiling", "_usd limit", "_days limit", "_weeks limit"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn board_linked_option(graph: &ProspectGraph, node: &BoardNode) -> Option<(String, String)> {
+    let field = graph.morphology.as_ref()?;
+    if let Some(rest) = node.source_ref.as_deref().and_then(|s| s.strip_prefix("archetype:"))
+        && let Some((dim, opt)) = rest.split_once(':')
+        && dim_exists(graph, dim, opt)
+    {
+        return Some((dim.to_string(), opt.to_string()));
+    }
+    let mut candidate_names: Vec<String> = Vec::new();
+    if let Some(module_id) = node.source_ref.as_deref().and_then(|s| s.strip_prefix("module:"))
+        && let Some(module) = graph.modules.iter().find(|m| m.id == module_id)
+    {
+        candidate_names.push(module.name.clone());
+    }
+    candidate_names.push(node.text.clone());
+    for name in &candidate_names {
+        if let Some(dim) = field.dimensions.iter().find(|d| d.id == "archetype")
+            && let Some(opt) = dim.options.iter().find(|o| slugify(o) == slugify(name))
+        {
+            return Some((dim.id.clone(), opt.clone()));
+        }
+    }
+    for name in &candidate_names {
+        for dim in &field.dimensions {
+            if let Some(opt) = dim.options.iter().find(|o| *o == name) {
+                return Some((dim.id.clone(), opt.clone()));
+            }
+        }
+    }
+    for name in &candidate_names {
+        for dim in &field.dimensions {
+            if let Some(opt) = dim.options.iter().find(|o| slugify(o) == slugify(name)) {
+                return Some((dim.id.clone(), opt.clone()));
+            }
+        }
+    }
+    None
+}
+
+fn board_remove_origin_nogoods(graph: &mut ProspectGraph, dim: &str, opt: &str, prefixes: &[&str]) {
+    graph.morphology_commitments.nogoods.retain(|ng| {
+        !(ng.options.len() == 1 && ng.options[0].dimension == dim && ng.options[0].option == opt && prefixes.iter().any(|p| ng.reason.starts_with(p)))
+    });
+}
+
+fn board_upsert_origin_nogood(graph: &mut ProspectGraph, dim: &str, opt: &str, layer: ConsistencyLayer, reason: String) {
+    board_remove_origin_nogoods(graph, dim, opt, &[BOARD_DROP_REASON_PREFIX, BOARD_PARK_REASON_PREFIX]);
+    let ng = NaryIncompatibility { options: vec![ChoiceRef { dimension: dim.to_string(), option: opt.to_string() }], layer, reason };
+    if !graph.morphology_commitments.nogoods.contains(&ng) {
+        graph.morphology_commitments.nogoods.push(ng);
+    }
+}
+
+/// Rename one morphological option and every reference to it
+/// (locks, nogoods, costs, incompatibilities, ordered-check refs).
+fn board_rename_option(graph: &mut ProspectGraph, dim: &str, old_opt: &str, new_text: &str) {
+    let new_text = new_text.trim();
+    if new_text.is_empty() || old_opt == new_text {
+        return;
+    }
+    if let Some(field) = &mut graph.morphology {
+        for d in &mut field.dimensions {
+            if d.id == dim {
+                for opt in &mut d.options {
+                    if *opt == old_opt {
+                        *opt = new_text.to_string();
+                    }
+                }
+            }
+        }
+        for rule in &mut field.incompatibilities {
+            if rule.dim_a == dim && rule.opt_a == old_opt {
+                rule.opt_a = new_text.to_string();
+            }
+            if rule.dim_b == dim && rule.opt_b == old_opt {
+                rule.opt_b = new_text.to_string();
+            }
+        }
+    }
+    if graph.morphology_commitments.locked.get(dim).is_some_and(|v| v == old_opt) {
+        graph.morphology_commitments.locked.insert(dim.to_string(), new_text.to_string());
+    }
+    for ng in &mut graph.morphology_commitments.nogoods {
+        for c in &mut ng.options {
+            if c.dimension == dim && c.option == old_opt {
+                c.option = new_text.to_string();
+            }
+        }
+    }
+    for cost in &mut graph.morphology_commitments.option_costs {
+        if cost.dimension == dim && cost.option == old_opt {
+            cost.option = new_text.to_string();
+        }
+    }
+    for check in &mut graph.ordered_checks {
+        for c in check.requires_options.iter_mut().chain(check.incompatible_options.iter_mut()) {
+            if c.dimension == dim && c.option == old_opt {
+                c.option = new_text.to_string();
+            }
+        }
+    }
+}
+
+fn board_rename_module_idea(graph: &mut ProspectGraph, module_id: &str, new_text: &str) {
+    let new_text = new_text.trim();
+    if new_text.is_empty() {
+        return;
+    }
+    let Some(module_idx) = graph.modules.iter().position(|m| m.id == module_id) else { return };
+    let old_name = graph.modules[module_idx].name.clone();
+    if old_name.trim().is_empty() || old_name == new_text {
+        return;
+    }
+    let target: Option<(String, String)> = graph.morphology.as_ref().and_then(|field| {
+        let find_in = |dim: &MorphologicalDimension| dim.options.iter().find(|o| slugify(o) == slugify(&old_name)).map(|o| (dim.id.clone(), o.clone()));
+        field.dimensions.iter().find(|d| d.id == "archetype").and_then(find_in).or_else(|| field.dimensions.iter().find_map(find_in))
+    });
+    if let Some((dim, old_opt)) = target {
+        board_rename_option(graph, &dim, &old_opt, new_text);
+    }
+    for module in &mut graph.modules {
+        for parent in &mut module.parent_ideas {
+            if slugify(parent) == slugify(&old_name) {
+                *parent = new_text.to_string();
+            }
+        }
+    }
+    let module = &mut graph.modules[module_idx];
+    if let Some(rest) = module.purpose.strip_prefix(&format!("{old_name} ::")) {
+        module.purpose = format!("{new_text} ::{rest}");
+    }
+    module.name = new_text.to_string();
+}
+
+/// Remove every reference to one morphological option (used when its
+/// sticky is deleted): the option itself, locks, nogoods, costs,
+/// incompatibilities and ordered-check requirements naming it.
+fn board_remove_option_refs(graph: &mut ProspectGraph, dim: &str, opt: &str) {
+    if let Some(field) = &mut graph.morphology {
+        for d in &mut field.dimensions {
+            if d.id == dim {
+                d.options.retain(|o| o != opt);
+            }
+        }
+        field.incompatibilities.retain(|r| !(r.dim_a == dim && r.opt_a == opt) && !(r.dim_b == dim && r.opt_b == opt));
+    }
+    if graph.morphology_commitments.locked.get(dim).is_some_and(|v| v == opt) {
+        graph.morphology_commitments.locked.remove(dim);
+    }
+    graph.morphology_commitments.nogoods.retain(|ng| !ng.options.iter().any(|c| c.dimension == dim && c.option == opt));
+    graph.morphology_commitments.option_costs.retain(|c| !(c.dimension == dim && c.option == opt));
+    for check in &mut graph.ordered_checks {
+        check.requires_options.retain(|c| !(c.dimension == dim && c.option == opt));
+        check.incompatible_options.retain(|c| !(c.dimension == dim && c.option == opt));
+    }
+}
+
+/// True when `node.source_ref` names a graph object that still exists.
+fn board_source_recognized(graph: &ProspectGraph, node: &BoardNode) -> bool {
+    let Some(src) = node.source_ref.as_deref() else { return false };
+    if let Some(id) = src.strip_prefix("module:") {
+        return graph.modules.iter().any(|m| m.id == id);
+    }
+    if let Some(rest) = src.strip_prefix("archetype:") {
+        return rest.split_once(':').is_some_and(|(d, o)| dim_exists(graph, d, o));
+    }
+    if let Some(slug) = src.strip_prefix("non_goal:") {
+        return graph.non_goals.iter().any(|ng| slug_truncate(ng, 48) == slug);
+    }
+    if let Some(id) = src.strip_prefix("scenario:") {
+        return graph.scenarios.iter().any(|s| s.id == id);
+    }
+    if let Some(id) = src.strip_prefix("border:") {
+        return graph.resource_borders.iter().any(|b| b.id == id);
+    }
+    if let Some(id) = src.strip_prefix("ordered_check:") {
+        return graph.ordered_checks.iter().any(|c| c.id == id);
+    }
+    if let Some(rest) = src.strip_prefix("probe:") {
+        let pid = rest.rsplit_once(':').map(|(p, _)| p).unwrap_or(rest);
+        return graph.probe_history.iter().any(|r| r.probe_id == pid);
+    }
+    if let Some(id) = src.strip_prefix("warrant:").or_else(|| src.strip_prefix("argument:")) {
+        return graph.modules.iter().flat_map(|m| &m.arguments).any(|a| a.id == id);
+    }
+    if let Some(rest) = src.strip_prefix("decision_veto:").or_else(|| src.strip_prefix("decision:")) {
+        return rest.split_once(':').is_some_and(|(mid, did)| {
+            graph.modules.iter().filter(|m| m.id == mid).flat_map(|m| &m.decisions).any(|d| d.id == did)
+        });
+    }
+    if let Some(slug) = src.strip_prefix("rejected:") {
+        let from_args = graph.modules.iter().filter(|m| m.id == "rejected_options").flat_map(|m| &m.arguments).any(|a| {
+            let rest = a.claim.strip_prefix("Rejected:").or_else(|| a.claim.strip_prefix("Foil:")).unwrap_or(&a.claim).trim();
+            slugify(rest.split(" \u{2014} ").next().unwrap_or(rest).trim()) == slug
+        });
+        let from_scenarios = graph.scenarios.iter().any(|s| s.context == "Explicitly rejected candidate" && slugify(&s.stimulus) == slug);
+        return from_args || from_scenarios;
+    }
+    false
+}
+
+fn board_ensure_warrants_module(graph: &mut ProspectGraph) -> usize {
+    if let Some(idx) = graph.modules.iter().position(|m| m.id == "warrants_and_spikes") {
+        return idx;
+    }
+    graph.modules.push(stub_module("warrants_and_spikes", "Warrants & Spikes", "Unspoken bridge assumptions and the spikes that verify them."));
+    graph.modules.len() - 1
+}
+
+/// Round-2 P1-3: mint the backing graph object for a source-less (or
+/// unrecognized-source) manual sticky and adopt its canonical
+/// `source_ref` so later syncs treat it as a derived note.
+fn board_mint_manual_node(graph: &mut ProspectGraph, node_id: &str) {
+    let Some(node) = graph.board_nodes.iter().find(|n| n.id == node_id).cloned() else { return };
+    let text = node.text.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    let detail = node.detail.trim().to_string();
+    let source: String = match node.kind {
+        BoardNodeKind::Idea => {
+            if let Some(module) = graph.modules.iter().find(|m| {
+                !matches!(m.id.as_str(), "warrants_and_spikes" | "rejected_options" | "design_constraints") && slugify(&m.name) == slugify(&text)
+            }) {
+                let mid = module.id.clone();
+                format!("module:{mid}")
+            } else {
+                if graph.morphology.is_none() {
+                    graph.morphology = Some(MorphologicalField::default());
+                }
+                {
+                    let field = graph.morphology.as_mut().expect("morphology just ensured");
+                    if !field.dimensions.iter().any(|d| d.id == "archetype") {
+                        field.dimensions.push(MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: Vec::new() });
+                    }
+                    let dim = field.dimensions.iter_mut().find(|d| d.id == "archetype").expect("archetype dim");
+                    if !dim.options.iter().any(|o| slugify(o) == slugify(&text)) {
+                        dim.options.push(text.clone());
+                    }
+                }
+                let mut mid = format!("arch-{}", slug_truncate(&text, 44));
+                let mut suffix = 2usize;
+                while graph.modules.iter().any(|m| m.id == mid) {
+                    mid = format!("arch-{}-{suffix}", slug_truncate(&text, 40));
+                    suffix += 1;
+                }
+                graph.modules.push(Module {
+                    id: mid.clone(),
+                    name: text.clone(),
+                    purpose: if detail.is_empty() { text.clone() } else { format!("{text} :: {detail}") },
+                    aggregate_summary: String::new(),
+                    phase: WorkspacePhase::PossibilitySpace,
+                    decisions: vec![],
+                    arguments: vec![],
+                    resource_draws: BTreeMap::new(),
+                    parent_ideas: vec![],
+                });
+                format!("module:{mid}")
+            }
+        }
+        BoardNodeKind::Rule => {
+            if !graph.non_goals.iter().any(|ng| board_norm_text(ng) == board_norm_text(&text)) {
+                graph.non_goals.push(text.clone());
+            }
+            if !graph.scenarios.iter().any(|s| board_norm_text(&s.stimulus) == board_norm_text(&text)) {
+                let mut id = slug_truncate(&text, 48);
+                let mut suffix = 2usize;
+                while graph.scenarios.iter().any(|s| s.id == id) {
+                    id = format!("{}-{suffix}", slug_truncate(&text, 44));
+                    suffix += 1;
+                }
+                graph.scenarios.push(ScenarioTest {
+                    id,
+                    module_id: None,
+                    stimulus: text.clone(),
+                    context: "Board rule".to_string(),
+                    expected_outcome: if detail.is_empty() { text.clone() } else { detail.clone() },
+                    is_veto_invariant: true,
+                });
+            }
+            // A stated numeric cap mints a real (confirmed) border.
+            let cap_src = format!("{text} {detail}");
+            if let Some(parsed) = parse_number_unit(&cap_src) {
+                let has_existing = graph.resource_borders.iter().any(|b| b.ceiling == parsed.value && b.unit.eq_ignore_ascii_case(&parsed.unit) && board_norm_text(&b.label) == board_norm_text(&text));
+                if !has_existing {
+                    let mut bid = slug_truncate(&text, 40);
+                    let mut suffix = 2usize;
+                    while graph.resource_borders.iter().any(|b| b.id == bid) {
+                        bid = format!("{}-{suffix}", slug_truncate(&text, 36));
+                        suffix += 1;
+                    }
+                    graph.resource_borders.push(ResourceBorder {
+                        id: bid,
+                        label: text.clone(),
+                        ceiling: parsed.value,
+                        unit: parsed.unit.clone(),
+                        hard_limit: is_hard_cap_text(&text.to_ascii_lowercase()),
+                        stretch_ceiling: None,
+                        provisional: false,
+                    });
+                }
+            }
+            format!("non_goal:{}", slug_truncate(&text, 48))
+        }
+        BoardNodeKind::Check => {
+            let idx = board_ensure_warrants_module(graph);
+            if let Some(arg) = graph.modules[idx].arguments.iter().find(|a| board_norm_text(&a.claim) == board_norm_text(&text)) {
+                let aid = arg.id.clone();
+                format!("warrant:{aid}")
+            } else {
+                let mut aid = slug_truncate(&text, 48);
+                let mut suffix = 2usize;
+                while graph.modules[idx].arguments.iter().any(|a| a.id == aid) {
+                    aid = format!("{}-{suffix}", slug_truncate(&text, 44));
+                    suffix += 1;
+                }
+                graph.modules[idx].arguments.push(ArgumentNode {
+                    id: aid.clone(),
+                    claim: text.clone(),
+                    grounds: vec![],
+                    warrant: if detail.is_empty() { format!("To verify: {text}") } else { detail.clone() },
+                    rebutters: vec![],
+                    undercutters: vec![],
+                    supports: vec![],
+                });
+                format!("warrant:{aid}")
+            }
+        }
+        BoardNodeKind::Fact => {
+            let idx = board_ensure_warrants_module(graph);
+            if let Some(arg) = graph.modules[idx].arguments.iter().find(|a| board_norm_text(&a.claim) == board_norm_text(&text)) {
+                let aid = arg.id.clone();
+                format!("argument:{aid}")
+            } else {
+                let mut aid = slug_truncate(&text, 48);
+                let mut suffix = 2usize;
+                while graph.modules[idx].arguments.iter().any(|a| a.id == aid) {
+                    aid = format!("{}-{suffix}", slug_truncate(&text, 44));
+                    suffix += 1;
+                }
+                graph.modules[idx].arguments.push(ArgumentNode {
+                    id: aid.clone(),
+                    claim: text.clone(),
+                    grounds: if detail.is_empty() { vec![text.clone()] } else { vec![detail.clone()] },
+                    warrant: String::new(),
+                    rebutters: vec![],
+                    undercutters: vec![],
+                    supports: vec![],
+                });
+                format!("argument:{aid}")
+            }
+        }
+    };
+    if let Some(board_node) = graph.board_nodes.iter_mut().find(|n| n.id == node_id) {
+        board_node.source_ref = Some(source);
+    }
+}
+
+/// Remove every graph backing of a rule with this text (non-goals,
+/// veto scenarios, design-constraint arguments, decision vetoes,
+/// and matching borders — declined so they never reappear).
+/// Rewrite a node's `source_ref` in place (Round-2 final fix 2:
+/// a text edit that changes the backing slug must carry the sticky's
+/// source along, preserving id/state/detail/position/edges), and
+/// retarget the tracked synced source/state to the new ref.
+fn board_update_node_source(graph: &mut ProspectGraph, node_id: &str, new_source: &str) {
+    let old: Option<Option<String>> = graph.board_nodes.iter_mut().find(|n| n.id == node_id).map(|n| {
+        let old = n.source_ref.clone();
+        n.source_ref = Some(new_source.to_string());
+        old
+    });
+    if let Some(Some(old)) = old {
+        graph.board_synced_sources.remove(&old);
+        graph.board_synced_states.remove(&old);
+    }
+    graph.board_synced_sources.insert(new_source.to_string());
+}
+
+/// Convert a present board node into a standalone warrant/spike check
+/// (used when its ordered-check sequence is disconnected: the sticky
+/// survives as a `warrant:…` check, never as a sequence step again).
+fn board_convert_node_to_warrant_check(graph: &mut ProspectGraph, node_id: &str) {
+    let Some(node) = graph.board_nodes.iter().find(|n| n.id == node_id).cloned() else { return };
+    let text = node.text.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    let detail = node.detail.trim().to_string();
+    let idx = board_ensure_warrants_module(graph);
+    let source = if let Some(arg) = graph.modules[idx].arguments.iter().find(|a| board_norm_text(&a.claim) == board_norm_text(&text)) {
+        format!("warrant:{}", arg.id)
+    } else {
+        let mut aid = slug_truncate(&text, 48);
+        let mut suffix = 2usize;
+        while graph.modules[idx].arguments.iter().any(|a| a.id == aid) {
+            aid = format!("{}-{suffix}", slug_truncate(&text, 44));
+            suffix += 1;
+        }
+        graph.modules[idx].arguments.push(ArgumentNode {
+            id: aid.clone(),
+            claim: text.clone(),
+            grounds: vec![],
+            warrant: if detail.is_empty() { format!("To verify: {text}") } else { detail.clone() },
+            rebutters: vec![],
+            undercutters: vec![],
+            supports: vec![],
+        });
+        format!("warrant:{aid}")
+    };
+    board_update_node_source(graph, node_id, &source);
+}
+
+fn board_delete_rule_backings(graph: &mut ProspectGraph, text: &str) {
+    let norm = board_norm_text(text);
+    if norm.is_empty() {
+        return;
+    }
+    graph.non_goals.retain(|ng| board_norm_text(ng) != norm);
+    graph.scenarios.retain(|s| {
+        board_norm_text(&s.stimulus) != norm
+            && board_norm_text(&s.expected_outcome) != norm
+            && board_norm_text(s.expected_outcome.strip_prefix("Veto \u{2014} must hold:").unwrap_or(&s.expected_outcome).trim()) != norm
+    });
+    if let Some(module) = graph.modules.iter_mut().find(|m| m.id == "design_constraints") {
+        module.arguments.retain(|a| board_norm_text(&a.claim) != norm);
+    }
+    for module in &mut graph.modules {
+        for dec in &mut module.decisions {
+            if dec.veto_condition.as_deref().is_some_and(|v| board_norm_text(v) == norm) {
+                dec.veto_condition = None;
+            }
+        }
+    }
+    let mut doomed: Vec<String> = Vec::new();
+    graph.resource_borders.retain(|b| {
+        let hit = board_norm_text(&b.label) == norm;
+        if hit {
+            doomed.push(b.id.clone());
+        }
+        !hit
+    });
+    for id in doomed {
+        graph.declined_border_ids.insert(id);
+    }
+}
+
+/// Delete the graph backing of one derived sticky whose board note
+/// was removed (Round-2 P1-2).
+fn board_delete_source_backing(graph: &mut ProspectGraph, source: &str, derived: Option<&BoardNode>) {
+    if let Some(mid) = source.strip_prefix("module:") {
+        let name = graph.modules.iter().find(|m| m.id == mid).map(|m| m.name.clone());
+        graph.modules.retain(|m| m.id != mid);
+        graph.seams.retain(|s| s.source_module_id != mid && s.target_module_id != mid);
+        if let Some(name) = name {
+            for module in &mut graph.modules {
+                module.parent_ideas.retain(|p| slugify(p) != slugify(&name));
+            }
+            let target = graph.morphology.as_ref().and_then(|field| {
+                let find_in = |dim: &MorphologicalDimension| dim.options.iter().find(|o| slugify(o) == slugify(&name)).map(|o| (dim.id.clone(), o.clone()));
+                field.dimensions.iter().find(|d| d.id == "archetype").and_then(find_in).or_else(|| field.dimensions.iter().find_map(find_in))
+            });
+            if let Some((dim, opt)) = target {
+                board_remove_option_refs(graph, &dim, &opt);
+            }
+        }
+        return;
+    }
+    if let Some(rest) = source.strip_prefix("archetype:") {
+        if let Some((dim, opt)) = rest.split_once(':') {
+            board_remove_option_refs(graph, dim, opt);
+        }
+        return;
+    }
+    if let Some(id) = source.strip_prefix("border:") {
+        graph.resource_borders.retain(|b| b.id != id);
+        graph.declined_border_ids.insert(id.to_string());
+        if let Some(node) = derived {
+            board_delete_rule_backings(graph, &node.text);
+        }
+        return;
+    }
+    if source.starts_with("non_goal:") || source.starts_with("scenario:") || source.starts_with("decision_veto:") {
+        if let Some(node) = derived {
+            board_delete_rule_backings(graph, &node.text);
+        }
+        return;
+    }
+    if let Some(id) = source.strip_prefix("ordered_check:") {
+        graph.ordered_checks.retain(|c| c.id != id);
+        return;
+    }
+    if let Some(rest) = source.strip_prefix("probe:") {
+        if let Some((pid, idx)) = rest.rsplit_once(':')
+            && let Ok(idx) = idx.parse::<usize>()
+            && graph.probe_history.get(idx).is_some_and(|r| r.probe_id == pid)
+        {
+            graph.probe_history.remove(idx);
+        }
+        return;
+    }
+    if let Some(rest) = source.strip_prefix("decision:") {
+        if let Some((mid, did)) = rest.split_once(':') {
+            for module in &mut graph.modules {
+                if module.id == mid {
+                    for dec in &mut module.decisions {
+                        if dec.id == did {
+                            dec.status = DecisionStatus::Unprobed;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if let Some(slug) = source.strip_prefix("rejected:") {
+        if let Some(module) = graph.modules.iter_mut().find(|m| m.id == "rejected_options") {
+            module.arguments.retain(|a| {
+                let rest = a.claim.strip_prefix("Rejected:").or_else(|| a.claim.strip_prefix("Foil:")).unwrap_or(&a.claim).trim();
+                slugify(rest.split(" \u{2014} ").next().unwrap_or(rest).trim()) != slug
+            });
+        }
+        graph.scenarios.retain(|s| !(s.context == "Explicitly rejected candidate" && slugify(&s.stimulus) == slug));
+        return;
+    }
+    if source.starts_with("warrant:") || source.starts_with("argument:") {
+        if derived.is_some_and(|n| n.kind == BoardNodeKind::Rule) {
+            board_delete_rule_backings(graph, &derived.expect("rule node").text.clone());
+            return;
+        }
+        let id = source.split_once(':').map(|(_, rest)| rest).unwrap_or("");
+        for module in &mut graph.modules {
+            module.arguments.retain(|a| a.id != id);
+        }
+    }
+}
+
+/// Apply a sticky text/detail edit to its backing graph object(s)
+/// (Round-2 P1-2). `derived_*` are the values the backing object had
+/// before the edit (from a fresh-board derivation).
+fn board_apply_text_edit(graph: &mut ProspectGraph, node: &BoardNode, derived_text: &str, derived_detail: &str) {
+    let text = node.text.trim().to_string();
+    let detail = node.detail.trim().to_string();
+    let text_changed = board_norm_text(&text) != board_norm_text(derived_text);
+    let detail_changed = board_norm_text(&detail) != board_norm_text(derived_detail);
+    if !text_changed && !detail_changed {
+        return;
+    }
+    let Some(source) = node.source_ref.clone() else { return };
+    if let Some(mid) = source.strip_prefix("module:") {
+        let mid = mid.to_string();
+        if text_changed {
+            board_rename_module_idea(graph, &mid, &text);
+        }
+        if detail_changed
+            && let Some(module) = graph.modules.iter_mut().find(|m| m.id == mid)
+        {
+            let name = module.name.clone();
+            let purpose = module.purpose.clone();
+            let mut applied = false;
+            for prefix_name in [derived_text, name.as_str()] {
+                if purpose.strip_prefix(&format!("{prefix_name} ::")).is_some() {
+                    module.purpose = if detail.is_empty() { name.clone() } else { format!("{name} :: {detail}") };
+                    applied = true;
+                    break;
+                }
+            }
+            if !applied && board_norm_text(&module.aggregate_summary.clone()) == board_norm_text(derived_detail) {
+                module.aggregate_summary = detail.clone();
+            }
+        }
+        return;
+    }
+    if let Some(rest) = source.strip_prefix("archetype:") {
+        if text_changed
+            && let Some((dim, opt)) = rest.split_once(':')
+        {
+            let (dim, opt) = (dim.to_string(), opt.to_string());
+            board_rename_option(graph, &dim, &opt, &text);
+            // The source embeds the option label: carry it along so the
+            // next graph->board sync matches this same sticky.
+            board_update_node_source(graph, &node.id, &format!("archetype:{dim}:{text}"));
+        }
+        return;
+    }
+    if source.starts_with("non_goal:") || source.starts_with("scenario:") || source.starts_with("border:") || source.starts_with("decision_veto:") || (source.starts_with("argument:") && node.kind == BoardNodeKind::Rule) {
+        let derived_norm = board_norm_text(derived_text);
+        if text_changed {
+            for ng in &mut graph.non_goals {
+                if board_norm_text(ng) == derived_norm {
+                    *ng = text.clone();
+                }
+            }
+            for sc in &mut graph.scenarios {
+                if board_norm_text(&sc.stimulus) == derived_norm {
+                    sc.stimulus = text.clone();
+                    if board_norm_text(&sc.expected_outcome) == derived_norm
+                        || board_norm_text(sc.expected_outcome.strip_prefix("Veto \u{2014} must hold:").unwrap_or(&sc.expected_outcome).trim()) == derived_norm
+                    {
+                        sc.expected_outcome = if detail.is_empty() { text.clone() } else { detail.clone() };
+                    }
+                }
+            }
+            if let Some(module) = graph.modules.iter_mut().find(|m| m.id == "design_constraints") {
+                for arg in &mut module.arguments {
+                    if board_norm_text(&arg.claim) == derived_norm {
+                        arg.claim = text.clone();
+                        if detail_changed {
+                            arg.grounds = if detail.is_empty() { vec![] } else { detail.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
+                        }
+                    }
+                }
+            }
+            for module in &mut graph.modules {
+                for dec in &mut module.decisions {
+                    if dec.veto_condition.as_deref().is_some_and(|v| board_norm_text(v) == derived_norm) {
+                        dec.veto_condition = Some(text.clone());
+                    }
+                }
+            }
+        }
+        for border in &mut graph.resource_borders {
+            if board_norm_text(&border.label) == derived_norm {
+                if text_changed {
+                    border.label = text.clone();
+                }
+                if detail_changed
+                    && let Some(parsed) = parse_number_unit(&detail)
+                {
+                    border.ceiling = parsed.value;
+                    border.unit = parsed.unit.clone();
+                }
+            }
+        }
+        if detail_changed {
+            for sc in &mut graph.scenarios {
+                if board_norm_text(&sc.stimulus) == board_norm_text(&text) {
+                    sc.expected_outcome = if detail.is_empty() { text.clone() } else { detail.clone() };
+                }
+            }
+        }
+        if text_changed && source.starts_with("non_goal:") {
+            // The non-goal source embeds the text slug: rewrite it in
+            // place so Park/detail/position/clash edges survive the
+            // rename instead of spawning a fresh Open rule.
+            board_update_node_source(graph, &node.id, &format!("non_goal:{}", slug_truncate(&text, 48)));
+        }
+        return;
+    }
+    if let Some(id) = source.strip_prefix("ordered_check:") {
+        if let Some(check) = graph.ordered_checks.iter_mut().find(|c| c.id == id) {
+            if text_changed {
+                check.label = text.clone();
+            }
+            if detail_changed {
+                check.rationale = detail.clone();
+            }
+        }
+        return;
+    }
+    if let Some(id) = source.strip_prefix("warrant:") {
+        for module in &mut graph.modules {
+            if let Some(arg) = module.arguments.iter_mut().find(|a| a.id == id) {
+                if text_changed {
+                    arg.claim = text.clone();
+                }
+                if detail_changed {
+                    let mut parts = detail.split(" \u{2014} ");
+                    arg.warrant = parts.next().unwrap_or("").trim().to_string();
+                    arg.undercutters = parts.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+                }
+            }
+        }
+        return;
+    }
+    if let Some(id) = source.strip_prefix("argument:") {
+        for module in &mut graph.modules {
+            if let Some(arg) = module.arguments.iter_mut().find(|a| a.id == id) {
+                if text_changed {
+                    arg.claim = text.clone();
+                }
+                if detail_changed {
+                    arg.grounds = if detail.is_empty() { vec![] } else { detail.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
+                }
+            }
+        }
+        return;
+    }
+    if let Some(rest) = source.strip_prefix("decision:") {
+        if let Some((mid, did)) = rest.split_once(':') {
+            for module in &mut graph.modules {
+                if module.id == mid {
+                    for dec in &mut module.decisions {
+                        if dec.id == did {
+                            if text_changed {
+                                dec.title = text.clone();
+                            }
+                            if detail_changed {
+                                dec.rationale = detail.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if let Some(rest) = source.strip_prefix("probe:")
+        && text_changed
+        && let Some((pid, idx)) = rest.rsplit_once(':')
+        && let Ok(idx) = idx.parse::<usize>()
+    {
+        if let Some(resp) = graph.probe_history.get_mut(idx)
+            && resp.probe_id == pid
+        {
+            if resp.spike_question.is_some() {
+                resp.spike_question = Some(text.clone());
+            } else if resp.depends_condition.is_some() {
+                resp.depends_condition = Some(text.clone());
+            } else {
+                resp.notes = text.clone();
+            }
+        }
+        return;
+    }
+    if let Some(slug) = source.strip_prefix("rejected:") {
+        if let Some(module) = graph.modules.iter_mut().find(|m| m.id == "rejected_options") {
+            for arg in &mut module.arguments {
+                let rest = arg.claim.strip_prefix("Rejected:").or_else(|| arg.claim.strip_prefix("Foil:")).unwrap_or(&arg.claim).trim().to_string();
+                if slugify(rest.split(" \u{2014} ").next().unwrap_or(&rest).trim()) == slug {
+                    let prefix = if arg.claim.starts_with("Foil:") { "Foil" } else { "Rejected" };
+                    arg.claim = if detail.is_empty() { format!("{prefix}: {text}") } else { format!("{prefix}: {text} \u{2014} {detail}") };
+                    if text_changed {
+                        arg.grounds = if detail.is_empty() { vec![] } else { vec![detail.clone()] };
+                    }
+                }
+            }
+        }
+        for sc in &mut graph.scenarios {
+            if sc.context == "Explicitly rejected candidate" && slugify(&sc.stimulus) == slug {
+                sc.stimulus = text.clone();
+            }
+        }
+        if text_changed {
+            board_update_node_source(graph, &node.id, &format!("rejected:{}", slugify(&text)));
+        }
+    }
+}
+
+fn board_unlock_if_linked(graph: &mut ProspectGraph, dim: &str, opt: &str) {
+    if graph.morphology_commitments.locked.get(dim).is_some_and(|v| v == opt) {
+        graph.morphology_commitments.locked.remove(dim);
+    }
+}
+
+/// Push direct canvas gestures back into the semantic graph. Called on
+/// `/api/workspace` and `/api/analyze` ingestion before
+/// `WorkspaceSolver::analyze`:
+///
+/// - `Lead` ideas lock their linked morphological option (no permanent
+///   exclusions are emitted against `Open`/`Park` ideas).
+/// - `Park` ideas stay soft, revisitable preferences (a Normative
+///   disfavor at most — never an empirical impossibility).
+/// - `Drop` ideas gain an empirical singleton exclusion; reopening a
+///   board-ruled-out idea removes exactly that board-origin exclusion.
+/// - Manual `Rule`/`Check` notes become veto scenarios / ordered
+///   checks, and `Join` edges extend `parent_ideas` lineage.
+///   `Clash`/`Need` edges need no materialization: the solver enforces
+///   them directly from `board_edges`.
+pub fn sync_graph_from_board(graph: &mut ProspectGraph) {
+    let nodes = graph.board_nodes.clone();
+    let edges = graph.board_edges.clone();
+
+    // Round-2 P1-3: mint backing graph objects for every source-less
+    // (or unrecognized-source) manual sticky, whatever its state.
+    for node in &nodes {
+        if !board_source_recognized(graph, node) && !node.text.trim().is_empty() {
+            board_mint_manual_node(graph, &node.id);
+            if let Some(fresh) = graph.board_nodes.iter().find(|n| n.id == node.id)
+                && let Some(src) = &fresh.source_ref
+            {
+                graph.board_synced_sources.insert(src.clone());
+            }
+        }
+    }
+
+    // Round-2 P1-2: once the board has been synced from the graph, the
+    // board is authoritative for deletions, text edits and edge
+    // removals. A fresh-board derivation tells us what each backing
+    // object looked like before the gesture.
+    if graph.board_initialized {
+        let mut derived_graph = graph.clone();
+        derived_graph.board_nodes.clear();
+        derived_graph.board_edges.clear();
+        sync_board_from_graph(&mut derived_graph);
+        let derived_by_source: BTreeMap<String, BoardNode> = derived_graph
+            .board_nodes
+            .iter()
+            .filter_map(|n| n.source_ref.clone().map(|s| (s, n.clone())))
+            .collect();
+        let derived_edges = derived_graph.board_edges.clone();
+        let current_sources: BTreeSet<String> = graph.board_nodes.iter().filter_map(|n| n.source_ref.clone()).collect();
+
+        // Sticky deletions: tracked sources whose note vanished.
+        let deleted_sources: Vec<String> = graph.board_synced_sources.iter().filter(|s| !current_sources.contains(*s)).cloned().collect();
+        for source in &deleted_sources {
+            if !source.starts_with("probe:") {
+                board_delete_source_backing(graph, source, derived_by_source.get(source));
+            }
+        }
+        let probe_idx = |s: &str| s.rsplit(':').next().and_then(|i| i.parse::<usize>().ok()).unwrap_or(0);
+        let mut probe_deleted: Vec<&String> = deleted_sources.iter().filter(|s| s.starts_with("probe:")).collect();
+        probe_deleted.sort_by_key(|a| std::cmp::Reverse(probe_idx(a)));
+        for source in probe_deleted {
+            board_delete_source_backing(graph, source, derived_by_source.get(source.as_str()));
+        }
+        graph.board_synced_sources.retain(|s| !deleted_sources.contains(s));
+
+        // Text/detail edits land on their backing objects in place.
+        let current_nodes = graph.board_nodes.clone();
+        for node in &current_nodes {
+            if let Some(src) = &node.source_ref {
+                if deleted_sources.contains(src) {
+                    continue;
+                }
+                if let Some(derived) = derived_by_source.get(src) {
+                    let derived_text = derived.text.clone();
+                    let derived_detail = derived.detail.clone();
+                    board_apply_text_edit(graph, node, &derived_text, &derived_detail);
+                }
+            }
+        }
+
+        // Edge removals: derived Join/Clash edges missing from the board.
+        let current_id_by_source: BTreeMap<String, String> = graph
+            .board_nodes
+            .iter()
+            .filter_map(|n| n.source_ref.clone().map(|s| (s, n.id.clone())))
+            .collect();
+        let derived_node_by_id: BTreeMap<String, BoardNode> = derived_graph.board_nodes.iter().map(|n| (n.id.clone(), n.clone())).collect();
+        for edge in &derived_edges {
+            match edge.kind {
+                BoardEdgeKind::Join => {
+                    let (Some(a_src), Some(b_src)) = (
+                        derived_node_by_id.get(&edge.a).and_then(|n| n.source_ref.clone()),
+                        derived_node_by_id.get(&edge.b).and_then(|n| n.source_ref.clone()),
+                    ) else { continue };
+                    let (Some(cur_a), Some(cur_b)) = (current_id_by_source.get(&a_src), current_id_by_source.get(&b_src)) else { continue };
+                    let present = graph.board_edges.iter().any(|e| e.kind == BoardEdgeKind::Join && e.a == *cur_a && e.b == *cur_b);
+                    if !present && let Some(mid) = b_src.strip_prefix("module:") {
+                        let parent_label = derived_node_by_id.get(&edge.a).map(|n| {
+                            n.source_ref
+                                .as_deref()
+                                .and_then(|s| s.strip_prefix("module:"))
+                                .and_then(|pmid| derived_graph.modules.iter().find(|m| m.id == pmid))
+                                .map(|m| m.name.clone())
+                                .unwrap_or_else(|| n.text.clone())
+                        });
+                        if let (Some(module), Some(label)) = (graph.modules.iter_mut().find(|m| m.id == mid), parent_label) {
+                            module.parent_ideas.retain(|p| slugify(p) != slugify(&label));
+                        }
+                    }
+                }
+                BoardEdgeKind::Clash => {
+                    let (Some(da), Some(db)) = (derived_node_by_id.get(&edge.a), derived_node_by_id.get(&edge.b)) else { continue };
+                    let (Some(a_src), Some(b_src)) = (da.source_ref.clone(), db.source_ref.clone()) else { continue };
+                    let (Some(cur_a), Some(cur_b)) = (current_id_by_source.get(&a_src), current_id_by_source.get(&b_src)) else { continue };
+                    let present = graph.board_edges.iter().any(|e| e.kind == BoardEdgeKind::Clash && ((e.a == *cur_a && e.b == *cur_b) || (e.a == *cur_b && e.b == *cur_a)));
+                    if !present
+                        && let (Some((da_dim, da_opt)), Some((db_dim, db_opt))) = (board_linked_option(&derived_graph, da), board_linked_option(&derived_graph, db))
+                    {
+                        if let Some(field) = &mut graph.morphology {
+                            field.incompatibilities.retain(|r| r.layer == ConsistencyLayer::Normative || !((r.dim_a == da_dim && r.opt_a == da_opt && r.dim_b == db_dim && r.opt_b == db_opt) || (r.dim_a == db_dim && r.opt_a == db_opt && r.dim_b == da_dim && r.opt_b == da_opt)));
+                        }
+                        graph.morphology_commitments.nogoods.retain(|ng| {
+                            ng.layer == ConsistencyLayer::Normative || !(ng.options.len() == 2 && ((ng.options[0].dimension == da_dim && ng.options[0].option == da_opt && ng.options[1].dimension == db_dim && ng.options[1].option == db_opt) || (ng.options[0].dimension == db_dim && ng.options[0].option == db_opt && ng.options[1].dimension == da_dim && ng.options[1].option == da_opt)))
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Need-edge rewiring reorders the ordered-check sequence:
+        // walk the board's chains (heads by original position).
+        {
+            let orig_index: BTreeMap<String, usize> = graph.ordered_checks.iter().enumerate().map(|(i, c)| (c.id.clone(), i)).collect();
+            let mut node_to_check: BTreeMap<String, String> = BTreeMap::new();
+            for n in &graph.board_nodes {
+                if let Some(cid) = n.source_ref.as_deref().and_then(|s| s.strip_prefix("ordered_check:"))
+                    && orig_index.contains_key(cid)
+                {
+                    node_to_check.insert(n.id.clone(), cid.to_string());
+                }
+            }
+            if !node_to_check.is_empty() {
+                let mut next: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                let mut indegree: BTreeMap<String, usize> = node_to_check.values().map(|c| (c.clone(), 0)).collect();
+                for e in &graph.board_edges {
+                    if e.kind != BoardEdgeKind::Need {
+                        continue;
+                    }
+                    if let (Some(a), Some(b)) = (node_to_check.get(&e.a), node_to_check.get(&e.b)) {
+                        next.entry(a.clone()).or_default().push(b.clone());
+                        *indegree.entry(b.clone()).or_insert(0) += 1;
+                    }
+                }
+                for v in next.values_mut() {
+                    v.sort_by_key(|c| orig_index.get(c).copied().unwrap_or(usize::MAX));
+                    v.dedup();
+                }
+                // Final fix 1: every Need edge disconnected — the
+                // sequence no longer exists. Clear `ordered_checks`
+                // and keep each sticky as a standalone warrant/spike
+                // check so the graph->board sync can never resurrect
+                // a Need edge between them.
+                let need_edge_count: usize = next.values().map(|v| v.len()).sum();
+                if need_edge_count == 0 && orig_index.len() >= 2 {
+                    let ordered_node_ids: Vec<String> = graph.board_nodes.iter().filter(|n| node_to_check.contains_key(&n.id)).map(|n| n.id.clone()).collect();
+                    for nid in &ordered_node_ids {
+                        board_convert_node_to_warrant_check(graph, nid);
+                    }
+                    graph.ordered_checks.clear();
+                    graph.board_synced_sources.retain(|s| !s.starts_with("ordered_check:"));
+                } else {
+                let mut heads: Vec<String> = indegree.iter().filter(|(_, d)| **d == 0).map(|(c, _)| c.clone()).collect();
+                heads.sort_by_key(|c| orig_index.get(c).copied().unwrap_or(usize::MAX));
+                let mut order: Vec<String> = Vec::new();
+                let mut visited: BTreeSet<String> = BTreeSet::new();
+                for head in heads {
+                    let mut cur = head;
+                    loop {
+                        if !visited.insert(cur.clone()) {
+                            break;
+                        }
+                        order.push(cur.clone());
+                        match next.get(&cur).and_then(|v| v.iter().find(|c| !visited.contains(*c)).cloned()) {
+                            Some(n) => cur = n,
+                            None => break,
+                        }
+                    }
+                }
+                let mut rest: Vec<String> = orig_index.keys().filter(|c| !visited.contains(*c)).cloned().collect();
+                rest.sort_by_key(|c| orig_index.get(c).copied().unwrap_or(usize::MAX));
+                order.extend(rest);
+                let current_order: Vec<String> = graph.ordered_checks.iter().map(|c| c.id.clone()).collect();
+                if order != current_order {
+                    let by_id: BTreeMap<String, OrderedCheck> = graph.ordered_checks.drain(..).map(|c| (c.id.clone(), c)).collect();
+                    let mut by_id = by_id;
+                    let mut reordered: Vec<OrderedCheck> = order.iter().filter_map(|id| by_id.remove(id)).collect();
+                    reordered.extend(by_id.into_values());
+                    graph.ordered_checks = reordered;
+                }
+                }
+            }
+        }
+    }
+
+    // Text edits on module-linked ideas rename the module + option.
+    for node in &nodes {
+        if node.kind != BoardNodeKind::Idea {
+            continue;
+        }
+        if let Some(module_id) = node.source_ref.as_deref().and_then(|s| s.strip_prefix("module:")) {
+            board_rename_module_idea(graph, module_id, &node.text);
+        }
+    }
+
+    // Idea states (Round-2 P1-1): a non-Lead sticky clears any stale
+    // lock on its linked option, so Lead -> Open/Park/Drop never snaps
+    // back, and Drop -> Lead/Open/Park removes the board-drop nogood
+    // (and the park marker when Open/Lead) in both directions.
+    for node in &graph.board_nodes.clone() {
+        if node.kind != BoardNodeKind::Idea {
+            continue;
+        }
+        let Some((dim, opt)) = board_linked_option(graph, node) else { continue };
+        // Gesture gating: only a state CHANGE since the last sync is a
+        // board gesture. A stale sticky snapshot must not undo a lock
+        // (or nogood) edited directly in the graph — sync_board_from_graph
+        // will re-derive the sticky from the graph instead. With no
+        // recorded state (fresh mint / legacy), fall back to comparing
+        // against the graph-implied state.
+        let gesture = match node.source_ref.as_deref().and_then(|s| graph.board_synced_states.get(s)) {
+            Some(previous) => *previous != node.state,
+            None => board_implied_state(graph, &dim, &opt) != node.state,
+        };
+        if !gesture {
+            continue;
+        }
+        match node.state {
+            BoardNodeState::Lead => {
+                board_remove_origin_nogoods(graph, &dim, &opt, &[BOARD_DROP_REASON_PREFIX, BOARD_PARK_REASON_PREFIX]);
+                graph.morphology_commitments.locked.insert(dim, opt);
+            }
+            BoardNodeState::Park => {
+                board_unlock_if_linked(graph, &dim, &opt);
+                board_upsert_origin_nogood(graph, &dim, &opt, ConsistencyLayer::Normative, format!("{BOARD_PARK_REASON_PREFIX}: {}", node.text.trim()));
+            }
+            BoardNodeState::Drop => {
+                board_unlock_if_linked(graph, &dim, &opt);
+                board_upsert_origin_nogood(graph, &dim, &opt, ConsistencyLayer::Empirical, format!("{BOARD_DROP_REASON_PREFIX}: {}", node.text.trim()));
+            }
+            BoardNodeState::Open => {
+                board_unlock_if_linked(graph, &dim, &opt);
+                board_remove_origin_nogoods(graph, &dim, &opt, &[BOARD_DROP_REASON_PREFIX, BOARD_PARK_REASON_PREFIX]);
+            }
+        }
+    }
+
+    // Join edges extend the combined module's parent lineage.
+    let nodes = graph.board_nodes.clone();
+    for edge in &edges {
+        if edge.kind != BoardEdgeKind::Join {
+            continue;
+        }
+        let (Some(parent), Some(combined)) = (nodes.iter().find(|n| n.id == edge.a), nodes.iter().find(|n| n.id == edge.b)) else { continue };
+        let Some(module_id) = combined.source_ref.as_deref().and_then(|s| s.strip_prefix("module:")) else { continue };
+        let parent_label = parent.source_ref.as_deref().and_then(|s| s.strip_prefix("module:")).and_then(|mid| graph.modules.iter().find(|m| m.id == mid)).map(|m| m.name.clone()).unwrap_or_else(|| parent.text.trim().to_string());
+        if let Some(module) = graph.modules.iter_mut().find(|m| m.id == module_id)
+            && !parent_label.is_empty()
+            && !module.parent_ideas.contains(&parent_label)
+        {
+            module.parent_ideas.push(parent_label);
+        }
+    }
+    // Record the just-applied board states so a repeated sync (e.g.
+    // graph_from_value followed by post_analyze) is not mistaken for
+    // a fresh gesture, while the next real gesture still registers.
+    for node in &graph.board_nodes {
+        if let Some(src) = &node.source_ref {
+            graph.board_synced_states.insert(src.clone(), node.state);
+        }
+    }
 }
 
 /// Deterministically translate flat [`AtomicFacts`] into a [`GraphDiff`]
@@ -3618,6 +5225,8 @@ fn apply_graph_diff_inner(graph: &mut ProspectGraph, raw: &GraphDiff, turn0: boo
         summary.push(format!("temporal_link+ {} [{:.1},{:.1}]", l.id, l.lower, l.upper));
     }
     for note in &diff.notes { if !note.trim().is_empty() { summary.push(format!("note: {}", truncate(note, 200))); } }
+    // Task 3: keep the spatial board in lock-step with the chat graph.
+    sync_board_from_graph(graph);
     summary
 }
 
@@ -3717,6 +5326,9 @@ pub fn apply_diff(state: &mut ElicitationSessionState, diff: &GraphDiff) -> Vec<
         if let Some(existing) = state.candidate_probes.iter_mut().find(|x| x.id == probe.id) { *existing = probe.clone(); } else { state.candidate_probes.push(probe.clone()); }
         summary.push(format!("probe_candidate+ {} ({})", probe.id, probe.kind.slug()));
     }
+    // Task 3: re-sync after session-level confirmations (user-stated
+    // scenarios/borders confirmed above may newly become Rule notes).
+    sync_board_from_graph(&mut state.graph);
     summary
 }
 
@@ -3742,7 +5354,7 @@ pub fn seed_session_graph(pack: Option<&DomainPack>, domain_id: &str, goal: &str
         domain_id: domain, vision_statement: goal.trim().to_string(), non_goals: vec![],
         phase: WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![],
         resource_borders: borders, morphology: None,
-        morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
+        morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
     }
 }
 
@@ -5549,6 +7161,9 @@ pub fn apply_turn(state: &mut ElicitationSessionState, answer: &str, mut diff: G
         probe_id: pending.as_ref().map(|p| p.id.clone()), probe_ids: bundle_ids, probe_kind: pending.as_ref().map(|p| p.kind),
         observation_answer: observation, diff_summary: summary, diagnostics_summary: vec![], recommended_probe_id: None,
     });
+    // Task 3: the recorded answer (probe history, narrowing locks,
+    // ordered checks) lands on the spatial board before diagnostics.
+    sync_board_from_graph(&mut state.graph);
     let selection = refresh_session(state);
     if let Some(last) = state.turn_history.last_mut() {
         last.recommended_probe_id = selection.probe.as_ref().map(|p| p.id.clone());
@@ -5619,12 +7234,12 @@ mod tests {
                 TemporalLink { id: "jig".to_string(), source_event: "order".to_string(), target_event: "lock_jig".to_string(), lower: 5.0, upper: 30.0, kind: LinkKind::Requirement },
                 TemporalLink { id: "sync".to_string(), source_event: "lock_jig".to_string(), target_event: "arrive".to_string(), lower: -6.0, upper: 8.0, kind: LinkKind::Requirement },
             ],
-            scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
+            scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
         }
     }
 
     fn empty_graph() -> ProspectGraph {
-        ProspectGraph { id: "empty".to_string(), title: "Empty".to_string(), domain_id: "general".to_string(), vision_statement: String::new(), non_goals: vec![], phase: WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: MorphologyCommitments::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default()  }
+        ProspectGraph { id: "empty".to_string(), title: "Empty".to_string(), domain_id: "general".to_string(), vision_statement: String::new(), non_goals: vec![], phase: WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: MorphologyCommitments::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default()  }
     }
 
     fn hyp_of(id: &str, plan: &str) -> EigHypothesis {
@@ -7558,5 +9173,501 @@ mod tests {
         assert_eq!(modern.strength, None);
         let text = toml::to_string(&modern).expect("serialize");
         assert!(!text.contains("strength"), "None strength omitted on serialize: {text}");
+    }
+
+    // ---- Task 3 board sync ---------------------------------------------------
+
+    fn board_test_graph() -> ProspectGraph {
+        let mut g = empty_graph();
+        g.title = "Board test".to_string();
+        g.morphology = Some(MorphologicalField {
+            dimensions: vec![MorphologicalDimension {
+                id: "archetype".to_string(),
+                label: "Archetype".to_string(),
+                options: vec!["Alpha idea".to_string(), "Beta idea".to_string(), "Gamma idea".to_string()],
+            }],
+            incompatibilities: vec![],
+        });
+        for (id, name, desc) in [
+            ("arch-alpha_idea", "Alpha idea", "first sketch"),
+            ("arch-beta_idea", "Beta idea", "second sketch"),
+            ("arch-gamma_idea", "Gamma idea", "third sketch"),
+        ] {
+            g.modules.push(Module {
+                id: id.to_string(),
+                name: name.to_string(),
+                purpose: format!("{name} :: {desc}"),
+                aggregate_summary: String::new(),
+                phase: WorkspacePhase::PossibilitySpace,
+                decisions: vec![],
+                arguments: vec![],
+                resource_draws: BTreeMap::new(),
+                parent_ideas: vec![],
+            });
+        }
+        g.resource_borders = vec![
+            ResourceBorder { id: "budget_usd".to_string(), label: "Budget <= 500 USD".to_string(), ceiling: 500.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None, provisional: false },
+            ResourceBorder { id: "schedule_days".to_string(), label: "Deadline <= 30 days".to_string(), ceiling: 30.0, unit: "days".to_string(), hard_limit: true, stretch_ceiling: None, provisional: false },
+        ];
+        g.declined_border_ids.insert("schedule_days".to_string());
+        g
+    }
+
+    fn board_node_by_text<'a>(g: &'a ProspectGraph, text: &str) -> &'a BoardNode {
+        g.board_nodes.iter().find(|n| n.text == text).unwrap_or_else(|| panic!("no board node {text:?} in {:?}", g.board_nodes.iter().map(|n| &n.text).collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn sync_board_from_graph_makes_three_ideas_on_a_grid() {
+        let mut g = board_test_graph();
+        sync_board_from_graph(&mut g);
+        let ideas: Vec<&BoardNode> = g.board_nodes.iter().filter(|n| n.kind == BoardNodeKind::Idea).collect();
+        assert_eq!(ideas.len(), 3, "{:?}", g.board_nodes);
+        // Non-overlapping auto-layout.
+        for pair in ideas.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert!((a.x - b.x).abs() >= 264.0 || (a.y - b.y).abs() >= 180.0, "overlapping ideas: {a:?} {b:?}");
+        }
+        assert_eq!(board_node_by_text(&g, "Alpha idea").detail, "first sketch");
+    }
+
+    #[test]
+    fn combine_ideas_preserves_parent_coordinates_and_makes_join_edges() {
+        let mut g = board_test_graph();
+        sync_board_from_graph(&mut g);
+        let beta_pos = (board_node_by_text(&g, "Beta idea").x, board_node_by_text(&g, "Beta idea").y);
+        // Manual board gestures: drag + edit + park Alpha.
+        {
+            let alpha = g.board_nodes.iter_mut().find(|n| n.text == "Alpha idea").expect("alpha");
+            alpha.x = 999.0;
+            alpha.y = 777.0;
+            alpha.text = "Alpha idea (edited)".to_string();
+            alpha.state = BoardNodeState::Park;
+        }
+        combine_ideas(&mut g, &["Alpha idea", "Beta idea"], "Alpha Beta idea", "merged sketch");
+        let alpha = board_node_by_text(&g, "Alpha idea (edited)");
+        assert_eq!((alpha.x, alpha.y), (999.0, 777.0), "parent coordinates preserved");
+        assert_eq!(alpha.state, BoardNodeState::Park, "manual Park preserved");
+        let beta = board_node_by_text(&g, "Beta idea");
+        assert_eq!((beta.x, beta.y), beta_pos, "beta coordinates preserved");
+        let merged = board_node_by_text(&g, "Alpha Beta idea");
+        for parent_text in ["Alpha idea (edited)", "Beta idea"] {
+            let parent = board_node_by_text(&g, parent_text);
+            assert!(g.board_edges.iter().any(|e| e.a == parent.id && e.b == merged.id && e.kind == BoardEdgeKind::Join), "Join {parent_text} -> merged missing: {:?}", g.board_edges);
+        }
+    }
+
+    #[test]
+    fn factual_unknown_answer_becomes_a_check_card() {
+        let mut g = board_test_graph();
+        g.probe_history.push(ProbeResponse {
+            probe_id: "p_unknown".to_string(),
+            target_node_ids: vec![],
+            choice: ExpandedChoice::FreeformResponse,
+            strength: None,
+            depends_condition: Some("I am not sure whether archives exist".to_string()),
+            spike_question: None,
+            bucket_allocation: None,
+            notes: "I am not sure whether archives exist".to_string(),
+        });
+        g.probe_history.push(ProbeResponse {
+            probe_id: "p_spike".to_string(),
+            target_node_ids: vec![],
+            choice: ExpandedChoice::DeferToSpike,
+            strength: None,
+            depends_condition: None,
+            spike_question: Some("Check whether archive holdings exist".to_string()),
+            bucket_allocation: None,
+            notes: "DeferToSpike".to_string(),
+        });
+        sync_board_from_graph(&mut g);
+        assert!(g.board_nodes.iter().any(|n| n.kind == BoardNodeKind::Check && n.text.contains("archives exist")), "uncertain answer must become a Check: {:?}", g.board_nodes);
+        assert!(g.board_nodes.iter().any(|n| n.kind == BoardNodeKind::Check && n.text.contains("archive holdings")), "DeferToSpike must become a Check: {:?}", g.board_nodes);
+    }
+
+    #[test]
+    fn apply_turn_uncertain_answer_lands_on_board_as_check() {
+        let mut state = ElicitationSessionState::new(board_test_graph(), "goal");
+        state.hypotheses = vec![hyp_of("h1", "archetype=Alpha idea")];
+        let card = base_probe("p_board".to_string(), ElicitationMoveKind::SpaceSplitter, "Which idea?" .to_string(), "r".to_string(), "Alpha idea", "Beta idea", vec![], Some("archetype".to_string()), 1.0, vec![], BTreeMap::new());
+        state.pending_probe = Some(card.clone());
+        state.pending_probe_bundle = vec![card];
+        apply_turn(&mut state, "I am not sure whether archives exist", GraphDiff::default());
+        assert!(state.graph.board_nodes.iter().any(|n| n.kind == BoardNodeKind::Check && n.text.contains("archives")), "apply_turn must sync the board: {:?}", state.graph.board_nodes);
+    }
+
+    #[test]
+    fn declined_border_never_becomes_a_rule_card() {
+        let mut g = board_test_graph();
+        sync_board_from_graph(&mut g);
+        assert!(g.board_nodes.iter().any(|n| n.kind == BoardNodeKind::Rule && n.text.contains("500")), "confirmed budget is a Rule: {:?}", g.board_nodes);
+        assert!(!g.board_nodes.iter().any(|n| n.kind == BoardNodeKind::Rule && n.text.contains("30 days")), "declined border must not appear: {:?}", g.board_nodes);
+        // Even if a declined border lingers in the list, re-sync prunes it.
+        g.declined_border_ids.remove("schedule_days");
+        sync_board_from_graph(&mut g);
+        assert!(g.board_nodes.iter().any(|n| n.kind == BoardNodeKind::Rule && n.text.contains("30 days")), "un-declined border becomes a Rule");
+        g.declined_border_ids.insert("schedule_days".to_string());
+        sync_board_from_graph(&mut g);
+        assert!(!g.board_nodes.iter().any(|n| n.kind == BoardNodeKind::Rule && n.text.contains("30 days")), "re-declined border is pruned: {:?}", g.board_nodes);
+    }
+
+    #[test]
+    fn sync_graph_from_board_lead_locks_park_stays_soft_drop_excludes() {
+        let mut g = board_test_graph();
+        sync_board_from_graph(&mut g);
+        for (text, state) in [("Alpha idea", BoardNodeState::Lead), ("Beta idea", BoardNodeState::Park), ("Gamma idea", BoardNodeState::Drop)] {
+            g.board_nodes.iter_mut().find(|n| n.text == text).expect(text).state = state;
+        }
+        sync_graph_from_board(&mut g);
+        assert_eq!(g.morphology_commitments.locked.get("archetype"), Some(&"Alpha idea".to_string()));
+        let nogoods_for = |graph: &ProspectGraph, opt: &str| {
+            graph.morphology_commitments.nogoods.iter().filter(|ng| ng.options.len() == 1 && ng.options[0].option == opt).map(|ng| (ng.layer, ng.reason.clone())).collect::<Vec<_>>()
+        };
+        assert!(nogoods_for(&g, "Alpha idea").is_empty(), "Lead emits no exclusions: {:?}", nogoods_for(&g, "Alpha idea"));
+        assert!(nogoods_for(&g, "Beta idea").iter().all(|(layer, _)| *layer == ConsistencyLayer::Normative), "Park is soft only: {:?}", nogoods_for(&g, "Beta idea"));
+        assert!(nogoods_for(&g, "Gamma idea").iter().any(|(layer, reason)| *layer == ConsistencyLayer::Empirical && reason.starts_with("Ruled out on the board")), "Drop excludes: {:?}", nogoods_for(&g, "Gamma idea"));
+        // Reopening Gamma removes exactly the board-origin exclusion.
+        g.board_nodes.iter_mut().find(|n| n.text == "Gamma idea").expect("gamma").state = BoardNodeState::Open;
+        sync_graph_from_board(&mut g);
+        assert!(nogoods_for(&g, "Gamma idea").is_empty(), "reopened board exclusion removed: {:?}", nogoods_for(&g, "Gamma idea"));
+    }
+
+    #[test]
+    fn ordered_checks_chain_with_need_edges_on_board() {
+        let mut g = board_test_graph();
+        g.ordered_checks = vec![
+            OrderedCheck { id: "step_one".to_string(), label: "Permute matched junctions".to_string(), rationale: String::new(), requires_options: vec![], incompatible_options: vec![] },
+            OrderedCheck { id: "step_two".to_string(), label: "Shuffle history".to_string(), rationale: "second".to_string(), requires_options: vec![], incompatible_options: vec![] },
+        ];
+        sync_board_from_graph(&mut g);
+        let s1 = board_node_by_text(&g, "Permute matched junctions");
+        let s2 = board_node_by_text(&g, "Shuffle history");
+        assert_eq!(s1.kind, BoardNodeKind::Check);
+        assert!(g.board_edges.iter().any(|e| e.a == s1.id && e.b == s2.id && e.kind == BoardEdgeKind::Need), "step1 -> step2 Need missing: {:?}", g.board_edges);
+    }
+
+    // ---- Task 3 Round-2 regression tests --------------------------------------
+
+    fn set_board_state(g: &mut ProspectGraph, text: &str, state: BoardNodeState) {
+        g.board_nodes.iter_mut().find(|n| n.text == text).unwrap_or_else(|| panic!("no node {text}")).state = state;
+    }
+
+    #[test]
+    fn round2_lead_to_open_park_drop_clears_lock_and_restores_cleanly() {
+        let mut g = board_test_graph();
+        sync_board_from_graph(&mut g);
+        let locked = |g: &ProspectGraph| g.morphology_commitments.locked.get("archetype").cloned();
+        let board_nogoods = |g: &ProspectGraph, opt: &str| g.morphology_commitments.nogoods.iter().filter(|ng| ng.options.len() == 1 && ng.options[0].option == opt && (ng.reason.starts_with("Ruled out on the board") || ng.reason.starts_with("Set aside on the board"))).count();
+        set_board_state(&mut g, "Alpha idea", BoardNodeState::Lead);
+        sync_graph_from_board(&mut g);
+        assert_eq!(locked(&g).as_deref(), Some("Alpha idea"));
+        // Lead -> Open: lock cleared, and the board sync must not snap back.
+        set_board_state(&mut g, "Alpha idea", BoardNodeState::Open);
+        sync_graph_from_board(&mut g);
+        assert_eq!(locked(&g), None, "Open must clear the stale lock");
+        sync_board_from_graph(&mut g);
+        assert_eq!(board_node_by_text(&g, "Alpha idea").state, BoardNodeState::Open, "Open must not snap back to Lead");
+        // Lead -> Drop: lock cleared (no false self-conflict), nogood added.
+        set_board_state(&mut g, "Alpha idea", BoardNodeState::Lead);
+        sync_graph_from_board(&mut g);
+        assert_eq!(locked(&g).as_deref(), Some("Alpha idea"));
+        set_board_state(&mut g, "Alpha idea", BoardNodeState::Drop);
+        sync_graph_from_board(&mut g);
+        assert_eq!(locked(&g), None, "Drop must clear the lock");
+        assert_eq!(board_nogoods(&g, "Alpha idea"), 1, "Drop adds exactly its nogood");
+        // Drop -> Lead: nogood removed, lock restored.
+        set_board_state(&mut g, "Alpha idea", BoardNodeState::Lead);
+        sync_graph_from_board(&mut g);
+        assert_eq!(locked(&g).as_deref(), Some("Alpha idea"));
+        assert_eq!(board_nogoods(&g, "Alpha idea"), 0, "Choose must remove the board-drop nogood");
+        // Lead -> Park: lock cleared, soft marker only. Park -> Open cleans both.
+        set_board_state(&mut g, "Alpha idea", BoardNodeState::Park);
+        sync_graph_from_board(&mut g);
+        assert_eq!(locked(&g), None);
+        assert_eq!(board_nogoods(&g, "Alpha idea"), 1);
+        set_board_state(&mut g, "Alpha idea", BoardNodeState::Open);
+        sync_graph_from_board(&mut g);
+        assert_eq!(board_nogoods(&g, "Alpha idea"), 0, "Reopen must remove park/drop markers");
+    }
+
+    #[test]
+    fn round2_stale_board_snapshot_does_not_undo_graph_lock() {
+        // A board snapshot that has NOT changed since the last sync is
+        // not a gesture: a lock edited directly in the graph (e.g. a
+        // stateless /api/analyze preview candidate) must survive
+        // sync_graph_from_board, and the board then re-derives from it.
+        let mut g = board_test_graph();
+        sync_board_from_graph(&mut g);
+        g.morphology_commitments.locked.insert("archetype".to_string(), "Alpha idea".to_string());
+        g.morphology_commitments.nogoods.push(NaryIncompatibility { options: vec![ChoiceRef { dimension: "archetype".to_string(), option: "Alpha idea".to_string() }], layer: ConsistencyLayer::Empirical, reason: "preview-only elimination".to_string() });
+        sync_graph_from_board(&mut g);
+        assert_eq!(g.morphology_commitments.locked.get("archetype").map(String::as_str), Some("Alpha idea"), "stale Open sticky must not unlock");
+        sync_board_from_graph(&mut g);
+        assert_eq!(board_node_by_text(&g, "Alpha idea").state, BoardNodeState::Drop);
+        sync_graph_from_board(&mut g);
+        assert_eq!(g.morphology_commitments.locked.get("archetype").map(String::as_str), Some("Alpha idea"));
+        assert_eq!(g.morphology_commitments.nogoods.iter().filter(|ng| ng.options.len() == 1 && ng.options[0].option == "Alpha idea").count(), 1, "no duplicate board nogood minted");
+    }
+
+    #[test]
+    fn round2_deleted_stickies_remove_backings_and_never_resurrect() {
+        let mut g = board_test_graph();
+        sync_board_from_graph(&mut g);
+        // Deleting a locked idea removes module + option + lock.
+        g.morphology_commitments.locked.insert("archetype".to_string(), "Beta idea".to_string());
+        sync_board_from_graph(&mut g);
+        assert_eq!(board_node_by_text(&g, "Beta idea").state, BoardNodeState::Lead);
+        g.board_nodes.retain(|n| n.text != "Beta idea");
+        sync_graph_from_board(&mut g);
+        assert!(!g.modules.iter().any(|m| m.id == "arch-beta_idea"), "module backing deleted");
+        assert!(!g.morphology.as_ref().expect("morph").dimensions.iter().any(|d| d.options.iter().any(|o| o == "Beta idea")), "archetype option deleted");
+        assert!(!g.morphology_commitments.locked.contains_key("archetype"), "lock cleaned");
+        sync_board_from_graph(&mut g);
+        assert!(!g.board_nodes.iter().any(|n| n.text.contains("Beta")), "deleted idea never resurrects: {:?}", g.board_nodes.iter().map(|n| &n.text).collect::<Vec<_>>());
+        // Deleting a border rule declines the border.
+        g.board_nodes.retain(|n| !(n.source_ref.as_deref() == Some("border:budget_usd")));
+        sync_graph_from_board(&mut g);
+        assert!(!g.resource_borders.iter().any(|b| b.id == "budget_usd"), "border backing deleted");
+        assert!(g.declined_border_ids.contains("budget_usd"), "deleted border declined");
+        sync_board_from_graph(&mut g);
+        assert!(!g.board_nodes.iter().any(|n| n.text.contains("500")), "deleted rule never resurrects");
+        // Deleting an ordered-check sticky removes the step.
+        g.ordered_checks = vec![
+            OrderedCheck { id: "step_a".to_string(), label: "Step A".to_string(), rationale: String::new(), requires_options: vec![], incompatible_options: vec![] },
+            OrderedCheck { id: "step_b".to_string(), label: "Step B".to_string(), rationale: String::new(), requires_options: vec![], incompatible_options: vec![] },
+        ];
+        sync_board_from_graph(&mut g);
+        g.board_nodes.retain(|n| n.text != "Step B");
+        sync_graph_from_board(&mut g);
+        assert_eq!(g.ordered_checks.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["step_a"]);
+        sync_board_from_graph(&mut g);
+        assert!(!g.board_nodes.iter().any(|n| n.text == "Step B"), "deleted check never resurrects");
+        // Deleting a non-goal rule removes the non-goal.
+        g.non_goals.push("No smoking anywhere".to_string());
+        sync_board_from_graph(&mut g);
+        assert!(g.board_nodes.iter().any(|n| n.text == "No smoking anywhere"));
+        g.board_nodes.retain(|n| n.text != "No smoking anywhere");
+        sync_graph_from_board(&mut g);
+        assert!(!g.non_goals.iter().any(|ng| ng == "No smoking anywhere"));
+        sync_board_from_graph(&mut g);
+        assert!(!g.board_nodes.iter().any(|n| n.text == "No smoking anywhere"));
+    }
+
+    #[test]
+    fn round2_text_and_detail_edits_update_backings_in_place() {
+        let mut g = board_test_graph();
+        g.ordered_checks = vec![OrderedCheck { id: "step_a".to_string(), label: "Step A".to_string(), rationale: "first".to_string(), requires_options: vec![], incompatible_options: vec![] }];
+        sync_board_from_graph(&mut g);
+        {
+            let alpha = g.board_nodes.iter_mut().find(|n| n.text == "Alpha idea").expect("alpha");
+            alpha.text = "Alpha renamed".to_string();
+            alpha.detail = "new detail".to_string();
+        }
+        sync_graph_from_board(&mut g);
+        let module = g.modules.iter().find(|m| m.id == "arch-alpha_idea").expect("alpha module");
+        assert_eq!(module.name, "Alpha renamed");
+        assert!(module.purpose.contains("new detail"), "purpose updated: {}", module.purpose);
+        let arch = g.morphology.as_ref().expect("morph").dimensions.iter().find(|d| d.id == "archetype").expect("arch dim");
+        assert!(arch.options.iter().any(|o| o == "Alpha renamed") && !arch.options.iter().any(|o| o == "Alpha idea"), "no stale option: {:?}", arch.options);
+        // Rule text edit updates the border label.
+        {
+            let rule = g.board_nodes.iter_mut().find(|n| n.source_ref.as_deref() == Some("border:budget_usd")).expect("budget rule");
+            rule.text = "Budget cap revised".to_string();
+        }
+        sync_graph_from_board(&mut g);
+        assert_eq!(g.resource_borders.iter().find(|b| b.id == "budget_usd").expect("border").label, "Budget cap revised");
+        // Ordered-check label edit updates the step in place (no duplicate).
+        {
+            let step = g.board_nodes.iter_mut().find(|n| n.text == "Step A").expect("step node");
+            step.text = "Step edited".to_string();
+            step.detail = "edited rationale".to_string();
+        }
+        sync_graph_from_board(&mut g);
+        assert_eq!(g.ordered_checks.len(), 1);
+        assert_eq!(g.ordered_checks[0].label, "Step edited");
+        assert_eq!(g.ordered_checks[0].rationale, "edited rationale");
+    }
+
+    #[test]
+    fn round2_edge_removals_and_need_reordering_update_graph() {
+        let mut g = board_test_graph();
+        if let Some(field) = &mut g.morphology {
+            field.incompatibilities.push(CrossConsistencyRule { dim_a: "archetype".to_string(), opt_a: "Alpha idea".to_string(), dim_b: "archetype".to_string(), opt_b: "Beta idea".to_string(), layer: ConsistencyLayer::Empirical, reason: "alpha and beta clash".to_string() });
+        }
+        sync_board_from_graph(&mut g);
+        assert!(g.board_edges.iter().any(|e| e.kind == BoardEdgeKind::Clash), "clash derived: {:?}", g.board_edges);
+        combine_ideas(&mut g, &["Alpha idea", "Beta idea"], "Alpha Beta idea", "merged sketch");
+        let alpha_id = board_node_by_text(&g, "Alpha idea").id.clone();
+        let merged_id = board_node_by_text(&g, "Alpha Beta idea").id.clone();
+        g.board_edges.retain(|e| e.kind != BoardEdgeKind::Clash && !(e.kind == BoardEdgeKind::Join && e.a == alpha_id && e.b == merged_id));
+        sync_graph_from_board(&mut g);
+        assert!(g.morphology.as_ref().expect("morph").incompatibilities.is_empty(), "removed Clash removes its rule");
+        let merged = g.modules.iter().find(|m| m.name == "Alpha Beta idea").expect("merged");
+        assert!(!merged.parent_ideas.iter().any(|p| p == "Alpha idea"), "removed Join clears parent: {:?}", merged.parent_ideas);
+        assert!(merged.parent_ideas.iter().any(|p| p == "Beta idea"), "kept Join remains: {:?}", merged.parent_ideas);
+        // Need rewiring reorders ordered_checks.
+        let mut g2 = board_test_graph();
+        g2.ordered_checks = ["step_a", "step_b", "step_c"].iter().map(|id| OrderedCheck { id: id.to_string(), label: format!("{} label", id.replace('_', " ")), rationale: String::new(), requires_options: vec![], incompatible_options: vec![] }).collect();
+        sync_board_from_graph(&mut g2);
+        let id_of = |g: &ProspectGraph, label: &str| board_node_by_text(g, label).id.clone();
+        let (a, b, c) = (id_of(&g2, "step a label"), id_of(&g2, "step b label"), id_of(&g2, "step c label"));
+        g2.board_edges.retain(|e| e.kind != BoardEdgeKind::Need);
+        g2.board_edges.push(BoardEdge { a: b.clone(), b: a.clone(), kind: BoardEdgeKind::Need });
+        g2.board_edges.push(BoardEdge { a: a.clone(), b: c.clone(), kind: BoardEdgeKind::Need });
+        sync_graph_from_board(&mut g2);
+        assert_eq!(g2.ordered_checks.iter().map(|chk| chk.id.as_str()).collect::<Vec<_>>(), vec!["step_b", "step_a", "step_c"], "Need rewiring reorders the sequence");
+    }
+
+    #[test]
+    fn round2_manual_stickies_mint_backing_graph_objects() {
+        let mut g = board_test_graph();
+        let manual = |id: &str, kind: BoardNodeKind, state: BoardNodeState, text: &str, detail: &str| BoardNode {
+            id: id.to_string(), kind, state, text: text.to_string(), detail: detail.to_string(), x: 0.0, y: 0.0, source_ref: None,
+        };
+        g.board_nodes.push(manual("manual-idea", BoardNodeKind::Idea, BoardNodeState::Lead, "Manual idea", "manual detail"));
+        g.board_nodes.push(manual("manual-rule", BoardNodeKind::Rule, BoardNodeState::Open, "Manual rule <= 250 USD HARD", ""));
+        g.board_nodes.push(manual("manual-check", BoardNodeKind::Check, BoardNodeState::Open, "Manual check", "look it up"));
+        g.board_nodes.push(manual("manual-fact", BoardNodeKind::Fact, BoardNodeState::Open, "Manual fact", "lab result"));
+        sync_graph_from_board(&mut g);
+        // Idea -> arch module + archetype option (+ Lead lock).
+        assert!(g.modules.iter().any(|m| m.id == "arch-manual_idea" && m.name == "Manual idea"), "manual idea module minted: {:?}", g.modules.iter().map(|m| &m.id).collect::<Vec<_>>());
+        assert!(g.morphology.as_ref().expect("morph").dimensions.iter().any(|d| d.id == "archetype" && d.options.iter().any(|o| o == "Manual idea")));
+        assert_eq!(g.morphology_commitments.locked.get("archetype").map(String::as_str), Some("Manual idea"));
+        // Rule -> non_goal + veto scenario + numeric border.
+        assert!(g.non_goals.iter().any(|ng| ng == "Manual rule <= 250 USD HARD"));
+        assert!(g.scenarios.iter().any(|s| s.stimulus == "Manual rule <= 250 USD HARD" && s.is_veto_invariant));
+        let border = g.resource_borders.iter().find(|b| b.label == "Manual rule <= 250 USD HARD").expect("minted border");
+        assert_eq!(border.ceiling, 250.0);
+        assert_eq!(border.unit, "USD");
+        assert!(!border.provisional);
+        // Check -> warrant/spike argument; Fact -> grounded argument.
+        let warrants = g.modules.iter().find(|m| m.id == "warrants_and_spikes").expect("warrants module");
+        let check_arg = warrants.arguments.iter().find(|a| a.claim == "Manual check").expect("check argument");
+        assert_eq!(check_arg.warrant, "look it up");
+        let fact_arg = warrants.arguments.iter().find(|a| a.claim == "Manual fact").expect("fact argument");
+        assert_eq!(fact_arg.grounds, vec!["lab result".to_string()]);
+        // Every manual sticky adopted a canonical source_ref.
+        for (id, prefix) in [("manual-idea", "module:"), ("manual-rule", "non_goal:"), ("manual-check", "warrant:"), ("manual-fact", "argument:")] {
+            let node = g.board_nodes.iter().find(|n| n.id == id).expect(id);
+            assert!(node.source_ref.as_deref().is_some_and(|s| s.starts_with(prefix)), "{id} source: {:?}", node.source_ref);
+        }
+        // And a board re-sync must not duplicate any of them.
+        sync_board_from_graph(&mut g);
+        for text in ["Manual idea", "Manual rule <= 250 USD HARD", "Manual check", "Manual fact"] {
+            assert_eq!(g.board_nodes.iter().filter(|n| n.text == text).count(), 1, "exactly one sticky for {text}: {:?}", g.board_nodes.iter().map(|n| &n.text).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn final_need_disconnect_clears_ordered_checks_keeps_warrant_checks() {
+        let mut g = board_test_graph();
+        g.ordered_checks = vec![
+            OrderedCheck { id: "step_a".to_string(), label: "Step A".to_string(), rationale: "first".to_string(), requires_options: vec![], incompatible_options: vec![] },
+            OrderedCheck { id: "step_b".to_string(), label: "Step B".to_string(), rationale: "second".to_string(), requires_options: vec![], incompatible_options: vec![] },
+        ];
+        sync_board_from_graph(&mut g);
+        assert!(g.board_edges.iter().any(|e| e.kind == BoardEdgeKind::Need));
+        g.board_edges.retain(|e| e.kind != BoardEdgeKind::Need);
+        sync_graph_from_board(&mut g);
+        assert!(g.ordered_checks.is_empty(), "disconnected sequence cleared: {:?}", g.ordered_checks);
+        for label in ["Step A", "Step B"] {
+            let node = board_node_by_text(&g, label);
+            assert_eq!(node.kind, BoardNodeKind::Check);
+            assert!(node.source_ref.as_deref().is_some_and(|s| s.starts_with("warrant:")), "{label} converted to standalone warrant check: {:?}", node.source_ref);
+        }
+        let warrants = g.modules.iter().find(|m| m.id == "warrants_and_spikes").expect("warrants module");
+        assert!(warrants.arguments.iter().any(|a| a.claim == "Step A"));
+        assert!(warrants.arguments.iter().any(|a| a.claim == "Step B"));
+        // The graph->board sync must never resurrect the Need edge.
+        sync_board_from_graph(&mut g);
+        assert!(g.ordered_checks.is_empty());
+        assert!(!g.board_edges.iter().any(|e| e.kind == BoardEdgeKind::Need), "Need edge resurrects: {:?}", g.board_edges);
+        assert_eq!(g.board_nodes.iter().filter(|n| n.text == "Step A").count(), 1);
+        assert_eq!(g.board_nodes.iter().filter(|n| n.text == "Step B").count(), 1);
+    }
+
+    #[test]
+    fn final_rule_and_archetype_renames_preserve_sticky_identity() {
+        // Rule backed by a non_goal: renaming the text must carry the
+        // slug-embedded source_ref along, preserving everything else.
+        let mut g = board_test_graph();
+        g.non_goals.push("No peanuts anywhere".to_string());
+        sync_board_from_graph(&mut g);
+        let rule_id = board_node_by_text(&g, "No peanuts anywhere").id.clone();
+        let alpha_id = board_node_by_text(&g, "Alpha idea").id.clone();
+        {
+            let rule = g.board_nodes.iter_mut().find(|n| n.id == rule_id).expect("rule");
+            rule.state = BoardNodeState::Park;
+            rule.detail = "because allergy".to_string();
+            rule.x = 555.0;
+            rule.y = 666.0;
+            rule.text = "No peanuts at all".to_string();
+        }
+        g.board_edges.push(BoardEdge { a: rule_id.clone(), b: alpha_id, kind: BoardEdgeKind::Clash });
+        sync_graph_from_board(&mut g);
+        assert!(g.non_goals.iter().any(|ng| ng == "No peanuts at all") && !g.non_goals.iter().any(|ng| ng == "No peanuts anywhere"), "non_goal renamed: {:?}", g.non_goals);
+        let renamed = g.board_nodes.iter().find(|n| n.id == rule_id).expect("same sticky id");
+        assert_eq!(renamed.state, BoardNodeState::Park);
+        assert_eq!(renamed.detail, "because allergy");
+        assert_eq!((renamed.x, renamed.y), (555.0, 666.0));
+        assert_eq!(renamed.source_ref.as_deref(), Some("non_goal:no_peanuts_at_all"));
+        sync_board_from_graph(&mut g);
+        assert_eq!(g.board_nodes.iter().filter(|n| n.text == "No peanuts at all").count(), 1, "no fresh duplicate rule spawned");
+        let kept = g.board_nodes.iter().find(|n| n.text == "No peanuts at all").expect("renamed rule");
+        assert_eq!(kept.id, rule_id);
+        assert_eq!(kept.state, BoardNodeState::Park);
+        assert_eq!((kept.x, kept.y), (555.0, 666.0));
+        assert!(g.board_edges.iter().any(|e| e.a == rule_id && e.kind == BoardEdgeKind::Clash), "clash edge preserved: {:?}", g.board_edges);
+        // Archetype-option-backed idea: the source embeds the label too.
+        let mut g2 = empty_graph();
+        g2.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Solo idea".to_string()] }], incompatibilities: vec![] });
+        sync_board_from_graph(&mut g2);
+        let solo_id = board_node_by_text(&g2, "Solo idea").id.clone();
+        {
+            let solo = g2.board_nodes.iter_mut().find(|n| n.id == solo_id).expect("solo");
+            solo.state = BoardNodeState::Park;
+            solo.x = 111.0;
+            solo.y = 222.0;
+            solo.text = "Solo renamed".to_string();
+        }
+        sync_graph_from_board(&mut g2);
+        sync_board_from_graph(&mut g2);
+        assert_eq!(g2.board_nodes.iter().filter(|n| n.text == "Solo renamed").count(), 1);
+        let solo = board_node_by_text(&g2, "Solo renamed");
+        assert_eq!(solo.id, solo_id);
+        assert_eq!(solo.state, BoardNodeState::Park);
+        assert_eq!((solo.x, solo.y), (111.0, 222.0));
+        assert_eq!(solo.source_ref.as_deref(), Some("archetype:archetype:Solo renamed"));
+    }
+
+    #[test]
+    fn round2_provisional_border_rejections_never_become_ideas() {
+        // Mirrors the real mycelial session.json structure: provisional
+        // borders still present, rejected_options carrying
+        // "provisional <border_id> ceiling — I did not set this …" claims.
+        let mut g = empty_graph();
+        g.title = "Research & Strong Inference".to_string();
+        g.resource_borders = vec![
+            ResourceBorder { id: "compute_or_assay_cost_usd".to_string(), label: "compute_or_assay_cost_usd <= 500 USD SOFT".to_string(), ceiling: 500.0, unit: "USD".to_string(), hard_limit: false, stretch_ceiling: None, provisional: true },
+            ResourceBorder { id: "turnaround_days".to_string(), label: "turnaround_days <= 30 days SOFT".to_string(), ceiling: 30.0, unit: "days".to_string(), hard_limit: false, stretch_ceiling: None, provisional: true },
+        ];
+        let rej = |id: &str, claim: &str, grounds: &[&str]| ArgumentNode {
+            id: id.to_string(), claim: claim.to_string(), grounds: grounds.iter().map(|s| s.to_string()).collect(), warrant: String::new(), rebutters: vec![], undercutters: vec![], supports: vec![],
+        };
+        g.modules = vec![Module {
+            id: "rejected_options".to_string(), name: "Rejected Options".to_string(), purpose: "Candidates explicitly ruled out during elicitation, with reasons.".to_string(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![],
+            arguments: vec![
+                rej("rej-provisional_compute", "Rejected: provisional compute_or_assay_cost_usd ceiling \u{2014} I did not set this budget", &["I did not set this budget"]),
+                rej("rej-provisional_turnaround", "Rejected: provisional turnaround_days ceiling \u{2014} I did not set this deadline", &["I did not set this deadline"]),
+                rej("rej-wifi", "Rejected: Wi-Fi radio \u{2014} cannot cover the orchard on battery", &["cannot cover the orchard on battery"]),
+            ],
+            resource_draws: BTreeMap::new(), parent_ideas: vec![],
+        }];
+        sync_board_from_graph(&mut g);
+        assert!(!g.board_nodes.iter().any(|n| n.text.contains("provisional")), "no provisional reject sticky: {:?}", g.board_nodes);
+        assert!(!g.board_nodes.iter().any(|n| n.text.contains("compute_or_assay_cost_usd") || n.text.contains("turnaround_days")), "no raw border-id sticky: {:?}", g.board_nodes);
+        let wifi = g.board_nodes.iter().find(|n| n.text == "Wi-Fi radio").expect("genuine rejection kept");
+        assert_eq!(wifi.state, BoardNodeState::Drop);
+        assert_eq!(wifi.kind, BoardNodeKind::Idea);
     }
 }

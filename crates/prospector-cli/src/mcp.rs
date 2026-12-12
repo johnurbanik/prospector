@@ -684,7 +684,7 @@ fn tool_definitions() -> Vec<Value> {
                 "required": ["graph"],
                 "properties": {
                     "graph": graph_schema,
-                    "format": {"type": "string", "description": "auto|spec|recipe|shortlist|gdd|slides|decision|agent-bundle|custom:<label> (default: spec via target=human)"},
+                    "format": {"type": "string", "description": "auto|spec|recipe|shortlist|gdd|slides|decision|decision-note|outline|checklist|agent-bundle|custom:<label> (default: spec via target=human)"},
                     "target": {"type": "string", "enum": ["human", "agent"], "description": "human (default) or agent for the modular execution bundle."},
                 },
                 "additionalProperties": true,
@@ -733,7 +733,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_session_finalize",
-            "description": "Finalize an elicitation session: compile its graph to a human report (optionally --format spec|recipe|shortlist|gdd|slides|decision|custom:...) or the agent-bundle JSON.",
+            "description": "Finalize an elicitation session: compile its graph to a human report (optionally --format spec|recipe|shortlist|gdd|slides|decision|decision-note|outline|checklist|custom:...) or the agent-bundle JSON.",
             "inputSchema": {
                 "type": "object",
                 "anyOf": [{"required": ["session_id"]}, {"required": ["state"]}],

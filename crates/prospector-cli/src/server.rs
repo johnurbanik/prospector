@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use prospector_core::compilers::{OutputFormat, compile_agent_bundle, render_output_format};
 use prospector_core::elicitation::{
     ElicitationSessionState, GuestProposal, ProbeCard, SessionTurn, classify_answer_choice,
-    refresh_session,
+    ensure_board_populated, refresh_session, sync_board_from_graph, sync_graph_from_board,
 };
 use prospector_core::epistemic::{ExpandedChoice, ProbeResponse};
 use prospector_core::models::{DecisionStatus, OrderedCheck, ProspectGraph};
@@ -217,11 +217,14 @@ fn load_workspace_file(path: &std::path::Path) -> Result<(ProspectGraph, Option<
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("reading workspace '{}': {e}", path.display()))?;
     if let Ok(session) = serde_json::from_str::<ElicitationSessionState>(&text) {
+        let mut session = session;
+        ensure_board_populated(&mut session.graph);
         let graph = session.graph.clone();
         return Ok((graph, Some(session), Some(path.to_path_buf())));
     }
-    let graph = serde_json::from_str::<ProspectGraph>(&text)
+    let mut graph = serde_json::from_str::<ProspectGraph>(&text)
         .map_err(|e| format!("parsing workspace '{}': {e}", path.display()))?;
+    ensure_board_populated(&mut graph);
     Ok((graph, None, None))
 }
 
@@ -420,7 +423,7 @@ fn parse_server_args(
     // that file when it exists, else names the persistence target a
     // later host `POST /api/session/start` will create; `--empty`
     // boots a blank board instead of the built-in demo placeholder.
-    let (graph, session, mut state_path, has_user_session) = match &workspace {
+    let (mut graph, session, mut state_path, has_user_session) = match &workspace {
         Some(path) => {
             let (g, s, p) = load_workspace_file(path)?;
             (g, s, p, true)
@@ -444,6 +447,8 @@ fn parse_server_args(
     if out_path.is_some() {
         state_path = out_path.clone();
     }
+    // Task 3: the hosted workspace always carries a populated board.
+    ensure_board_populated(&mut graph);
     let default_provider = provider_raw.clone()
         .filter(|p| !p.trim().is_empty())
         .or_else(|| session.as_ref().and_then(|s| (!s.provider.trim().is_empty()).then(|| s.provider.clone())))
@@ -1616,6 +1621,11 @@ fn graph_from_value(value: &serde_json::Value) -> Result<ProspectGraph, String> 
     for b in &mut graph.resource_borders {
         b.label = refresh_border_label(&b.label, b.ceiling, b.ceiling);
     }
+    // Task 3 bidirection: canvas gestures (Lead/Park/Drop, manual
+    // Rule/Check notes, Join lineage) update graph semantics first,
+    // then any graph entities not yet on the board are laid out.
+    sync_graph_from_board(&mut graph);
+    sync_board_from_graph(&mut graph);
     Ok(graph)
 }
 
@@ -2201,6 +2211,10 @@ fn post_workspace(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>
     for b in &mut graph.resource_borders {
         b.label = refresh_border_label(&b.label, b.ceiling, b.ceiling);
     }
+    // Task 3: canvas gestures land in graph semantics before the
+    // workspace (and its solver diagnostics) are persisted.
+    sync_graph_from_board(&mut graph);
+    sync_board_from_graph(&mut graph);
     // Single critical section: disk reload -> revision check -> mutate
     // -> persist. The guard lives until this handler returns.
     let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
@@ -2561,10 +2575,13 @@ fn post_analyze(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) 
             "scoped guests must submit the graph to analyze explicitly; the host workspace is not exposed",
         );
     }
-    let graph = match graph_from_body(req, shared) {
+    let mut graph = match graph_from_body(req, shared) {
         Ok(g) => g,
         Err(e) => return e,
     };
+    // Task 3: board gestures update graph semantics before analysis
+    // (idempotent for bodies already synced in `graph_from_value`).
+    sync_graph_from_board(&mut graph);
     let mut value = diagnostics_with_graph(&graph);
     if matches!(shared.mode, ShareMode::GrillUs | ShareMode::Soka)
         && let serde_json::Value::Object(map) = &mut value

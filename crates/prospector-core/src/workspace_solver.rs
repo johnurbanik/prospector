@@ -27,7 +27,9 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{DecisionStatus, ProspectGraph};
+use crate::models::{
+    BoardEdgeKind, BoardNodeState, DecisionStatus, ProspectGraph, board_node_active,
+};
 use crate::morphology::ConsistencyLayer;
 use crate::solvers::constraint_store::{
     AcceptanceMode, ArgumentLabel, AttackKind, ConstraintDomain, ConstraintId, ConstraintKind,
@@ -1432,12 +1434,143 @@ pub fn compile_workspace(graph: &ProspectGraph) -> CompiledWorkspace {
         }
     }
 
+    // Task 3 spatial board enforcement: a `Clash` between two active
+    // nodes, or a `Need` from an active node to a set-aside/ruled-out
+    // node, is an irreducible conflict. Each violating edge compiles to
+    // a tiny synthetic border subsystem (cap 1 + two unit draws, all
+    // relaxable at the empirical tier) whose human-readable labels are
+    // the conflict itself (`\u{201c}A\u{201d} conflicts with \u{201c}B\u{201d}`) and its
+    // QuickXplain relaxations (`Set aside \u{201c}A\u{201d}`, `Set aside \u{201c}B\u{201d}`,
+    // or dropping the cap = removing the connection). A `Park` node with
+    // no unmet `Need` compiles nothing here: preferences stay distinct
+    // from impossibilities and remain feasible.
+    {
+        let mut seen_board_edges: BTreeSet<(BoardEdgeKind, String, String)> = BTreeSet::new();
+        let mut board_idx = 0usize;
+        for edge in &graph.board_edges {
+            let key = match edge.kind {
+                BoardEdgeKind::Clash => (
+                    edge.kind,
+                    edge.a.clone().min(edge.b.clone()),
+                    edge.a.clone().max(edge.b.clone()),
+                ),
+                _ => (edge.kind, edge.a.clone(), edge.b.clone()),
+            };
+            if !seen_board_edges.insert(key) {
+                continue;
+            }
+            let (Some(a), Some(b)) = (graph.board_node(&edge.a), graph.board_node(&edge.b)) else {
+                warnings.push(format!(
+                    "Board edge references unknown node: {} -> {}",
+                    edge.a, edge.b
+                ));
+                continue;
+            };
+            let label = |n: &crate::models::BoardNode| {
+                if n.text.trim().is_empty() { n.id.clone() } else { n.text.clone() }
+            };
+            let (cap_label, a_draw_label, b_draw_label) = match edge.kind {
+                BoardEdgeKind::Clash if board_node_active(a) && board_node_active(b) => (
+                    format!("\u{201c}{}\u{201d} conflicts with \u{201c}{}\u{201d}", label(a), label(b)),
+                    format!("Set aside \u{201c}{}\u{201d}", label(a)),
+                    format!("Set aside \u{201c}{}\u{201d}", label(b)),
+                ),
+                BoardEdgeKind::Need
+                    if board_node_active(a)
+                        && matches!(b.state, BoardNodeState::Park | BoardNodeState::Drop)
+                        && edge.a != edge.b =>
+                (
+                    format!(
+                        "\u{201c}{}\u{201d} requires set-aside/ruled-out item \u{201c}{}\u{201d}",
+                        label(a),
+                        label(b)
+                    ),
+                    format!("Set aside \u{201c}{}\u{201d}", label(a)),
+                    format!("Restore \u{201c}{}\u{201d}", label(b)),
+                ),
+                _ => continue,
+            };
+            let border = format!("board_conflict_{board_idx}");
+            board_idx += 1;
+            let tag = format!("board:{board_idx}");
+            if let Some(id) = add(
+                &mut store,
+                &mut warnings,
+                format!("{tag}:cap"),
+                cap_label,
+                ConstraintKind::BorderCap { border: border.clone(), ceiling: 1.0, robust: false },
+            ) {
+                tiers[t_empirical].push(id);
+            }
+            for (suffix, draw_label) in [("a", a_draw_label), ("b", b_draw_label)] {
+                if let Some(id) = add(
+                    &mut store,
+                    &mut warnings,
+                    format!("{tag}:{suffix}"),
+                    draw_label,
+                    ConstraintKind::Draw {
+                        border: border.clone(),
+                        terms: vec![CostTerm::fixed(1.0, 1.0)],
+                    },
+                ) {
+                    tiers[t_empirical].push(id);
+                }
+            }
+        }
+    }
+
     CompiledWorkspace {
         store,
         hard,
         soft: tiers.into_iter().flatten().collect(),
         warnings,
     }
+}
+
+/// Human-readable descriptions of every currently-violated board
+/// conflict (`Clash` between active nodes, `Need` from an active node
+/// to a set-aside/ruled-out node), in board-edge order. Shared by the
+/// solver diagnostics and the clean Markdown exporters.
+pub fn board_conflict_descriptions(graph: &ProspectGraph) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<(BoardEdgeKind, String, String)> = BTreeSet::new();
+    let label = |n: &crate::models::BoardNode| {
+        if n.text.trim().is_empty() { n.id.clone() } else { n.text.clone() }
+    };
+    for edge in &graph.board_edges {
+        let key = match edge.kind {
+            BoardEdgeKind::Clash => (
+                edge.kind,
+                edge.a.clone().min(edge.b.clone()),
+                edge.a.clone().max(edge.b.clone()),
+            ),
+            _ => (edge.kind, edge.a.clone(), edge.b.clone()),
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        let (Some(a), Some(b)) = (graph.board_node(&edge.a), graph.board_node(&edge.b)) else {
+            continue;
+        };
+        match edge.kind {
+            BoardEdgeKind::Clash if board_node_active(a) && board_node_active(b) => {
+                out.push(format!("\u{201c}{}\u{201d} conflicts with \u{201c}{}\u{201d}", label(a), label(b)));
+            }
+            BoardEdgeKind::Need
+                if board_node_active(a)
+                    && matches!(b.state, BoardNodeState::Park | BoardNodeState::Drop)
+                    && edge.a != edge.b =>
+            {
+                out.push(format!(
+                    "\u{201c}{}\u{201d} requires set-aside/ruled-out item \u{201c}{}\u{201d}",
+                    label(a),
+                    label(b)
+                ));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Plain-text rendering for the CLI.
@@ -1618,7 +1751,10 @@ pub fn render_diagnostics(d: &WorkspaceDiagnostics) -> String {
 mod tests {
     use super::*;
     use crate::epistemic::CredalInterval;
-    use crate::models::{ArgumentNode, Module, ResourceBorder, Seam, WorkspacePhase};
+    use crate::models::{
+    ArgumentNode, BoardEdge, BoardEdgeKind, BoardNode, BoardNodeKind, BoardNodeState, Module,
+    ResourceBorder, Seam, WorkspacePhase,
+};
     use crate::morphology::{
         ChoiceRef, CrossConsistencyRule, MorphologicalDimension, MorphologicalField,
         MorphologyCommitments, OptionCost,
@@ -1760,7 +1896,7 @@ mod tests {
                 },
             ],
             scenarios: vec![],
-            probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
+            probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
         }
     }
 
@@ -1897,7 +2033,7 @@ mod tests {
                 kind: LinkKind::Contingent,
             }],
             scenarios: vec![],
-            probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
+            probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), board_nodes: vec![], board_edges: vec![], board_initialized: false, board_synced_sources: Default::default(), board_synced_states: Default::default(), 
         }
     }
 
@@ -2037,5 +2173,80 @@ mod tests {
         };
         let d = WorkspaceSolver::new().analyze(&empty);
         assert!(d.feasible && d.is_healthy());
+    }
+
+    fn board_graph() -> ProspectGraph {
+        let mut g = empty_astra_graph();
+        g.temporal_links.clear();
+        g.board_nodes = vec![
+            BoardNode { id: "a".into(), kind: BoardNodeKind::Idea, state: BoardNodeState::Lead, text: "Alpha idea".into(), detail: String::new(), x: 0.0, y: 0.0, source_ref: None },
+            BoardNode { id: "b".into(), kind: BoardNodeKind::Idea, state: BoardNodeState::Lead, text: "Beta idea".into(), detail: String::new(), x: 320.0, y: 0.0, source_ref: None },
+            BoardNode { id: "c".into(), kind: BoardNodeKind::Check, state: BoardNodeState::Park, text: "Verify archives".into(), detail: String::new(), x: 640.0, y: 0.0, source_ref: None },
+        ];
+        g
+    }
+
+    fn relaxation_labels(d: &WorkspaceDiagnostics) -> Vec<String> {
+        let mut labels: Vec<String> = d.preferred_relaxation.iter().map(|m| m.label.clone()).collect();
+        for alt in &d.alternative_relaxations {
+            labels.extend(alt.iter().map(|m| m.label.clone()));
+        }
+        labels
+    }
+
+    #[test]
+    fn board_clash_between_active_ideas_is_infeasible_with_relaxations() {
+        let mut g = board_graph();
+        g.board_edges = vec![BoardEdge { a: "a".into(), b: "b".into(), kind: BoardEdgeKind::Clash }];
+        let d = WorkspaceSolver::new().analyze(&g);
+        assert!(!d.feasible, "{:?}", d.issues);
+        assert!(d.background_consistent);
+        let descriptions = board_conflict_descriptions(&g);
+        assert_eq!(descriptions, vec!["\u{201c}Alpha idea\u{201d} conflicts with \u{201c}Beta idea\u{201d}".to_string()]);
+        let labels = relaxation_labels(&d);
+        assert!(labels.iter().any(|l| l.contains("Alpha idea")), "{labels:?}");
+        assert!(labels.iter().any(|l| l.contains("Beta idea")), "{labels:?}");
+        assert!(d.issues.iter().any(|i| i.contains("conflicts with")), "{:?}", d.issues);
+        // Parking one side dissolves the clash (preferences != impossibilities).
+        g.board_nodes[1].state = BoardNodeState::Park;
+        let d2 = WorkspaceSolver::new().analyze(&g);
+        assert!(d2.feasible, "{:?}", d2.issues);
+    }
+
+    #[test]
+    fn board_need_from_active_to_parked_is_infeasible_with_restore_relaxation() {
+        let mut g = board_graph();
+        g.board_edges = vec![BoardEdge { a: "a".into(), b: "c".into(), kind: BoardEdgeKind::Need }];
+        let d = WorkspaceSolver::new().analyze(&g);
+        assert!(!d.feasible, "{:?}", d.issues);
+        assert_eq!(
+            board_conflict_descriptions(&g),
+            vec!["\u{201c}Alpha idea\u{201d} requires set-aside/ruled-out item \u{201c}Verify archives\u{201d}".to_string()]
+        );
+        let labels = relaxation_labels(&d);
+        assert!(labels.iter().any(|l| l == "Restore \u{201c}Verify archives\u{201d}"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Set aside \u{201c}Alpha idea\u{201d}"), "{labels:?}");
+        // Restoring the required check resolves it.
+        g.board_nodes[2].state = BoardNodeState::Open;
+        assert!(WorkspaceSolver::new().analyze(&g).feasible);
+    }
+
+    #[test]
+    fn board_park_without_unmet_need_stays_feasible() {
+        let mut g = board_graph();
+        g.board_nodes[0].state = BoardNodeState::Park;
+        g.board_edges = vec![BoardEdge { a: "a".into(), b: "c".into(), kind: BoardEdgeKind::Link }];
+        let d = WorkspaceSolver::new().analyze(&g);
+        assert!(d.feasible, "{:?}", d.issues);
+        assert!(board_conflict_descriptions(&g).is_empty());
+    }
+
+    #[test]
+    fn board_open_rule_is_active_for_clash() {
+        let mut g = board_graph();
+        g.board_nodes.push(BoardNode { id: "r".into(), kind: BoardNodeKind::Rule, state: BoardNodeState::Open, text: "No peanuts".into(), detail: String::new(), x: 0.0, y: 214.0, source_ref: None });
+        g.board_edges = vec![BoardEdge { a: "a".into(), b: "r".into(), kind: BoardEdgeKind::Clash }];
+        let d = WorkspaceSolver::new().analyze(&g);
+        assert!(!d.feasible, "{:?}", d.issues);
     }
 }
