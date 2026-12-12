@@ -35,8 +35,8 @@ use crate::brain::{MemoryChip, MemoryEntry, chips_from_entries, format_chips_for
 use crate::domains::{DomainPack, effective_crux_checklist};
 use crate::epistemic::{CredalInterval, ExpandedChoice, ProbeResponse, RelativeOddsBand};
 use crate::models::{
-    ArgumentNode, DecisionStatus, Module, ProspectGraph, ResourceBorder, ScenarioTest, Seam,
-    WorkspacePhase,
+    ArgumentNode, DecisionStatus, Module, OrderedCheck, ProspectGraph, ResourceBorder,
+    ScenarioTest, Seam, WorkspacePhase,
 };
 use crate::morphology::{
     ChoiceRef, ConsistencyLayer, CrossConsistencyRule, MorphologicalDimension, MorphologicalField,
@@ -246,6 +246,15 @@ pub struct GraphDiff {
     /// Upserted by border id (adds new borders, updates ceilings of known ones).
     #[serde(default)] pub borders_add: Vec<ResourceBorder>,
     #[serde(default)] pub borders_update: Vec<ResourceBorder>,
+    /// Provisional border ids the user explicitly declined ("not my
+    /// limits"): removed from the graph, recorded in
+    /// `declined_border_ids`, and never re-added/re-probed provisionally.
+    #[serde(default)] pub borders_decline: Vec<String>,
+    /// Ordered multi-step checks to append/upsert (by id), in sequence.
+    #[serde(default)] pub ordered_checks_add: Vec<OrderedCheck>,
+    /// Wholesale replacement sequence for `graph.ordered_checks`
+    /// ("both, in order" corrections replace the prior sequence).
+    #[serde(default)] pub ordered_checks_set: Option<Vec<OrderedCheck>>,
     #[serde(default)] pub modules_add: Vec<Module>,
     #[serde(default)] pub arguments_add: Vec<ArgumentAddition>,
     #[serde(default)] pub seams_add: Vec<Seam>,
@@ -312,6 +321,10 @@ pub struct AtomicFacts {
     /// `"<dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason>"`.
     #[serde(default, alias = "incompat", alias = "incompatibility")]
     pub incompatibilities: Vec<String>,
+    /// PR Task-1 ordered multi-step checks, each
+    /// `"<step 1> -> <step 2> [:: <rationale>]"` (Micro-DSL `CHECK_ORDER:`).
+    #[serde(default, alias = "check_order", alias = "ordered_check", alias = "ordered_checks")]
+    pub ordered_checks: Vec<String>,
 }
 
 impl AtomicFacts {
@@ -328,6 +341,7 @@ impl AtomicFacts {
             && self.costs.is_empty()
             && self.draws.is_empty()
             && self.incompatibilities.is_empty()
+            && self.ordered_checks.is_empty()
     }
     /// Total number of fact strings across all six fields.
     pub fn fact_count(&self) -> usize {
@@ -342,6 +356,7 @@ impl AtomicFacts {
             + self.costs.len()
             + self.draws.len()
             + self.incompatibilities.len()
+            + self.ordered_checks.len()
     }
 }
 
@@ -448,6 +463,7 @@ fn micro_directive(line: &str) -> Option<(&'static str, String)> {
         "COST" | "cost" => "COST",
         "DRAW" | "draw" => "DRAW",
         "INCOMPAT" | "incompat" | "INCOMPATIBILITY" => "INCOMPAT",
+        "CHECK_ORDER" | "check_order" => "CHECK_ORDER",
         "ASK" | "ask" | "QUESTION" => "ASK",
         _ => return None,
     };
@@ -615,6 +631,7 @@ fn micro_lead_to_constraint(value: &str) -> Option<String> {
 /// REJECT: <option> :: <why it fails>
 /// WARRANT: <claim> :: assumes <unspoken assumption / what could break it>
 /// LEAD: <task> <min>..<max> <unit>
+/// CHECK_ORDER: <step 1> -> <step 2> [:: <rationale>]
 /// ASK: <crisp natural high-leverage question>
 /// ```
 ///
@@ -657,6 +674,7 @@ pub fn parse_micro_dsl(raw: &str) -> Option<AtomicFacts> {
             "COST" => facts.costs.push(value),
             "DRAW" => facts.draws.push(value),
             "INCOMPAT" => facts.incompatibilities.push(value),
+            "CHECK_ORDER" => facts.ordered_checks.push(value),
             "ASK" => facts.next_questions.push(value),
             _ => {}
         }
@@ -683,6 +701,42 @@ pub fn sanitize_diff(diff: &mut GraphDiff) {
     });
     diff.borders_add.retain(|b| b.ceiling.is_finite() && b.ceiling > 0.0 && !b.id.trim().is_empty());
     diff.borders_update.retain(|b| b.ceiling.is_finite() && b.ceiling > 0.0 && !b.id.trim().is_empty());
+    {
+        let mut seen_declined = BTreeSet::new();
+        diff.borders_decline.retain(|id| {
+            let id = id.trim();
+            !id.is_empty() && seen_declined.insert(id.to_string())
+        });
+        for id in &mut diff.borders_decline {
+            *id = id.trim().to_string();
+        }
+    }
+    let sanitize_checks = |checks: &mut Vec<OrderedCheck>| {
+        let mut seen_ids = BTreeSet::new();
+        checks.retain_mut(|c| {
+            c.label = clean_fact(&c.label);
+            c.rationale = c.rationale.trim().to_string();
+            c.id = c.id.trim().to_string();
+            if c.id.is_empty() && !c.label.is_empty() {
+                c.id = slug_truncate(&c.label, 48);
+            }
+            let dedupe_refs = |refs: &mut Vec<ChoiceRef>| {
+                let mut seen = BTreeSet::new();
+                refs.retain(|r| {
+                    !r.dimension.trim().is_empty()
+                        && !r.option.trim().is_empty()
+                        && seen.insert((slugify(&r.dimension), slugify(&r.option)))
+                });
+            };
+            dedupe_refs(&mut c.requires_options);
+            dedupe_refs(&mut c.incompatible_options);
+            !c.label.is_empty() && !c.id.is_empty() && seen_ids.insert(c.id.clone())
+        });
+    };
+    sanitize_checks(&mut diff.ordered_checks_add);
+    if let Some(set) = &mut diff.ordered_checks_set {
+        sanitize_checks(set);
+    }
     for probe in &mut diff.probes {
         probe.sanitize();
         if probe.id.trim().is_empty() { probe.id = format!("llm-{}-{}", probe.kind.slug(), slugify(&probe.question)); }
@@ -1157,7 +1211,7 @@ fn veto_like_text(text_lower: &str) -> bool {
 }
 
 fn stub_module(id: &str, name: &str, purpose: &str) -> Module {
-    Module { id: id.to_string(), name: name.to_string(), purpose: purpose.to_string(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new() }
+    Module { id: id.to_string(), name: name.to_string(), purpose: purpose.to_string(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(), parent_ideas: vec![]  }
 }
 
 fn unique_fact_id(base: &str, used: &mut BTreeSet<String>) -> String {
@@ -1354,6 +1408,728 @@ fn parse_incompat_directive(value: &str) -> Option<(ChoicePair, ChoicePair, Stri
     Some((a, b, reason))
 }
 
+/// Automatic incompatible options for one ordered-check step: every
+/// static-snapshot candidate option, when the step shuffles a temporal
+/// axis (the static snapshot vs time-shuffle rule). Mirrored in the
+/// solver (`workspace_solver`) so manually built graphs are enforced too.
+fn ordered_static_incompatibles(haystack: &str, candidates: &[(String, String)]) -> Vec<ChoiceRef> {
+    if !crate::models::text_involves_time_shuffle(haystack) {
+        return Vec::new();
+    }
+    candidates
+        .iter()
+        .filter(|(_, opt)| crate::models::option_is_static_snapshot(opt))
+        .map(|(dim, opt)| ChoiceRef { dimension: dim.clone(), option: opt.clone() })
+        .collect()
+}
+
+fn make_ordered_check(label: String, rationale: String, requires_options: Vec<ChoiceRef>, candidates: &[(String, String)]) -> OrderedCheck {
+    let mut hay = format!("{label} {rationale}");
+    for r in &requires_options {
+        hay.push(' ');
+        hay.push_str(&r.option);
+    }
+    let mut incompatible_options = ordered_static_incompatibles(&hay, candidates);
+    incompatible_options.retain(|inc| !requires_options.contains(inc));
+    OrderedCheck {
+        id: slug_truncate(&label, 48),
+        label: truncate(&label, 90),
+        rationale: truncate(&rationale, 240),
+        requires_options,
+        incompatible_options,
+    }
+}
+
+/// Parse one `CHECK_ORDER: <step 1> -> <step 2> [:: <rationale>]` value
+/// into ordered steps (arrow-separated, `then`-separated as a fallback).
+/// A `dim=opt` step resolves onto a known candidate; a plain-phrase step
+/// takes its mentioned candidates as `requires_options` (canonicalising
+/// its label when exactly one option is mentioned).
+fn parse_ordered_check_steps(value: &str, candidates: &[(String, String)]) -> Vec<OrderedCheck> {
+    let (steps_part, rationale) = match value.rsplit_once("::") {
+        Some((before, after)) if !after.contains("->") && !after.to_ascii_lowercase().contains(" then ") => {
+            (before.trim().to_string(), after.trim().to_string())
+        }
+        _ => (value.trim().to_string(), String::new()),
+    };
+    // Split on *every* `->` / ` then ` separator (Task-1 P2-1: a
+    // three-step "first A, then B, then C" must yield three steps, not
+    // collapse B+C into one).
+    let parts: Vec<String> = if steps_part.contains("->") {
+        steps_part.split("->").map(|p| p.trim().to_string()).collect()
+    } else {
+        let lower_steps = steps_part.to_ascii_lowercase();
+        let mut then_parts: Vec<String> = Vec::new();
+        let mut start = 0usize;
+        let mut search = 0usize;
+        while let Some(rel) = lower_steps[search..].find(" then ") {
+            let pos = search + rel;
+            then_parts.push(steps_part[start..pos].trim().to_string());
+            start = pos + 6;
+            search = start;
+        }
+        then_parts.push(steps_part[start..].trim().to_string());
+        then_parts
+    };
+    let mut out: Vec<OrderedCheck> = Vec::new();
+    for part in parts {
+        let part = clean_fact(&part);
+        if part.is_empty() {
+            continue;
+        }
+        // Strip a leading "first," / "then" sequencing word from a step.
+        let part = part
+            .strip_prefix("first ")
+            .or_else(|| part.strip_prefix("first,"))
+            .or_else(|| part.strip_prefix("then "))
+            .unwrap_or(&part)
+            .trim()
+            .to_string();
+        if part.is_empty() {
+            continue;
+        }
+        let (label, requires) = if let Some((dim_t, opt_t)) = parse_choice_literal_text(&part) {
+            let resolved = resolve_choice_literal(&dim_t, &opt_t, candidates);
+            (resolved.1.clone(), vec![ChoiceRef { dimension: resolved.0, option: resolved.1 }])
+        } else {
+            let mentioned = mentioned_options(&part, candidates);
+            let label = if mentioned.len() == 1 {
+                mentioned[0].1.clone()
+            } else {
+                truncate(&part, 90)
+            };
+            let requires = mentioned
+                .into_iter()
+                .map(|(dimension, option)| ChoiceRef { dimension, option })
+                .collect();
+            (label, requires)
+        };
+        let check = make_ordered_check(label, rationale.clone(), requires, candidates);
+        if !out.iter().any(|c| c.id == check.id && c.label.eq_ignore_ascii_case(&check.label)) {
+            out.push(check);
+        }
+    }
+    out
+}
+
+/// `(both_in_order, first_then)` sequencing signals in free text.
+fn ordered_sequence_kinds(text: &str) -> (bool, bool) {
+    let lower = text.to_ascii_lowercase();
+    let both_in_order = (lower.contains("both") && lower.contains("in order")) || lower.contains("i mean both");
+    let first_then = match (lower.find("first"), lower.find("then")) {
+        (Some(f), Some(t)) => f < t,
+        _ => false,
+    };
+    (both_in_order, first_then)
+}
+
+fn option_mention_pos(text_lower: &str, option: &str) -> Option<usize> {
+    let opt_lower = option.to_ascii_lowercase();
+    if let Some(pos) = text_lower.find(&opt_lower) {
+        return Some(pos);
+    }
+    significant_fact_tokens(option)
+        .iter()
+        .filter_map(|tok| text_lower.find(tok))
+        .min()
+}
+
+/// Detect an ordered multi-step sequence ("both, in order" / "first ...
+/// then ...") across existing check/control options mentioned in `text`.
+/// Bare "both, in order" / "run both in order" (no option names repeated)
+/// resolves its steps from the active `probe`'s A/B labels on its target
+/// dimension, falling back to the previously locked option plus its sole
+/// sibling on that dimension (Task-1 P1-1). Returns the steps in mention
+/// (or probe-label) order.
+fn detect_ordered_checks_from_text(text: &str, candidates: &[(String, String)], probe: Option<&ProbeCard>, locked: &BTreeMap<String, String>) -> Vec<OrderedCheck> {
+    let (both_in_order, first_then) = ordered_sequence_kinds(text);
+    if !both_in_order && !first_then {
+        return Vec::new();
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut mentioned: Vec<(usize, usize, String, String)> = Vec::new();
+    for (idx, (dim, opt)) in candidates.iter().enumerate() {
+        if option_mentioned_in(text, opt) {
+            mentioned.push((option_mention_pos(&lower, opt).unwrap_or(usize::MAX), idx, dim.clone(), opt.clone()));
+        }
+    }
+    mentioned.sort_by_key(|(pos, idx, _, _)| (*pos, *idx));
+    let mut distinct: Vec<(usize, String, String)> = Vec::new();
+    for (pos, _, dim, opt) in mentioned {
+        if !distinct.iter().any(|(_, d, o)| *d == dim && *o == opt) {
+            distinct.push((pos, dim, opt));
+        }
+    }
+    if distinct.len() < 2 && both_in_order {
+        // Bare both: resolve the two steps without repeated option names.
+        let mut resolved: Vec<(usize, String, String)> = Vec::new();
+        if let Some(probe) = probe {
+            let labels: Vec<String> = probe_side_labels(&probe.option_a_label)
+                .into_iter()
+                .chain(probe_side_labels(&probe.option_b_label))
+                .collect();
+            for label in labels {
+                let in_target_dim = |dim: &str| probe.target_dimension.as_ref().is_none_or(|td| dim == td);
+                let found = candidates
+                    .iter()
+                    .find(|(dim, opt)| in_target_dim(dim) && (opt.eq_ignore_ascii_case(&label) || slugify(opt) == slugify(&label)))
+                    .cloned()
+                    .or_else(|| candidates.iter().find(|(dim, opt)| in_target_dim(dim) && option_mentioned_in(&label, opt)).cloned());
+                if let Some((dim, opt)) = found
+                    && !resolved.iter().any(|(_, d, o)| *d == dim && *o == opt)
+                {
+                    resolved.push((resolved.len(), dim, opt));
+                }
+            }
+        }
+        if resolved.len() >= 2 {
+            distinct = resolved;
+        } else {
+            // Previously locked option + its sole sibling on the dimension.
+            let mut try_dims: Vec<String> = Vec::new();
+            if let Some(probe) = probe
+                && let Some(td) = &probe.target_dimension
+                && !try_dims.contains(td)
+            {
+                try_dims.push(td.clone());
+            }
+            for dim in locked.keys() {
+                if !try_dims.contains(dim) {
+                    try_dims.push(dim.clone());
+                }
+            }
+            for dim in try_dims {
+                let Some(locked_opt) = locked.get(&dim) else { continue };
+                let dim_opts: Vec<String> = candidates.iter().filter(|(d, _)| d == &dim).map(|(_, o)| o.clone()).collect();
+                if dim_opts.len() != 2 || !dim_opts.contains(locked_opt) {
+                    continue;
+                }
+                let Some(sibling) = dim_opts.iter().find(|o| *o != locked_opt).cloned() else { continue };
+                distinct = vec![
+                    (0, dim.clone(), locked_opt.clone()),
+                    (1, dim, sibling),
+                ];
+                break;
+            }
+        }
+    }
+    if distinct.len() < 2 {
+        return Vec::new();
+    }
+    // Restrict sequences to check/control-like dimensions when any are
+    // mentioned, so a casual "first Alpha, then Beta" exploration remark
+    // cannot manufacture an ordered-check plan (or unlock a dimension)
+    // out of ordinary idea options. A bare first/then with no
+    // check-like dimension mentioned is not a check sequence at all;
+    // the explicit "both, in order" phrasing stays dimension-agnostic.
+    const CHECK_LIKE_DIM_KEYWORDS: &[&str] = &["check", "control", "assay", "test", "analysis", "step", "valid", "verif", "experiment", "trial", "procedure", "protocol"];
+    let check_like: Vec<(usize, String, String)> = distinct
+        .iter()
+        .filter(|(_, dim, _)| {
+            let d = dim.to_ascii_lowercase();
+            CHECK_LIKE_DIM_KEYWORDS.iter().any(|k| d.contains(k))
+        })
+        .cloned()
+        .collect();
+    let distinct = if check_like.len() >= 2 {
+        check_like
+    } else if both_in_order {
+        distinct
+    } else {
+        return Vec::new();
+    };
+    if first_then && !both_in_order {
+        let Some(then_pos) = lower.find("then") else { return Vec::new() };
+        let before = distinct.iter().any(|(pos, _, _)| *pos < then_pos);
+        let after = distinct.iter().any(|(pos, _, _)| *pos > then_pos);
+        if !before || !after {
+            return Vec::new();
+        }
+    }
+    distinct
+        .into_iter()
+        .map(|(_, dim, opt)| {
+            make_ordered_check(
+                opt.clone(),
+                String::new(),
+                vec![ChoiceRef { dimension: dim, option: opt }],
+                candidates,
+            )
+        })
+        .collect()
+}
+
+fn ordered_selected_refs(checks: &[OrderedCheck]) -> BTreeSet<(String, String)> {
+    checks
+        .iter()
+        .flat_map(|c| c.requires_options.iter().map(|r| (r.dimension.clone(), r.option.clone())))
+        .collect()
+}
+
+/// Strip diff entries that would cross out an ordered step: single-choice
+/// locks on a dimension the sequence spans, singleton/pair nogoods over
+/// selected steps, and incompatibilities between two selected steps.
+fn filter_diff_for_ordered_checks(diff: &mut GraphDiff, checks: &[OrderedCheck]) {
+    let selected = ordered_selected_refs(checks);
+    if selected.is_empty() {
+        return;
+    }
+    let mut opts_per_dim: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (dim, opt) in &selected {
+        opts_per_dim.entry(dim.clone()).or_default().insert(opt.clone());
+    }
+    diff.locked_add.retain(|dim, _| opts_per_dim.get(dim).is_none_or(|o| o.len() < 2));
+    diff.nogoods_add.retain(|ng| {
+        !(ng.options.len() == 1 && selected.contains(&(ng.options[0].dimension.clone(), ng.options[0].option.clone())))
+            && !ng.options.iter().all(|o| selected.contains(&(o.dimension.clone(), o.option.clone())))
+    });
+    diff.incompatibilities_add.retain(|r| {
+        !(selected.contains(&(r.dim_a.clone(), r.opt_a.clone())) && selected.contains(&(r.dim_b.clone(), r.opt_b.clone())))
+    });
+}
+
+/// Remove already-recorded cross-outs of ordered steps from the graph
+/// (locks on sequence-spanned dimensions, singleton/pair nogoods over
+/// selected steps, incompatibilities between two selected steps) so
+/// "both, in order" survives even if an earlier turn crossed one out.
+fn remove_crossouts_for_ordered_checks(graph: &mut ProspectGraph, checks: &[OrderedCheck]) -> Vec<String> {
+    let selected = ordered_selected_refs(checks);
+    let mut notes = Vec::new();
+    if selected.is_empty() {
+        return notes;
+    }
+    let mut opts_per_dim: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (dim, opt) in &selected {
+        opts_per_dim.entry(dim.clone()).or_default().insert(opt.clone());
+    }
+    for dim in opts_per_dim.keys() {
+        if opts_per_dim[dim].len() >= 2 && graph.morphology_commitments.locked.remove(dim).is_some() {
+            notes.push(format!("unlock {dim} (ordered checks span multiple options on this dimension; no step crossed out)"));
+        }
+    }
+    let before = graph.morphology_commitments.nogoods.len();
+    graph.morphology_commitments.nogoods.retain(|ng| {
+        !(ng.options.len() == 1 && selected.contains(&(ng.options[0].dimension.clone(), ng.options[0].option.clone())))
+            && !ng.options.iter().all(|o| selected.contains(&(o.dimension.clone(), o.option.clone())))
+    });
+    if graph.morphology_commitments.nogoods.len() < before {
+        notes.push("removed nogood(s) crossing out an ordered-check step".to_string());
+    }
+    if let Some(field) = &mut graph.morphology {
+        let before = field.incompatibilities.len();
+        field.incompatibilities.retain(|r| {
+            !(selected.contains(&(r.dim_a.clone(), r.opt_a.clone())) && selected.contains(&(r.dim_b.clone(), r.opt_b.clone())))
+        });
+        if field.incompatibilities.len() < before {
+            notes.push("removed incompatibility between ordered-check steps".to_string());
+        }
+    }
+    notes
+}
+
+const DECLINE_MARKERS: &[&str] = &[
+    "not my", "who set", "who gave", "who decided", "did not set", "didn't set", "never set",
+    "no fixed", "not mine", "made up", "guessed", "reject", "not a limit", "no such limit",
+];
+
+/// Markers strong enough to decline a border by unit *concept* alone
+/// ("no fixed budget") without a value/id/label mention. Weaker
+/// markers ("reject", "guessed") need the border's exact value+unit,
+/// id, or label in the same sentence — otherwise rejecting some other
+/// candidate that merely mentions "budget" would delete a cap.
+const STRONG_DECLINE_MARKERS: &[&str] = &[
+    "not my", "who set", "who gave", "who decided", "did not set", "didn't set", "never set",
+    "no fixed", "not mine", "not a limit", "no such limit",
+];
+
+fn text_sentences(text: &str) -> Vec<String> {
+    text.split(['.', '?', ';', '\n'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn border_unit_is_time(unit: &str) -> bool {
+    matches!(unit.to_ascii_lowercase().as_str(), "days" | "weeks" | "months" | "hours" | "hours/week" | "minutes")
+}
+
+/// Provisional borders explicitly declined in free text: a rejection
+/// marker ("not my limits", "who set $500 ...", "no fixed budget", ...)
+/// in the same sentence as the border's value+unit, id/label, or unit
+/// concept (budget/cost for USD, deadline/schedule for time). Scoped
+/// uncertainty ("I cannot tell you the cost or timing") carries no
+/// rejection marker and therefore never declines a border.
+fn declined_border_ids_in_text(graph: &ProspectGraph, text: &str) -> Vec<String> {
+    let provisional: Vec<&ResourceBorder> = graph.resource_borders.iter().filter(|b| b.provisional).collect();
+    if provisional.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, id: &str| {
+        if !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+    };
+    for sentence in text_sentences(text) {
+        let lower = sentence.to_ascii_lowercase();
+        if !DECLINE_MARKERS.iter().any(|m| lower.contains(m)) {
+            continue;
+        }
+        let generic = lower.contains("not my limit");
+        let pairs = user_value_unit_pairs(&sentence);
+        for b in &provisional {
+            let value = if b.ceiling.fract() == 0.0 && b.ceiling.abs() < 1e15 {
+                format!("{:.0}", b.ceiling)
+            } else {
+                format!("{}", b.ceiling)
+            };
+            let pair_match = pairs.contains(&(value, b.unit.to_ascii_lowercase()));
+            let strong_marker = STRONG_DECLINE_MARKERS.iter().any(|m| lower.contains(m));
+            let concept_match = strong_marker && if b.unit.eq_ignore_ascii_case("USD") {
+                ["budget", "cost", "spend", "price", "$"].iter().any(|k| lower.contains(k))
+            } else if border_unit_is_time(&b.unit) {
+                ["deadline", "schedule", "timeline", "days", "day", "weeks", "week", "months", "month", "time"].iter().any(|k| lower.contains(k))
+            } else {
+                false
+            };
+            let id_match = lower.contains(&b.id.to_ascii_lowercase());
+            let label_match = option_mentioned_in(&sentence, &b.label);
+            if generic || pair_match || id_match || label_match || concept_match {
+                push(&mut out, &b.id);
+            }
+        }
+    }
+    if out.is_empty() {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("not my limit") {
+            for b in &provisional {
+                push(&mut out, &b.id);
+            }
+        } else {
+            if lower.contains("no fixed budget") || (lower.contains("no fixed") && lower.contains("budget")) {
+                for b in provisional.iter().filter(|b| b.unit.eq_ignore_ascii_case("USD")) {
+                    push(&mut out, &b.id);
+                }
+            }
+            if lower.contains("no deadline") || (lower.contains("no fixed") && lower.contains("deadline")) {
+                for b in provisional.iter().filter(|b| border_unit_is_time(&b.unit)) {
+                    push(&mut out, &b.id);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Anti-intent phrases: a mere cost *estimate* or hypothetical is
+/// never a user-stated cap, however it is phrased (Task-1 P1-2).
+const CAP_INTENT_ANTI_MARKERS: &[&str] = &[
+    "estimate", "what if", "might cost", "cost is", "could cost", "may cost",
+    "approx", "roughly", "around", "about",
+];
+
+/// Explicit ceiling/limit intent in a sentence: budget / limit / cap /
+/// ceiling / max / maximum / at most / no more than / under / `<=`.
+fn sentence_has_cap_intent(lower: &str) -> bool {
+    if ["at most", "no more than", "<="].iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "budget" | "limit" | "cap" | "ceiling" | "max" | "maximum" | "under"))
+}
+
+/// Split a sentence into local clauses on `,` `;` `.` em/en dashes and
+/// contrast conjunctions (`but`, `while`, `whereas`, `although`,
+/// `however`, `and`). A comma between two digits is a thousands
+/// separator, not a clause boundary. Cap intent must be bound inside
+/// the clause that governs a number, never borrowed across clauses
+/// (Task-1 P1-2 round-2: "costs $500, but my budget is $800").
+fn split_cap_clauses(text: &str) -> Vec<String> {
+    let mut bounds: Vec<(usize, usize)> = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for (idx, (pos, c)) in chars.iter().enumerate() {
+        let is_digit_sep = |i: usize, chars: &[(usize, char)]| -> bool {
+            i > 0 && chars[i - 1].1.is_ascii_digit() && chars.get(i + 1).is_some_and(|(_, next)| next.is_ascii_digit())
+        };
+        match c {
+            ',' if !is_digit_sep(idx, &chars) => bounds.push((*pos, pos + c.len_utf8())),
+            ';' | '.' | '\u{2014}' | '\u{2013}' => bounds.push((*pos, pos + c.len_utf8())),
+            _ => {}
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for phrase in [" but ", " while ", " whereas ", " although ", " however ", " and "] {
+        let mut search = 0usize;
+        while let Some(rel) = lower[search..].find(phrase) {
+            let pos = search + rel;
+            bounds.push((pos, pos + phrase.len()));
+            search = pos + phrase.len();
+        }
+    }
+    bounds.sort_unstable();
+    let mut clauses: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    for (s, e) in bounds {
+        if s < start || s > text.len() || e > text.len() {
+            continue;
+        }
+        let clause = text[start..s].trim().to_string();
+        if !clause.is_empty() {
+            clauses.push(clause);
+        }
+        start = e;
+    }
+    let tail = text[start..].trim().to_string();
+    if !tail.is_empty() {
+        clauses.push(tail);
+    }
+    clauses
+}
+
+/// True when the specific numeric occurrence `value` in `clause` is
+/// governed by a cost-draw verb/phrase in the few tokens immediately
+/// before it (`costs $500`, `cost is $500`, `priced at $500`,
+/// `fee is $500`, `estimate $500`). Such numbers are prices/estimates,
+/// never ceiling statements, even if the wider sentence also carries
+/// cap intent elsewhere.
+fn number_governed_by_cost_draw(clause: &str, value: f64) -> bool {
+    let tokens: Vec<String> = clause
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '$' && c != '<')
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    for (i, token) in tokens.iter().enumerate() {
+        let Some((token_value, _, _)) = parse_leading_number(token) else { continue };
+        if (token_value - value).abs() > 1e-9 * value.abs().max(1.0) {
+            continue;
+        }
+        let window_start = i.saturating_sub(3);
+        let window: Vec<&str> = tokens[window_start..i].iter().map(|t| t.trim_start_matches('$')).collect();
+        let governed = window.iter().any(|w| matches!(*w, "costs" | "cost" | "priced" | "fee" | "estimate" | "estimated" | "charge" | "charged" | "price"));
+        if governed {
+            return true;
+        }
+    }
+    false
+}
+
+/// Positive `(value, unit)` cap statements in text, clause-bound: a
+/// number counts only when its OWN local clause carries explicit
+/// ceiling/limit intent, carries no estimate/hypothetical marker, is
+/// not in a rejection/uncertainty clause, and is not governed by a
+/// cost-draw verb (`costs $500` in one clause can never borrow
+/// "my budget" intent from the next clause).
+fn positive_cap_pairs_in_text(text: &str) -> Vec<(f64, String)> {
+    let mut pairs: Vec<(f64, String)> = Vec::new();
+    for sentence in text_sentences(text) {
+        for clause in split_cap_clauses(&sentence) {
+            let lower = clause.to_ascii_lowercase();
+            if DECLINE_MARKERS.iter().any(|m| lower.contains(m))
+                || lower.contains("cannot tell")
+                || lower.contains("can't tell")
+                || lower.contains("not sure")
+                || CAP_INTENT_ANTI_MARKERS.iter().any(|m| lower.contains(m))
+                || !sentence_has_cap_intent(&lower)
+            {
+                continue;
+            }
+            for (value_str, unit) in user_value_unit_pairs(&clause) {
+                if let Ok(value) = value_str.parse::<f64>()
+                    && value.is_finite()
+                    && !number_governed_by_cost_draw(&clause, value)
+                    && !pairs.contains(&(value, unit.clone()))
+                {
+                    pairs.push((value, unit));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+fn declined_id_unit_hint(id: &str) -> Option<&'static str> {
+    let lower_id = id.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower_id.split(['_', '-']).collect();
+    // Priority order: currency first, then the coarse time units.
+    for (group, hint) in [
+        (&["usd", "dollar", "dollars", "eur"] as &[&str], "usd"),
+        (&["days", "day"] as &[&str], "days"),
+        (&["weeks", "week"] as &[&str], "weeks"),
+        (&["months", "month"] as &[&str], "months"),
+        (&["minutes", "minute"] as &[&str], "minutes"),
+        (&["hours", "hour"] as &[&str], "hours"),
+    ] {
+        if tokens.iter().any(|t| group.contains(t)) {
+            return Some(hint);
+        }
+    }
+    None
+}
+
+/// Task-1 P1-2 un-decline rules. A declined border is cleared ONLY
+/// when (a) the answer carries an explicit ceiling/limit-intent
+/// statement for that unit and (b) an incoming border for the declined
+/// id actually matches the user-stated `<number> <unit>` value - a
+/// "$50 estimate" can therefore never un-decline (or confirm) a stale
+/// $500 provisional border. Any incoming border for a still-declined
+/// id that matches no stated pair is forced provisional, which the
+/// diff-application border loop then blocks outright.
+fn apply_positive_cap_decline_rules(graph: &mut ProspectGraph, answer: &str, diff: &mut GraphDiff) -> Vec<String> {
+    let mut notes = Vec::new();
+    if graph.declined_border_ids.is_empty() {
+        return notes;
+    }
+    let pairs = positive_cap_pairs_in_text(answer);
+    let value_matches = |ceiling: f64, unit_hint: &str| {
+        pairs.iter().any(|(value, unit)| unit == unit_hint && (value - ceiling).abs() <= 1e-9 * ceiling.abs().max(1.0))
+    };
+    let declined: Vec<String> = graph.declined_border_ids.iter().cloned().collect();
+    for id in &declined {
+        let Some(hint) = declined_id_unit_hint(id) else { continue };
+        let incoming_matches = diff
+            .borders_add
+            .iter()
+            .chain(diff.borders_update.iter())
+            .any(|b| &b.id == id && value_matches(b.ceiling, hint));
+        if incoming_matches {
+            graph.declined_border_ids.remove(id);
+            notes.push(format!("declined border {id} cleared by explicit positive cap matching user-stated value in answer"));
+        }
+    }
+    for border in diff.borders_add.iter_mut().chain(diff.borders_update.iter_mut()) {
+        if graph.declined_border_ids.contains(&border.id)
+            && !declined_id_unit_hint(&border.id).is_some_and(|hint| value_matches(border.ceiling, hint))
+        {
+            border.provisional = true;
+        }
+    }
+    notes
+}
+
+/// Record a soft preference for one morphology option: a (relaxable)
+/// lock only — never permanent Empirical exclusions against the
+/// unchosen alternatives, which stay available to revisit or combine
+/// (Ritchey separation: feasibility rules are not preference shadows).
+/// Returns false when the dimension/option does not exist.
+pub fn record_soft_preference(graph: &mut ProspectGraph, dimension: &str, option: &str) -> bool {
+    if !dim_exists(graph, dimension, option) {
+        return false;
+    }
+    graph
+        .morphology_commitments
+        .locked
+        .insert(dimension.to_string(), option.to_string());
+    true
+}
+
+/// Combine two (or more) existing ideas into a new merged archetype.
+/// The merged idea is added as a new `archetype` option + `arch-*`
+/// module whose `parent_ideas` carry the visible lineage
+/// (`Idea A + Idea B -> Merged idea`, also in the module summary).
+/// Parent ideas are NOT removed, locked out, or given nogoods: they
+/// stay on the board as revisitable fallbacks. Returns the merged
+/// module id (`arch-<slug>`).
+pub fn combine_ideas(graph: &mut ProspectGraph, parents: &[&str], merged_label: &str, merged_desc: &str) -> String {
+    let merged_label = truncate(&clean_fact(merged_label), 90);
+    let merged_label = if merged_label.is_empty() { "Merged idea".to_string() } else { merged_label };
+    if graph.morphology.is_none() {
+        graph.morphology = Some(MorphologicalField::default());
+    }
+    let field = graph.morphology.as_mut().expect("morphology just ensured");
+    if !field.dimensions.iter().any(|d| d.id == "archetype") {
+        field.dimensions.push(MorphologicalDimension {
+            id: "archetype".to_string(),
+            label: "Archetype".to_string(),
+            options: Vec::new(),
+        });
+    }
+    // Canonical parent labels (Task-1 P2-2): an `arch-<slug>` module id
+    // (or arch-* module name) resolves back to its archetype option
+    // label first, so passing module ids never mints duplicate options;
+    // then an existing archetype option; else the parent text as given
+    // (added as an option so the lineage is always resolvable).
+    let mut canonical_parents: Vec<String> = Vec::new();
+    let parent_texts: Vec<String> = parents.iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    for parent in &parent_texts {
+        let module_match = graph.modules.iter().find(|m| {
+            m.id.starts_with("arch-")
+                && (m.id.eq_ignore_ascii_case(parent)
+                    || slugify(&m.id) == slugify(parent)
+                    || m.name.eq_ignore_ascii_case(parent)
+                    || slugify(&m.name) == slugify(parent))
+        });
+        let canonical = if let Some(module) = module_match {
+            module.name.clone()
+        } else {
+            let dim = field.dimensions.iter().find(|d| d.id == "archetype").expect("archetype dim");
+            dim.options
+                .iter()
+                .find(|o| o.eq_ignore_ascii_case(parent) || slugify(o) == slugify(parent))
+                .cloned()
+                .unwrap_or_else(|| parent.clone())
+        };
+        if !canonical_parents.contains(&canonical) {
+            canonical_parents.push(canonical);
+        }
+    }
+    let field = graph.morphology.as_mut().expect("morphology exists");
+    let dim = field.dimensions.iter_mut().find(|d| d.id == "archetype").expect("archetype dim");
+    for parent in &canonical_parents {
+        if !dim.options.iter().any(|o| slugify(o) == slugify(parent)) {
+            dim.options.push(parent.clone());
+        }
+    }
+    let merged_canonical = dim.options.iter().find(|o| slugify(o) == slugify(&merged_label)).cloned().unwrap_or_else(|| {
+        dim.options.push(merged_label.clone());
+        merged_label.clone()
+    });
+    let lineage: Vec<String> = canonical_parents
+        .iter()
+        .filter(|p| !p.eq_ignore_ascii_case(&merged_canonical))
+        .cloned()
+        .collect();
+    let module_id = format!("arch-{}", slug_truncate(&merged_canonical, 44));
+    let purpose = if !merged_desc.trim().is_empty() {
+        truncate(&clean_fact(merged_desc), 400)
+    } else {
+        format!("{} -> {}", lineage.join(" + "), merged_canonical)
+    };
+    let summary = if lineage.is_empty() {
+        String::new()
+    } else {
+        format!("Merged from: {}", lineage.join(" + "))
+    };
+    if let Some(existing) = graph.modules.iter_mut().find(|m| m.id == module_id) {
+        existing.name = merged_canonical.clone();
+        if !purpose.is_empty() {
+            existing.purpose = purpose;
+        }
+        if !summary.is_empty() {
+            existing.aggregate_summary = summary;
+        }
+        for parent in &lineage {
+            if !existing.parent_ideas.contains(parent) {
+                existing.parent_ideas.push(parent.clone());
+            }
+        }
+    } else {
+        graph.modules.push(Module {
+            id: module_id.clone(),
+            name: merged_canonical.clone(),
+            purpose,
+            aggregate_summary: summary,
+            phase: WorkspacePhase::PossibilitySpace,
+            decisions: vec![],
+            arguments: vec![],
+            resource_draws: BTreeMap::new(),
+            parent_ideas: lineage,
+        });
+    }
+    module_id
+}
+
 /// Deterministically translate flat [`AtomicFacts`] into a [`GraphDiff`]
 /// against `graph` (the seeded graph at Turn 0, the live graph at Turn t):
 ///
@@ -1378,9 +2154,13 @@ fn parse_incompat_directive(value: &str) -> Option<(ChoicePair, ChoicePair, Stri
 /// - `next_questions` -> candidate [`ProbeCard`]s (`llm_atomic-*` ids),
 ///   classified by keyword into the five typed moves.
 ///
-/// A clear archetype choice (chosen archetype restated in `archetypes`
-/// plus a different archetype in `rejected_with_reason`, against a
-/// pre-existing archetype dimension) also yields a lock.
+/// A clear archetype choice (exactly one known archetype restated in
+/// `archetypes`, against a pre-existing archetype dimension) also
+/// yields a soft lock/preference for it \u{2014} without exclusions against
+/// the unchosen alternatives, which stay revisitable fallbacks.
+/// Explicit `CHECK_ORDER` lines and "both, in order" / "first ... then
+/// ..." sequences become `ordered_checks` (wholesale set); fact text
+/// rejecting provisional guessed limits becomes `borders_decline`.
 pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
     let mut diff = GraphDiff::default();
     let archetype_strs = clean_fact_list(&facts.archetypes);
@@ -1477,7 +2257,7 @@ pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
             diff.modules_add.push(Module {
                 id: format!("arch-{}", slug_truncate(&p.name, 44)), name: p.name.clone(), purpose: p.full.clone(),
                 aggregate_summary: if p.desc.is_empty() || p.desc == p.name { String::new() } else { p.desc.clone() },
-                phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(),
+                phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(), parent_ideas: vec![], 
             });
             let mut plan_parts = vec![format!("archetype={}", p.option_label)];
             for (dim, opt) in &p.literals { plan_parts.push(format!("{dim}={opt}")); }
@@ -1575,14 +2355,14 @@ pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
                         id: existing.id.clone(), name: existing.name.clone(), purpose: String::new(),
                         aggregate_summary: String::new(), phase: existing.phase,
                         decisions: vec![], arguments: vec![],
-                        resource_draws: BTreeMap::from([(border_id, draw)]),
+                        resource_draws: BTreeMap::from([(border_id, draw)]), parent_ideas: vec![], 
                     });
                 } else {
                     diff.modules_add.push(Module {
                         id: module_id, name: truncate(&component, 90), purpose: truncate(&raw, 300),
                         aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace,
                         decisions: vec![], arguments: vec![],
-                        resource_draws: BTreeMap::from([(border_id, draw)]),
+                        resource_draws: BTreeMap::from([(border_id, draw)]), parent_ideas: vec![], 
                     });
                 }
             }
@@ -1810,8 +2590,65 @@ pub fn facts_to_diff(facts: &AtomicFacts, graph: &ProspectGraph) -> GraphDiff {
         let rejected_opts: Vec<String> = arch_dim.options.iter()
             .filter(|o| rejected.iter().any(|r| option_mentioned_in(&split_name_desc(r).0, o)))
             .cloned().collect();
-        if chosen.len() == 1 && !rejected_opts.is_empty() && !rejected_opts.contains(&chosen[0]) {
+        // Task-1 soft preference: restating exactly one known archetype
+        // (with at least one alternative on the board) records a soft
+        // lock/preference for it — with or without a companion rejection.
+        // Merely preferring an idea never emits Empirical exclusions
+        // against the unchosen alternatives; they stay revisitable.
+        // (Explicit REJECT lines for constraint failures still eliminate
+        // in the rejected loop above — that is a stated ruling-out, not
+        // a preference.)
+        if chosen.len() == 1 && arch_dim.options.len() >= 2 && !rejected_opts.contains(&chosen[0]) {
             diff.locked_add.insert("archetype".to_string(), chosen[0].clone());
+        }
+    }
+
+    // Task-1 declined provisional limits stated inside the facts
+    // (constraints/rejections rejecting a guessed number): record the
+    // decline so application removes the border and blocks provisional
+    // re-insertion (the raw-answer path in `apply_turn` does the same
+    // for direct user phrasing).
+    for text in constraints.iter().chain(rejected.iter()).chain(archetype_strs.iter()) {
+        for id in declined_border_ids_in_text(graph, text) {
+            if !diff.borders_decline.contains(&id) {
+                diff.borders_decline.push(id);
+            }
+        }
+    }
+
+    // Task-1 ordered checks: explicit CHECK_ORDER lines win; otherwise
+    // detect "both, in order" / "first ... then ..." sequences across
+    // known check/control options in any fact string. Either way the
+    // sequence replaces `ordered_checks` wholesale and neither step is
+    // crossed out by a lock/nogood/incompatibility from this batch.
+    {
+        let explicit: Vec<OrderedCheck> = clean_fact_list(&facts.ordered_checks)
+            .iter()
+            .flat_map(|line| parse_ordered_check_steps(line, &candidates))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .fold(Vec::new(), |mut acc: Vec<OrderedCheck>, c| {
+                if !acc.iter().any(|x| x.id == c.id && x.label.eq_ignore_ascii_case(&c.label)) {
+                    acc.push(c);
+                }
+                acc
+            });
+        let sequence: Vec<OrderedCheck> = if !explicit.is_empty() {
+            explicit
+        } else {
+            let mut detected: Vec<OrderedCheck> = Vec::new();
+            for text in archetype_strs.iter().chain(constraints.iter()).chain(rejected.iter()).chain(foil_strs.iter()) {
+                let seq = detect_ordered_checks_from_text(text, &candidates, None, &graph.morphology_commitments.locked);
+                if seq.len() >= 2 {
+                    detected = seq;
+                    break;
+                }
+            }
+            detected
+        };
+        if !sequence.is_empty() {
+            filter_diff_for_ordered_checks(&mut diff, &sequence);
+            diff.ordered_checks_set = Some(sequence);
         }
     }
 
@@ -2159,8 +2996,11 @@ pub fn build_solver_brief(state: &ElicitationSessionState, diag: &WorkspaceDiagn
         let mut unprobed: Vec<String> = Vec::new();
         if let Some(m) = &diag.morphology {
             for (dim, brave) in &m.brave {
-                if brave.len() > 1 && !graph.morphology_commitments.locked.contains_key(dim) && !splitter_asked(state, dim, brave) {
-                    unprobed.push(format!("dim {dim} [{}]", brave.join(", ")));
+                // Probing follows the normatively-preferred set (P1-3);
+                // feasibility (brave) itself is unchanged.
+                let preferred = preferred_brave_options(graph, dim, brave);
+                if preferred.len() > 1 && !graph.morphology_commitments.locked.contains_key(dim) && !splitter_asked(state, dim, &preferred) {
+                    unprobed.push(format!("dim {dim} [{}]", preferred.join(", ")));
                 }
             }
         }
@@ -2639,18 +3479,74 @@ fn apply_graph_diff_inner(graph: &mut ProspectGraph, raw: &GraphDiff, turn0: boo
         if dim_exists(graph, dim, opt) { graph.morphology_commitments.locked.insert(dim.clone(), opt.clone()); summary.push(format!("lock+ {dim}={opt}")); }
         else { summary.push(format!("skip lock {dim}={opt} (unknown dimension/option)")); }
     }
+    // Task-1 declined provisional limits: remove the border and record
+    // its id BEFORE any upsert below, so a provisional re-add in this
+    // same diff is blocked, and later provisional re-insertions are
+    // blocked too (explicit positive non-provisional caps clear the
+    // decline — see the borders loop).
+    for declined_id in &diff.borders_decline {
+        let was_present = graph.resource_borders.iter().any(|b| &b.id == declined_id);
+        graph.resource_borders.retain(|b| &b.id != declined_id);
+        graph.declined_border_ids.insert(declined_id.clone());
+        if was_present {
+            summary.push(format!("border- {declined_id} declined provisional limit removed (will not be re-added or re-probed provisionally)"));
+        } else {
+            summary.push(format!("border- {declined_id} declined (not present; provisional re-add blocked)"));
+        }
+    }
+    // Task-1 ordered checks: wholesale replacement first, then upserts
+    // by id in sequence order (an existing id keeps its position).
+    if let Some(set) = &diff.ordered_checks_set {
+        graph.ordered_checks = set.clone();
+        summary.push(format!("ordered_checks_set ({})", graph.ordered_checks.len()));
+    }
+    for check in &diff.ordered_checks_add {
+        if let Some(existing) = graph.ordered_checks.iter_mut().find(|c| c.id == check.id) {
+            *existing = check.clone();
+            summary.push(format!("ordered_check~ {}", check.id));
+        } else {
+            graph.ordered_checks.push(check.clone());
+            summary.push(format!("ordered_check+ {}", check.id));
+        }
+    }
+    // Task-1 P1-1: whenever the stored sequence spans 2+ options on one
+    // dimension, any prior single-choice lock on that dimension is
+    // superseded by the sequence (otherwise solver brave keeps only the
+    // locked step and crosses the rest out), and singleton nogoods over
+    // ordered steps are removed. This runs for diff-applied sequences
+    // too, not only raw-answer detection in `apply_turn`.
+    if !graph.ordered_checks.is_empty() {
+        let stored_checks = graph.ordered_checks.clone();
+        summary.extend(remove_crossouts_for_ordered_checks(graph, &stored_checks));
+    }
     // Borders upsert (add list then update list). Turn-0 (LLM-guessed)
     // borders are provisional; a user Turn-t diff confirming/updating a
     // border clears the flag.
     for b in diff.borders_add.iter().chain(diff.borders_update.iter()) {
         let mut b = b.clone();
         let incoming_provisional = b.provisional;
+        // Task-1: a declined provisional border is never provisionally
+        // re-added. An explicit positive cap (non-provisional incoming
+        // border, e.g. a structured user-stated cap) clears the decline
+        // and lands normally.
+        if graph.declined_border_ids.contains(&b.id) {
+            if incoming_provisional {
+                summary.push(format!("skip provisional border {} (user-declined limit; not re-added)", b.id));
+                continue;
+            }
+            graph.declined_border_ids.remove(&b.id);
+            summary.push(format!("border~ {} decline cleared by explicit positive cap", b.id));
+        }
         b.provisional = turn0;
-        // PR #12 P1-1 overwrite protection: an unconfirmed (provisional)
-        // incoming border must never overwrite a user-confirmed border's
-        // ceiling/label with different values.
-        if turn0
-            && incoming_provisional
+        // PR #12 P1-1 overwrite protection, now on EVERY turn (Task-1
+        // Round-3): an unconfirmed (provisional) incoming border must
+        // never overwrite a user-confirmed border's ceiling/label with
+        // different values — including a Turn-t diff whose own
+        // `borders_add` just confirmed $800 and whose trailing
+        // provisional `borders_update` $500 would otherwise bypass the
+        // (already-cleared) decline guard and silently auto-confirm
+        // over it via `b.provisional = turn0` above.
+        if incoming_provisional
             && let Some(existing) = graph.resource_borders.iter().find(|x| x.id == b.id)
             && !existing.provisional
             && (existing.ceiling != b.ceiling || existing.unit != b.unit || existing.label != b.label)
@@ -2680,12 +3576,15 @@ fn apply_graph_diff_inner(graph: &mut ProspectGraph, raw: &GraphDiff, turn0: boo
                 if let Some(ea) = existing.arguments.iter_mut().find(|x| x.id == a.id) { *ea = a.clone(); } else { existing.arguments.push(a.clone()); }
             }
             for (k, v) in &m.resource_draws { existing.resource_draws.insert(k.clone(), v.clone()); }
+            for parent in &m.parent_ideas {
+                if !parent.trim().is_empty() && !existing.parent_ideas.contains(parent) { existing.parent_ideas.push(parent.clone()); }
+            }
             summary.push(format!("module~ {}", m.id));
         } else { graph.modules.push(m.clone()); summary.push(format!("module+ {}", m.id)); }
     }
     for add in &diff.arguments_add {
         if !graph.modules.iter().any(|m| m.id == add.module_id) {
-            graph.modules.push(Module { id: add.module_id.clone(), name: add.module_id.clone(), purpose: "Added during elicitation".to_string(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new() });
+            graph.modules.push(Module { id: add.module_id.clone(), name: add.module_id.clone(), purpose: "Added during elicitation".to_string(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(), parent_ideas: vec![]  });
             summary.push(format!("module+ {} (stub for argument)", add.module_id));
         }
         let module = graph.modules.iter_mut().find(|m| m.id == add.module_id).expect("module exists");
@@ -2843,7 +3742,7 @@ pub fn seed_session_graph(pack: Option<&DomainPack>, domain_id: &str, goal: &str
         domain_id: domain, vision_statement: goal.trim().to_string(), non_goals: vec![],
         phase: WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![],
         resource_borders: borders, morphology: None,
-        morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![],
+        morphology_commitments: Default::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
     }
 }
 
@@ -2945,7 +3844,7 @@ fn micro_dsl_schema_hint() -> &'static str {
     // surfaced in an unrelated game-design interview (PR #9 red-team).
     // Elicitation v3: one directive per line, zero JSON braces/quoting \u{2014}
     // roughly 5x fewer output tokens than the v2 AtomicFacts JSON blob.
-    "Micro-DSL lines (one directive per line, NOTHING else):\nARCHETYPE: <concrete option A> :: <how it works> :: <main tradeoff>\nARCHETYPE: <concrete option B> :: <how it works> :: <main tradeoff>\nDIM: <dimension name> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <hard limit or veto, one line>\nCAP: <metric> <= <num> <unit> HARD\nCOST: <dim>=<option> :: <lower>..<upper> <unit> [on <border_or_metric>] (a single <num> <unit> is also accepted)\nDRAW: <fixed component or module> :: <lower>..<upper> <unit> [on <border_or_metric>]\nINCOMPAT: <dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason>\nLEAD: <task> <min>..<max> <unit>\nREJECT: <candidate> :: <reason it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nASK: <sharp question?>\nOmit any line kind with nothing new. Numbers appear ONLY inside CAP, LEAD, COST and DRAW lines. Whenever the user states what an option or a fixed component costs/takes, emit COST/DRAW lines (never leave estimates as prose the solver cannot book); whenever two named options cannot co-exist, emit INCOMPAT."
+    "Micro-DSL lines (one directive per line, NOTHING else):\nARCHETYPE: <concrete option A> :: <how it works> :: <main tradeoff>\nARCHETYPE: <concrete option B> :: <how it works> :: <main tradeoff>\nDIM: <dimension name> :: <option 1> | <option 2> | <option 3>\nFOIL: <tempting candidate> :: <exact coupled constraints that kill it>\nVETO: <hard limit or veto, one line>\nCAP: <metric> <= <num> <unit> HARD\nCOST: <dim>=<option> :: <lower>..<upper> <unit> [on <border_or_metric>] (a single <num> <unit> is also accepted)\nDRAW: <fixed component or module> :: <lower>..<upper> <unit> [on <border_or_metric>]\nINCOMPAT: <dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason>\nCHECK_ORDER: <step 1> -> <step 2> [:: <rationale>] (both steps in this order; never a single-choice lock)\nLEAD: <task> <min>..<max> <unit>\nREJECT: <candidate> :: <reason it fails>\nWARRANT: <claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>\nASK: <sharp question?>\nOmit any line kind with nothing new. Numbers appear ONLY inside CAP, LEAD, COST and DRAW lines. Whenever the user states what an option or a fixed component costs/takes, emit COST/DRAW lines (never leave estimates as prose the solver cannot book); whenever two named options cannot co-exist, emit INCOMPAT."
 }
 
 /// Backwards-compatible alias kept for internal callers/tests that still
@@ -3176,7 +4075,7 @@ fn build_turn_prompt_inner(state: &ElicitationSessionState, last_answer: &str, f
     let _ = writeln!(out, "## UNCONFIRMED CRUXES");
     let _ = writeln!(out, "- {}", brief_line(4));
     let _ = writeln!(out, "\nINSTRUCTIONS:");
-    let _ = writeln!(out, "- Convert ONLY what the user just stated (USER_ANSWER, in light of ASKED_THIS_TURN and the transcript) into Micro-DSL delta lines \u{2014} never leave a stated fact as prose only: vetoes/non-negotiables/allergy-style prohibitions and environment extremes the user states => VETO (one line each, \"No X because Y\") \u{2014} these are USER-CONFIRMED immediately, never provisional; numeric budget/schedule/time caps the user states or confirms => CAP (<metric> <= <num> <unit> HARD) \u{2014} likewise settled, never re-asked; lead/prep/bake/build windows => LEAD (<task> <min>..<max> <unit>); per-option cost/time estimates the user states => COST (<dim>=<option> :: <lower>..<upper> <unit> [on <border>], single <num> <unit> accepted) and fixed component draws every option pays => DRAW (<component> :: <lower>..<upper> <unit> [on <border>]) \u{2014} never leave a stated estimate as prose only, or the solver books $0 against the cap; option pairs that cannot co-exist => INCOMPAT (<dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason>); candidates the user rules out or that fail a stated constraint => REJECT (<candidate> :: <reason>); tempting candidates killed by coupled constraints => FOIL (<candidate> :: <exact killing constraints>); a newly revealed orthogonal axis => DIM (<name> :: <opt1> | <opt2> | <opt3>); hidden assumptions the answer reveals => WARRANT (<claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>). A WARRANT is never a restated user-stated veto reason (\"because ...\" is the veto itself) and never a generic risk \u{2014} it must name an unspoken physical, operational, safety, timing, or resource/scope bridge assumption that could fail under stated conditions, paired with a concrete empirical check. DYNAMIC RE-CENTERING: if the user volunteers their own creative seed, idea, or initial leaning, adopt a viable version of it as an ARCHETYPE line in their own words, and record a broken initial leaning as an explicit FOIL/REJECT entry with the exact constraint that broke it \u{2014} never silently drop the user's own idea. If the user clearly CHOSE one named archetype over another, emit ONLY the chosen archetype (exact earlier name) as an ARCHETYPE line and each beaten alternative as a REJECT line \"<alternative> :: user chose <chosen> instead\". If the answer says roughly-equal/depends/defer/not sure, do NOT force a choice and do NOT re-ask the abstract label \u{2014} instead surface concrete contrasting archetypes or boundary scenarios in ASK lines (and ARCHETYPE lines when a genuinely new concrete option emerges) so latent preferences surface through concrete choices.");
+    let _ = writeln!(out, "- Convert ONLY what the user just stated (USER_ANSWER, in light of ASKED_THIS_TURN and the transcript) into Micro-DSL delta lines \u{2014} never leave a stated fact as prose only: vetoes/non-negotiables/allergy-style prohibitions and environment extremes the user states => VETO (one line each, \"No X because Y\") \u{2014} these are USER-CONFIRMED immediately, never provisional; numeric budget/schedule/time caps the user states or confirms => CAP (<metric> <= <num> <unit> HARD) \u{2014} likewise settled, never re-asked; lead/prep/bake/build windows => LEAD (<task> <min>..<max> <unit>); per-option cost/time estimates the user states => COST (<dim>=<option> :: <lower>..<upper> <unit> [on <border>], single <num> <unit> accepted) and fixed component draws every option pays => DRAW (<component> :: <lower>..<upper> <unit> [on <border>]) \u{2014} never leave a stated estimate as prose only, or the solver books $0 against the cap; option pairs that cannot co-exist => INCOMPAT (<dim_a>=<opt_a> :: <dim_b>=<opt_b> :: <reason>); candidates the user rules out or that fail a stated constraint => REJECT (<candidate> :: <reason>); tempting candidates killed by coupled constraints => FOIL (<candidate> :: <exact killing constraints>); a newly revealed orthogonal axis => DIM (<name> :: <opt1> | <opt2> | <opt3>); hidden assumptions the answer reveals => WARRANT (<claim> :: assumes <unspoken bridge assumption that could silently fail at the stated extremes> ; spike: <Day-1 empirical check>). A WARRANT is never a restated user-stated veto reason (\"because ...\" is the veto itself) and never a generic risk \u{2014} it must name an unspoken physical, operational, safety, timing, or resource/scope bridge assumption that could fail under stated conditions, paired with a concrete empirical check. DYNAMIC RE-CENTERING: if the user volunteers their own creative seed, idea, or initial leaning, adopt a viable version of it as an ARCHETYPE line in their own words, and record a broken initial leaning as an explicit FOIL/REJECT entry with the exact constraint that broke it \u{2014} never silently drop the user's own idea. If the user clearly CHOSE one named archetype over another, emit ONLY the chosen archetype (exact earlier name) as an ARCHETYPE line \u{2014} that alone records a soft preference/lock for it; do NOT emit REJECT lines for merely beaten alternatives (they stay revisitable fallbacks, never permanent exclusions) \u{2014} REJECT only when the user ruled a candidate out for a stated constraint failure. If the user wants two checks/steps both done in a sequence (\"both, in order\", \"first X, then Y\"), emit one CHECK_ORDER line \"<step 1> -> <step 2> [:: <rationale>]\" naming both steps in order \u{2014} never a single-choice lock or a REJECT of the second step. If the user rejects a guessed provisional limit (\"not my limit\", \"no fixed budget/deadline\"), emit NO CAP line for that guessed number. If the answer says roughly-equal/depends/defer/not sure, do NOT force a choice and do NOT re-ask the abstract label \u{2014} instead surface concrete contrasting archetypes or boundary scenarios in ASK lines (and ARCHETYPE lines when a genuinely new concrete option emerges) so latent preferences surface through concrete choices.");
     let _ = writeln!(out, "- NEVER ask the user to confirm a veto, cap, budget, time, scope or equipment limit that the opening goal or any earlier answer already states \u{2014} those are USER-CONFIRMED settled facts, not probes (provenance is tracked deterministically; re-asking them wastes the whole budget). Spend 100% of questions on genuine unknowns, solver conflicts (brief lines 1-3), warrants (line 4), unspoken user leanings/seeds, and unprobed cruxes (line 5) that the user has NOT already answered.");
     let _ = writeln!(out, "- SUBSYSTEM PRE-MORTEM (always): ask whether the sub-components / scope pieces actually fit inside the user's total money/time/calendar ceiling (brief line 2 subsystem rollup \u{2014} name the border and headroom), and what physical, safety, or operational extreme breaks the leading mechanism at its worst moment. If the rollup shows negative or thin headroom, make that your sharpest question; never let a hidden component cost/scope blowup pass silently.");
     if final_turn {
@@ -3447,6 +4346,49 @@ pub fn build_probe_bundle(ordered: &[ProbeCard], size: usize) -> Vec<ProbeCard> 
     bundle
 }
 
+const GLOBAL_UNSURE_PHRASES: &[&str] = &[
+    "not sure", "roughly equal", "roughlyequal", "can't tell", "cannot tell", "can't decide",
+    "don't know", "do not know", "no preference", "either way", "genuinely can't",
+];
+
+/// Scoped topics an uncertainty phrase may qualify without becoming
+/// uncertainty about the whole idea ("I cannot tell you the cost,
+/// timing or sample size" — the chosen idea stands; only those facts
+/// are unknown).
+const SCOPED_UNCERTAINTY_TOPICS: &[&str] = &[
+    "cost", "timing", "time", "budget", "price", "deadline", "schedule", "sample size",
+    "sample", "cohort", "duration", "turnaround", "when it", "how long",
+];
+
+/// Global-choice markers: uncertainty aimed at *which idea/approach*
+/// (as opposed to a scoped fact) triggers concrete archetype contrast.
+const GLOBAL_UNCERTAINTY_MARKERS: &[&str] = &[
+    "archetype", "idea", "approach", "direction", "between", "which one", "which idea",
+    "which approach", "prefer", "choose", "choice", "option", "abstract label", "labels",
+];
+
+/// True when the answer expresses uncertainty about the *choice itself*.
+/// An uncertainty phrase scoped to cost/timing/sample-size (same
+/// sentence, no global-choice marker) is fact-scoped uncertainty: it
+/// must not trigger global archetype uncertainty or pull the user back
+/// to a Turn-0 worst-case archetype re-split.
+fn answer_is_globally_unsure(answer: &str) -> bool {
+    for sentence in text_sentences(answer) {
+        let s_lower = sentence.to_ascii_lowercase();
+        if !GLOBAL_UNSURE_PHRASES.iter().any(|p| s_lower.contains(p)) {
+            continue;
+        }
+        let scoped = SCOPED_UNCERTAINTY_TOPICS.iter().any(|t| s_lower.contains(t));
+        let global_marker = GLOBAL_UNCERTAINTY_MARKERS.iter().any(|m| s_lower.contains(m));
+        if !scoped || global_marker {
+            return true;
+        }
+        // Scoped-only sentence (cost/timing/sample): not global. Keep
+        // scanning other sentences for a genuinely global phrase.
+    }
+    false
+}
+
 /// Deterministically synthesise candidate probes from solver diagnostics
 /// (plus LLM candidates are merged by callers via [`score_probes`]). Order
 /// here is urgency order; [`score_probes`] re-ranks by Plan-Decision EIG.
@@ -3633,10 +4575,14 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
         if sc.is_veto_invariant { veto_emitted += 1; }
     }
     // 6. SpaceSplitters over wide-open morphological dimensions.
+    // Probing splits the normatively-preferred set (P1-3): soft
+    // disfavor narrows what is asked next without banning feasibility.
     if let Some(field) = &graph.morphology {
+        let ordered_multi_dims = graph.ordered_multi_option_dimensions();
         for d in &field.dimensions {
-            if graph.morphology_commitments.locked.contains_key(&d.id) { continue; }
-            let brave: Vec<String> = diag.morphology.as_ref().and_then(|m| m.brave.get(&d.id)).cloned().unwrap_or_else(|| d.options.clone());
+            if graph.morphology_commitments.locked.contains_key(&d.id) && !ordered_multi_dims.contains(&d.id) { continue; }
+            let feasible_brave: Vec<String> = diag.morphology.as_ref().and_then(|m| m.brave.get(&d.id)).cloned().unwrap_or_else(|| d.options.clone());
+            let brave: Vec<String> = preferred_brave_options(graph, &d.id, &feasible_brave);
             if brave.len() <= 1 { continue; }
             let split_at = brave.len().div_ceil(2);
             let side_a: Vec<String> = brave[..split_at].to_vec();
@@ -3710,8 +4656,12 @@ pub fn synthesize_probes(state: &ElicitationSessionState, diag: &WorkspaceDiagno
     // the two leading archetypes at their worst realistic moment.
     {
         let last_answer = state.turn_history.last().map(|t| t.user_answer.as_str()).unwrap_or_default();
-        let lower = last_answer.to_ascii_lowercase();
-        let unsure = ["not sure", "roughly equal", "roughlyequal", "can't tell", "cannot tell", "can't decide", "don't know", "do not know", "no preference", "either way", "genuinely can't"].iter().any(|k| lower.contains(k));
+        // Task-1 scoping: uncertainty about cost/timing/sample-size is
+        // fact-scoped, not global archetype uncertainty, and an already
+        // confirmed (locked) archetype is never re-opened by a Turn-0
+        // worst-case re-split.
+        let archetype_locked = graph.morphology_commitments.locked.contains_key("archetype");
+        let unsure = !archetype_locked && answer_is_globally_unsure(last_answer);
         if unsure && !already_asked(state, "boundary_scenario-concrete-archetype-clash") {
             let arch_opts: Vec<String> = graph.morphology.as_ref()
                 .and_then(|f| f.dimensions.iter().find(|d| d.id == "archetype"))
@@ -3806,7 +4756,12 @@ fn sanitized_observations(hyps: &[Hypothesis], obs: &[Observation]) -> Vec<Obser
 /// are dropped. With no hypotheses, synthesis urgency order is preserved.
 pub fn score_probes(state: &ElicitationSessionState, candidates: Vec<ProbeCard>) -> Vec<ProbeCard> {
     let asked = asked_probe_ids(state);
-    let mut cards: Vec<ProbeCard> = candidates.into_iter().filter(|c| !asked.contains(&c.id)).collect();
+    // Task-1: a declined provisional border is never re-probed, even if
+    // an LLM candidate card still targets it.
+    let mut cards: Vec<ProbeCard> = candidates.into_iter()
+        .filter(|c| !asked.contains(&c.id))
+        .filter(|c| !c.target_ids.iter().any(|t| state.graph.declined_border_ids.contains(t)))
+        .collect();
     for c in &mut cards { c.sanitize(); }
     if state.hypotheses.is_empty() || cards.is_empty() { return cards; }
     let mut hyps = state.hypotheses.clone();
@@ -3850,18 +4805,20 @@ fn merge_predicted(state: &mut ElicitationSessionState, probe: &ProbeCard) {
 fn has_unprobed_cruxes(state: &ElicitationSessionState, diag: &WorkspaceDiagnostics) -> bool {
     if let Some(m) = &diag.morphology {
         for (dim, brave) in &m.brave {
-            if brave.len() > 1
+            let preferred = preferred_brave_options(&state.graph, dim, brave);
+            if preferred.len() > 1
                 && !state.graph.morphology_commitments.locked.contains_key(dim)
-                && !splitter_asked(state, dim, brave)
+                && !splitter_asked(state, dim, &preferred)
             {
                 return true;
             }
         }
     } else if let Some(field) = &state.graph.morphology {
         for d in &field.dimensions {
-            if d.options.len() > 1
+            let preferred = preferred_brave_options(&state.graph, &d.id, &d.options);
+            if preferred.len() > 1
                 && !state.graph.morphology_commitments.locked.contains_key(&d.id)
-                && !splitter_asked(state, &d.id, &d.options)
+                && !splitter_asked(state, &d.id, &preferred)
             {
                 return true;
             }
@@ -4000,6 +4957,7 @@ pub fn select_next_probe(state: &mut ElicitationSessionState) -> ProbeSelection 
                 // P1-4: STNU/WAIT probes only on graphs with temporal links.
                 if state.graph.temporal_links.is_empty() {
                     diagnostic.retain(|p| !is_stnu_probe(p));
+                    diagnostic.retain(|p| !p.target_ids.iter().any(|t| state.graph.declined_border_ids.contains(t)));
                 }
                 if !diagnostic.is_empty() {
                     let scored = score_probes(state, diagnostic);
@@ -4021,6 +4979,7 @@ pub fn select_next_probe(state: &mut ElicitationSessionState) -> ProbeSelection 
     // the graph has no temporal links (e.g. a game design doc).
     if state.graph.temporal_links.is_empty() {
         candidates.retain(|p| !is_stnu_probe(p));
+        candidates.retain(|p| !p.target_ids.iter().any(|t| state.graph.declined_border_ids.contains(t)));
     }
     let mut seen_ids = BTreeSet::new();
     candidates.retain(|c| seen_ids.insert(c.id.clone()));
@@ -4234,10 +5193,53 @@ fn splitter_narrowing_plan(state: &ElicitationSessionState, pending: Option<&Pro
     Some((dim, chosen, other))
 }
 
-/// Apply set-based narrowing: a multi-option chosen side eliminates the
-/// other side's options (single-option Empirical nogoods) WITHOUT locking;
-/// only a single remaining option becomes a lock.
-fn apply_splitter_narrowing(state: &mut ElicitationSessionState, dim: &str, chosen: &[String], other: &[String], probe_id: &str) -> Vec<String> {
+/// Hard veto/rejection language is the ONLY splitter-answer signal
+/// that may permanently eliminate options (Task-1 P1-3). A bare
+/// PreferA/PreferB is a soft, revisable preference.
+fn splitter_hard_rejection_language(answer: &str) -> bool {
+    let lower = answer.to_ascii_lowercase();
+    ["veto", "never", "rule out", "ruled out", "impossible", "forbidden"]
+        .iter()
+        .any(|k| lower.contains(k))
+}
+
+/// Options carrying a Normative singleton nogood (soft disfavor from a
+/// splitter preference). Normative rules never prune feasibility
+/// (Ritchey): these options stay brave/viable and combinable.
+fn normative_disfavored_options(graph: &ProspectGraph) -> BTreeSet<(String, String)> {
+    graph
+        .morphology_commitments
+        .nogoods
+        .iter()
+        .filter(|ng| ng.layer == ConsistencyLayer::Normative && ng.options.len() == 1)
+        .map(|ng| (ng.options[0].dimension.clone(), ng.options[0].option.clone()))
+        .collect()
+}
+
+/// The brave set narrowed by normative disfavor only — used for
+/// splitter *probing* (what to ask next), never for feasibility.
+fn preferred_brave_options(graph: &ProspectGraph, dim: &str, brave: &[String]) -> Vec<String> {
+    let disfavored = normative_disfavored_options(graph);
+    if disfavored.is_empty() {
+        return brave.to_vec();
+    }
+    let preferred: Vec<String> = brave
+        .iter()
+        .filter(|o| !disfavored.contains(&(dim.to_string(), (*o).clone())))
+        .cloned()
+        .collect();
+    if preferred.is_empty() { brave.to_vec() } else { preferred }
+}
+
+/// Apply set-based narrowing: a single-option chosen side becomes a
+/// (relaxable) lock. A multi-option chosen side WITHOUT explicit hard
+/// veto/rejection language records only Normative soft disfavor
+/// against the other side — never permanent Empirical exclusions —
+/// so unchosen ideas stay revisitable/combinable; probing continues
+/// over the normatively-preferred set via [`preferred_brave_options`].
+/// Explicit hard language ("veto"/"never"/"rule out"/"impossible"/
+/// "forbidden") keeps the old Empirical elimination.
+fn apply_splitter_narrowing(state: &mut ElicitationSessionState, dim: &str, chosen: &[String], other: &[String], probe_id: &str, answer: &str) -> Vec<String> {
     let is_morph_dim = state.graph.morphology.as_ref().is_some_and(|f| f.dimensions.iter().any(|d| d.id == dim));
     if is_morph_dim {
         if chosen.len() == 1 {
@@ -4245,17 +5247,33 @@ fn apply_splitter_narrowing(state: &mut ElicitationSessionState, dim: &str, chos
             return vec![format!("lock+ {dim}={} (splitter narrowed to one option)", chosen[0])];
         }
         state.graph.morphology_commitments.locked.remove(dim);
+        let hard = splitter_hard_rejection_language(answer);
         let mut notes = Vec::new();
         for opt in other {
+            let (layer, reason) = if hard {
+                (
+                    ConsistencyLayer::Empirical,
+                    format!("Eliminated by {probe_id}: user explicitly ruled this option out"),
+                )
+            } else {
+                (
+                    ConsistencyLayer::Normative,
+                    format!("Softly disfavored by {probe_id}: user preferred the other side of the splitter (revisitable, not ruled out)"),
+                )
+            };
             let nogood = NaryIncompatibility {
                 options: vec![ChoiceRef { dimension: dim.to_string(), option: opt.clone() }],
-                layer: ConsistencyLayer::Empirical,
-                reason: format!("Eliminated by {probe_id}: user chose the other side of the splitter"),
+                layer,
+                reason,
             };
             if !state.graph.morphology_commitments.nogoods.contains(&nogood) {
                 state.graph.morphology_commitments.nogoods.push(nogood);
             }
-            notes.push(format!("eliminate {dim}={opt} (set-based narrowing; {chosen:?} still viable, none locked)"));
+            if hard {
+                notes.push(format!("eliminate {dim}={opt} (explicit hard rejection; {chosen:?} still viable, none locked)"));
+            } else {
+                notes.push(format!("disfavor {dim}={opt} (soft normative preference; {chosen:?} preferred, none locked, option still viable)"));
+            }
         }
         return notes;
     }
@@ -4346,7 +5364,8 @@ fn bundle_probe_addressed(probe: &ProbeCard, answer: &str, diff: &GraphDiff) -> 
             probe.option_a_label.split(" / ").chain(probe.option_b_label.split(" / ")).any(mentions)
         }
         ElicitationMoveKind::ExpandedTradeoff => {
-            diff.borders_add.iter().chain(diff.borders_update.iter()).any(|b| probe.target_ids.contains(&b.id))
+            probe.target_ids.iter().any(|t| diff.borders_decline.contains(t))
+                || diff.borders_add.iter().chain(diff.borders_update.iter()).any(|b| probe.target_ids.contains(&b.id))
                 || probe.target_ids.iter().any(|t| mentions(t))
                 || mentions(&probe.option_a_label) || mentions(&probe.option_b_label)
         }
@@ -4365,6 +5384,58 @@ fn bundle_probe_addressed(probe: &ProbeCard, answer: &str, diff: &GraphDiff) -> 
 /// solver diagnostics, and select the next probe.
 pub fn apply_turn(state: &mut ElicitationSessionState, answer: &str, mut diff: GraphDiff) -> ProbeSelection {
     let pending = state.pending_probe.clone();
+    // Task-1 raw-answer detection (deterministic, before the LLM diff is
+    // applied): an explicit positive cap un-declines its border; a
+    // rejection of provisional guessed limits ("not my limits", "no fixed
+    // budget/deadline", "who set $500?") declines those borders; and a
+    // "both, in order" / "first ... then ..." sequence across known
+    // check/control options becomes the ordered-check list verbatim.
+    // Scoped uncertainty about cost/timing is neither a decline nor a
+    // global unsure signal here.
+    let clear_notes = apply_positive_cap_decline_rules(&mut state.graph, answer, &mut diff);
+    diff.notes.extend(clear_notes);
+    for id in declined_border_ids_in_text(&state.graph, answer) {
+        if !diff.borders_decline.contains(&id) {
+            diff.borders_decline.push(id);
+        }
+    }
+    let detected_ordered: Vec<OrderedCheck> = {
+        let mut det_candidates: Vec<(String, String)> = Vec::new();
+        if let Some(field) = &state.graph.morphology {
+            for d in &field.dimensions {
+                for o in &d.options {
+                    let pair = (d.id.clone(), o.clone());
+                    if !det_candidates.contains(&pair) {
+                        det_candidates.push(pair);
+                    }
+                }
+            }
+        }
+        for d in &diff.dimensions_add {
+            for o in &d.options {
+                let pair = (d.id.clone(), o.clone());
+                if !det_candidates.contains(&pair) {
+                    det_candidates.push(pair);
+                }
+            }
+        }
+        let mut detected = detect_ordered_checks_from_text(answer, &det_candidates, pending.as_ref(), &state.graph.morphology_commitments.locked);
+        if detected.len() < 2 {
+            // The bare-both steps may belong to a bundled probe rather
+            // than the primary pending probe.
+            for bundled in state.pending_probe_bundle.iter() {
+                let seq = detect_ordered_checks_from_text(answer, &det_candidates, Some(bundled), &state.graph.morphology_commitments.locked);
+                if seq.len() >= 2 {
+                    detected = seq;
+                    break;
+                }
+            }
+        }
+        detected
+    };
+    if detected_ordered.len() >= 2 {
+        filter_diff_for_ordered_checks(&mut diff, &detected_ordered);
+    }
     // Bundled orthogonal probes shown this turn count as asked once the
     // (bundle-aware) answer/diff actually addressed them, even though
     // only the primary probe drives deterministic narrowing /
@@ -4382,12 +5453,28 @@ pub fn apply_turn(state: &mut ElicitationSessionState, answer: &str, mut diff: G
     // Set-based narrowing (SBCE): a PreferA/PreferB answer to a splitter
     // with a multi-option side must not be collapsed to a premature single
     // lock by the LLM diff. Strip any such lock and narrow deterministically.
-    let narrowing = splitter_narrowing_plan(state, pending.as_ref(), choice);
+    let mut narrowing = splitter_narrowing_plan(state, pending.as_ref(), choice);
+    // An ordered sequence spanning multiple options on the splitter's
+    // dimension must not be collapsed by narrowing (that is the
+    // single-choice cross-out ordered checks exist to prevent).
+    if let Some((dim, _, _)) = &narrowing {
+        let selected = ordered_selected_refs(&detected_ordered);
+        let spanned: BTreeSet<&str> = selected.iter().map(|(d, _)| d.as_str()).collect();
+        let multi_on_dim = selected.iter().filter(|(d, _)| d == dim).count() >= 2;
+        if spanned.contains(dim.as_str()) && multi_on_dim {
+            narrowing = None;
+        }
+    }
     if let Some((dim, _, _)) = &narrowing { diff.locked_add.remove(dim); }
     let mut summary = apply_diff(state, &diff);
     if let Some((dim, chosen, other)) = &narrowing {
         let probe_id = pending.as_ref().map(|p| p.id.as_str()).unwrap_or("splitter");
-        summary.extend(apply_splitter_narrowing(state, dim, chosen, other, probe_id));
+        summary.extend(apply_splitter_narrowing(state, dim, chosen, other, probe_id, answer));
+    }
+    if detected_ordered.len() >= 2 {
+        summary.extend(remove_crossouts_for_ordered_checks(&mut state.graph, &detected_ordered));
+        state.graph.ordered_checks = detected_ordered.clone();
+        summary.push(format!("ordered_checks detected from answer ({})", detected_ordered.len()));
     }
     // PR #15: every applied turn is a persisted session mutation and
     // advances the shared revision guard (CLI/Studio/MCP continuity).
@@ -4460,7 +5547,7 @@ mod tests {
     fn module(id: &str, draw: f64, args: Vec<ArgumentNode>) -> Module {
         let mut draws = BTreeMap::new();
         if draw > 0.0 { draws.insert("bom_usd".to_string(), CredalInterval::new(draw, draw + 1.0, "USD").unwrap()); }
-        Module { id: id.to_string(), name: id.to_string(), purpose: String::new(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: args, resource_draws: draws }
+        Module { id: id.to_string(), name: id.to_string(), purpose: String::new(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: args, resource_draws: draws, parent_ideas: vec![]  }
     }
 
     /// Cross-domain conflict graph (morphology + border + argument) with an
@@ -4489,12 +5576,12 @@ mod tests {
                 TemporalLink { id: "jig".to_string(), source_event: "order".to_string(), target_event: "lock_jig".to_string(), lower: 5.0, upper: 30.0, kind: LinkKind::Requirement },
                 TemporalLink { id: "sync".to_string(), source_event: "lock_jig".to_string(), target_event: "arrive".to_string(), lower: -6.0, upper: 8.0, kind: LinkKind::Requirement },
             ],
-            scenarios: vec![], probe_history: vec![],
+            scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
         }
     }
 
     fn empty_graph() -> ProspectGraph {
-        ProspectGraph { id: "empty".to_string(), title: "Empty".to_string(), domain_id: "general".to_string(), vision_statement: String::new(), non_goals: vec![], phase: WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: MorphologyCommitments::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![] }
+        ProspectGraph { id: "empty".to_string(), title: "Empty".to_string(), domain_id: "general".to_string(), vision_statement: String::new(), non_goals: vec![], phase: WorkspacePhase::PossibilitySpace, modules: vec![], seams: vec![], resource_borders: vec![], morphology: None, morphology_commitments: MorphologyCommitments::default(), temporal_links: vec![], scenarios: vec![], probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default()  }
     }
 
     fn hyp_of(id: &str, plan: &str) -> EigHypothesis {
@@ -4761,7 +5848,8 @@ mod tests {
     fn splitter_prefer_side_narrows_set_based_without_premature_lock() {
         // Single 4-option dimension: PreferA side has 2 options. The LLM diff
         // tries to single-lock the first option; apply_turn must strip that
-        // lock and instead eliminate the other side (SBCE set narrowing).
+        // lock and record only Normative soft disfavor on the other side
+        // (Task-1 P1-3: PreferA is a revisable preference, not a ban).
         let dim = |id: &str, opts: &[&str]| MorphologicalDimension { id: id.to_string(), label: id.to_string(), options: opts.iter().map(|s| s.to_string()).collect() };
         let diff = GraphDiff {
             title: Some("Turn0 Title".to_string()),
@@ -4782,13 +5870,17 @@ mod tests {
         let _selection = apply_turn(&mut state, "PreferA", premature);
         // Title protection (P2): Turn-t diffs never overwrite the Turn-0 title.
         assert_eq!(state.graph.title, "Turn0 Title");
-        // No premature lock; other side eliminated via single-option nogoods.
+        // No premature lock; other side softly disfavored via Normative
+        // singleton nogoods only - never Empirical bans.
         assert!(!state.graph.morphology_commitments.locked.contains_key("cell"), "locked: {:?}", state.graph.morphology_commitments.locked);
-        let eliminated: Vec<String> = state.graph.morphology_commitments.nogoods.iter().flat_map(|n| n.options.iter().map(|c| c.option.clone())).collect();
-        assert!(eliminated.contains(&"b1".to_string()) && eliminated.contains(&"b2".to_string()), "nogoods: {:?}", state.graph.morphology_commitments.nogoods);
-        // Diagnostics: only the chosen side remains viable.
+        let disfavored: Vec<String> = state.graph.morphology_commitments.nogoods.iter().flat_map(|n| n.options.iter().map(|c| c.option.clone())).collect();
+        assert!(disfavored.contains(&"b1".to_string()) && disfavored.contains(&"b2".to_string()), "nogoods: {:?}", state.graph.morphology_commitments.nogoods);
+        assert!(state.graph.morphology_commitments.nogoods.iter().all(|n| n.layer == ConsistencyLayer::Normative), "soft disfavor must be Normative, not Empirical: {:?}", state.graph.morphology_commitments.nogoods);
+        // Diagnostics: feasibility brave still treats BOTH sides as viable
+        // (Ritchey separation); probing narrows via the preferred set.
         let brave = &state.diagnostics.as_ref().unwrap().morphology.as_ref().unwrap().brave["cell"];
-        assert_eq!(brave, &vec!["a1".to_string(), "a2".to_string()]);
+        assert_eq!(brave, &vec!["a1".to_string(), "a2".to_string(), "b1".to_string(), "b2".to_string()]);
+        assert_eq!(preferred_brave_options(&state.graph, "cell", brave), vec!["a1".to_string(), "a2".to_string()]);
         assert_eq!(state.turn_history.last().unwrap().observation_answer.as_deref(), Some("side_a"));
     }
 
@@ -4889,12 +5981,15 @@ mod tests {
         let splitter_probe = second.probe.clone().expect("splitter probe");
         assert_eq!(splitter_probe.kind, ElicitationMoveKind::SpaceSplitter, "got {splitter_probe:?}");
         assert_eq!(splitter_probe.target_dimension.as_deref(), Some("cell"));
-        // PreferA side = [li_socl2, lipo]; coin/wifi eliminated, none locked.
+        // PreferA side = [li_socl2, lipo]; coin/wifi only NORMATIVELY
+        // disfavored (P1-3), none locked, feasibility brave intact.
         let third = apply_turn(&mut state, "PreferA", GraphDiff::default());
         assert!(!state.graph.morphology_commitments.locked.contains_key("cell"));
+        assert!(state.graph.morphology_commitments.nogoods.iter().filter(|n| n.options.iter().any(|o| o.option == "coin")).all(|n| n.layer == ConsistencyLayer::Normative));
         let brave = &state.diagnostics.as_ref().unwrap().morphology.as_ref().unwrap().brave["cell"];
-        assert_eq!(brave, &vec!["li_socl2".to_string(), "lipo".to_string()]);
-        // Narrowed 2-option set gets RE-SPLIT (new asked-key), not skipped.
+        assert_eq!(brave, &vec!["li_socl2".to_string(), "lipo".to_string(), "coin".to_string(), "wifi_cell".to_string()]);
+        // The normatively-preferred 2-option set gets RE-SPLIT (new
+        // asked-key over the preferred set), not skipped.
         let resplit_probe = third.probe.clone().expect("re-split probe");
         assert_eq!(resplit_probe.kind, ElicitationMoveKind::SpaceSplitter, "expected re-split, got {resplit_probe:?}");
         assert_eq!(resplit_probe.target_dimension.as_deref(), Some("cell"));
@@ -5114,7 +6209,7 @@ mod tests {
                 "What temperature extremes must the node survive?".to_string(),
                 "Which matters more, keeping the $30 budget or hitting the deadline?".to_string(),
             ],
-            costs: vec![], draws: vec![], incompatibilities: vec![],
+            costs: vec![], draws: vec![], incompatibilities: vec![], ordered_checks: vec![],
         }
     }
 
@@ -5190,7 +6285,7 @@ mod tests {
             unspoken_warrants: vec![],
             dimensions: vec![], foils: vec![],
             next_questions: vec!["Does anyone else have a hard dietary veto?".to_string()],
-            costs: vec![], draws: vec![], incompatibilities: vec![],
+            costs: vec![], draws: vec![], incompatibilities: vec![], ordered_checks: vec![],
         };
         let diff2 = facts_to_diff(&facts2, &state.graph);
         let _ = apply_turn(&mut state, answer, diff2);
@@ -5751,7 +6846,7 @@ mod tests {
         // dimension AND as an arch-* module must print exactly once.
         let mut graph = empty_graph();
         graph.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "archetype".into(), label: "Archetype".into(), options: vec!["Alpha approach".into(), "Beta approach".into()] }], incompatibilities: vec![] });
-        graph.modules.push(Module { id: "arch-alpha_approach".into(), name: "Alpha approach".into(), purpose: "Alpha approach :: first sketch".into(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new() });
+        graph.modules.push(Module { id: "arch-alpha_approach".into(), name: "Alpha approach".into(), purpose: "Alpha approach :: first sketch".into(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(), parent_ideas: vec![]  });
         let state = ElicitationSessionState::new(graph, "goal");
         let tp = build_turn_prompt(&state, "answer\nwith a second line");
         let section = tp.split("ACTIVE_ARCHETYPES:").nth(1).unwrap_or_default();
@@ -5864,7 +6959,7 @@ mod tests {
             OptionCost { dimension: "rollout_scope".into(), option: "Full rollout".into(), border_id: "budget_usd".into(), lower: 10_000.0, upper: 10_000.0 },
             OptionCost { dimension: "rollout_scope".into(), option: "Staged pilot".into(), border_id: "budget_usd".into(), lower: 6_000.0, upper: 6_000.0 },
         ];
-        g.modules.push(Module { id: "common_kit".into(), name: "Common kit".into(), purpose: "fixed".into(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::from([("budget_usd".to_string(), CredalInterval::new(11_000.0, 11_000.0, "USD").unwrap())]) });
+        g.modules.push(Module { id: "common_kit".into(), name: "Common kit".into(), purpose: "fixed".into(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::from([("budget_usd".to_string(), CredalInterval::new(11_000.0, 11_000.0, "USD").unwrap())]), parent_ideas: vec![]  });
         let state = ElicitationSessionState::new(g, "goal");
         let diag = WorkspaceSolver::new().analyze(&state.graph);
         let b = &diag.resource_borders[0];
@@ -5886,6 +6981,474 @@ mod tests {
         let brief = build_solver_brief(&state, &diag);
         let line2 = brief.lines().nth(1).unwrap_or_default();
         assert!(line2.contains("UNACCOUNTED (0 booked"), "line2: {line2}");
+    }
+
+    // ---- Task 1: ordered checks, declined limits, soft prefs, lineage ----
+
+    fn ordered_check_graph() -> ProspectGraph {
+        let mut g = empty_graph();
+        g.morphology = Some(MorphologicalField {
+            dimensions: vec![
+                MorphologicalDimension { id: "control".to_string(), label: "Control".to_string(), options: vec!["permute matched junctions".to_string(), "shuffle time within each colony".to_string()] },
+                MorphologicalDimension { id: "data".to_string(), label: "Data".to_string(), options: vec!["snapshot graph search".to_string(), "archived observations with history".to_string()] },
+            ],
+            incompatibilities: vec![],
+        });
+        g
+    }
+
+    #[test]
+    fn task1_both_in_order_stores_two_ordered_checks_neither_crossed_out() {
+        let mut g = ordered_check_graph();
+        // Simulate the original bug state: step 2 crossed out by a
+        // singleton nogood and step 1 locked as a single-choice control.
+        g.morphology_commitments.nogoods.push(NaryIncompatibility {
+            options: vec![ChoiceRef { dimension: "control".to_string(), option: "shuffle time within each colony".to_string() }],
+            layer: ConsistencyLayer::Empirical,
+            reason: "crossed out by single-choice control".to_string(),
+        });
+        g.morphology_commitments.locked.insert("control".to_string(), "permute matched junctions".to_string());
+        let mut state = ElicitationSessionState::new(g, "fungal twins with history");
+        // Even a diff that tries to re-lock/reject must not cross a step out.
+        let mut diff = GraphDiff::default();
+        diff.locked_add.insert("control".to_string(), "permute matched junctions".to_string());
+        diff.nogoods_add.push(NaryIncompatibility {
+            options: vec![ChoiceRef { dimension: "control".to_string(), option: "shuffle time within each colony".to_string() }],
+            layer: ConsistencyLayer::Empirical,
+            reason: "second check ruled out".to_string(),
+        });
+        let _ = apply_turn(
+            &mut state,
+            "Permute matched junctions first, then shuffle the history within each colony. I mean both, in order.",
+            diff,
+        );
+        let checks = &state.graph.ordered_checks;
+        assert_eq!(checks.len(), 2, "both steps stored: {checks:?}");
+        assert_eq!(checks[0].label, "permute matched junctions");
+        assert_eq!(checks[1].label, "shuffle time within each colony");
+        assert_eq!(checks[0].id, "permute_matched_junctions");
+        assert_eq!(checks[1].id, "shuffle_time_within_each_colony");
+        // Step 2 cannot run on a static snapshot (automatic rule).
+        assert!(checks[1].incompatible_options.iter().any(|r| r.dimension == "data" && r.option == "snapshot graph search"), "{:?}", checks[1]);
+        // Neither step crossed out: no singleton lock/nogood remains.
+        assert!(!state.graph.morphology_commitments.locked.contains_key("control"), "{:?}", state.graph.morphology_commitments.locked);
+        assert!(state.graph.morphology_commitments.nogoods.iter().all(|ng| ng.options.len() != 1), "{:?}", state.graph.morphology_commitments.nogoods);
+        // Solver agrees: snapshot is not brave under the ordered plan.
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        assert!(diag.feasible, "{:?}", diag.issues);
+        assert_eq!(diag.morphology.as_ref().and_then(|m| m.brave.get("data")).map(|v| v.as_slice()), Some(["archived observations with history".to_string()].as_slice()));
+        // Round-trip preserves the sequence.
+        let text = toml::to_string_pretty(&state.graph).unwrap();
+        let back: ProspectGraph = toml::from_str(&text).unwrap();
+        assert_eq!(back.ordered_checks.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), vec!["permute matched junctions", "shuffle time within each colony"]);
+        // Compiler exports render the numbered sequence in order.
+        for format in [crate::compilers::OutputFormat::Decision, crate::compilers::OutputFormat::Spec, crate::compilers::OutputFormat::Shortlist] {
+            let rendered = crate::compilers::render_output_format(&back, &format);
+            let first = rendered.find("1. **permute matched junctions**").unwrap_or_else(|| panic!("missing step 1 in {format:?}:\n{rendered}"));
+            let second = rendered.find("2. **shuffle time within each colony**").unwrap_or_else(|| panic!("missing step 2 in {format:?}:\n{rendered}"));
+            assert!(first < second, "ordered sequence out of order in {format:?}");
+            assert!(rendered.contains("### Ordered Checks"), "{rendered}");
+        }
+        let bundle = crate::compilers::compile_agent_bundle(&back);
+        assert_eq!(bundle.ordered_checks.len(), 2);
+    }
+
+    #[test]
+    fn task1_check_order_micro_dsl_and_facts_to_diff() {
+        let facts = parse_micro_dsl("CHECK_ORDER: Permute matched junctions -> Shuffle time within each colony :: history must matter\nASK: Which order?\n").expect("CHECK_ORDER parses");
+        assert_eq!(facts.ordered_checks.len(), 1);
+        assert!(facts.ordered_checks[0].contains("history must matter"));
+        let g = ordered_check_graph();
+        let diff = facts_to_diff(&facts, &g);
+        let set = diff.ordered_checks_set.clone().expect("ordered sequence set");
+        assert_eq!(set.len(), 2, "{set:?}");
+        assert_eq!(set[0].label, "permute matched junctions");
+        assert_eq!(set[1].label, "shuffle time within each colony");
+        assert_eq!(set[0].rationale, "history must matter");
+        assert!(set[1].requires_options.iter().any(|r| r.dimension == "control" && r.option == "shuffle time within each colony"));
+        let mut g2 = g.clone();
+        let summary = apply_graph_diff(&mut g2, &diff);
+        assert!(summary.iter().any(|s| s.contains("ordered_checks_set")), "{summary:?}");
+        assert_eq!(g2.ordered_checks.len(), 2);
+        assert_eq!(g2.ordered_checks[1].label, "shuffle time within each colony");
+    }
+
+    #[test]
+    fn task1_ordered_check_conflicts_with_snapshot_and_relaxation_restores_archived_data() {
+        let mut g = ordered_check_graph();
+        g.ordered_checks = vec![
+            OrderedCheck { id: "permute_matched_junctions".to_string(), label: "permute matched junctions".to_string(), rationale: String::new(), requires_options: vec![ChoiceRef { dimension: "control".to_string(), option: "permute matched junctions".to_string() }], incompatible_options: vec![] },
+            OrderedCheck { id: "shuffle_time_within_each_colony".to_string(), label: "shuffle time within each colony".to_string(), rationale: String::new(), requires_options: vec![ChoiceRef { dimension: "control".to_string(), option: "shuffle time within each colony".to_string() }], incompatible_options: vec![ChoiceRef { dimension: "data".to_string(), option: "snapshot graph search".to_string() }] },
+        ];
+        // Preview the incompatible static-snapshot data choice.
+        g.morphology_commitments.locked.insert("data".to_string(), "snapshot graph search".to_string());
+        let diag = WorkspaceSolver::new().analyze(&g);
+        assert!(!diag.feasible, "snapshot under a time-shuffle check must conflict");
+        let labels: Vec<String> = diag.conflicts.first().map(|c| c.members.iter().map(|m| m.label.clone()).collect()).unwrap_or_default();
+        let joined = labels.join(" + ");
+        assert!(joined.contains("Ordered check"), "conflict must name the ordered check: {joined}");
+        assert!(joined.contains("shuffle time within each colony"), "{joined}");
+        assert!(joined.contains("snapshot graph search"), "{joined}");
+        // Preferred relaxation drops the preview lock, keeping the check
+        // step, and the witness restores the compatible data option.
+        let dropped: Vec<String> = diag.preferred_relaxation.iter().map(|m| m.id.to_string()).collect();
+        assert!(dropped.iter().any(|id| id == "lock:data"), "preferred relaxation must drop the preview lock: {dropped:?}");
+        assert!(!dropped.iter().any(|id| id.starts_with("ordered_check:")), "{dropped:?}");
+        assert_eq!(diag.witness.as_ref().and_then(|w| w.get("data")).map(|s| s.as_str()), Some("archived observations with history"));
+        // Automatic rule alone (no explicit incompatible_options) flags it too.
+        let mut g_auto = g.clone();
+        g_auto.ordered_checks[1].incompatible_options.clear();
+        let diag_auto = WorkspaceSolver::new().analyze(&g_auto);
+        assert!(!diag_auto.feasible);
+        let joined_auto: String = diag_auto.conflicts.first().map(|c| c.members.iter().map(|m| m.label.clone()).collect::<Vec<_>>().join(" + ")).unwrap_or_default();
+        assert!(joined_auto.contains("Ordered check 2") && joined_auto.contains("snapshot"), "auto rule must name check + snapshot: {joined_auto}");
+        assert_eq!(diag_auto.witness.as_ref().and_then(|w| w.get("data")).map(|s| s.as_str()), Some("archived observations with history"));
+    }
+
+    fn provisional_limits_graph() -> ProspectGraph {
+        let mut g = empty_graph();
+        g.morphology = Some(MorphologicalField {
+            dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["History twins forecast".to_string(), "Tracer forecast".to_string(), "Static twins forecast".to_string()] }],
+            incompatibilities: vec![],
+        });
+        g.modules.push(stub_module("arch-history_twins_forecast", "History twins forecast", "History twins forecast :: does history matter"));
+        g.modules.push(stub_module("arch-tracer_forecast", "Tracer forecast", "Tracer forecast :: tracer alternative"));
+        g.resource_borders = vec![
+            ResourceBorder { provisional: true, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 500.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None },
+            ResourceBorder { provisional: true, id: "schedule_days".to_string(), label: "Deadline".to_string(), ceiling: 30.0, unit: "days".to_string(), hard_limit: true, stretch_ceiling: None },
+        ];
+        g.morphology_commitments.locked.insert("archetype".to_string(), "History twins forecast".to_string());
+        g
+    }
+
+    #[test]
+    fn task1_declining_provisional_limits_removes_and_blocks_reinsertion() {
+        let mut state = ElicitationSessionState::new(provisional_limits_graph(), "history twins");
+        let _ = apply_turn(&mut state, "Who set $500 and 30 days? Those are not my limits.", GraphDiff::default());
+        assert!(state.graph.resource_borders.is_empty(), "declined provisional borders removed: {:?}", state.graph.resource_borders);
+        assert!(state.graph.declined_border_ids.contains("budget_usd"), "{:?}", state.graph.declined_border_ids);
+        assert!(state.graph.declined_border_ids.contains("schedule_days"));
+        // A later provisional re-guess of the same $500 cap is blocked.
+        let readd = GraphDiff { borders_add: vec![ResourceBorder { provisional: true, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 500.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None }], ..GraphDiff::default() };
+        let _ = apply_turn(&mut state, "keep going", readd);
+        assert!(state.graph.resource_borders.iter().all(|b| b.id != "budget_usd"), "provisional $500 must stay declined: {:?}", state.graph.resource_borders);
+        assert!(state.graph.declined_border_ids.contains("budget_usd"));
+        // And it is never re-probed, even by an LLM candidate card.
+        let recal_probe = base_probe("expanded_tradeoff-budget_usd".to_string(), ElicitationMoveKind::ExpandedTradeoff, "Confirm the $500 ceiling?".to_string(), "stale candidate".to_string(), "Keep", "Raise", vec!["budget_usd".to_string()], None, 1.0, vec![], BTreeMap::new());
+        assert!(score_probes(&state, vec![recal_probe]).is_empty(), "declined border must never be re-probed");
+        // An explicit positive non-provisional cap clears the decline.
+        let positive = GraphDiff { borders_add: vec![ResourceBorder { provisional: false, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 800.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None }], ..GraphDiff::default() };
+        let _ = apply_graph_diff(&mut state.graph, &positive);
+        let budget = state.graph.resource_borders.iter().find(|b| b.id == "budget_usd").expect("explicit positive cap lands");
+        assert_eq!(budget.ceiling, 800.0);
+        assert!(!state.graph.declined_border_ids.contains("budget_usd"));
+        assert!(state.graph.declined_border_ids.contains("schedule_days"), "other decline untouched");
+        // Explicit GraphDiff decline also works and is recorded.
+        let decline = GraphDiff { borders_decline: vec!["budget_usd".to_string()], ..GraphDiff::default() };
+        let _ = apply_graph_diff(&mut state.graph, &decline);
+        assert!(state.graph.resource_borders.iter().all(|b| b.id != "budget_usd"));
+        assert!(state.graph.declined_border_ids.contains("budget_usd"));
+        // Facts-level decline detection (LLM fact text rejecting a guess).
+        let g = provisional_limits_graph();
+        let facts = AtomicFacts { constraints_or_vetoes: vec!["User rejects the $500 guess \u{2014} not my limit".to_string()], ..AtomicFacts::default() };
+        let diff = facts_to_diff(&facts, &g);
+        assert!(diff.borders_decline.contains(&"budget_usd".to_string()), "{:?}", diff.borders_decline);
+    }
+
+    #[test]
+    fn task1_scoped_cost_uncertainty_does_not_reset_chosen_archetype() {
+        let mut state = ElicitationSessionState::new(provisional_limits_graph(), "history twins");
+        let _ = apply_turn(&mut state, "Yes, keep history effect; I cannot tell you the cost, timing or sample size.", GraphDiff::default());
+        assert_eq!(state.graph.morphology_commitments.locked.get("archetype").map(|s| s.as_str()), Some("History twins forecast"), "chosen archetype must stand");
+        // Scoped uncertainty is not a decline either: borders stay.
+        assert_eq!(state.graph.resource_borders.len(), 2);
+        assert!(state.graph.declined_border_ids.is_empty());
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        let probes = synthesize_probes(&state, &diag);
+        assert!(!probes.iter().any(|p| p.id == "boundary_scenario-concrete-archetype-clash"), "scoped uncertainty must not trigger Turn-0 re-split clash: {:?}", probes.iter().map(|p| p.id.clone()).collect::<Vec<_>>());
+        assert!(!probes.iter().any(|p| p.kind == ElicitationMoveKind::SpaceSplitter && p.target_dimension.as_deref() == Some("archetype")));
+        // Unlocked variant: scoped cost/timing uncertainty alone never
+        // synthesises the worst-case archetype clash; a genuinely global
+        // "can't tell between these archetypes" still does.
+        let mut g2 = provisional_limits_graph();
+        g2.morphology_commitments.locked.clear();
+        let mut state2 = ElicitationSessionState::new(g2, "history twins");
+        state2.turn_history.push(SessionTurn { turn: 1, user_answer: "I cannot tell you the cost, timing or sample size".to_string(), probe_id: None, probe_ids: vec![], probe_kind: None, observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        let diag2 = WorkspaceSolver::new().analyze(&state2.graph);
+        let probes2 = synthesize_probes(&state2, &diag2);
+        assert!(!probes2.iter().any(|p| p.id == "boundary_scenario-concrete-archetype-clash"), "scoped uncertainty triggered clash");
+        state2.turn_history.last_mut().expect("turn").user_answer = "I genuinely can't tell between these archetypes".to_string();
+        let probes3 = synthesize_probes(&state2, &diag2);
+        assert!(probes3.iter().any(|p| p.id == "boundary_scenario-concrete-archetype-clash"), "global uncertainty should still clash");
+    }
+
+    #[test]
+    fn task1_soft_preference_no_empirical_exclusions_and_combine_lineage() {
+        let mut g = empty_graph();
+        g.morphology = Some(MorphologicalField {
+            dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Alpha idea".to_string(), "Beta idea".to_string()] }],
+            incompatibilities: vec![],
+        });
+        g.modules.push(stub_module("arch-alpha_idea", "Alpha idea", "Alpha idea :: first sketch"));
+        g.modules.push(stub_module("arch-beta_idea", "Beta idea", "Beta idea :: second sketch"));
+        // Soft preference path: restating one known archetype locks it
+        // softly, with no Empirical exclusion of the alternative.
+        let facts = AtomicFacts { archetypes: vec!["Alpha idea :: chosen sketch".to_string()], ..AtomicFacts::default() };
+        let diff = facts_to_diff(&facts, &g);
+        assert_eq!(diff.locked_add.get("archetype").map(|s| s.as_str()), Some("Alpha idea"));
+        assert!(diff.nogoods_add.is_empty(), "soft preference must not nogood alternatives: {:?}", diff.nogoods_add);
+        assert!(diff.incompatibilities_add.is_empty(), "{:?}", diff.incompatibilities_add);
+        let _ = apply_graph_diff(&mut g, &diff);
+        assert_eq!(g.morphology_commitments.locked.get("archetype").map(|s| s.as_str()), Some("Alpha idea"));
+        assert!(g.morphology_commitments.nogoods.is_empty());
+        assert!(g.morphology.as_ref().expect("field").incompatibilities.is_empty());
+        assert!(g.morphology.as_ref().expect("field").dimensions[0].options.contains(&"Beta idea".to_string()), "alternative stays available");
+        // Direct soft-preference helper behaves the same way.
+        assert!(record_soft_preference(&mut g, "archetype", "Beta idea"));
+        assert_eq!(g.morphology_commitments.locked.get("archetype").map(|s| s.as_str()), Some("Beta idea"));
+        assert!(g.morphology_commitments.nogoods.is_empty() && g.morphology.as_ref().expect("field").incompatibilities.is_empty());
+        assert!(!record_soft_preference(&mut g, "archetype", "No such idea"));
+        assert!(!record_soft_preference(&mut g, "nope", "Beta idea"));
+        g.morphology_commitments.locked.clear();
+        // Combine: lineage recorded, parents parked (not excluded).
+        let module_id = combine_ideas(&mut g, &["Alpha idea", "Beta idea"], "Alpha + Beta idea", "Merged description with history");
+        assert_eq!(module_id, "arch-alpha_beta_idea");
+        let merged = g.modules.iter().find(|m| m.id == module_id).expect("merged module");
+        assert_eq!(merged.parent_ideas, vec!["Alpha idea".to_string(), "Beta idea".to_string()]);
+        assert_eq!(merged.purpose, "Merged description with history");
+        assert!(merged.aggregate_summary.contains("Merged from: Alpha idea + Beta idea"), "{}", merged.aggregate_summary);
+        let arch_opts = &g.morphology.as_ref().expect("field").dimensions[0].options;
+        assert!(arch_opts.contains(&"Alpha idea".to_string()) && arch_opts.contains(&"Beta idea".to_string()) && arch_opts.contains(&"Alpha + Beta idea".to_string()), "{arch_opts:?}");
+        assert!(g.modules.iter().any(|m| m.id == "arch-alpha_idea") && g.modules.iter().any(|m| m.id == "arch-beta_idea"), "parents parked as fallbacks");
+        assert!(g.morphology_commitments.nogoods.is_empty() && g.morphology.as_ref().expect("field").incompatibilities.is_empty(), "combining must not exclude parents");
+        let diag = WorkspaceSolver::new().analyze(&g);
+        let brave_arch = diag.morphology.as_ref().and_then(|m| m.brave.get("archetype")).cloned().unwrap_or_default();
+        assert!(brave_arch.contains(&"Alpha idea".to_string()) && brave_arch.contains(&"Beta idea".to_string()) && brave_arch.contains(&"Alpha + Beta idea".to_string()), "all three viable: {brave_arch:?}");
+        let rendered = crate::compilers::render_output_format(&g, &crate::compilers::OutputFormat::Decision);
+        assert!(rendered.contains("**Alpha + Beta idea** (merged from Alpha idea + Beta idea)"), "lineage visible in export:\n{rendered}");
+    }
+
+    // ---- Task 1 Round 2 (Astra P1/P2 fixes) ----
+
+    fn task1r2_ordered_checks() -> Vec<OrderedCheck> {
+        vec![
+            OrderedCheck { id: "permute_matched_junctions".to_string(), label: "permute matched junctions".to_string(), rationale: String::new(), requires_options: vec![ChoiceRef { dimension: "control".to_string(), option: "permute matched junctions".to_string() }], incompatible_options: vec![] },
+            OrderedCheck { id: "shuffle_time_within_each_colony".to_string(), label: "shuffle time within each colony".to_string(), rationale: String::new(), requires_options: vec![ChoiceRef { dimension: "control".to_string(), option: "shuffle time within each colony".to_string() }], incompatible_options: vec![ChoiceRef { dimension: "data".to_string(), option: "snapshot graph search".to_string() }] },
+        ]
+    }
+
+    #[test]
+    fn task1r2_prior_lock_and_singleton_cleared_when_ordered_span_dimension() {
+        // P1-1: a prior single-choice lock (and a preference singleton)
+        // on a dimension the ordered sequence spans must not survive.
+        let mut g = ordered_check_graph();
+        g.morphology_commitments.locked.insert("control".to_string(), "permute matched junctions".to_string());
+        g.morphology_commitments.nogoods.push(NaryIncompatibility {
+            options: vec![ChoiceRef { dimension: "control".to_string(), option: "shuffle time within each colony".to_string() }],
+            layer: ConsistencyLayer::Empirical,
+            reason: "soft preference singleton".to_string(),
+        });
+        let diff = GraphDiff { ordered_checks_add: task1r2_ordered_checks(), ..GraphDiff::default() };
+        let _ = apply_graph_diff(&mut g, &diff);
+        assert!(!g.morphology_commitments.locked.contains_key("control"), "prior lock superseded: {:?}", g.morphology_commitments.locked);
+        assert!(g.morphology_commitments.nogoods.iter().all(|ng| ng.options.len() != 1), "singleton cross-out removed: {:?}", g.morphology_commitments.nogoods);
+        let diag = WorkspaceSolver::new().analyze(&g);
+        let brave_control = diag.morphology.as_ref().and_then(|m| m.brave.get("control")).cloned().unwrap_or_default();
+        assert!(brave_control.contains(&"permute matched junctions".to_string()) && brave_control.contains(&"shuffle time within each colony".to_string()), "both steps brave: {brave_control:?}");
+        // Manual graphs too: solver + compiler survival supersede the lock.
+        let mut manual = g.clone();
+        manual.morphology_commitments.locked.insert("control".to_string(), "permute matched junctions".to_string());
+        let diag2 = WorkspaceSolver::new().analyze(&manual);
+        let brave2 = diag2.morphology.as_ref().and_then(|m| m.brave.get("control")).cloned().unwrap_or_default();
+        assert!(brave2.len() == 2, "solver brave keeps both steps despite manual lock: {brave2:?}");
+        let survival = crate::compilers::morph_survival(&manual).expect("survival");
+        let surv_control = survival.brave_viable_options.get("control").cloned().unwrap_or_default();
+        assert!(surv_control.len() == 2, "compiler survival keeps both steps: {surv_control:?}");
+    }
+
+    #[test]
+    fn task1r2_bare_both_in_order_resolves_from_probe_and_sibling() {
+        // From active-probe A/B labels (no option names in the answer).
+        let mut g = ordered_check_graph();
+        g.morphology_commitments.locked.insert("control".to_string(), "permute matched junctions".to_string());
+        let mut state = ElicitationSessionState::new(g, "fungal twins");
+        let probe = base_probe("space_splitter-control".to_string(), ElicitationMoveKind::SpaceSplitter, "Which check first?".to_string(), "r".to_string(), "permute matched junctions", "shuffle time within each colony", vec!["control".to_string()], Some("control".to_string()), 1.0, vec![], BTreeMap::new());
+        state.pending_probe = Some(probe.clone());
+        state.pending_probe_bundle = vec![probe];
+        let _ = apply_turn(&mut state, "I mean both, in order", GraphDiff::default());
+        assert_eq!(state.graph.ordered_checks.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), vec!["permute matched junctions", "shuffle time within each colony"], "{:?}", state.graph.ordered_checks);
+        assert!(!state.graph.morphology_commitments.locked.contains_key("control"));
+        let diag = WorkspaceSolver::new().analyze(&state.graph);
+        assert_eq!(diag.morphology.as_ref().and_then(|m| m.brave.get("control")).map(|v| v.len()), Some(2));
+        // From previously locked option + sole sibling (generic probe labels).
+        let mut g2 = ordered_check_graph();
+        g2.morphology_commitments.locked.insert("control".to_string(), "permute matched junctions".to_string());
+        let mut state2 = ElicitationSessionState::new(g2, "fungal twins");
+        let probe2 = base_probe("expanded_tradeoff-control".to_string(), ElicitationMoveKind::ExpandedTradeoff, "Which check?" .to_string(), "r".to_string(), "Option A", "Option B", vec!["control".to_string()], Some("control".to_string()), 1.0, vec![], BTreeMap::new());
+        state2.pending_probe = Some(probe2.clone());
+        state2.pending_probe_bundle = vec![probe2];
+        let _ = apply_turn(&mut state2, "run both in order", GraphDiff::default());
+        assert_eq!(state2.graph.ordered_checks.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), vec!["permute matched junctions", "shuffle time within each colony"], "{:?}", state2.graph.ordered_checks);
+        assert!(!state2.graph.morphology_commitments.locked.contains_key("control"));
+    }
+
+    #[test]
+    fn task1r2_estimate_or_mismatched_value_never_undeclines_stale_border() {
+        // P1-2: $50 estimate mention must not un-decline $500, and a
+        // $50 stated limit must not confirm a $500 incoming border.
+        let mut state = ElicitationSessionState::new(provisional_limits_graph(), "history twins");
+        let _ = apply_turn(&mut state, "Who set $500 and 30 days? Those are not my limits.", GraphDiff::default());
+        assert!(state.graph.declined_border_ids.contains("budget_usd"));
+        let stale = GraphDiff { borders_add: vec![ResourceBorder { provisional: true, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 500.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None }], ..GraphDiff::default() };
+        let _ = apply_turn(&mut state, "archive access estimate $50", stale);
+        assert!(state.graph.resource_borders.iter().all(|b| b.id != "budget_usd"), "estimate must not re-add $500: {:?}", state.graph.resource_borders);
+        assert!(state.graph.declined_border_ids.contains("budget_usd"), "estimate must not un-decline");
+        let mismatched = GraphDiff { borders_add: vec![ResourceBorder { provisional: false, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 500.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None }], ..GraphDiff::default() };
+        let _ = apply_turn(&mut state, "my budget limit is $50", mismatched);
+        assert!(state.graph.resource_borders.iter().all(|b| b.id != "budget_usd"), "$50 limit must not confirm $500 border: {:?}", state.graph.resource_borders);
+        assert!(state.graph.declined_border_ids.contains("budget_usd"));
+        // Matching explicit cap (intent + exact value) DOES un-decline.
+        let good = GraphDiff { borders_add: vec![ResourceBorder { provisional: false, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 800.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None }], ..GraphDiff::default() };
+        let _ = apply_turn(&mut state, "my budget limit is $800", good);
+        let budget = state.graph.resource_borders.iter().find(|b| b.id == "budget_usd").expect("matching cap lands");
+        assert_eq!(budget.ceiling, 800.0);
+        assert!(!state.graph.declined_border_ids.contains("budget_usd"));
+    }
+
+    #[test]
+    fn task1r2_clause_bound_cap_intent_costs500_but_budget800() {
+        // Round-2 P1-2 edge: intent is bound to the clause governing
+        // THAT number. "costs $500" must never borrow "my budget"
+        // from the next clause.
+        let sentence = "The archive costs $500 to access, but my budget is $800";
+        assert_eq!(positive_cap_pairs_in_text(sentence), vec![(800.0, "usd".to_string())]);
+        let mut state = ElicitationSessionState::new(provisional_limits_graph(), "history twins");
+        let _ = apply_turn(&mut state, "Who set $500 and 30 days? Those are not my limits.", GraphDiff::default());
+        assert!(state.graph.declined_border_ids.contains("budget_usd"));
+        // Stale $500 incoming border + the exact sentence: NOT confirmed.
+        let stale = GraphDiff { borders_add: vec![ResourceBorder { provisional: true, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 500.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None }], ..GraphDiff::default() };
+        let _ = apply_turn(&mut state, sentence, stale);
+        assert!(state.graph.resource_borders.iter().all(|b| b.id != "budget_usd"), "stale $500 must not be confirmed: {:?}", state.graph.resource_borders);
+        assert!(state.graph.declined_border_ids.contains("budget_usd"), "costs-$500 clause must not un-decline");
+        // The $800 in the same sentence IS the confirmed cap when a
+        // border carrying that exact value arrives.
+        let good = GraphDiff { borders_add: vec![ResourceBorder { provisional: false, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 800.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None }], ..GraphDiff::default() };
+        let _ = apply_turn(&mut state, sentence, good);
+        let budget = state.graph.resource_borders.iter().find(|b| b.id == "budget_usd").expect("$800 clause-bound cap lands");
+        assert_eq!(budget.ceiling, 800.0);
+        assert!(!state.graph.declined_border_ids.contains("budget_usd"));
+    }
+
+    #[test]
+    fn task1r2_borders_update_provisional_never_overwrites_confirmed() {
+        // Round-3 exact case: Turn-t, same diff carries confirmed $800
+        // in borders_add and provisional $500 in borders_update. The
+        // trailing provisional update must never overwrite/auto-confirm
+        // over the confirmed border (guard runs on Turn-t too).
+        let confirmed800 = ResourceBorder { provisional: false, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 800.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None };
+        let stale500 = ResourceBorder { provisional: true, id: "budget_usd".to_string(), label: "Budget".to_string(), ceiling: 500.0, unit: "USD".to_string(), hard_limit: true, stretch_ceiling: None };
+        for sentence in [
+            "The archive costs $500 to access, but my budget is $800",
+            "$500 fee and $800 max budget",
+            "budget of $800 even if access costs $500",
+        ] {
+            assert_eq!(positive_cap_pairs_in_text(sentence), vec![(800.0, "usd".to_string())], "clause-bound pairs for: {sentence}");
+            let mut state = ElicitationSessionState::new(provisional_limits_graph(), "history twins");
+            let _ = apply_turn(&mut state, "Who set $500 and 30 days? Those are not my limits.", GraphDiff::default());
+            assert!(state.graph.declined_border_ids.contains("budget_usd"));
+            let diff = GraphDiff { borders_add: vec![confirmed800.clone()], borders_update: vec![stale500.clone()], ..GraphDiff::default() };
+            let _ = apply_turn(&mut state, sentence, diff);
+            let budget = state.graph.resource_borders.iter().find(|b| b.id == "budget_usd")
+                .unwrap_or_else(|| panic!("budget_usd missing for sentence {sentence:?}: {:?}", state.graph.resource_borders));
+            assert_eq!(budget.ceiling, 800.0, "sentence: {sentence}");
+            assert!(!budget.provisional, "confirmed $800 must stay confirmed (sentence: {sentence}): {budget:?}");
+            assert!(!state.graph.declined_border_ids.contains("budget_usd"), "sentence: {sentence}");
+        }
+        // Same-diff case at the session-diff layer too (no answer path):
+        // declined set cleared by the confirmed add, trailing provisional
+        // update still blocked by the all-turns overwrite guard.
+        let mut state = ElicitationSessionState::new(provisional_limits_graph(), "history twins");
+        state.graph.resource_borders.retain(|b| b.id != "budget_usd");
+        state.graph.declined_border_ids.insert("budget_usd".to_string());
+        state.turn_history.push(SessionTurn { turn: 0, user_answer: String::new(), probe_id: None, probe_ids: vec![], probe_kind: None, observation_answer: None, diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None });
+        let diff = GraphDiff { borders_add: vec![confirmed800], borders_update: vec![stale500], ..GraphDiff::default() };
+        let summary = apply_diff(&mut state, &diff);
+        assert!(summary.iter().any(|s| s.contains("skip border overwrite")), "{summary:?}");
+        let budget = state.graph.resource_borders.iter().find(|b| b.id == "budget_usd").expect("budget present");
+        assert_eq!(budget.ceiling, 800.0);
+        assert!(!budget.provisional, "{budget:?}");
+    }
+
+    #[test]
+    fn task1r2_splitter_prefer_soft_unless_hard_language() {
+        // P1-3 soft: bare PreferA on a multi-option splitter records
+        // Normative disfavor only; feasibility brave is intact.
+        let build = || {
+            let mut g = empty_graph();
+            g.morphology = Some(MorphologicalField { dimensions: vec![MorphologicalDimension { id: "cell".to_string(), label: "Cell".to_string(), options: vec!["a1".to_string(), "a2".to_string(), "b1".to_string(), "b2".to_string()] }], incompatibilities: vec![] });
+            let mut state = ElicitationSessionState::new(g, "sensor");
+            let probe = base_probe("space_splitter-cell-x".to_string(), ElicitationMoveKind::SpaceSplitter, "Which side?".to_string(), "r".to_string(), "a1 / a2", "b1 / b2", vec!["cell".to_string()], Some("cell".to_string()), 1.0, vec![], BTreeMap::new());
+            state.pending_probe = Some(probe.clone());
+            state.pending_probe_bundle = vec![probe];
+            state
+        };
+        let mut soft = build();
+        let _ = apply_turn(&mut soft, "PreferA", GraphDiff::default());
+        assert!(!soft.graph.morphology_commitments.locked.contains_key("cell"));
+        assert!(!soft.graph.morphology_commitments.nogoods.is_empty());
+        assert!(soft.graph.morphology_commitments.nogoods.iter().all(|n| n.layer == ConsistencyLayer::Normative), "soft PreferA must be Normative only: {:?}", soft.graph.morphology_commitments.nogoods);
+        let diag = WorkspaceSolver::new().analyze(&soft.graph);
+        let brave = diag.morphology.as_ref().and_then(|m| m.brave.get("cell")).cloned().unwrap_or_default();
+        assert_eq!(brave, vec!["a1".to_string(), "a2".to_string(), "b1".to_string(), "b2".to_string()], "normatively disfavored options stay feasible");
+        assert_eq!(preferred_brave_options(&soft.graph, "cell", &brave), vec!["a1".to_string(), "a2".to_string()]);
+        // Hard: explicit veto language keeps Empirical elimination.
+        let mut hard = build();
+        let _ = apply_turn(&mut hard, "PreferA - veto the other side, never use b1 or b2", GraphDiff::default());
+        assert!(hard.graph.morphology_commitments.nogoods.iter().any(|n| n.layer == ConsistencyLayer::Empirical), "hard language must eliminate empirically: {:?}", hard.graph.morphology_commitments.nogoods);
+        let diag_hard = WorkspaceSolver::new().analyze(&hard.graph);
+        let brave_hard = diag_hard.morphology.as_ref().and_then(|m| m.brave.get("cell")).cloned().unwrap_or_default();
+        assert_eq!(brave_hard, vec!["a1".to_string(), "a2".to_string()]);
+    }
+
+    #[test]
+    fn task1r2_three_step_ordered_checks_split_all_separators() {
+        // P2-1: "first A, then B, then C" and "A -> B -> C" both yield 3.
+        let mut g = ordered_check_graph();
+        if let Some(field) = &mut g.morphology {
+            field.dimensions[0].options.push("hold-out validation".to_string());
+        }
+        let facts = parse_micro_dsl("CHECK_ORDER: first permute matched junctions, then shuffle time within each colony, then hold-out validation :: three steps\nASK: ok?").expect("facts");
+        let diff = facts_to_diff(&facts, &g);
+        let set = diff.ordered_checks_set.clone().expect("set");
+        assert_eq!(set.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), vec!["permute matched junctions", "shuffle time within each colony", "hold-out validation"], "{set:?}");
+        let facts2 = parse_micro_dsl("CHECK_ORDER: permute matched junctions -> shuffle time within each colony -> hold-out validation").expect("facts2");
+        let diff2 = facts_to_diff(&facts2, &g);
+        let set2 = diff2.ordered_checks_set.clone().expect("set2");
+        assert_eq!(set2.len(), 3, "{set2:?}");
+        assert_eq!(set2[2].label, "hold-out validation");
+        // Raw-answer three-step detection as well.
+        let mut state = ElicitationSessionState::new(g, "fungal twins");
+        let _ = apply_turn(&mut state, "first permute matched junctions, then shuffle time within each colony, then hold-out validation", GraphDiff::default());
+        assert_eq!(state.graph.ordered_checks.len(), 3, "{:?}", state.graph.ordered_checks);
+        assert_eq!(state.graph.ordered_checks[2].label, "hold-out validation");
+    }
+
+    #[test]
+    fn task1r2_combine_ideas_resolves_arch_module_ids() {
+        // P2-2: arch-* ids resolve to option labels, no duplicate options.
+        let mut g = empty_graph();
+        g.morphology = Some(MorphologicalField {
+            dimensions: vec![MorphologicalDimension { id: "archetype".to_string(), label: "Archetype".to_string(), options: vec!["Alpha idea".to_string(), "Beta idea".to_string()] }],
+            incompatibilities: vec![],
+        });
+        g.modules.push(stub_module("arch-alpha_idea", "Alpha idea", "Alpha idea :: first sketch"));
+        g.modules.push(stub_module("arch-beta_idea", "Beta idea", "Beta idea :: second sketch"));
+        let module_id = combine_ideas(&mut g, &["arch-alpha_idea", "arch-beta_idea"], "Alpha + Beta idea", "Merged description");
+        let merged = g.modules.iter().find(|m| m.id == module_id).expect("merged module");
+        assert_eq!(merged.parent_ideas, vec!["Alpha idea".to_string(), "Beta idea".to_string()]);
+        let opts = &g.morphology.as_ref().expect("field").dimensions[0].options;
+        assert_eq!(opts.len(), 3, "no duplicate archetype options from arch ids: {opts:?}");
+        assert!(opts.iter().all(|o| !o.starts_with("arch-")), "{opts:?}");
     }
 
     #[test]

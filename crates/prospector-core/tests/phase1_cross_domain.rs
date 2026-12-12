@@ -386,7 +386,7 @@ fn workspace_graph(ceiling: f64, defeated_argument: bool, cyclic_seams: bool) ->
         resource_draws: BTreeMap::from([(
             "bom".to_string(),
             CredalInterval::new(draw, draw + 1.0, "USD").unwrap(),
-        )]),
+        )]), parent_ideas: vec![], 
     };
     let arguments = if defeated_argument {
         // The undercutter names a known argument id, so it is a real
@@ -504,7 +504,7 @@ fn workspace_graph(ceiling: f64, defeated_argument: bool, cyclic_seams: bool) ->
             },
         ],
         scenarios: vec![],
-        probe_history: vec![],
+        probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
     }
 }
 

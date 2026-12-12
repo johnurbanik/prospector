@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::epistemic::ExpandedChoice;
-use crate::models::{DecisionStatus, ProspectGraph, ScenarioTest};
-use crate::morphology::{MorphologicalField, MorphologicalPropagationResult};
+use crate::models::{DecisionStatus, OrderedCheck, ProspectGraph, ScenarioTest};
+use crate::morphology::{MorphologicalField, MorphologicalPropagationResult, NaryIncompatibility};
 use crate::workspace_solver::WorkspaceDiagnostics;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,6 +47,9 @@ pub struct AgentExecutionBundle {
     /// Locked morphological dimension -> option commitments.
     #[serde(default)]
     pub morphology_commitments: BTreeMap<String, String>,
+    /// Ordered multi-step checks in sequence ("both, in order").
+    #[serde(default)]
+    pub ordered_checks: Vec<OrderedCheck>,
     pub research_spikes: Vec<SpikeTask>,
 }
 
@@ -160,6 +163,7 @@ pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
         border_warnings: graph.check_resource_borders(),
         module_tasks,
         morphology_commitments: graph.morphology_commitments.locked.clone(),
+        ordered_checks: graph.ordered_checks.clone(),
         research_spikes: spikes,
     }
 }
@@ -283,12 +287,34 @@ impl RankedConfiguration {
 /// instead of exhaustive propagate_with per section. Callers thread the
 /// result through every section so a render performs ZERO redundant
 /// propagation calls (P1-3).
+/// Graph nogoods plus Task-1 ordered-check exclusions, so compiler
+/// survival/rankings agree with the unified solver store.
+fn ordered_augmented_nogoods(graph: &ProspectGraph) -> Vec<NaryIncompatibility> {
+    let mut nogoods = graph.morphology_commitments.nogoods.clone();
+    nogoods.extend(graph.ordered_check_nogoods());
+    nogoods
+}
+
+/// Locks effective for compilation: single-choice locks on dimensions
+/// the ordered checks span with 2+ options are superseded by the
+/// sequence (Task-1 P1-1), so every step stays brave/viable.
+fn effective_locked(graph: &ProspectGraph) -> BTreeMap<String, String> {
+    let multi = graph.ordered_multi_option_dimensions();
+    graph
+        .morphology_commitments
+        .locked
+        .iter()
+        .filter(|(dim, _)| !multi.contains(*dim))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 pub fn morph_survival(graph: &ProspectGraph) -> Option<MorphologicalPropagationResult> {
     graph.morphology.as_ref().map(|f| {
         f.propagate_bounded_fast(
-            &graph.morphology_commitments.locked,
+            &effective_locked(graph),
             false,
-            &graph.morphology_commitments.nogoods,
+            &ordered_augmented_nogoods(graph),
         )
     })
 }
@@ -301,9 +327,9 @@ fn survival_or_compute(
     match survival {
         Some(s) => s.clone(),
         None => morph.propagate_bounded_fast(
-            &graph.morphology_commitments.locked,
+            &effective_locked(graph),
             false,
-            &graph.morphology_commitments.nogoods,
+            &ordered_augmented_nogoods(graph),
         ),
     }
 }
@@ -332,7 +358,8 @@ pub fn ranked_configurations_with_survival(
 ) -> Vec<RankedConfiguration> {
     let Some(field) = &graph.morphology else { return Vec::new() };
     if field.dimensions.is_empty() || limit == 0 { return Vec::new(); }
-    let locked = &graph.morphology_commitments.locked;
+    let locked_owned = effective_locked(graph);
+    let locked = &locked_owned;
     // Brave pre-filter: options in no surviving configuration can never
     // appear in a ranked one - and an empty brave set proves the whole
     // field infeasible without any DFS at all.
@@ -387,7 +414,9 @@ pub fn ranked_configurations_with_survival(
                 }
             }
         }
-        graph.morphology_commitments.nogoods.iter().any(|ng| {
+        // Normative nogoods are soft disfavor (Task-1 P1-3), never
+        // feasibility bans: ranked enumeration stays revisitable.
+        graph.morphology_commitments.nogoods.iter().filter(|ng| ng.layer != crate::morphology::ConsistencyLayer::Normative).any(|ng| {
             ng.options.iter().any(|o| o.dimension == cand.0 && o.option == cand.1)
                 && ng.options.iter().all(|o| {
                     (o.dimension == cand.0 && o.option == cand.1)
@@ -838,12 +867,41 @@ pub fn synthesis_lines_with_survival(
         archetype_lines.push(format!("- Archetype dimension options considered: [{}]", dim.options.join("; ")));
     }
     for module in graph.modules.iter().filter(|m| m.id.starts_with("arch-")) {
-        archetype_lines.push(format!("- **{}**: {}", module.name, truncate_words(&module.purpose, 300)));
+        let lineage = if module.parent_ideas.is_empty() {
+            String::new()
+        } else {
+            format!(" (merged from {})", module.parent_ideas.join(" + "))
+        };
+        archetype_lines.push(format!("- **{}**{}: {}", module.name, lineage, truncate_words(&module.purpose, 300)));
     }
     if !archetype_lines.is_empty() {
         out.push("### Archetypes Considered".to_string());
         out.push(String::new());
         out.extend(archetype_lines);
+        out.push(String::new());
+    }
+    // Task-1 ordered checks: the agreed sequence verbatim, numbered.
+    // Synthesis is included in every format (decision note, spec,
+    // shortlist, research protocol/human report, agent bundle), so the
+    // sequence renders identically everywhere.
+    if !graph.ordered_checks.is_empty() {
+        out.push("### Ordered Checks".to_string());
+        out.push(String::new());
+        for (idx, check) in graph.ordered_checks.iter().enumerate() {
+            let mut line = format!("{}. **{}**", idx + 1, check.label);
+            if !check.rationale.trim().is_empty() {
+                line.push_str(&format!(" \u{2014} {}", check.rationale.trim()));
+            }
+            if !check.requires_options.is_empty() {
+                let reqs: Vec<String> = check.requires_options.iter().map(|r| format!("{}={}", r.dimension, r.option)).collect();
+                line.push_str(&format!(" (requires: {})", reqs.join(", ")));
+            }
+            if !check.incompatible_options.is_empty() {
+                let incs: Vec<String> = check.incompatible_options.iter().map(|r| format!("{}={}", r.dimension, r.option)).collect();
+                line.push_str(&format!(" (incompatible with: {})", incs.join(", ")));
+            }
+            out.push(line);
+        }
         out.push(String::new());
     }
     // Iteration 5 SBCE set-based finalizer sections: retained viable
@@ -907,7 +965,13 @@ pub fn synthesis_lines_with_survival(
     }
     for ng in &graph.morphology_commitments.nogoods {
         let opts: Vec<String> = ng.options.iter().map(|o| format!("{}={}", o.dimension, o.option)).collect();
-        ruled.push(format!("- Nogood ({:?}): [{}] may not co-occur — {}", ng.layer, opts.join(", "), ng.reason));
+        if ng.layer == crate::morphology::ConsistencyLayer::Normative {
+            // Soft disfavor (splitter preference) is NOT a ruling-out:
+            // the option stays feasible/viable and combinable (P1-3).
+            ruled.push(format!("- Softly disfavored (Normative, still viable): [{}] — {}", opts.join(", "), ng.reason));
+        } else {
+            ruled.push(format!("- Nogood ({:?}): [{}] may not co-occur — {}", ng.layer, opts.join(", "), ng.reason));
+        }
     }
     // Elicitation v2: every explicitly rejected candidate + reason, verbatim.
     for module in &graph.modules {
@@ -1821,7 +1885,7 @@ mod tests {
                     warrant: "Hybrid cap buffers bursts.".to_string(), rebutters: vec![],
                     undercutters: vec!["Verify leakage at +60C.".to_string()], supports: vec![],
                 }],
-                resource_draws: BTreeMap::new(),
+                resource_draws: BTreeMap::new(), parent_ideas: vec![], 
             }],
             seams: vec![],
             resource_borders: vec![ResourceBorder {
@@ -1859,7 +1923,7 @@ mod tests {
                 id: "sc_cold".to_string(), module_id: None, stimulus: "TX burst at -20C".to_string(),
                 context: "winter".to_string(), expected_outcome: "no brownout".to_string(), is_veto_invariant: true,
             }],
-            probe_history: vec![],
+            probe_history: vec![], ordered_checks: vec![], declined_border_ids: Default::default(), 
         }
     }
 
@@ -1915,9 +1979,9 @@ mod tests {
         g.morphology_commitments.option_costs.push(OptionCost { dimension: "archetype".to_string(), option: "Gamma path".to_string(), border_id: "bom".to_string(), lower: 5.0, upper: 5.0 });
         g.resource_borders[0].ceiling = 9.0;
         for (id, name) in [("arch-alpha_path", "Alpha path"), ("arch-beta_path", "Beta path"), ("arch-gamma_path", "Gamma path")] {
-            g.modules.push(Module { id: id.to_string(), name: name.to_string(), purpose: format!("{name} :: concrete {name} description"), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new() });
+            g.modules.push(Module { id: id.to_string(), name: name.to_string(), purpose: format!("{name} :: concrete {name} description"), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(), parent_ideas: vec![]  });
         }
-        g.modules.push(Module { id: "rejected_options".to_string(), name: "Rejected Options".to_string(), purpose: "Candidates ruled out.".to_string(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![ArgumentNode { id: "rej-beta".to_string(), claim: "Rejected: Beta path \u{2014} busts the unit BOM hard cap".to_string(), grounds: vec!["unit BOM hard cap".to_string()], warrant: String::new(), rebutters: vec![], undercutters: vec![], supports: vec![] }], resource_draws: BTreeMap::new() });
+        g.modules.push(Module { id: "rejected_options".to_string(), name: "Rejected Options".to_string(), purpose: "Candidates ruled out.".to_string(), aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace, decisions: vec![], arguments: vec![ArgumentNode { id: "rej-beta".to_string(), claim: "Rejected: Beta path \u{2014} busts the unit BOM hard cap".to_string(), grounds: vec!["unit BOM hard cap".to_string()], warrant: String::new(), rebutters: vec![], undercutters: vec![], supports: vec![] }], resource_draws: BTreeMap::new(), parent_ideas: vec![]  });
         g.temporal_links[0].lower = 10.0;
         g.temporal_links[0].upper = 24.0;
         g.temporal_links.push(TemporalLink { id: "jig".to_string(), source_event: "order".to_string(), target_event: "lock_jig".to_string(), lower: 5.0, upper: 12.0, kind: LinkKind::Requirement });
@@ -2123,7 +2187,7 @@ mod tests {
                 id: format!("pad{i}"), name: format!("Padding Module {i}"),
                 purpose: format!("Padding purpose {i} with a reasonably long descriptive sentence to swell the export."),
                 aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace,
-                decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(),
+                decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(), parent_ideas: vec![], 
             });
         }
         g.modules.push(Module {
@@ -2133,7 +2197,7 @@ mod tests {
                 id: format!("rej{i}"), claim: format!("Rejected: Bad Option {i} \u{2014} fails the winter test"),
                 grounds: vec!["winter test".to_string()], warrant: String::new(), rebutters: vec![], undercutters: vec![], supports: vec![],
             }).collect(),
-            resource_draws: BTreeMap::new(),
+            resource_draws: BTreeMap::new(), parent_ideas: vec![],
         });
         let spec = render_output_format(&g, &OutputFormat::Spec);
         assert!(spec.chars().count() > 8000, "fixture should exceed the old cap: {}", spec.chars().count());
@@ -2150,7 +2214,7 @@ mod tests {
             g.modules.push(Module {
                 id: format!("extra{i}"), name: format!("Extra {i}"), purpose: "Extra module.".to_string(),
                 aggregate_summary: String::new(), phase: WorkspacePhase::PossibilitySpace,
-                decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(),
+                decisions: vec![], arguments: vec![], resource_draws: BTreeMap::new(), parent_ideas: vec![], 
             });
         }
         g.modules[0].decisions[0].veto_condition = Some("Must not overheat".to_string());

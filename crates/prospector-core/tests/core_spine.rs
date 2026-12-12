@@ -265,7 +265,7 @@ fn simonian_graph_dual_compilers_and_domain_packs() {
                 resource_draws: BTreeMap::from([(
                     "bom_usd".into(),
                     CredalInterval::new(6.5, 9.0, "USD").unwrap(),
-                )]),
+                )]), parent_ideas: vec![], 
             },
             Module {
                 id: "rf_mod".into(),
@@ -278,7 +278,7 @@ fn simonian_graph_dual_compilers_and_domain_packs() {
                 resource_draws: BTreeMap::from([(
                     "bom_usd".into(),
                     CredalInterval::new(18.0, 24.0, "USD").unwrap(),
-                )]),
+                )]), parent_ideas: vec![], 
             },
         ],
         seams: vec![Seam {
@@ -309,7 +309,7 @@ fn simonian_graph_dual_compilers_and_domain_packs() {
             spike_question: Some("Measure hybrid supercap leakage current at 60C.".into()),
             bucket_allocation: None,
             notes: String::new(),
-        }],
+        }], ordered_checks: vec![], declined_border_ids: Default::default(), 
     };
 
     let bundle = compile_agent_bundle(&graph);
