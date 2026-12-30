@@ -992,8 +992,8 @@ mod tests {
         let moved = scratch.0.join("moved root");
         fs::rename(store.root(), &moved).unwrap();
         fs::create_dir(store.root()).unwrap();
-        assert_eq!(root.ids().unwrap(), std::slice::from_ref(&id));
-        assert_eq!(root.ids().unwrap(), std::slice::from_ref(&id));
+        assert_eq!(root.ids().unwrap(), std::slice::from_ref(id));
+        assert_eq!(root.ids().unwrap(), std::slice::from_ref(id));
 
         let dir = root.child(id, false).unwrap();
         let old = moved.join(id);
