@@ -549,6 +549,7 @@ fn compare(
     };
     let a = left.eval(values, 1, &mut work, false)?;
     let b = right.eval(values, 1, &mut work, false)?;
+    let mut assumption = String::new();
     if !work.factors.is_empty() {
         let numbers = work
             .factors
@@ -558,7 +559,7 @@ fn compare(
             .join(", ");
         let note = format!("The calculation assumes fixed dimensionless factors ({numbers}).");
         out.assumptions.push(note.clone());
-        out.limitations.push(note);
+        assumption = format!("{note} ");
     }
     a.same_unit(&b)?;
     if a.unit.is_storage() && [a.low, a.high, b.low, b.high].iter().any(|n| n.d != 1) {
@@ -638,7 +639,7 @@ fn compare(
         format!("margin of {}", margin.readable(preferred))
     };
     out.summary = format!(
-        "{} against {requirement} {}. Calculated {comparison}. {}",
+        "{assumption}{} against {requirement} {}. Calculated {comparison}. {}",
         a.readable(preferred),
         b.readable(preferred),
         out.limitations.join(" ")
@@ -1106,7 +1107,7 @@ mod tests {
         assert!(
             result
                 .summary
-                .contains("fixed dimensionless factors (6, 7)")
+                .starts_with("The calculation assumes fixed dimensionless factors (6, 7)")
         );
         facts.insert("total".into(), exact(220.0, "min"));
         assert_eq!(compute(&rule, &facts).status, Status::Failed);

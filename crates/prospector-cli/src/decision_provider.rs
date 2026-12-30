@@ -573,6 +573,7 @@ fn validate_menu(spec: &MenuSpec, text: &str) -> Result<(), &'static str> {
     if spec.status != MenuStatus::Model
         || spec.evidence != MenuEvidence::ExactAdditive
         || spec.condition.is_some()
+        || spec.maximize_within_limit
         || spec.support.is_empty()
         || spec.support.iter().any(|q| !text.contains(q))
     {

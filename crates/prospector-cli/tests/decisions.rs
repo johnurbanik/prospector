@@ -840,3 +840,42 @@ fn integer_factors_round_trip_without_creating_untracked_evidence() {
         assert_eq!(ws.run("compare", body, false)["code"], "invalid");
     }
 }
+
+#[test]
+fn highest_feasible_menu_survives_preview_adoption_reopening_and_replay() {
+    let ws = Local::new();
+    let mut menu = json!({"evidence":"exact_additive","units":["minutes"],"caps":[240],"fixed":[24],
+        "target":"minutes","groups":[{"7 at 28":[196],"7 at 29":[203],"7 at 30":[210],"7 at 31":[217],"7 at 32":[224]}],
+        "locked":[],"banned":[]});
+    let start = ws.call("decide", json!({"operation_id":"reserve","patch":{"objective":"Allocate seven equal visits","menu":menu}}));
+    let id = &start["workspace_id"];
+    let disk = ws.disk(id);
+    assert_eq!(
+        start["decision"]["comparison"]["outcome"]["best"]["at"],
+        220
+    );
+    assert!(
+        start["decision"]["menu"]
+            .get("maximize_within_limit")
+            .is_none()
+    );
+    menu["maximize_within_limit"] = json!(true);
+    let preview = ws.call(
+        "preview",
+        json!({"workspace_id":id,"revision":1,"patch":{"menu":menu}}),
+    );
+    assert_eq!(ws.disk(id), disk);
+    let saved = ws.edit(&start, "adopt", json!({"preview":preview["preview"]}));
+    let report = &saved["decision"]["comparison"];
+    assert_eq!(report["outcome"]["best"]["at"], 234);
+    assert_eq!(report["range"]["next"]["increase"], 1);
+    assert!(saved["answer"].as_str().unwrap().contains("7 at 30"));
+    let packet = ws.call("compile", json!({"workspace_id":id,"target":"agent"}));
+    let replay = &packet["document"]["replay"][0]["request"];
+    assert_eq!(replay["menu"]["maximize_within_limit"], true);
+    assert_eq!(&ws.call("compare", replay.clone())["result"], report);
+    menu["caps"] = json!([219]);
+    let failed = ws.call("compare", json!({"menu":menu}));
+    assert!(failed["result"]["outcome"]["best"].is_null());
+    assert_eq!(failed["result"]["range"]["next"]["at"], 220);
+}
