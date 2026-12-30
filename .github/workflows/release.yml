@@ -1,0 +1,137 @@
+name: Native release candidate
+
+# A branch rehearsal uses no signing credentials. Sign only on dispatch against
+# a protected version tag. Publication is a separate owner action.
+on:
+  push:
+    branches: ['v4-07-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONUTF8: '1'
+
+jobs:
+  archive:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, system: linux-x64 }
+          - { os: ubuntu-22.04-arm, system: linux-arm64 }
+          - { os: macos-15, system: macos-arm64 }
+          - { os: macos-15-intel, system: macos-x64 }
+          - { os: windows-2025, system: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    environment: ${{ github.ref_type == 'tag' && startsWith(matrix.system, 'macos-') && 'mac-signing' || 'unsigned-candidate' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: |
+          rustup default stable
+          python scripts/ci/native.py target "${{ matrix.os }}"
+          cargo build --locked --release -p prospector-cli
+      - name: Developer ID signing and notarization
+        if: runner.os == 'macOS' && github.ref_type == 'tag'
+        env:
+          APPLE_IDENTITY: ${{ vars.APPLE_IDENTITY }}
+          CERT_P12_B64: ${{ secrets.CERT_P12_B64 }}
+          CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
+          ASC_KEY_B64: ${{ secrets.ASC_KEY_B64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.ASC_ISSUER }}
+        run: bash scripts/release/mac.sh "${{ matrix.system }}"
+      - if: runner.os != 'macOS' || github.ref_type != 'tag'
+        run: python scripts/release/package.py "${{ matrix.system }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.system }}
+          path: dist/*
+          if-no-files-found: error
+
+  assemble:
+    needs: archive
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - run: python3 scripts/release/package.py assemble
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assembled
+          path: dist/*
+          if-no-files-found: error
+
+  install:
+    needs: assemble
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, system: linux-x64 }
+          - { os: ubuntu-22.04-arm, system: linux-arm64 }
+          - { os: ubuntu-24.04, system: linux-x64 }
+          - { os: ubuntu-24.04-arm, system: linux-arm64 }
+          - { os: macos-15, system: macos-arm64 }
+          - { os: macos-15-intel, system: macos-x64 }
+          - { os: macos-26, system: macos-arm64 }
+          - { os: macos-26-intel, system: macos-x64 }
+          - { os: windows-2025, system: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          # Frozen v3 writer, independent of the candidate's reader.
+          ref: c1f3bd82fc7a139e5ec4df4057d3dc539fe4615c
+          path: previous
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: assembled
+          path: dist
+      - run: cargo +stable build --locked --manifest-path previous/Cargo.toml -p prospector-cli
+      - run: python scripts/release/verify.py "${{ matrix.system }}"
+      - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
+        if: startsWith(matrix.os, 'ubuntu-24.04')
+      - name: Install and remove with Homebrew
+        if: runner.os == 'macOS' || startsWith(matrix.os, 'ubuntu-24.04')
+        run: python scripts/release/brew.py
+
+  verified:
+    needs: install
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: assembled
+          path: dist
+      - run: cd dist && sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.ref_type == 'tag' && 'verified-release' || 'unsigned-rehearsal' }}
+          path: dist/*
+          if-no-files-found: error
