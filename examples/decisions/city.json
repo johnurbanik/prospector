@@ -1,0 +1,302 @@
+{
+  "operation_id": "tutorial-city-1",
+  "patch": {
+    "objective": "Can either design preserve 30 days of city evidence within both limits?",
+    "priority": "Keep 30 days of evidence. Slow the simulation first if necessary.",
+    "scope": "The supplied workload is a fixed scenario. Timings describe only the stipulated burst.",
+    "next_test": "Repeat bursts across rollover with a simultaneous seek and measure time to first evidence.",
+    "contingencies": [
+      {
+        "when": {
+          "raw-space": "failed",
+          "raw-speed": "met",
+          "inline-space": "met",
+          "inline-speed": "failed"
+        },
+        "recommendation": "Neither design meets both limits. Keep the full history and propose a slower burst budget for inline compression.",
+        "next_test": "Measure queue growth during repeated bursts and rollover to test whether deferred compression can recover the original timing target."
+      },
+      {
+        "when": {
+          "raw-space": "failed",
+          "raw-speed": "met",
+          "inline-space": "met",
+          "inline-speed": "met"
+        },
+        "recommendation": "Keep the full history and use inline compression at the revised burst limit.",
+        "next_test": "Repeat bursts across rollover with a simultaneous seek. Check queue growth before counting on any headroom."
+      },
+      {
+        "when": {
+          "raw-space": "met",
+          "raw-speed": "met",
+          "inline-space": "met",
+          "inline-speed": "failed"
+        },
+        "recommendation": "Keep the full history in raw form under the revised storage limit.",
+        "next_test": "Verify peak storage during rollover, including any temporary copies."
+      },
+      {
+        "when": {
+          "raw-space": "met",
+          "raw-speed": "met",
+          "inline-space": "met",
+          "inline-speed": "met"
+        },
+        "recommendation": "Both designs fit this scenario. Prefer the faster raw design if the storage margin covers rollover.",
+        "next_test": "Measure worst-case rollover space and compare first-seek time under both designs."
+      }
+    ],
+    "facts": [
+      {
+        "id": "history",
+        "text": "Retain 30 days of history.",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "Retain 30 days of history.",
+        "scope": "This review",
+        "value": 30,
+        "unit": "days",
+        "quality": "exact"
+      },
+      {
+        "id": "transfers",
+        "text": "Mean transfer rate including bursts",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "2 transfers/s at 48 bytes each, including bursts",
+        "scope": "This review",
+        "value": 2,
+        "unit": "transfers/s",
+        "quality": "exact"
+      },
+      {
+        "id": "transfer-size",
+        "text": "Transfer record size",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "2 transfers/s at 48 bytes each, including bursts",
+        "scope": "This review",
+        "value": 48,
+        "unit": "bytes/transfers",
+        "quality": "exact"
+      },
+      {
+        "id": "rejections",
+        "text": "Mean rejection rate including bursts",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "3 rejections/s including bursts",
+        "scope": "This review",
+        "value": 3,
+        "unit": "rejections/s",
+        "quality": "exact"
+      },
+      {
+        "id": "raw",
+        "text": "Size per uncompressed rejection",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "Use 32 bytes per rejection without compression.",
+        "scope": "This review",
+        "value": 32,
+        "unit": "bytes/rejections",
+        "quality": "exact"
+      },
+      {
+        "id": "inline",
+        "text": "Size per compressed rejection",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "A lossless codec stores a rejection in 24 bytes.",
+        "scope": "This review",
+        "value": 24,
+        "unit": "bytes/rejections",
+        "quality": "exact"
+      },
+      {
+        "id": "overhead",
+        "text": "Peak rollover overhead",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "Other history peaks at 80 MiB including indexes.",
+        "scope": "This review",
+        "value": 80,
+        "unit": "MiB",
+        "quality": "exact"
+      },
+      {
+        "id": "storage",
+        "text": "Peak history storage limit",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "The limit for the full history is 500 MiB.",
+        "scope": "This review",
+        "value": 500,
+        "unit": "MiB",
+        "quality": "hard_bound"
+      },
+      {
+        "id": "raw-time",
+        "text": "Uncompressed burst on this trace",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "Inline compression takes the playable burst from 23 ms to 29 ms.",
+        "scope": "This review",
+        "value": 23,
+        "unit": "ms",
+        "quality": "exact"
+      },
+      {
+        "id": "inline-time",
+        "text": "Compressed burst on this trace",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "Inline compression takes the playable burst from 23 ms to 29 ms.",
+        "scope": "This review",
+        "value": 29,
+        "unit": "ms",
+        "quality": "exact"
+      },
+      {
+        "id": "latency",
+        "text": "Playable burst limit",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "The busiest five seconds must finish in 25 ms.",
+        "scope": "This review",
+        "value": 25,
+        "unit": "ms",
+        "quality": "hard_bound"
+      }
+    ],
+    "checks": [
+      {
+        "id": "raw-space",
+        "label": "raw storage",
+        "rule": {
+          "kind": "compare",
+          "left": {
+            "add": [
+              {
+                "fact": "overhead"
+              },
+              {
+                "mul": [
+                  {
+                    "fact": "history"
+                  },
+                  {
+                    "add": [
+                      {
+                        "mul": [
+                          {
+                            "fact": "transfers"
+                          },
+                          {
+                            "fact": "transfer-size"
+                          }
+                        ]
+                      },
+                      {
+                        "mul": [
+                          {
+                            "fact": "rejections"
+                          },
+                          {
+                            "fact": "raw"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "op": "le",
+          "right": {
+            "fact": "storage"
+          }
+        }
+      },
+      {
+        "id": "raw-speed",
+        "label": "raw burst",
+        "rule": {
+          "kind": "compare",
+          "left": {
+            "fact": "raw-time"
+          },
+          "op": "le",
+          "right": {
+            "fact": "latency"
+          }
+        }
+      },
+      {
+        "id": "inline-space",
+        "label": "inline storage",
+        "rule": {
+          "kind": "compare",
+          "left": {
+            "add": [
+              {
+                "fact": "overhead"
+              },
+              {
+                "mul": [
+                  {
+                    "fact": "history"
+                  },
+                  {
+                    "add": [
+                      {
+                        "mul": [
+                          {
+                            "fact": "transfers"
+                          },
+                          {
+                            "fact": "transfer-size"
+                          }
+                        ]
+                      },
+                      {
+                        "mul": [
+                          {
+                            "fact": "rejections"
+                          },
+                          {
+                            "fact": "inline"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "op": "le",
+          "right": {
+            "fact": "storage"
+          }
+        }
+      },
+      {
+        "id": "inline-speed",
+        "label": "inline burst",
+        "rule": {
+          "kind": "compare",
+          "left": {
+            "fact": "inline-time"
+          },
+          "op": "le",
+          "right": {
+            "fact": "latency"
+          }
+        }
+      }
+    ]
+  }
+}

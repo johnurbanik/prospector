@@ -1,0 +1,256 @@
+//! Route unambiguous owner acts locally. Never infer an authorization from
+//! a suggestion, a quotation, a model output or a conditional sentence.
+use super::{Fact, Intent, Patch, Request, Session};
+use prospector_core::decisions::Kind;
+
+pub(super) fn route(req: &mut Request, state: &Session, id: &str) -> Option<String> {
+    if req.action != "decide" || req.patch.is_some() {
+        return None;
+    }
+    let text = req.text.trim();
+    let lower = text.to_lowercase();
+    if req.intent == Intent::Advise {
+        if ["challenge", "stress-test", "stress test", "poke holes"]
+            .iter()
+            .any(|s| lower.starts_with(s))
+        {
+            req.intent = Intent::Challenge;
+        } else if ["investigate", "test whether", "find out"]
+            .iter()
+            .any(|s| lower.starts_with(s))
+        {
+            req.intent = Intent::Investigate;
+        }
+    }
+    let current = state.decisions.decision(id)?;
+    let line = lower.trim_end_matches(['.', '!']);
+    if matches!(
+        line,
+        "undo" | "undo that" | "undo that change" | "undo the last change" | "undo my last change"
+    ) {
+        req.action = "undo".into();
+        return None;
+    }
+    let what_if = [
+        "what if ",
+        "what happens if ",
+        "suppose ",
+        "hypothetically ",
+    ]
+    .iter()
+    .any(|s| line.starts_with(s));
+    let commitment = [
+        "go with ",
+        "let's go with ",
+        "i choose ",
+        "i commit to ",
+        "commit to ",
+    ]
+    .into_iter()
+    .find(|prefix| line.starts_with(prefix));
+    let priority = line.starts_with("prioritize ") || line.contains(" matters more than ");
+    if !what_if && (commitment.is_some() || priority) {
+        let ambiguous = line.contains(['?', '\n', ';', '“', '”', '"'])
+            || [
+                ". ",
+                "n't ",
+                "n’t ",
+                " not ",
+                " disagree ",
+                " said ",
+                " says ",
+                " tell me ",
+            ]
+            .iter()
+            .any(|s| line.contains(s))
+            || line.split(|c: char| !c.is_alphabetic()).any(|word| {
+                matches!(
+                    word,
+                    "if" | "unless"
+                        | "whether"
+                        | "perhaps"
+                        | "or"
+                        | "but"
+                        | "instead"
+                        | "rather"
+                        | "assuming"
+                        | "might"
+                        | "maybe"
+                        | "possibly"
+                        | "provided"
+                        | "suppose"
+                        | "should"
+                        | "could"
+                        | "would"
+                        | "never"
+                        | "not"
+                        | "unsure"
+                )
+            });
+        if ambiguous {
+            return Some(if commitment.is_some() {
+                "Are you committing to one option now, or would you like to compare possibilities?"
+            } else {
+                "Which priority, if any, should I record for this decision?"
+            }.into());
+        }
+        if let Some(prefix) = commitment {
+            let value = text
+                .get(prefix.len()..)?
+                .trim()
+                .trim_end_matches(['.', '!']);
+            if value.is_empty() {
+                return Some("Which option should I record?".into());
+            }
+            req.action = "commit".into();
+            req.patch = Some(Patch {
+                commitment: Some(value.into()),
+                ..Default::default()
+            });
+        } else {
+            req.action = "prioritize".into();
+            req.patch = Some(Patch {
+                priority: Some(text.into()),
+                ..Default::default()
+            });
+        }
+        return None;
+    }
+    let active = state
+        .decisions
+        .facts()
+        .filter(|f| !f.withdrawn && current.sources.contains(&f.id))
+        .collect::<Vec<_>>();
+    if let Some(key) = line.strip_prefix("withdraw ")
+        && let Some(f) = active.iter().find(|f| f.id == key)
+    {
+        req.action = "withdraw".into();
+        req.patch = Some(Patch {
+            withdraw: vec![f.id.clone()],
+            ..Default::default()
+        });
+        return None;
+    }
+    if matches!(
+        line,
+        "that measurement was invalid"
+            | "withdraw that measurement"
+            | "that measurement is invalid"
+    ) {
+        let observed = active
+            .iter()
+            .filter(|f| {
+                f.kind == Kind::Observed
+                    || matches!(
+                        f.quality.as_str(),
+                        "first_crossing" | "above_through" | "point" | "sample"
+                    )
+            })
+            .collect::<Vec<_>>();
+        if let [f] = observed.as_slice() {
+            req.action = "withdraw".into();
+            req.patch = Some(Patch {
+                withdraw: vec![f.id.clone()],
+                ..Default::default()
+            });
+            return None;
+        }
+        return Some("Which measurement should I withdraw?".into());
+    }
+    // Resolve only a single, explicit scalar bound in its existing unit.
+    // Keep the full language model for conversions, multiple changes, ranges,
+    // statistical quantities and new evidence.
+    let mut words = line
+        .trim_end_matches('?')
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let unit = words.pop()?;
+    let raw = words.pop()?;
+    let value = raw.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    let prefix = words.join(" ");
+    let named = active
+        .iter()
+        .filter(|f| {
+            [" is", " ="].iter().any(|verb| {
+                prefix == format!("{}{verb}", f.id.to_lowercase())
+                    || prefix == format!("the {}{verb}", f.id.to_lowercase())
+                    || prefix == format!("what if {}{verb}", f.id.to_lowercase())
+            })
+        })
+        .copied()
+        .collect::<Vec<_>>();
+    let candidate = if let [f] = named.as_slice() {
+        *f
+    } else if matches!(
+        prefix.as_str(),
+        "the actual limit is"
+            | "the actual cap is"
+            | "the limit is"
+            | "the cap is"
+            | "what if we had"
+            | "what if the limit was"
+            | "what if the cap was"
+            | "what if the limit were"
+            | "what if we have"
+    ) {
+        let choices = active
+            .iter()
+            .filter(|f| {
+                f.quality == "hard_bound" && f.unit.to_lowercase() == unit && f.upper.is_none()
+            })
+            .collect::<Vec<_>>();
+        match choices.as_slice() {
+            [f] => **f,
+            [] => return None,
+            _ => return Some(format!("Which {unit} limit do you mean?")),
+        }
+    } else {
+        return None;
+    };
+    if !what_if && line.ends_with('?') {
+        return Some(format!(
+            "Is this a correction to {}, or a hypothetical?",
+            candidate.id
+        ));
+    }
+    // Unit spelling is significant, e.g. MB and Mb. An unrepresentable
+    // number must never become a slightly different saved measurement.
+    if text
+        .trim_end_matches(['.', '!', '?'])
+        .split_whitespace()
+        .next_back()
+        != Some(candidate.unit.as_str())
+    {
+        return Some(format!("Please confirm the value in {}.", candidate.unit));
+    }
+    if !crate::decision_provider::exact_scalar(raw, value) {
+        return Some("I cannot store that number at its original precision. Can you express it in smaller units?".into());
+    }
+    if candidate.unit.to_lowercase() != unit
+        || candidate.upper.is_some()
+        || !matches!(candidate.quality.as_str(), "exact" | "hard_bound")
+        || !matches!(candidate.kind, Kind::Supplied | Kind::Observed)
+    {
+        return None;
+    }
+    let update = Fact {
+        value: Some(value),
+        text: text.into(),
+        quote: text.into(),
+        kind: Kind::Supplied,
+        source: if what_if {
+            "Owner proposal"
+        } else {
+            "Owner correction"
+        }
+        .into(),
+        revision: 0,
+        ..candidate.clone()
+    };
+    req.action = if what_if { "preview" } else { "correct" }.into();
+    req.patch = Some(Patch {
+        facts: vec![update],
+        ..Default::default()
+    });
+    None
+}

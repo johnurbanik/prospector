@@ -1,7 +1,11 @@
-//! Transport-neutral decision operations. Model calls and experiments happen
+//! Transport-neutral decision operations. Model calls happen
 //! outside the file lock. Save always rechecks the revision under that lock.
 use crate::decision_store::{Saved, Store, StoreError};
-use prospector_core::decisions::{Change, Check, Decision, Fact};
+use prospector_core::decisions::{Check, Decision, Fact, Patch, validate_id};
+mod handoff;
+mod protocol;
+pub(crate) use protocol::parse;
+mod turn;
 use prospector_core::elicitation::{ElicitationSessionState as Session, seed_session_graph};
 use prospector_core::models::ProspectGraph;
 use prospector_core::reasoning::{Intent, OwnerChoice, ReasoningInput, select_action_for};
@@ -42,7 +46,9 @@ impl From<StoreError> for Error {
             StoreError::NotFound => "Workspace not found.",
             StoreError::InvalidToken => "Use a unique operation_id of 1 to 256 bytes.",
             StoreError::InvalidId => "Invalid workspace ID.",
-            StoreError::UnsafePath => "Workspace contains an unsafe path.",
+            StoreError::UnsafePath => {
+                "Use an absolute workspace directory without redirected files or folders."
+            }
             StoreError::UnsupportedVersion => "Unsupported workspace version.",
             StoreError::Io => "Workspace I/O failed. Check the storage directory.",
             StoreError::Corrupt => "Workspace data is damaged. No changes were made.",
@@ -56,6 +62,7 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Request {
+    version: Option<u32>,
     action: String,
     operation_id: String,
     revision: Option<u64>,
@@ -72,12 +79,19 @@ struct Request {
     facts: Vec<Fact>,
     owners: Vec<OwnerChoice>,
     intent: Intent,
+    provider: Option<String>,
+    model: Option<String>,
+    max_words: Option<usize>,
+    target: Option<String>,
+    patch: Option<Patch>,
+    preview: Option<Preview>,
+    notes: Vec<String>,
 }
 
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <list|get|create|focus|compare> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <decide|get|list|create|bulk|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile> --json -\nUse - for stdin or supply a JSON request file."
         );
         return ExitCode::SUCCESS;
     }
@@ -109,7 +123,7 @@ fn read_command(args: &[String]) -> Result<Value> {
             if text.len() > 16_777_216 {
                 return Err("Request exceeds 16 MiB.".into());
             }
-            serde_json::from_str(text.trim_start_matches('\u{feff}'))?
+            parse(text.trim_start_matches('\u{feff}').as_bytes())?
         }
         _ => return Err("Expected --json - or --json FILE.".into()),
     };
@@ -120,16 +134,34 @@ fn read_command(args: &[String]) -> Result<Value> {
     Ok(body)
 }
 
-fn view(state: &Session, selected: Option<&str>, temporary: bool, replayed: bool) -> Result<Value> {
+fn view(
+    state: &Session,
+    selected: Option<&str>,
+    temporary: bool,
+    replayed: bool,
+    limit: Option<usize>,
+) -> Result<Value> {
     let history = &state.decisions;
     let focus = selected.unwrap_or(&history.focus);
     let decision = history.decision(focus).ok_or("Unknown decision.")?;
+    let correction = history.changes.last().is_some_and(|change| {
+        change.revision > 1
+            && (change.kind != "decide"
+                || change
+                    .facts
+                    .iter()
+                    .any(|k| history.evidence.get(k).is_some_and(|v| v.len() > 1)))
+    });
+    let answer = history.answer(focus, limit.unwrap_or(if correction { 220 } else { 150 }))?;
     let mut out = json!({
-        "workspace_id":history.workspace_id,"revision":state.revision,"focus":focus,
-        "decision":decision, "answer":decision.objective,
+        "version":history.version,"workspace_id":history.workspace_id,"revision":state.revision,"focus":focus,
+        "decision":decision,"answer":answer,"verification_note":decision.verification_note(),
+        "leading_check": history.ordered_checks(focus).first().map(|r|&r.id),
+        "resource_borders":state.graph.resource_borders,
+        "versions":history.decisions,"evidence":history.evidence,
         "decisions":history.current().collect::<Vec<_>>(),
         "facts":history.facts().collect::<Vec<_>>(),
-        "changes":history.changes,"replayed":replayed
+        "changes":history.changes,"replayed":replayed,"undo":history.undo_target(),
     });
     if temporary {
         out["inline"] = json!(state);
@@ -153,6 +185,7 @@ fn check_revision(req: &Request, state: &Session) -> Result<u64> {
 fn open(req: &mut Request, store: &Store) -> Result<Session> {
     if let Some(state) = req.inline.take() {
         if state.decisions.workspace_id != "temporary"
+            || !state.decisions.experiments.is_empty()
             || state.decisions.version != 1
             || req
                 .workspace_id
@@ -202,83 +235,342 @@ fn save(
     Ok(store.save(&id, state.revision, state, &req.operation_id, body)?)
 }
 
+/// A preview is a proposal, never authority. Revalidate the patch in its
+/// original workspace against the same revision on adoption.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preview {
+    workspace_id: String,
+    base_revision: u64,
+    decision_id: String,
+    patch: Patch,
+    intent: Intent,
+}
+
+// Reject mixed requests before opening a workspace, calling a provider or
+// scheduling work. A read returning success must not silently drop an edit.
+fn validate_action(req: &Request) -> Result<()> {
+    let op = req.action.as_str();
+    if (!req.notes.is_empty() && op != "bulk")
+        || (req.preview.is_some() && !matches!(op, "adopt" | "discard"))
+        || (req.graph.is_some() && !matches!(op, "create" | "decide" | "compare"))
+        || (req.target.is_some() && op != "compile")
+        || (req.patch.is_some()
+            && !matches!(
+                op,
+                "create" | "decide" | "correct" | "withdraw" | "prioritize" | "commit" | "preview"
+            ))
+        || (!req.text.is_empty() && !matches!(op, "create" | "decide"))
+        || (!req.owners.is_empty() && req.reasoning.is_none())
+    {
+        return Err("Send only the inputs for one decision action at a time.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn dispatch(body: Value) -> Result<Value> {
     let mut req: Request = serde_json::from_value(body.clone())?;
+    if req.version.is_some_and(|v| v != 1) {
+        return Err(StoreError::UnsupportedVersion.into());
+    }
+    validate_action(&req)?;
     if req.action == "compare" {
         return compare(req);
+    }
+    if req.reasoning.is_some()
+        || req.menu.is_some()
+        || req.joint.is_some()
+        || req.rule.is_some()
+        || !req.owners.is_empty()
+        || !req.facts.is_empty()
+    {
+        return Err("Use compare for a one-off model. Put saved changes inside patch.".into());
+    }
+    if req.max_words.is_some_and(|w| !(1..=10_000).contains(&w)) {
+        return Err("max_words must be between 1 and 10000.".into());
+    }
+    if req.max_words.is_none() {
+        req.max_words = requested_length(&req.text)
     }
     let store = Store::local()?;
     if req.action == "list" {
         return Ok(json!({"workspaces":store.list()?}));
     }
     let fresh = req.workspace_id.is_none() && req.inline.is_none();
-    let temporary = req.inline.is_some() || (fresh && req.temporary);
+    let mut temporary = req.inline.is_some() || (fresh && req.temporary);
     if req.temporary && !temporary {
         return Err("Private workspaces cannot be submitted as temporary.".into());
     }
-    if req.action == "get" {
+    let limit = req.max_words;
+    if matches!(req.action.as_str(), "get" | "discard" | "compile") {
         let state = open(&mut req, &store)?;
-        return view(&state, req.decision_id.as_deref(), temporary, false);
-    }
-    let _ = Store::id_for(&req.operation_id)?;
-    if !temporary && let Some(state) = replay(&store, &req, &body, fresh)? {
-        return view(&state, None, false, true);
-    }
-    let (mut state, revision) = if fresh {
-        if req.revision.unwrap_or_default() != 0 || req.action != "create" {
-            return Err("Create a workspace or supply workspace_id.".into());
+        if req.revision.is_some() {
+            check_revision(&req, &state)?;
         }
-        let goal = req.text.trim();
-        if goal.is_empty() || goal.len() > 32_768 {
-            return Err("Give the decision a short objective.".into());
+        if req.action == "compile" {
+            return handoff::compile(&state, &req);
+        }
+        return view(&state, req.decision_id.as_deref(), temporary, false, limit);
+    }
+    if req.action != "preview" {
+        Store::id_for(&req.operation_id)?;
+        if !temporary && let Some(state) = replay(&store, &req, &body, fresh)? {
+            return view(&state, req.decision_id.as_deref(), false, true, limit);
+        }
+    }
+    let state = if fresh {
+        if req.revision.unwrap_or_default() != 0
+            || !matches!(req.action.as_str(), "create" | "decide" | "bulk")
+        {
+            return Err("Start with decide or supply a workspace_id.".into());
         }
         let graph = req
             .graph
             .take()
-            .unwrap_or_else(|| seed_session_graph(None, "general", goal));
-        (Session::new(graph, goal), 1)
+            .unwrap_or_else(|| seed_session_graph(None, "general", ""));
+        Session::new(graph, "")
     } else {
-        if req.graph.is_some() {
-            return Err("The graph can only be supplied at creation.".into());
+        if req.graph.is_some() || req.action == "create" {
+            return Err("Use a new workspace for creation or graph import.".into());
         }
         let state = open(&mut req, &store)?;
-        let revision = check_revision(&req, &state)?;
-        (state, revision)
+        check_revision(&req, &state)?;
+        state
     };
-    let id = req.decision_id.as_deref().unwrap_or("main");
-    if id.is_empty()
-        || id.len() > 96
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
-        return Err("Use a short decision ID containing letters, numbers, -, _ or .".into());
+    let id = req
+        .decision_id
+        .as_deref()
+        .unwrap_or(if fresh {
+            "main"
+        } else {
+            &state.decisions.focus
+        })
+        .to_string();
+    validate_id(&id)?;
+    if let Some(question) = turn::route(&mut req, &state, &id) {
+        let mut reply = view(&state, Some(&id), temporary, false, limit)?;
+        reply["answer"] = json!(question);
+        reply["clarification"] = json!(question);
+        return Ok(reply);
     }
-    match req.action.as_str() {
-        "create" if fresh => {
-            state.decisions.decisions.insert(
-                id.into(),
-                vec![Decision {
-                    id: id.into(),
-                    objective: state.goal.clone(),
-                    revision,
-                    ..Default::default()
-                }],
-            );
+    if req.action == "bulk" {
+        if req.notes.is_empty()
+            || req.notes.len() > 128
+            || req
+                .notes
+                .iter()
+                .any(|s| s.trim().is_empty() || s.len() > 16384)
+        {
+            return Err("Supply 1 to 128 nonempty notes, at most 16 KiB each.".into());
         }
-        "focus" if state.decisions.decision(id).is_some() => {}
-        _ => return Err("Unknown action or decision.".into()),
+        let mut notes = Vec::new();
+        let mut serial = 1;
+        for note in &req.notes {
+            while state
+                .decisions
+                .evidence
+                .contains_key(&format!("note-{serial}"))
+            {
+                serial += 1;
+            }
+            notes.push(Fact {
+                id: format!("note-{serial}"),
+                text: note.clone(),
+                quote: note.clone(),
+                source: "Imported note".into(),
+                ..Default::default()
+            });
+            serial += 1;
+        }
+        req.patch = Some(Patch {
+            facts: notes,
+            objective: fresh.then(|| req.notes[0].chars().take(180).collect()),
+            ..Default::default()
+        });
+        req.action = "decide".into();
+    } else if !req.notes.is_empty() {
+        return Err("Import notes explicitly with bulk.".into());
     }
-    state.decisions.focus = id.into();
-    state.decisions.changes.push(Change {
-        revision,
-        kind: req.action.clone(),
-        decision_id: id.into(),
-        summary: state.goal.clone(),
-        ..Default::default()
-    });
-    let saved = save(&store, &req, &body, state, temporary, fresh)?;
-    view(&saved.state, None, temporary, saved.replayed)
+    let mut patch = match req.action.as_str() {
+        "adopt" => {
+            let preview = req.preview.take().ok_or("Supply the original preview.")?;
+            if preview.workspace_id != state.decisions.workspace_id
+                || preview.decision_id != id
+                || preview.base_revision != state.revision
+            {
+                return Err(StoreError::Stale {
+                    current_revision: state.revision,
+                }
+                .into());
+            }
+            if req.patch.is_some() {
+                return Err("Adopt the preview without a second patch.".into());
+            }
+            req.intent = preview.intent;
+            preview.patch
+        }
+        "focus" | "undo" => {
+            if req.patch.is_some() {
+                return Err("This operation does not accept a patch.".into());
+            }
+            Patch::default()
+        }
+        "create" => req.patch.take().unwrap_or_default(),
+        "decide" if req.patch.is_none() => {
+            let provider = req.provider.as_deref().unwrap_or("codex");
+            let d = state.decisions.decision(&id);
+            let facts = state
+                .decisions
+                .facts()
+                .filter(|f| provider == "mock" || d.is_some_and(|v| v.sources.contains(&f.id)))
+                .collect::<Vec<_>>();
+            let context = json!({"decision":d,"facts":facts,"temporary":temporary});
+            let proposed = crate::decision_provider::propose(
+                provider,
+                req.model.as_deref(),
+                &req.text,
+                req.intent,
+                &context,
+                limit.unwrap_or(if fresh { 150 } else { 220 }),
+            )?;
+            if let Some(q) = proposed.clarification {
+                let mut reply = if fresh {
+                    json!({})
+                } else {
+                    view(&state, Some(&id), temporary, false, limit)?
+                };
+                reply["clarification"] = json!(q);
+                reply["answer"] = json!(q);
+                return Ok(reply);
+            }
+            let mut patch = proposed.patch.ok_or("Missing decision proposal.")?;
+            if proposed.preview {
+                if fresh {
+                    temporary = true
+                } else {
+                    req.action = "preview".into()
+                }
+            }
+            // Keep checks and settled owner policies across partial provider replies.
+            if let Some(current) = d {
+                merge_proposal(&mut patch, current);
+            }
+            // A second linked question can have its own automatically
+            // preserved brief without overwriting a different decision's.
+            let mut source_number = 1;
+            let mut reserved = patch
+                .facts
+                .iter()
+                .map(|f| f.id.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            for fact in &mut patch.facts {
+                if fact.source == "Owner brief" && state.decisions.evidence.contains_key(&fact.id) {
+                    loop {
+                        let proposed = format!("brief-{source_number}");
+                        source_number += 1;
+                        if !state.decisions.evidence.contains_key(&proposed)
+                            && reserved.insert(proposed.clone())
+                        {
+                            fact.id = proposed;
+                            break;
+                        }
+                    }
+                }
+                if state.decisions.evidence.contains_key(&fact.id)
+                    && !d.is_some_and(|decision| decision.sources.contains(&fact.id))
+                {
+                    return Err(format!("Evidence ID '{}' is in use on another decision. Link it first or choose another ID.",fact.id).into());
+                }
+            }
+            patch
+        }
+        "decide" | "correct" | "withdraw" | "prioritize" | "commit" | "preview" => {
+            req.patch.take().ok_or("Supply a patch.")?
+        }
+        _ => return Err("Unknown decision action.".into()),
+    };
+    let new = state.decisions.decision(&id).is_none();
+    if new && patch.objective.is_none() && !req.text.trim().is_empty() {
+        patch.objective = Some(req.text.trim().chars().take(320).collect());
+    }
+    if req.action == "adopt" {
+        for f in &mut patch.facts {
+            if f.source == "Owner proposal" {
+                f.source = "Adopted scenario input".into();
+            }
+        }
+    }
+    let mut next = state.project(&id, &req.action, &patch, req.intent)?;
+    if fresh {
+        next.goal = next
+            .decisions
+            .decision(&id)
+            .ok_or("Missing decision.")?
+            .objective
+            .clone();
+        if next.graph.vision_statement.is_empty() {
+            next.graph.vision_statement = next.goal.clone();
+        }
+    }
+    if req.action == "preview" {
+        let mut out = view(&next, None, false, false, limit)?;
+        out["answer"] = json!(next.decisions.preview_answer(
+            &state.decisions,
+            &id,
+            limit.unwrap_or(220)
+        )?);
+        out["preview"] = json!(Preview {
+            workspace_id: state.decisions.workspace_id.clone(),
+            base_revision: state.revision,
+            decision_id: id,
+            patch,
+            intent: req.intent
+        });
+        if temporary {
+            out["inline"] = json!(state)
+        }
+        return Ok(out);
+    }
+    let saved = save(&store, &req, &body, next, temporary, fresh)?;
+    view(&saved.state, None, temporary, saved.replayed, limit)
+}
+
+fn requested_length(text: &str) -> Option<usize> {
+    let mut previous = None;
+    for w in text.split_whitespace() {
+        let token = w
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if token == "words" && previous.is_some() {
+            return previous;
+        }
+        previous = token
+            .parse::<usize>()
+            .ok()
+            .filter(|x| (1..=10000).contains(x));
+    }
+    None
+}
+
+fn merge_proposal(patch: &mut Patch, current: &Decision) {
+    if let Some(proposed) = &mut patch.checks {
+        for check in &current.checks {
+            if !proposed.iter().any(|c| c.id == check.id) {
+                proposed.push(check.clone())
+            }
+        }
+    }
+    if let Some(proposed) = &mut patch.owners {
+        for owner in &current.owners {
+            if let Some(o) = proposed.iter_mut().find(|o| o.id == owner.id) {
+                if owner.status == prospector_core::reasoning::OwnerStatus::Settled {
+                    *o = owner.clone()
+                }
+            } else {
+                proposed.push(owner.clone())
+            }
+        }
+    }
 }
 
 fn compare(mut req: Request) -> Result<Value> {

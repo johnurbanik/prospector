@@ -27,6 +27,7 @@ use prospector_core::models::{
 };
 
 mod brain_miner;
+mod decision_provider;
 mod decision_store;
 mod decision_service;
 mod llm_bridge;

@@ -1,0 +1,476 @@
+//! Black-box decision lifecycle. Each call reopens from a new process.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Local {
+    root: PathBuf,
+}
+impl Drop for Local {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+impl Local {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "prospector-decision-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        Self { root }
+    }
+    fn run(&self, action: &str, input: Value, ok: bool) -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_prospector"))
+            .args(["decision", action, "--json", "-"])
+            .env("PROSPECTOR_WORKSPACES", self.root.join("workspaces"))
+            .current_dir(&self.root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let response = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "{action} -> {response}, {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_str(&response).unwrap_or_else(|_| panic!("bad JSON {response}"))
+    }
+    fn call(&self, action: &str, body: Value) -> Value {
+        self.run(action, body, true)
+    }
+    fn start(&self, example: &str) -> Value {
+        let mut input: Value = serde_json::from_str(example).unwrap();
+        input["operation_id"] = json!("start");
+        self.call("decide", input)
+    }
+    fn edit(&self, view: &Value, action: &str, mut fields: Value) -> Value {
+        fields["workspace_id"] = view["workspace_id"].clone();
+        fields["revision"] = view["revision"].clone();
+        fields["operation_id"] = json!(format!("{}-{action}", view["revision"]));
+        self.call(action, fields)
+    }
+    fn disk(&self, id: &Value) -> Vec<u8> {
+        fs::read(
+            self.root
+                .join("workspaces")
+                .join(id.as_str().unwrap())
+                .join("state.json"),
+        )
+        .unwrap()
+    }
+}
+
+const AUDIO: &str = include_str!("../../../examples/decisions/audio.json");
+const CITY: &str = include_str!("../../../examples/decisions/city.json");
+const STUDY: &str = include_str!("../../../examples/decisions/study.json");
+fn fact(id: &str, value: f64, unit: &str, quality: &str) -> Value {
+    json!({"id":id,"value":value,"unit":unit,"quality":quality,"quote":format!("{value} {unit}"),
+    "source":"Corrected brief","text":format!("{id} is {value} {unit}")})
+}
+
+#[test]
+fn correction_preserves_commitment_recomputes_and_undo_appends() {
+    let ws = Local::new();
+    let first = ws.start(AUDIO);
+    assert_eq!(first["decision"]["results"][0]["status"], "met");
+    let locked = ws.edit(
+        &first,
+        "commit",
+        json!({"patch":{"commitment":"Guarantee Keep during a stall"}}),
+    );
+    let patch = json!({"facts":[fact("cap",32.0,"MiB","hard_bound")]});
+    let revised = ws.edit(&locked, "correct", json!({"patch":patch,"max_words":80}));
+    let d = &revised["decision"];
+    assert_eq!(d["commitment"], locked["decision"]["commitment"]);
+    assert_eq!(d["priority"], first["decision"]["priority"]);
+    assert_eq!(d["status"], "needs_review");
+    assert_ne!(d["recommendation"], first["decision"]["recommendation"]);
+    assert!(
+        d["recommendation"]
+            .as_str()
+            .unwrap()
+            .contains("Suspend new capture readiness")
+    );
+    assert!(
+        revised["answer"]
+            .as_str()
+            .unwrap()
+            .contains("Protect both accepted masters")
+    );
+    assert_eq!(d["active_condition"], 1);
+    assert_eq!(d["results"][0]["status"], "failed");
+    assert_eq!(d["results"][0]["detail"]["gap"], 3148800.0);
+    assert_eq!(d["results"][0]["inputs"]["cap"], 3);
+    assert_eq!(d["results"][0]["inputs"]["rolling"], 1);
+    assert!(
+        revised["answer"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .count()
+            <= 80
+    );
+    let retry = ws.edit(&locked, "correct", json!({"patch":patch,"max_words":80}));
+    assert_eq!(retry["revision"], 3);
+    assert_eq!(retry["replayed"], true);
+    let stale=ws.run("commit",json!({"workspace_id":locked["workspace_id"],"revision":2,"operation_id":"other","patch":{"commitment":"Overwrite"}}),false);
+    assert_eq!(stale["code"], "stale");
+    assert_eq!(stale["current_revision"], 3);
+    let undo = ws.edit(&revised, "undo", json!({}));
+    assert_eq!(undo["revision"], 4);
+    assert_eq!(undo["decision"]["status"], "committed");
+    assert_eq!(undo["decision"]["results"][0]["status"], "met");
+    assert_eq!(undo["decision"]["results"][0]["inputs"]["cap"], 4);
+    assert_eq!(undo["changes"][3]["reverses"], 3);
+    assert_eq!(
+        ws.edit(&undo, "undo", json!({}))["decision"]["status"],
+        "open"
+    );
+}
+
+#[test]
+fn simultaneous_previews_cannot_leak_or_override_newer_choice() {
+    let ws = Local::new();
+    let start = ws.start(CITY);
+    let id = &start["workspace_id"];
+    let saved = ws.disk(id);
+    let r = &start["decision"]["results"];
+    assert_eq!(r[0]["detail"]["left"], 581550080.0);
+    assert_eq!(r[2]["detail"]["left"], 519342080.0);
+    assert_eq!(r[0]["status"], "failed");
+    assert_eq!(r[1]["status"], "met");
+    assert_eq!(r[2]["status"], "met");
+    assert_eq!(r[3]["status"], "failed");
+    let trial = |f: Value| {
+        ws.call(
+            "preview",
+            json!({"workspace_id":id,"revision":1,"patch":{"facts":[f]}}),
+        )
+    };
+    let a = trial(fact("storage", 555.0, "MiB", "hard_bound"));
+    let b = trial(fact("latency", 29.0, "ms", "hard_bound"));
+    assert_eq!(a["decision"]["active_condition"], 2);
+    assert!(
+        b["answer"]
+            .as_str()
+            .unwrap()
+            .contains("use inline compression")
+    );
+    assert_eq!(b["decision"]["active_condition"], 1);
+    assert!(b["answer"].as_str().unwrap().contains("latency = 25 ms"));
+    assert!(b["answer"].as_str().unwrap().contains("margin of 0 ms"));
+    assert_eq!(a["decision"]["results"][0]["detail"]["margin"], 409600.0);
+    assert_eq!(b["decision"]["results"][3]["detail"]["margin"], 0.0);
+    assert_eq!(b["decision"]["results"][0]["status"], "failed");
+    assert_eq!(
+        ws.call("discard", json!({"workspace_id":id,"preview":a["preview"]}))["revision"],
+        1
+    );
+    assert_eq!(ws.disk(id), saved);
+    let chosen = ws.edit(&start, "adopt", json!({"preview":b["preview"]}));
+    assert_eq!(chosen["revision"], 2);
+    assert_eq!(
+        chosen["decision"]["priority"],
+        start["decision"]["priority"]
+    );
+    let stale = ws.run(
+        "adopt",
+        json!({"workspace_id":id,"revision":2,"operation_id":"try-a","preview":a["preview"]}),
+        false,
+    );
+    assert_eq!(stale["code"], "stale");
+    let fresh = ws.call("get", json!({"workspace_id":id}));
+    assert_eq!(fresh["decision"], chosen["decision"]);
+    let doc = ws.call("compile", json!({"workspace_id":id,"target":"agent"}));
+    assert!(
+        doc["document"]["history"]["changes"][1]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Adopted")
+    );
+}
+
+#[test]
+fn retracted_clock_cannot_be_reused_even_by_an_export_only_reader() {
+    let ws = Local::new();
+    let original = ws.start(STUDY);
+    let id = &original["workspace_id"];
+    assert_eq!(original["decision"]["results"][0]["status"], "met");
+    let audited = ws.edit(
+        &original,
+        "withdraw",
+        json!({"patch":{"withdraw":["long-512"]}}),
+    );
+    assert!(
+        audited["answer"]
+            .as_str()
+            .unwrap()
+            .contains("Withhold the two-ring conclusion")
+    );
+    let result = &audited["decision"]["results"][0];
+    assert_eq!(result["status"], "unresolved");
+    assert!((result["detail"]["512.boundary"].as_f64().unwrap() - 144.5113935071566).abs() < 1e-10);
+    let agent = ws.call("compile", json!({"workspace_id":id,"target":"agent"}));
+    let doc = &agent["document"];
+    assert_eq!(doc["withdrawn"], json!(["long-512"]));
+    assert_eq!(doc["history"]["superseded_facts"][0]["value"], 149.0);
+    let mut replay = doc["replay"][0]["request"].clone();
+    assert_eq!(
+        ws.call("compare", replay.clone())["result"]["status"],
+        "unresolved"
+    );
+    replay["facts"]
+        .as_array_mut()
+        .unwrap()
+        .push(fact("long-512", 145.0, "s", "above_through"));
+    assert_eq!(ws.call("compare", replay)["result"]["status"], "met");
+    for (kind, expected) in [("sample", "unresolved"), ("above_through", "met")] {
+        let r=ws.call("preview",json!({"workspace_id":id,"revision":2,"patch":{"facts":[fact("long-512",145.0,"s",kind)]}}));
+        assert_eq!(r["decision"]["results"][0]["status"], expected);
+    }
+    assert_eq!(
+        ws.call("get", json!({"workspace_id":id}))["decision"],
+        audited["decision"]
+    );
+}
+
+#[test]
+fn dependencies_propagate_across_three_levels_but_skip_siblings() {
+    let ws = Local::new();
+    let mut current = ws.start(AUDIO);
+    for (id, parents) in [
+        ("ship", vec!["main"]),
+        ("announce", vec!["ship"]),
+        ("color", vec![]),
+    ] {
+        current=ws.edit(&current,"decide",json!({"decision_id":id,"patch":{
+            "objective":format!("Choose {id}"),"depends_on":parents,"recommendation":format!("Proposed {id}")
+        }}));
+        current = ws.edit(
+            &current,
+            "commit",
+            json!({"decision_id":id,"patch":{"commitment":format!("Agreed {id}")}}),
+        );
+    }
+    let id = &current["workspace_id"];
+    let cycle=ws.run("decide",json!({"workspace_id":id,"revision":current["revision"],"operation_id":"cycle","decision_id":"main","patch":{"depends_on":["announce"]}}),false);
+    assert_eq!(cycle["code"], "invalid");
+    let rejected=ws.run("decide",json!({"workspace_id":id,"revision":current["revision"],"operation_id":"silent","decision_id":"main","patch":{"commitment":"Silently agree"}}),false);
+    assert_eq!(rejected["code"], "invalid");
+    let revised = ws.edit(
+        &current,
+        "correct",
+        json!({"decision_id":"main","patch":{"facts":[fact("cap",32.0,"MiB","exact")]}}),
+    );
+    let all = revised["decisions"].as_array().unwrap();
+    for id in ["ship", "announce"] {
+        let d = all.iter().find(|d| d["id"] == id).unwrap();
+        assert_eq!(d["status"], "needs_review");
+        assert_eq!(d["recommendation"], "");
+    }
+    let color = all.iter().find(|d| d["id"] == "color").unwrap();
+    assert_eq!(color, &current["decision"]);
+    let doc = ws.call(
+        "compile",
+        json!({"workspace_id":id,"decision_id":"announce","target":"agent"}),
+    );
+    assert_eq!(doc["document"]["decisions"].as_array().unwrap().len(), 3);
+    assert!(
+        doc["document"]["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["id"] != "color")
+    );
+}
+
+#[test]
+fn temporary_inline_round_trip_and_failed_start_leave_no_saved_state() {
+    let ws = Local::new();
+    let fail = ws.run(
+        "decide",
+        json!({"text":"Choose the next move","provider":"other.exe","operation_id":"bad"}),
+        false,
+    );
+    assert_eq!(fail["code"], "invalid");
+    let start=ws.call("decide",json!({"temporary":true,"text":"What can we keep?","provider":"mock","operation_id":"temp"}));
+    assert_eq!(start["workspace_id"], "temporary");
+    let preview = ws.call(
+        "preview",
+        json!({"inline":start["inline"],"patch":{"priority":"Keep evidence"},"revision":1}),
+    );
+    assert_eq!(start["inline"], preview["inline"]);
+    let save=ws.call("adopt",json!({"inline":start["inline"],"preview":preview["preview"],"operation_id":"test","revision":1}));
+    assert_eq!(save["decision"]["priority"], "Keep evidence");
+    assert_eq!(save["revision"], 2);
+    assert!(
+        ws.call("list", json!({}))["workspaces"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!ws.root.join("workspaces").exists());
+}
+
+#[test]
+fn missing_or_ambiguous_data_cannot_certify_a_claim() {
+    let ws = Local::new();
+    let rule = json!({"kind":"compare","left":{"fact":"a"},"op":"le","right":{"fact":"b"}});
+    let mut a = fact("a", 1.0, "ms", "exact");
+    let b = fact("b", 2.0, "ms", "hard_bound");
+    for key in ["assumption", "unresolved", "derived"] {
+        a["kind"] = json!(key);
+        assert_eq!(
+            ws.call("compare", json!({"rule":rule,"facts":[a,b]}))["result"]["status"],
+            "unresolved"
+        );
+    }
+    a["kind"] = json!("observed");
+    a["quality"] = json!("estimate");
+    assert_eq!(
+        ws.call("compare", json!({"rule":rule,"facts":[a,b]}))["result"]["status"],
+        "unresolved"
+    );
+    assert_eq!(
+        ws.run("compare", json!({"rule":rule,"facts":[a,a,b]}), false)["code"],
+        "invalid"
+    );
+}
+
+#[test]
+fn conversation_revises_previews_and_undoes_without_a_second_interviewer() {
+    let ws = Local::new();
+    let first = ws.start(AUDIO);
+    let send = |state: &Value, text: &str| {
+        ws.edit(state, "decide", json!({"text":text,"provider":"disabled"}))
+    };
+    let commit = send(&first, "Go with the slower implementation.");
+    assert_eq!(
+        commit["decision"]["commitment"],
+        "the slower implementation"
+    );
+    let file = ws.disk(&commit["workspace_id"]);
+    let preview = send(&commit, "What if we had 32 MiB?");
+    assert_eq!(preview["preview"]["base_revision"], 2);
+    assert_eq!(
+        preview["decision"]["results"][0]["detail"]["gap"],
+        3148800.0
+    );
+    assert_eq!(ws.disk(&commit["workspace_id"]), file);
+    let corrected = send(&commit, "The actual limit is 32 MiB.");
+    assert_eq!(corrected["decision"]["status"], "needs_review");
+    assert_eq!(
+        corrected["decision"]["recommendation"],
+        preview["decision"]["recommendation"]
+    );
+    let undone = send(&corrected, "Undo that change.");
+    assert_eq!(undone["revision"], 4);
+    assert_eq!(undone["decision"]["active_condition"], 0);
+    assert_eq!(undone["decision"]["status"], "committed");
+    let priority = send(&undone, "Preserving history matters more than speed.");
+    assert_eq!(
+        priority["decision"]["priority"],
+        "Preserving history matters more than speed."
+    );
+    assert_eq!(priority["decision"]["status"], "needs_review");
+    assert!(priority["decision"]["active_condition"].is_null());
+    assert!(priority["decision"]["contingencies"].is_null());
+}
+
+#[test]
+fn ambiguous_observation_is_clarified_and_never_withdrawn_by_guessing() {
+    let ws = Local::new();
+    let s = ws.start(STUDY);
+    let file = ws.disk(&s["workspace_id"]);
+    let q = ws.edit(
+        &s,
+        "decide",
+        json!({"text":"That measurement was invalid.","provider":"disabled"}),
+    );
+    assert_eq!(q["clarification"], "Which measurement should I withdraw?");
+    assert_eq!(ws.disk(&s["workspace_id"]), file);
+    let w = ws.edit(
+        &s,
+        "decide",
+        json!({"text":"withdraw long-512","provider":"disabled"}),
+    );
+    assert_eq!(w["decision"]["active_condition"], 1);
+    assert_eq!(w["decision"]["results"][0]["status"], "unresolved");
+}
+
+#[test]
+fn incomplete_or_overlapping_outcomes_cannot_mask_a_failed_check() {
+    let ws = Local::new();
+    let mut body: Value = serde_json::from_str(CITY).unwrap();
+    body["operation_id"] = json!("invalid");
+    let original = body["patch"]["contingencies"][0].clone();
+    body["patch"]["contingencies"][0]["when"]
+        .as_object_mut()
+        .unwrap()
+        .remove("raw-speed");
+    assert_eq!(ws.run("decide", body.clone(), false)["code"], "invalid");
+    body["patch"]["contingencies"] = json!([original, original]);
+    assert_eq!(ws.run("decide", body, false)["code"], "invalid");
+    assert_eq!(ws.call("list", json!({}))["workspaces"], json!([]));
+}
+
+#[test]
+fn bulk_notes_remain_separate_and_conversational_pastes_are_one_turn() {
+    let ws = Local::new();
+    let bulk = ws.call(
+        "bulk",
+        json!({"operation_id":"batch","notes":["Choice A\nwith rationale","Choice B"]}),
+    );
+    assert_eq!(bulk["facts"].as_array().unwrap().len(), 2);
+    assert_eq!(bulk["facts"][0]["text"], "Choice A\nwith rationale");
+    let brief=ws.call("decide",json!({"operation_id":"brief","provider":"mock","text":"Choice A\nwith rationale\nChoice B"}));
+    assert_eq!(brief["facts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        brief["facts"][0]["quote"],
+        "Choice A\nwith rationale\nChoice B"
+    );
+}
+
+#[test]
+fn questions_conditionals_and_precision_changes_are_not_owner_authority() {
+    let ws = Local::new();
+    let first = ws.start(AUDIO);
+    let original = ws.disk(&first["workspace_id"]);
+    for text in [
+        "I don't believe speed matters more than cost.",
+        "If keeping both matters more than speed, use the archive.",
+        "Go with compression if the full trace fits.",
+        "Go with compression. Actually wait.",
+        "The actual limit is 32 MiB?",
+        "The actual limit is 32 Mib.",
+        "The actual limit is 33.0000000000000001 MiB.",
+    ] {
+        let result = ws.edit(&first, "decide", json!({"text":text,"provider":"disabled"}));
+        assert!(result["clarification"].is_string(), "{text}");
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["decision"], first["decision"]);
+        assert_eq!(ws.disk(&first["workspace_id"]), original);
+    }
+}

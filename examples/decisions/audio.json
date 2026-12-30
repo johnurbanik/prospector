@@ -1,0 +1,165 @@
+{
+  "operation_id": "tutorial-audio-1",
+  "patch": {
+    "objective": "Can we keep two captures and continue a full rolling window if the writer stalls?",
+    "priority": "Preserve both immutable masters. Pause readiness before overwriting either one.",
+    "scope": "Two accepted captures sharing overlap, plus a disjoint rolling window during an unbounded stall. No page or callback rounding.",
+    "recommendation": "Keep both captures pinned and roll only while a full window is guaranteed.",
+    "next_test": "Stall the writer and attempt a disjoint window at each callback alignment.",
+    "contingencies": [
+      {
+        "when": {
+          "memory": "met"
+        },
+        "recommendation": "Keep both captures pinned. Continue rolling only while a full disjoint window fits.",
+        "next_test": "Check callback and page rounding before promising an uninterrupted rolling window."
+      },
+      {
+        "when": {
+          "memory": "failed"
+        },
+        "recommendation": "Protect both accepted masters. Suspend new capture readiness during an indefinite writer stall.",
+        "next_test": "Restore readiness only after the writer drains or enough memory is available for a full window including rounding."
+      },
+      {
+        "when": {
+          "memory": "unresolved"
+        },
+        "recommendation": "Keep accepted recordings pinned. Pause new captures until the memory budget is known.",
+        "next_test": "Verify the maximum disjoint window, reserve and page costs against the actual cap."
+      }
+    ],
+    "facts": [
+      {
+        "id": "rolling",
+        "text": "Length of a take or a new rolling window",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "Keep the preceding 45 s, and always have another full window ready.",
+        "scope": "This review",
+        "value": 45,
+        "unit": "s",
+        "quality": "exact"
+      },
+      {
+        "id": "spacing",
+        "text": "Time between the two accepted endpoints",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "Two Keeps are accepted exactly 120 ms apart.",
+        "scope": "This review",
+        "value": 120,
+        "unit": "ms",
+        "quality": "exact"
+      },
+      {
+        "id": "rate",
+        "text": "Frames per second",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "The master tap runs at 48 kHz.",
+        "scope": "This review",
+        "value": 48,
+        "unit": "kHz",
+        "quality": "exact"
+      },
+      {
+        "id": "channels",
+        "text": "Independent channels",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "Two channels per frame (stereo).",
+        "scope": "This review",
+        "value": 2,
+        "unit": "1",
+        "quality": "exact"
+      },
+      {
+        "id": "sample",
+        "text": "Bits per channel sample",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "32-bit floating point, no padding between samples.",
+        "scope": "This review",
+        "value": 32,
+        "unit": "bits",
+        "quality": "exact"
+      },
+      {
+        "id": "reserve",
+        "text": "Metadata reserve",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "Reserve 2 MiB for metadata.",
+        "scope": "This review",
+        "value": 2,
+        "unit": "MiB",
+        "quality": "exact"
+      },
+      {
+        "id": "cap",
+        "text": "Total extra memory",
+        "kind": "supplied",
+        "source": "Synthetic review brief",
+        "quote": "The extra RAM budget is 128 MiB.",
+        "scope": "This review",
+        "value": 128,
+        "unit": "MiB",
+        "quality": "hard_bound"
+      }
+    ],
+    "checks": [
+      {
+        "id": "memory",
+        "label": "Worst-case bytes",
+        "rule": {
+          "kind": "compare",
+          "left": {
+            "add": [
+              {
+                "mul": [
+                  {
+                    "add": [
+                      {
+                        "fact": "rolling"
+                      },
+                      {
+                        "min": [
+                          {
+                            "fact": "rolling"
+                          },
+                          {
+                            "fact": "spacing"
+                          }
+                        ]
+                      },
+                      {
+                        "fact": "rolling"
+                      }
+                    ]
+                  },
+                  {
+                    "fact": "rate"
+                  },
+                  {
+                    "fact": "channels"
+                  },
+                  {
+                    "fact": "sample"
+                  }
+                ]
+              },
+              {
+                "fact": "reserve"
+              }
+            ]
+          },
+          "op": "le",
+          "right": {
+            "fact": "cap"
+          }
+        }
+      }
+    ]
+  }
+}

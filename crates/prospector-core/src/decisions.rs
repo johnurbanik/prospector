@@ -5,6 +5,11 @@ use crate::reasoning::{Intent, OwnerChoice, ReasoningInput, Selection, select_ac
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod revise;
+pub use revise::{Patch, apply_limit, validate_contingencies, validate_id};
+mod answer;
+mod menu_action;
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -74,6 +79,17 @@ pub struct Checked {
     pub evaluation: Evaluation,
 }
 
+/// Advice is interpreted by the author. Only the applicability of a branch
+/// is checked by the solver. Every branch names all checks so an unmodeled
+/// outcome cannot silently inherit a recommendation from a passing case.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contingency {
+    pub when: BTreeMap<String, crate::calculation::Status>,
+    pub recommendation: String,
+    pub next_test: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -102,7 +118,23 @@ pub struct Decision {
     pub owners: Vec<OwnerChoice>,
     pub selection: Selection,
     pub checks: Vec<Check>,
+    /// The requirement the current question is about. It only affects
+    /// presentation. Every other check remains active and replayable.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub primary_check: String,
     pub results: Vec<Checked>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub contingencies: Vec<Contingency>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_condition: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu: Option<crate::menu::MenuSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<crate::menu::MenuReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joint: Option<crate::joint::JointRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub witness: Option<crate::joint::JointResult>,
     pub depends_on: Vec<String>,
     pub sources: Vec<String>,
     pub stale: bool,
@@ -114,6 +146,13 @@ impl Decision {
     /// technical action. A shared first step cannot close a policy decision.
     pub fn select(&mut self) -> Result<(), String> {
         self.selection = select_action_for(&self.reasoning, &self.owners, self.intent)?;
+        if let Some(report) = &self.comparison
+            && self.reasoning.candidates.is_empty()
+            && self.reasoning.table.is_none()
+            && self.owners.is_empty()
+        {
+            self.selection = menu_action::select(report);
+        }
         Ok(())
     }
 }
@@ -127,8 +166,21 @@ pub struct Change {
     pub affected: Vec<String>,
     pub facts: Vec<String>,
     pub summary: String,
+    pub previous_focus: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border: Option<crate::models::ResourceBorder>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reverses: Option<u64>,
+}
+
+/// Spatial annotations live outside the solver graph. Moving a sticky note
+/// cannot turn it into an asserted fact, commitment or resource constraint.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sketch {
+    pub positions: BTreeMap<String, [f64; 2]>,
+    pub notes: Vec<crate::models::BoardNode>,
+    pub edges: Vec<crate::models::BoardEdge>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +192,12 @@ pub struct History {
     pub decisions: BTreeMap<String, Vec<Decision>>,
     pub evidence: BTreeMap<String, Vec<Fact>>,
     pub changes: Vec<Change>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub layouts: BTreeMap<String, Sketch>,
+    /// The host interprets this local-only extension. It never enters a
+    /// solver prompt, guest session or compiled decision.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub experiments: String,
 }
 
 impl Default for History {
@@ -151,6 +209,8 @@ impl Default for History {
             decisions: BTreeMap::new(),
             evidence: BTreeMap::new(),
             changes: Vec::new(),
+            layouts: BTreeMap::new(),
+            experiments: String::new(),
         }
     }
 }

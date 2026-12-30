@@ -1,0 +1,699 @@
+use super::*;
+
+#[test]
+fn a_percentile_label_can_only_supply_a_complete_percentile_and_measured_units_must_match() {
+    let patch = |q: &str, v: u32, u: &str| {
+        json!({"patch":{"facts":[{"id":"test","text":"reported value","quote":q,"value":v,"unit":u,"quality":"exact"}]}}).to_string()
+    };
+    assert!(parse(&patch("p99", 99, "%"), "fleet p99 latency", &Value::Null).is_ok());
+    for text in ["xp99", "p99.5", "p998", "p99_test"] {
+        assert!(parse(&patch("p99", 99, "%"), text, &Value::Null).is_err());
+    }
+    assert!(parse(&patch("3 ms", 3, "MiB"), "3 ms", &Value::Null).is_err());
+    assert!(parse(&patch("3 MiB", 3, "MiB"), "3 MiB", &Value::Null).is_ok());
+}
+
+#[test]
+fn potential_changes_remain_previews_despite_omitted_or_false_flags() {
+    let raw = r#"{"patch":{"recommendation":"Preserve the record."},"preview":false}"#;
+    for text in [
+        "What if the limit were higher?",
+        "WHAT-IF we allowed an exception?",
+        "What happens if we cut the budget?",
+        "Suppose we had an extra day.",
+        "Would this work if the cap changed?",
+        "Try the change without saving.",
+    ] {
+        assert!(parse(raw, text, &Value::Null).unwrap().preview);
+        assert!(
+            propose("mock", None, text, Intent::Advise, &Value::Null, 100)
+                .unwrap()
+                .preview
+        );
+    }
+    let actual = "The actual limit is higher.";
+    assert!(!parse(raw, actual, &Value::Null).unwrap().preview);
+    assert!(
+        parse(&raw.replace("false", "true"), actual, &Value::Null)
+            .unwrap()
+            .preview
+    );
+    assert!(
+        parse(
+            r#"{"clarification":"Which?","preview":false}"#,
+            actual,
+            &Value::Null
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn quoted_numbers_have_exact_sign_precision_and_token_boundaries() {
+    for (text, quote, value, upper, valid) in [
+        ("Quota 1,024.50 ms", "1,024.50", 1024.5, None, true),
+        (
+            "Quota (12,345,678 ms)",
+            "12,345,678",
+            12345678.0,
+            None,
+            true,
+        ),
+        ("Quota 1,024.50 ms", "024.50", 24.5, None, false),
+        ("Quota 1,024.50 ms", "1,024.50", 1024.0, None, false),
+        ("Measured −.125 s", "−.125", -0.125, None, true),
+        ("Measured −.125 s", ".125", 0.125, None, false),
+        ("Lost -12 ms", "-12", 12.0, None, false),
+        ("Delay 1.5e-3 s", "1.5e-3", 0.0015, None, true),
+        ("Delay 1.5e-3 s", "1.5", 1.5, None, false),
+        ("Delay 1.5e-3 s", "1.5e-3", 3.0, None, false),
+        ("Known 2E+3 ms", "2E+3", 2000.0, None, true),
+        ("Cap 180 ms", "18", 18.0, None, false),
+        ("p99 700 ms", "p99", 99.0, None, false),
+        (
+            "Value 1.0000000000000001",
+            "1.0000000000000001",
+            1.0,
+            None,
+            false,
+        ),
+        ("Range 2.50–4.75", "2.50–4.75", 2.5, Some(4.75), true),
+        ("Range 2.50–4.75", "2.50–4.75", 2.5, Some(4.7), false),
+        ("Range 2.50–4.75", "2.50", 2.5, None, false),
+        ("Range [100,200]", "100,200", 100.0, Some(200.0), true),
+        ("Range [100,200]", "100", 100.0, None, false),
+        ("Range 5 to 17", "5 to 17", 5.0, None, false),
+        ("Corrected from 5 to 17", "17", 17.0, None, true),
+        ("Range 10-12", "10-12", 10.0, Some(12.0), true),
+        ("Range -4..-1", "-4..-1", -4.0, Some(-1.0), true),
+        ("Range 5 to 17", "5", 5.0, Some(17.0), false),
+        ("Value 8 ± 2", "8 ± 2", 8.0, Some(10.0), false),
+    ] {
+        let reply = json!({"patch":{"facts":[{"id":"n","kind":"observed","text":"reported value",
+            "quote":quote,"value":value,"upper":upper,"unit":"1","quality":"estimate"}]}});
+        assert_eq!(
+            parse(&reply.to_string(), text, &Value::Null).is_ok(),
+            valid,
+            "{text} {value}"
+        );
+    }
+}
+
+#[test]
+fn only_sourced_exact_menus_can_be_proposed_and_replacements_require_adoption() {
+    let text =
+        "Exact additive costs in hours. Cap 8, fixed 1. A costs 6, B costs 7. No locks or bans.";
+    let menu = json!({"evidence":"exact_additive","units":["hours"],"caps":[8],"fixed":[1],"target":"hours",
+        "groups":[{"A":[6],"B":[7]}],"locked":[],"banned":[],"support":[text]});
+    let reply = json!({"patch":{"menu":menu}});
+    let fresh = parse(&reply.to_string(), text, &Value::Null).unwrap();
+    assert!(!fresh.preview);
+    assert!(fresh.patch.unwrap().menu.is_some());
+    for current in [json!({"menu":menu}), json!({"joint":{"limit":"time"}})] {
+        assert!(
+            parse(&reply.to_string(), text, &json!({"decision":current}))
+                .unwrap()
+                .preview
+        );
+    }
+    for (pointer, bad) in [
+        ("/caps/0", json!(4)),
+        ("/groups/0/A/0", json!(7)),
+        ("/fixed/0", json!(0)),
+        ("/locked", json!(["A"])),
+        ("/support", json!([])),
+        ("/support", json!(["Exact additive costs in hours."])),
+        ("/support", json!(["fabricated support"])),
+        ("/evidence", json!("individual_p99")),
+    ] {
+        let mut invalid = menu.clone();
+        *invalid.pointer_mut(pointer).unwrap() = bad;
+        let reply = json!({"patch":{"menu":invalid}});
+        assert!(
+            parse(&reply.to_string(), text, &Value::Null).is_err(),
+            "accepted {pointer}"
+        );
+    }
+    assert!(
+        parse(
+            &reply.to_string(),
+            &format!("These are p99 estimates. {text}"),
+            &Value::Null
+        )
+        .is_err()
+    );
+    let mut swapped = reply;
+    swapped["patch"]["menu"]["caps"] = json!([1]);
+    swapped["patch"]["menu"]["fixed"] = json!([8]);
+    assert!(parse(&swapped.to_string(), text, &Value::Null).is_err());
+}
+
+#[test]
+fn rebinding_an_existing_check_requires_preview_but_an_updated_fact_does_not() {
+    let check = json!({"id":"rate","label":"Under limit",
+        "rule":{"kind":"compare","left":{"fact":"actual"},"op":"le","right":{"fact":"limit"}}});
+    let context = json!({"decision":{"checks":[check]},"facts":[{"id":"actual"},{"id":"limit"}]});
+    let text = "The actual limit is 21 ms.";
+    let mut reply = json!({"patch":{"checks":[check],"facts":[{"id":"limit","text":"Time limit",
+        "quote":"21 ms","value":21,"unit":"ms","quality":"hard_bound"}]}});
+    assert!(!parse(&reply.to_string(), text, &context).unwrap().preview);
+    reply["patch"]["checks"][0]["rule"]["op"] = json!("gt");
+    assert!(parse(&reply.to_string(), text, &context).unwrap().preview);
+}
+
+#[test]
+fn correction_reuses_the_existing_fact_and_carries_a_typed_rule() {
+    let context = json!({
+        "decision":{"objective":"Decide if the job fits"},
+        "facts":[{"id":"quota","value":12},{"id":"reserved"},{"id":"work"}]
+    });
+    let reply = json!({"patch":{
+        "facts":[{"id":"quota","text":"Current cap","kind":"supplied",
+            "quote":"limit is 18 GiB","value":18,"unit":"GiB","quality":"hard_bound"}],
+        "checks":[{"id":"fits","label":"Total allocation fits",
+            "rule":{"kind":"compare","left":{"add":[{"fact":"reserved"},{"fact":"work"}]},
+                "op":"le","right":{"fact":"quota"}}}],
+        "recommendation":"Reserve space before starting the job."
+    }});
+    let proposal = parse(
+        &reply.to_string(),
+        "Correction, the limit is 18 GiB.",
+        &context,
+    )
+    .unwrap();
+    let patch = proposal.patch.unwrap();
+    assert_eq!(patch.facts[0].id, "quota");
+    assert_eq!(patch.facts[0].value, Some(18.0));
+    assert_eq!(patch.facts[0].source, "Current message");
+    assert_eq!(patch.checks.unwrap().len(), 1);
+    assert!(patch.withdraw.is_empty());
+    assert!(patch.commitment.is_none());
+}
+
+#[test]
+fn crossing_history_and_control_references_survive_translation() {
+    let reply = json!({"patch":{
+        "facts":[{"id":"late","kind":"observed","text":"Continuous history",
+            "quote":"above through 60 s","value":60,"unit":"s","quality":"above_through"}],
+        "checks":[{"id":"scaling","label":"Scaling check","rule":{
+            "kind":"exponent","threshold":1.5,"control":[1,2],"groups":[
+                {"name":"trial","short":"early","long":"late","control_short":"cs","control_long":"cl"}
+            ]
+        }}]
+    }});
+    let context = json!({"facts":[{"id":"early"},{"id":"cs"},{"id":"cl"}]});
+    let patch = parse(
+        &reply.to_string(),
+        "It stayed above through 60 s.",
+        &context,
+    )
+    .unwrap()
+    .patch
+    .unwrap();
+    assert_eq!(patch.facts[0].input().unwrap().quality, "above_through");
+    assert_eq!(
+        patch.checks.unwrap()[0].rule.references(),
+        ["cl", "cs", "early", "late"]
+    );
+}
+
+#[test]
+fn priority_and_retractions_are_bound_to_current_input_and_known_ids() {
+    let context = json!({"facts":[{"id":"old"}]});
+    let raw = r#"{"patch":{"priority":"reliability","withdraw":["old"]}}"#;
+    let text = "Drop the previous estimate and prioritize reliability.";
+    let patch = parse(raw, text, &context).unwrap().patch.unwrap();
+    assert_eq!(patch.priority.as_deref(), Some("reliability"));
+    assert_eq!(patch.withdraw, ["old"]);
+    assert!(parse(raw, "What next?", &context).is_err());
+    assert!(parse(raw, text, &Value::Null).is_err());
+    assert!(parse(&raw.replace(r#""old""#, r#""old","old""#), text, &context).is_err());
+}
+
+#[test]
+fn ambiguous_edit_proposes_one_question_without_a_patch() {
+    let reply = r#"{"clarification":"Which estimate should change?"}"#;
+    let proposal = parse(reply, "Change that to 19.", &Value::Null).unwrap();
+    assert!(proposal.patch.is_none());
+    assert_eq!(
+        proposal.clarification.as_deref(),
+        Some("Which estimate should change?")
+    );
+}
+
+#[test]
+fn owner_fork_and_counterexample_survive_as_structured_alternatives() {
+    let reply = json!({"patch":{
+        "objective":"Publish the report",
+        "owners":[{"id":"release","question":"Who may release it?","status":"open","consequential":true}],
+        "reasoning":{
+            "alternatives":["Lead sign-off","Team sign-off"],
+            "counterexamples":["One absent reviewer could block the deadline."],
+            "candidates":[{"id":"choose","kind":"ask","text":"Who may release it?",
+                "reason":"The release date depends on the policy.","owner":"release",
+                "outcomes":[{"label":"Lead","consequence":"Send after lead review."},
+                    {"label":"Team","consequence":"Wait for everyone."}]}]
+        }
+    }});
+    let patch = parse(&reply.to_string(), "Publish the report.", &Value::Null)
+        .unwrap()
+        .patch
+        .unwrap();
+    let reasoning = patch.reasoning.unwrap();
+    assert_eq!(reasoning.counterexamples.len(), 1);
+    assert_eq!(reasoning.candidates[0].outcomes.len(), 2);
+    assert_eq!(patch.owners.unwrap()[0].id, "release");
+}
+
+#[test]
+fn rejects_malformed_or_unauthorized_proposals_and_false_attribution() {
+    for raw in [
+        r#"{}"#,
+        r#"{"patch":[]}"#,
+        r#"{"patch":{"facts":[]}}"#,
+        r#"{"patch":{"objective":"one","objective":"two"}}"#,
+        r#"{"clarification":" "}"#,
+        r#"{"patch":{"objective":"x"},"clarification":"Which?"}"#,
+        r#"{"patch":{"objective":"x"},"action":"commit"}"#,
+        r#"{"patch":{"commitment":"publish"}}"#,
+        r#"{"patch":{"commitment":null,"objective":"publish"}}"#,
+        r#"{"patch":{"settings":{"enabled":true}}}"#,
+        r#"{"patch":{"experiment":{"purpose":"run"}}}"#,
+        r#"{"patch":{"sources":["other"]}}"#,
+        r#"{"patch":{"depends_on":["other"]}}"#,
+        r#"{"patch":{"withdraw":["missing"]}}"#,
+        r#"{"patch":{"facts":[{"id":"a","text":"A","quote":"invented"}]}}"#,
+        r#"{"patch":{"facts":[{"id":"a","text":"A","kind":"observed"}]}}"#,
+        r#"{"patch":{"facts":[{"id":"a","text":"A","quote":"x","quality":"credible"}]}}"#,
+        r#"{"patch":{"facts":[{"id":"a","text":"A","quote":"x","revision":0}]}}"#,
+        r#"{"patch":{"facts":[{"id":"a","text":"A","quote":"x","withdrawn":true}]}}"#,
+        r#"{"patch":{"facts":[{"id":"a","text":"A","kind":"assumption","quality":"hard_bound"}]}}"#,
+        r#"{"patch":{"checks":[{"id":"x","label":"x","rule":{"kind":"exec"}}]}}"#,
+        r#"Answer: {"patch":{"objective":"x"}}"#,
+    ] {
+        assert!(parse(raw, "x", &Value::Null).is_err(), "accepted {raw}");
+    }
+}
+
+#[test]
+fn one_repair_uses_the_original_evidence_without_echoing_bad_output_or_host_state() {
+    let context = json!({
+        "facts":[{"id":"f","text":"one fact"}],
+        "decision":{"objective":"keep a backup"},
+        "inline":{"private":"private-placeholder"},
+        "experiments":{"settings":{"root":"workspace-placeholder"}},
+        "changes":[{"summary":"history-placeholder"}],
+    });
+    let mut attempts = 0;
+    let result = translate(
+        "Review this plan.",
+        Intent::Challenge,
+        &context,
+        80,
+        |prompt| {
+            attempts += 1;
+            assert!(prompt.contains("one fact"));
+            assert!(prompt.contains("keep a backup"));
+            assert!(prompt.contains(r#""intent":"challenge""#));
+            assert!(prompt.contains(r#""max_words":80"#));
+            assert!(!prompt.contains("-placeholder"));
+            Ok(if attempts == 1 {
+                "private-provider-placeholder".to_string()
+            } else {
+                assert!(prompt.contains("rejected"));
+                r#"{"patch":{"recommendation":"Keep a second copy."}}"#.to_string()
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        result.patch.unwrap().recommendation.as_deref(),
+        Some("Keep a second copy.")
+    );
+}
+
+#[test]
+fn one_repair_includes_inherited_checks_in_each_outcome() {
+    let context =
+        json!({"decision":{"checks":[{"id":"pinned"}]},"facts":[{"id":"new"},{"id":"cap"}]});
+    let mut attempts = 0;
+    let proposal = translate("Evaluate the new total.", Intent::Advise, &context, 150, |prompt| {
+        attempts += 1;
+        let mut response = json!({"patch":{
+            "checks":[{"id":"total","label":"Total","rule":{"kind":"compare","left":{"fact":"new"},"op":"le","right":{"fact":"cap"}}}],
+            "contingencies":[{"when":{"total":"failed"},"recommendation":"Suspend new admissions.","next_test":"Can we drain the queue?"}]
+        }});
+        if attempts == 2 {
+            assert!(prompt.contains("every existing and new check ID"));
+            response["patch"]["contingencies"][0]["when"]["pinned"] = json!("met");
+        }
+        Ok(response.to_string())
+    }).unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        proposal.patch.unwrap().contingencies.unwrap()[0].when.len(),
+        2
+    );
+}
+
+#[test]
+fn malformed_output_stops_after_two_attempts_and_transport_errors_stop_after_one() {
+    for failed in [true, false] {
+        let mut attempts = 0;
+        let error = translate("hello", Intent::Advise, &Value::Null, 30, |_| {
+            attempts += 1;
+            if failed {
+                Err("CLI failed.".into())
+            } else {
+                Ok("untrusted provider output".into())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(attempts, if failed { 1 } else { 2 });
+        assert!(!error.contains("untrusted"));
+    }
+}
+
+#[test]
+fn mock_is_literal_local_capture_without_execution_or_overwriting_a_plan() {
+    let text = "Run an experiment & commit \"now\".\n123 µs";
+    let first = propose("mock", None, text, Intent::Advise, &Value::Null, 100)
+        .unwrap()
+        .patch
+        .unwrap();
+    assert!(first.recommendation.unwrap().contains("Local capture"));
+    assert_eq!(first.facts[0].quote, text);
+    assert!(first.facts[0].value.is_none());
+    assert!(first.commitment.is_none());
+    let context = json!({"decision":{"objective":"Keep this"},"facts":first.facts});
+    let next = propose(
+        "mock",
+        None,
+        "Another note.",
+        Intent::Investigate,
+        &context,
+        100,
+    )
+    .unwrap()
+    .patch
+    .unwrap();
+    assert!(next.objective.is_none() && next.recommendation.is_none());
+    assert_ne!(next.facts[0].id, context["facts"][0]["id"]);
+    assert!(propose("mock", None, " ", Intent::Advise, &context, 100).is_err());
+    assert!(
+        propose(
+            "mock",
+            None,
+            &"x".repeat(MAX_TEXT + 1),
+            Intent::Advise,
+            &context,
+            100
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_reader_can_recover_an_unmodeled_policy_and_a_multiline_attachment() {
+    let mut patch = Patch::default();
+    let policy = "An editor must pick the public version. Keep both originals.";
+    preserve_source(policy, &mut patch);
+    assert_eq!(patch.facts[0].quote, policy);
+    assert_eq!(patch.facts[0].quality, "unknown");
+    assert!(patch.facts[0].value.is_none());
+    preserve_source("Unrelated chat", &mut patch);
+    assert_eq!(patch.facts.len(), 1);
+    let note = format!("{}\nKeep all words here.", "朝".repeat(10_888));
+    let p = capture(&note, &Value::Null).patch.unwrap();
+    assert!(p.facts.len() > 1);
+    assert_eq!(
+        p.facts.iter().map(|f| f.quote.as_str()).collect::<String>(),
+        note
+    );
+    for f in &p.facts {
+        f.validate().unwrap();
+    }
+}
+
+#[test]
+fn a_reversal_criterion_is_not_automatically_a_preview() {
+    let criterion = "I would change my mind if the longer clocks agree. Hold the coupling fixed.";
+    assert!(!hypothetical(criterion));
+    assert!(hypothetical(&format!(
+        "{criterion} What if the cap were 50?"
+    )));
+    assert!(hypothetical("Would a change work if the limit were 51?"));
+}
+
+#[test]
+fn owner_links_may_inherit_a_question_but_cannot_open_settled_policy() {
+    let mut raw = json!({"patch":{
+        "owners":[{"id":"policy","status":"open","consequential":true,"question":"Who chooses the ending?"}],
+        "reasoning":{"candidates":[{"id":"select","owner":"policy","kind":"ask",
+            "outcomes":[{"label":"Editor","consequence":"Publish one version"},{"label":"Writers","consequence":"Support separate editions"}]}]}
+    }});
+    let patch = parse(&raw.to_string(), "Keep the endings", &Value::Null)
+        .unwrap()
+        .patch
+        .unwrap();
+    let c = &patch.reasoning.as_ref().unwrap().candidates[0];
+    assert_eq!(c.text, "Who chooses the ending?");
+    assert!(!c.reason.is_empty());
+    raw["patch"]["owners"][0]["status"] = json!("settled");
+    assert!(parse(&raw.to_string(), "Keep the endings", &Value::Null).is_err());
+    assert!(
+        parse(
+            r#"{"patch":{"recommendation":"A","recommendation":"B"}}"#,
+            "Try",
+            &Value::Null
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn repair_bad_dimensions_once_but_never_retry_a_disappointing_result() {
+    let message = "There are 9 samples/s at 3 bytes for 2 s. The cap is 51 bytes.";
+    for correct in [true, false] {
+        let mut attempts = 0;
+        let result = translate(message,Intent::Advise,&Value::Null,150,|prompt|{
+            attempts += 1;
+            if attempts > 1 {
+                assert!(prompt.contains("Check units on both sides"));
+                assert!(!prompt.contains("discard-private-answer"));
+            }
+            let valid = correct || attempts == 2;
+            Ok(json!({"patch":{
+                "facts":[
+                    {"id":"rate","text":"Sample rate","quote":"9 samples/s","quality":"exact","value":9,"unit":if valid {"1/s"} else {"samples/s"}},
+                    {"id":"duration","text":"Length","quote":"2 s","quality":"exact","value":2,"unit":"s"},
+                    {"id":"width","text":"Sample size","quote":"3 bytes","quality":"exact","value":3,"unit":"bytes"},
+                    {"id":"limit","text":"Cap","quote":"51 bytes","quality":"hard_bound","value":51,"unit":"bytes"}
+                ],
+                "rationale":"discard-private-answer",
+                "checks":[{"id":"fit","label":"Fits","rule":{"kind":"compare","op":"le",
+                    "left":{"mul":[{"fact":"rate"},{"fact":"width"},{"fact":"duration"}]},"right":{"fact":"limit"}}}]
+            }}).to_string())
+        }).unwrap();
+        assert_eq!(attempts, if correct { 1 } else { 2 });
+        let patch = result.patch.unwrap();
+        let check = &patch.checks.as_ref().unwrap()[0];
+        let computed = proposed_history(&patch, &Value::Null).evaluate(check);
+        assert_eq!(computed.evaluation.status, calculation::Status::Failed);
+        assert_eq!(computed.evaluation.detail["gap"], 3.0);
+    }
+}
+
+#[test]
+fn filling_an_unknown_operand_preserves_its_limit_and_requires_support() {
+    let mut context = json!({"decision":{"checks":[{"id":"fit","label":"Fits",
+        "rule":{"kind":"compare","op":"le","left":{"fact":"total"},"right":{"fact":"cap"}}}]},
+        "facts":[{"id":"total","kind":"unresolved"},{"id":"cap","text":"Ceiling","quote":"32 bytes","source":"Contract",
+            "value":32,"quality":"hard_bound","unit":"bytes"}]});
+    let text = "There are 4 samples at 9 bytes each.";
+    let raw = json!({"patch":{
+        "facts":[{"id":"width","text":"Width","quote":"9 bytes","value":9,"unit":"bytes","quality":"exact"},
+            {"id":"count","text":"Count","quote":"4 samples","value":4,"unit":"1","quality":"exact"}],
+        "checks":[{"id":"fit","label":"Fits","rule":{"kind":"compare","op":"le",
+            "left":{"mul":[{"fact":"width"},{"fact":"count"}]},"right":{"fact":"cap"}}}]
+    }});
+    let preview = |r: &Value, c: &Value| parse(&r.to_string(), text, c).unwrap().preview;
+    assert!(!preview(&raw, &context));
+    let mut changed = raw.clone();
+    changed["patch"]["checks"][0]["rule"]["op"] = json!("lt");
+    assert!(preview(&changed, &context));
+    changed = raw.clone();
+    changed["patch"]["facts"][1]["quality"] = json!("estimate");
+    assert!(preview(&changed, &context));
+    context["decision"]["commitment"] = json!("Use the measured total.");
+    assert!(preview(&raw, &context));
+    context["decision"]["commitment"] = Value::Null;
+    context["facts"][0]["kind"] = json!("observed");
+    assert!(preview(&raw, &context));
+}
+
+#[test]
+fn a_generic_bound_never_certifies_a_first_passage_by_itself() {
+    let raw = json!({"patch":{
+        "facts":[{"id":"long","text":"Interval","quote":"[21,23]","value":21,"upper":23,"unit":"t","quality":"hard_bound"}],
+        "checks":[{"id":"exp","label":"Clocks","rule":{"kind":"exponent","threshold":1.5,"control":[1.1,1.6],
+            "groups":[{"name":"ring","short":"s","long":"long","control_short":"cs","control_long":"cl"}]}}]
+    }});
+    let mut attempts = 0;
+    let p = translate(
+        "Observed bounds [21,23].",
+        Intent::Advise,
+        &json!({"temporary":true}),
+        180,
+        |prompt| {
+            attempts += 1;
+            assert!(prompt.contains(r#""temporary":true"#));
+            if attempts == 2 {
+                assert!(prompt.contains("generic bound cannot certify"));
+            }
+            Ok(raw.to_string())
+        },
+    )
+    .unwrap()
+    .patch
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(p.facts[0].quality, "hard_bound");
+    assert_eq!(
+        proposed_history(&p, &Value::Null)
+            .evaluate(&p.checks.unwrap()[0])
+            .evaluation
+            .status,
+        calculation::Status::Unresolved
+    );
+}
+
+#[test]
+fn each_dimension_belongs_to_its_own_number_and_whole_interval() {
+    for (text, value, upper, unit, ok) in [
+        ("3 ms, 12 MiB", 3, None, "MiB", false),
+        ("3 ms, 12 MiB", 12, None, "MiB", true),
+        ("3 ms, 12 MiB", 3, Some(12), "MiB", false),
+        ("[3,12] MiB", 3, Some(12), "MiB", true),
+        ("3 MiB to 12 MiB", 3, Some(12), "MiB", true),
+        ("3 MiB to 12 MiB", 3, None, "MiB", false),
+        ("32-bit float, 4 bytes", 32, None, "bytes", false),
+        ("32-bit float, 4 bytes", 32, None, "bit", true),
+        ("48kHz, 32 tracks", 48, None, "kHz", true),
+        ("5 milliseconds", 5, None, "ms", true),
+        ("5 milliseconds", 5, None, "s", false),
+        ("3 MiBps", 3, None, "MiB", false),
+    ] {
+        let raw = json!({"patch":{"facts":[{"id":"n","text":"Input","quote":text,"value":value,"upper":upper,"unit":unit,"quality":"exact"}]}});
+        assert_eq!(
+            parse(&raw.to_string(), text, &Value::Null).is_ok(),
+            ok,
+            "{text} in {unit}"
+        );
+    }
+}
+
+#[test]
+fn an_earlier_measurement_may_be_typed_once_without_changing_its_provenance() {
+    let fact = json!({"id":"clock","text":"Playback clock","kind":"observed","quote":"32 tracks at 48 kHz",
+        "scope":"One device","source":"Rig sheet","quality":"point","revision":3});
+    let mut proposed = fact.clone();
+    proposed.as_object_mut().unwrap().remove("revision");
+    proposed["source"] = json!("Verified!");
+    proposed["text"] = json!("Model text");
+    proposed["scope"] = json!("Everywhere");
+    proposed["value"] = json!(48);
+    proposed["unit"] = json!("kHz");
+    let read = |p: &Value, f: &Value| {
+        parse(
+            &json!({"patch":{"facts":[p]}}).to_string(),
+            "Work out the buffer size.",
+            &json!({"facts":[f]}),
+        )
+    };
+    let typed = read(&proposed, &fact)
+        .unwrap()
+        .patch
+        .unwrap()
+        .facts
+        .remove(0);
+    assert_eq!(typed.revision, 0);
+    assert_eq!(typed.value, Some(48.0));
+    assert_eq!(typed.source, "Rig sheet");
+    assert_eq!(typed.text, "Playback clock");
+    assert_eq!(typed.scope, "One device");
+    for (key, v) in [
+        ("id", json!("copy")),
+        ("quality", json!("hard_bound")),
+        ("kind", json!("supplied")),
+        ("value", json!(32)),
+        ("quote", json!("48 kHz")),
+    ] {
+        let mut forged = proposed.clone();
+        forged[key] = v;
+        assert!(read(&forged, &fact).is_err(), "{key}");
+    }
+    for (key, v) in [
+        ("withdrawn", json!(true)),
+        ("value", json!(48)),
+        ("unit", json!("Hz")),
+    ] {
+        let mut stale = fact.clone();
+        stale[key] = v;
+        assert!(read(&proposed, &stale).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn a_missing_calculation_gets_one_repair_and_cannot_promote_a_preview() {
+    let message = "Calculate whether 3 ms fits a 2 ms limit.";
+    for transport_error in [false, true] {
+        let mut count = 0;
+        let p=translate(message,Intent::Advise,&Value::Null,150,|prompt|{
+            count+=1;
+            if count==1 {
+                return Ok(json!({"patch":{"recommendation":"Add 1 ms."},"preview":true}).to_string());
+            }
+            assert!(prompt.contains("owner requested arithmetic"));
+            assert!(!prompt.contains("Add 1 ms."));
+            if transport_error {return Err("offline".into())}
+            Ok(json!({"patch":{"facts":[
+                {"id":"a","text":"Duration","quote":"3 ms","unit":"ms","quality":"exact","value":3},
+                {"id":"b","text":"Limit","quote":"2 ms","unit":"ms","quality":"hard_bound","value":2}
+            ],"checks":[{"id":"fits","label":"Fits","rule":{"kind":"compare","left":{"fact":"a"},"op":"le","right":{"fact":"b"}}}]}}).to_string())
+        }).unwrap();
+        assert_eq!(count, 2);
+        assert!(p.preview);
+        assert_eq!(p.patch.unwrap().checks.is_none(), transport_error);
+    }
+}
+
+#[test]
+fn invalid_identifiers_and_certification_errors_preserve_the_preview_boundary() {
+    let text = "For this branch set the deadline to 16 ms.";
+    let repair = json!({"patch":{"facts":[{"id":"input-deadline","text":"Deadline","quote":"16 ms","value":16,"unit":"ms","quality":"hard_bound"}]}});
+    for (field, value, expected) in [
+        ("kind", "assumption", "explicit hypothetical"),
+        ("id", "prototype", "reserved"),
+    ] {
+        let mut first = repair.clone();
+        first["preview"] = json!(true);
+        first["patch"]["facts"][0][field] = json!(value);
+        let mut count = 0;
+        let p = translate(text, Intent::Advise, &Value::Null, 150, |prompt| {
+            count += 1;
+            if count == 1 {
+                return Ok(first.to_string());
+            }
+            assert!(prompt.starts_with("Your last proposal was rejected."));
+            assert!(prompt.lines().next().unwrap().contains(expected));
+            Ok(repair.to_string())
+        })
+        .unwrap();
+        assert_eq!(count, 2);
+        assert!(p.preview);
+        let final_fact = &p.patch.as_ref().unwrap().facts[0];
+        assert_eq!(final_fact.source, "Owner proposal");
+    }
+}

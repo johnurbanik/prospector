@@ -1,0 +1,776 @@
+use super::*;
+use crate::{
+    elicitation::ElicitationSessionState as Session,
+    joint::{JointRequest, JointStatus, preview_joint},
+    menu::{self, MenuSpec},
+    models::{ProspectGraph, ResourceBorder},
+    workspace_solver::refresh_border_label,
+};
+use std::collections::BTreeSet;
+
+/// Host-proposed changes. Omissions preserve the current record. Facts are
+/// upserts. Only a named withdrawal can retract a fact.
+#[derive(Clone, Default, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Patch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commitment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_test: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owners: Option<Vec<OwnerChoice>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<Check>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_check: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contingencies: Option<Vec<Contingency>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu: Option<MenuSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joint: Option<JointRequest>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub facts: Vec<Fact>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub withdraw: Vec<String>,
+}
+
+pub fn validate_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 96
+        || matches!(id, "__proto__" | "constructor" | "prototype")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err("Use a short ID with letters, numbers, dots, underscores or hyphens.".into());
+    }
+    Ok(())
+}
+
+fn unique<'a>(ids: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        validate_id(id)?;
+        if !seen.insert(id) {
+            return Err(format!("Duplicate ID '{id}'."));
+        }
+    }
+    Ok(())
+}
+
+impl Fact {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_id(&self.id)?;
+        if self.withdrawn || self.revision != 0 {
+            return Err(
+                "Use withdraw to retract evidence. The workspace assigns revisions.".into(),
+            );
+        }
+        if self.text.trim().is_empty()
+            || self.text.len() > 16384
+            || self.quote.len() > 16384
+            || self.source.len() > 2048
+            || self.scope.len() > 4096
+        {
+            return Err(format!("Give '{}' a concise claim and source.", self.id));
+        }
+        if matches!(self.kind, Kind::Supplied | Kind::Observed)
+            && (self.quote.trim().is_empty() || self.source.trim().is_empty())
+        {
+            return Err(format!(
+                "Give '{}' a source and verbatim excerpt, or mark it as an assumption.",
+                self.id
+            ));
+        }
+        if !matches!(
+            self.quality.as_str(),
+            "" | "unknown"
+                | "exact"
+                | "hard_bound"
+                | "estimate"
+                | "point"
+                | "sample"
+                | "first_crossing"
+                | "above_through"
+        ) {
+            return Err(format!("Unknown evidence quality for '{}'.", self.id));
+        }
+        if self
+            .upper
+            .is_some_and(|hi| !hi.is_finite() || self.value.is_none_or(|lo| hi < lo))
+            || self
+                .value
+                .is_some_and(|lo| !lo.is_finite() || self.unit.trim().is_empty())
+        {
+            return Err(format!("Invalid range or missing unit for '{}'.", self.id));
+        }
+        Ok(())
+    }
+}
+
+/// A partial provider patch inherits unmentioned checks. Validate its
+/// branches against the merged set before accepting a proposal or replay.
+pub fn validate_contingencies<'a>(
+    branches: &[Contingency],
+    checks: impl IntoIterator<Item = &'a str>,
+) -> Result<(), &'static str> {
+    if branches.is_empty() {
+        return Ok(());
+    }
+    let ids: BTreeSet<_> = checks.into_iter().collect();
+    if branches.len() > 64 || ids.is_empty() {
+        return Err("Provide checks and at most 64 conditional recommendations.");
+    }
+    for (i, branch) in branches.iter().enumerate() {
+        if branch.when.len() != ids.len()
+            || ids.iter().any(|id| !branch.when.contains_key(*id))
+            || branches[..i].iter().any(|c| c.when == branch.when)
+        {
+            return Err(
+                "Each contingency needs a distinct outcome map covering every existing and new check ID exactly once. If unsure, omit contingencies and give a recommendation and next_test.",
+            );
+        }
+        for text in [&branch.recommendation, &branch.next_test] {
+            if text.trim().is_empty() || text.len() > 4096 {
+                return Err("Each outcome needs a recommendation and next test under 4 KiB.");
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Patch {
+    /// A commitment is a distinct, explicit owner act. Preview adoption
+    /// cannot smuggle a change to it into a factual edit.
+    fn validate(&self, action: &str) -> Result<(), String> {
+        let valid = match action {
+            "commit" => {
+                self.commitment
+                    .as_ref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && *self
+                        == Self {
+                            commitment: self.commitment.clone(),
+                            ..Default::default()
+                        }
+            }
+            "prioritize" => {
+                self.priority.is_some()
+                    && *self
+                        == Self {
+                            priority: self.priority.clone(),
+                            ..Default::default()
+                        }
+            }
+            "correct" => {
+                !self.facts.is_empty()
+                    && *self
+                        == Self {
+                            facts: self.facts.clone(),
+                            ..Default::default()
+                        }
+            }
+            "withdraw" => {
+                !self.withdraw.is_empty()
+                    && *self
+                        == Self {
+                            withdraw: self.withdraw.clone(),
+                            ..Default::default()
+                        }
+            }
+            "decide" | "create" | "adopt" | "preview" => {
+                self.commitment.is_none() && *self != Self::default()
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(format!(
+                "Invalid or empty patch for {action}. Only an explicit commit may replace a commitment."
+            ));
+        }
+        if self.facts.len() + self.withdraw.len() > 128
+            || self.checks.as_ref().is_some_and(|c| c.len() > 64)
+        {
+            return Err("Change at most 128 facts and 64 checks at once.".into());
+        }
+        for text in [
+            &self.commitment,
+            &self.priority,
+            &self.objective,
+            &self.scope,
+            &self.rationale,
+            &self.recommendation,
+            &self.next_test,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if text.len() > 16384 {
+                return Err("Keep individual decision fields under 16 KiB.".into());
+            }
+        }
+        unique(self.facts.iter().map(|f| &f.id).chain(&self.withdraw))?;
+        for fact in &self.facts {
+            fact.validate()?;
+        }
+        if self.joint.is_some() && self.menu.is_some() {
+            return Err("Use one cost model per change.".into());
+        }
+        Ok(())
+    }
+}
+
+impl Decision {
+    fn update(&mut self, patch: &Patch) {
+        macro_rules! replace {
+            ($($name:ident),*)=>{$(if let Some(value)=&patch.$name {self.$name=value.clone()})*}
+        }
+        replace!(
+            objective,
+            priority,
+            recommendation,
+            rationale,
+            scope,
+            next_test,
+            depends_on,
+            sources,
+            owners,
+            reasoning,
+            checks,
+            primary_check,
+            contingencies
+        );
+        if patch.checks.is_some()
+            && patch.primary_check.is_none()
+            && !self.checks.iter().any(|c| c.id == self.primary_check)
+        {
+            self.primary_check.clear();
+        }
+        if let Some(menu) = &patch.menu {
+            self.menu = Some(menu.clone());
+            self.joint = None;
+            self.witness = None;
+        } else if let Some(joint) = &patch.joint {
+            self.joint = Some(joint.clone());
+            self.menu = None;
+            self.comparison = None;
+        }
+        for id in patch
+            .facts
+            .iter()
+            .map(|f| f.id.clone())
+            .chain(self.checks.iter().flat_map(|c| c.rule.references()))
+        {
+            if !self.sources.contains(&id) {
+                self.sources.push(id)
+            }
+        }
+    }
+
+    fn outdated(&mut self) {
+        if self.commitment.is_some() {
+            self.status = Status::NeedsReview
+        }
+        // Preserve prior reasoning in its immutable revision. It must not leak
+        // back into the latest answer, provider context or executable export.
+        self.stale = true;
+        self.active_condition = None;
+        self.contingencies.clear();
+        self.recommendation.clear();
+        self.rationale.clear();
+        self.next_test.clear();
+        self.reasoning = ReasoningInput::default();
+        self.selection = Selection::default();
+        self.menu = None;
+        self.joint = None;
+        self.comparison = None;
+        self.witness = None;
+    }
+
+    fn apply_contingencies(&mut self) -> Result<(), String> {
+        let was_conditional = self.active_condition.take().is_some();
+        validate_contingencies(
+            &self.contingencies,
+            self.results.iter().map(|r| r.id.as_str()),
+        )?;
+        for (i, branch) in self.contingencies.iter().enumerate() {
+            if self
+                .results
+                .iter()
+                .all(|r| branch.when[&r.id] == r.evaluation.status)
+            {
+                self.active_condition = Some(i);
+                self.recommendation.clone_from(&branch.recommendation);
+                self.next_test.clone_from(&branch.next_test);
+                self.stale = false;
+            }
+        }
+        if self.active_condition.is_none() && was_conditional {
+            self.recommendation.clear();
+            self.next_test.clear();
+            self.stale = true;
+        }
+        Ok(())
+    }
+
+    pub fn evaluate(&mut self, history: &History, graph: &ProspectGraph) -> Result<(), String> {
+        self.comparison = None;
+        self.witness = None;
+        self.results = self.checks.iter().map(|c| history.evaluate(c)).collect();
+        self.apply_contingencies()?;
+        if self.stale && self.next_test.is_empty() {
+            use crate::calculation::Status as Verdict;
+            self.next_test = if let Some(c) = self
+                .results
+                .iter()
+                .find(|c| c.evaluation.status == Verdict::Failed)
+            {
+                format!(
+                    "Compare a revised alternative against ‘{}’ while holding every other constraint fixed.",
+                    c.label
+                )
+            } else if let Some(c) = self
+                .results
+                .iter()
+                .find(|c| c.evaluation.status != Verdict::Met)
+            {
+                format!(
+                    "Resolve the missing support for ‘{}’ and rerun the check.",
+                    c.label
+                )
+            } else if !self.depends_on.is_empty() {
+                format!(
+                    "Confirm that the plan still works with the revised {} decision.",
+                    self.depends_on.join(", ")
+                )
+            } else {
+                "Compare the earlier choice against the revised priority and available evidence."
+                    .into()
+            };
+        }
+        if !self.stale {
+            self.comparison = self.menu.as_ref().map(menu::compare).transpose()?;
+            self.witness = self.joint.as_ref().map(|j| preview_joint(graph, j));
+        }
+        self.select()
+    }
+
+    pub fn validate_links(&self, history: &History) -> Result<(), String> {
+        if self.objective.trim().is_empty() {
+            return Err("A new decision needs an objective.".into());
+        }
+        unique(&self.depends_on)?;
+        unique(&self.sources)?;
+        unique(self.checks.iter().map(|c| &c.id))?;
+        if !self.primary_check.is_empty() && !self.checks.iter().any(|c| c.id == self.primary_check)
+        {
+            return Err("The primary check must identify a check on this decision.".into());
+        }
+        if self.checks.iter().any(|c| c.label.trim().is_empty()) {
+            return Err("Name each check.".into());
+        }
+        for id in &self.sources {
+            if !history.evidence.contains_key(id) {
+                return Err(format!(
+                    "No evidence named '{id}'. Record it as unresolved if needed."
+                ));
+            }
+        }
+        let mut stack = self.depends_on.iter().collect::<Vec<_>>();
+        let mut visited = BTreeSet::new();
+        while let Some(id) = stack.pop() {
+            if id == &self.id {
+                return Err(format!("Decision '{}' would depend on itself.", self.id));
+            }
+            if visited.insert(id) {
+                let d = history
+                    .decision(id)
+                    .ok_or_else(|| format!("No decision named '{id}'."))?;
+                stack.extend(&d.depends_on);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl History {
+    fn update_facts(&mut self, patch: &Patch, revision: u64) -> Result<Vec<String>, String> {
+        let mut changed = Vec::new();
+        for id in &patch.withdraw {
+            let mut fact = self
+                .fact(id)
+                .ok_or_else(|| format!("No active evidence named '{id}'."))?
+                .clone();
+            fact.withdrawn = true;
+            fact.revision = revision;
+            self.evidence.entry(id.clone()).or_default().push(fact);
+            changed.push(id.clone());
+        }
+        for value in &patch.facts {
+            let mut fact = value.clone();
+            if let Some(old) = self.fact(&fact.id) {
+                fact.revision = old.revision;
+                if &fact == old {
+                    continue;
+                }
+            }
+            fact.revision = revision;
+            changed.push(fact.id.clone());
+            self.evidence.entry(fact.id.clone()).or_default().push(fact);
+        }
+        Ok(changed)
+    }
+
+    fn impacted(&self, id: &str, changed: &[String], graph_change: bool) -> BTreeSet<String> {
+        let mut queue = vec![id];
+        let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for d in self.current() {
+            if d.sources.iter().any(|item| changed.contains(item))
+                || (graph_change && d.joint.is_some())
+            {
+                queue.push(&d.id);
+            }
+            for parent in &d.depends_on {
+                edges.entry(parent).or_default().push(&d.id);
+            }
+        }
+        let mut result = BTreeSet::new();
+        while let Some(current) = queue.pop() {
+            if result.insert(current.to_owned())
+                && let Some(children) = edges.get(current)
+            {
+                queue.extend(children)
+            }
+        }
+        result
+    }
+
+    fn record(&mut self, mut change: Change) {
+        change.previous_focus = std::mem::replace(&mut self.focus, change.decision_id.clone());
+        self.changes.push(change);
+    }
+
+    pub fn undo_target(&self) -> Option<&Change> {
+        let reversed: BTreeSet<_> = self.changes.iter().filter_map(|c| c.reverses).collect();
+        self.changes.iter().rev().find(|c| {
+            c.revision > 1
+                && c.reverses.is_none()
+                && !reversed.contains(&c.revision)
+                && !c.affected.is_empty()
+                && matches!(
+                    c.kind.as_str(),
+                    "decide" | "adopt" | "correct" | "withdraw" | "prioritize" | "commit"
+                )
+        })
+    }
+
+    fn restore(&mut self, graph: &mut ProspectGraph, revision: u64) -> Result<(), String> {
+        let target = self
+            .undo_target()
+            .ok_or("No earlier decision edit to undo.")?
+            .clone();
+        if let Some(old) = &target.border {
+            let border = graph
+                .resource_borders
+                .iter_mut()
+                .find(|b| b.id == old.id)
+                .ok_or("Missing previous limit.")?;
+            *border = old.clone();
+        }
+        for id in &target.facts {
+            let versions = self
+                .evidence
+                .get_mut(id)
+                .ok_or("Missing evidence history.")?;
+            let mut prior =
+                if let Some(v) = versions.iter().rev().find(|v| v.revision < target.revision) {
+                    v.clone()
+                } else {
+                    let mut f = versions.last().ok_or("Missing evidence version.")?.clone();
+                    f.withdrawn = true;
+                    f
+                };
+            prior.revision = revision;
+            versions.push(prior);
+        }
+        for id in &target.affected {
+            let versions = self.decisions.get(id).ok_or("Missing decision history.")?;
+            let mut prior =
+                if let Some(v) = versions.iter().rev().find(|v| v.revision < target.revision) {
+                    v.clone()
+                } else {
+                    let mut d = versions.last().ok_or("Missing decision version.")?.clone();
+                    d.archived = true;
+                    d
+                };
+            prior.revision = revision;
+            prior.evaluate(self, graph)?;
+            self.decisions.entry(id.clone()).or_default().push(prior);
+        }
+        let focus = if self.decision(&target.previous_focus).is_some() {
+            target.previous_focus
+        } else {
+            target.decision_id
+        };
+        self.record(Change {
+            revision,
+            kind: "undo".into(),
+            decision_id: focus,
+            affected: target.affected,
+            facts: target.facts,
+            summary: format!("Undid revision {}. {}", target.revision, target.summary),
+            reverses: Some(target.revision),
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    /// Apply changes to a scratch copy. Keep unaffected versions byte-for-byte.
+    fn apply(
+        &mut self,
+        graph: &mut ProspectGraph,
+        id: &str,
+        revision: u64,
+        action: &str,
+        patch: &Patch,
+        intent: Intent,
+    ) -> Result<(), String> {
+        validate_id(id)?;
+        if action == "undo" {
+            return self.restore(graph, revision);
+        }
+        if action == "focus" {
+            let d = self.decision(id).ok_or("Unknown decision.")?;
+            self.record(Change {
+                revision,
+                kind: action.into(),
+                decision_id: id.into(),
+                summary: d.objective.clone(),
+                ..Default::default()
+            });
+            return Ok(());
+        }
+        patch.validate(action)?;
+        let mut old = self.decision(id).cloned();
+        if old.is_none()
+            && (!matches!(action, "create" | "decide" | "preview" | "adopt")
+                || self.decisions.contains_key(id))
+        {
+            return Err("Choose a live decision or give a new one a fresh ID.".into());
+        }
+        let mut decision = old.clone().unwrap_or_else(|| Decision {
+            id: id.into(),
+            ..Default::default()
+        });
+        let changed = self.update_facts(patch, revision)?;
+        let border = if matches!(action, "adopt" | "preview") {
+            patch
+                .joint
+                .as_ref()
+                .map(|j| apply_limit(graph, j))
+                .transpose()?
+        } else {
+            None
+        };
+        let previous_priority = decision.priority.clone();
+        decision.update(patch);
+        decision.validate_links(self)?;
+        let invalidates = old.as_ref().is_some_and(|prior| {
+            prior.sources.iter().any(|s| changed.contains(s))
+                || decision.priority != prior.priority
+                || decision.depends_on != prior.depends_on
+                || decision.objective != prior.objective
+                || decision.checks != prior.checks
+                || decision.sources != prior.sources
+                || decision.owners != prior.owners
+                || decision.menu != prior.menu
+                || decision.joint != prior.joint
+                || border.is_some()
+        });
+        let explains = patch
+            .recommendation
+            .as_ref()
+            .is_some_and(|x| !x.trim().is_empty())
+            || patch.reasoning.is_some();
+        let inputs_only = old.as_ref().is_some_and(|prior| {
+            !changed.is_empty()
+                && prior.priority == decision.priority
+                && prior.objective == decision.objective
+                && prior.owners == decision.owners
+                && prior.sources == decision.sources
+                && prior.depends_on == decision.depends_on
+                && prior.checks == decision.checks
+                && prior.menu.is_none()
+                && prior.joint.is_none()
+                && patch.menu.is_none()
+                && patch.joint.is_none()
+                && changed.iter().all(|key| {
+                    prior
+                        .checks
+                        .iter()
+                        .any(|c| c.rule.references().contains(key))
+                })
+        });
+        if invalidates {
+            decision.outdated();
+            if inputs_only && let Some(prior) = &old {
+                decision.contingencies.clone_from(&prior.contingencies);
+            }
+            decision.update(patch);
+            // A literal menu cannot be rebound automatically to a changed source.
+            if patch.menu.is_none() {
+                decision.menu = None
+            }
+            if patch.joint.is_none() {
+                decision.joint = None
+            }
+        }
+        if patch.contingencies.is_none() && patch.recommendation.is_some() && !inputs_only {
+            decision.contingencies.clear();
+            decision.active_condition = None;
+        }
+        if explains || patch.joint.is_some() || patch.menu.is_some() {
+            decision.stale = false;
+        }
+        if let Some(value) = &patch.commitment {
+            decision.commitment = Some(value.trim().into());
+            decision.status = Status::Committed;
+        }
+        decision.intent = intent;
+        decision.evaluate(self, graph)?;
+        // Changing only which result leads a reply cannot invalidate other
+        // decisions. The historical version in the workspace stays intact.
+        if let Some(prior) = &mut old {
+            prior.primary_check.clone_from(&decision.primary_check);
+        }
+        let impacted = if old.as_ref() == Some(&decision) && changed.is_empty() && border.is_none()
+        {
+            BTreeSet::from([id.to_owned()])
+        } else {
+            self.impacted(id, &changed, border.is_some())
+        };
+        decision.revision = revision;
+        let summary = if let Some(limit) = &border {
+            format!("Adopted the verified change to {}.", limit.label)
+        } else if let Some(c) = &patch.commitment {
+            format!("Owner committed to {}.", c.trim())
+        } else if previous_priority != decision.priority {
+            format!(
+                "Priority changed from ‘{}’ to ‘{}’.",
+                previous_priority, decision.priority
+            )
+        } else if !changed.is_empty() {
+            let revise = changed
+                .iter()
+                .map(|key| {
+                    let v = &self.evidence[key];
+                    if v[v.len() - 1].withdrawn {
+                        format!("Withdrew {key}")
+                    } else if v.len() > 1 {
+                        format!("Corrected {key}")
+                    } else {
+                        format!("Added {key}")
+                    }
+                })
+                .collect::<Vec<_>>();
+            revise.join(". ")
+        } else {
+            decision.objective.clone()
+        };
+        let summary = if action == "adopt" && border.is_none() {
+            format!("Adopted this scenario as the current input. {summary}")
+        } else {
+            summary
+        };
+        self.decisions.entry(id.into()).or_default().push(decision);
+        for key in &impacted {
+            if key == id {
+                continue;
+            }
+            let mut d = self
+                .decision(key)
+                .ok_or("Missing affected decision.")?
+                .clone();
+            d.revision = revision;
+            d.outdated();
+            d.evaluate(self, graph)?;
+            self.decisions.entry(key.clone()).or_default().push(d);
+        }
+        self.record(Change {
+            revision,
+            kind: action.into(),
+            decision_id: id.into(),
+            affected: impacted.into_iter().collect(),
+            facts: changed,
+            summary,
+            border,
+            ..Default::default()
+        });
+        Ok(())
+    }
+}
+
+pub fn apply_limit(
+    graph: &mut ProspectGraph,
+    request: &JointRequest,
+) -> Result<ResourceBorder, String> {
+    let check = preview_joint(graph, request);
+    if check.status != JointStatus::Repaired {
+        return Err("Only a verified sufficient repair can be adopted.".into());
+    }
+    let new = check.passing_ceiling.ok_or("Missing verified ceiling.")?;
+    let border = graph
+        .resource_borders
+        .iter_mut()
+        .find(|b| b.id == request.border_id)
+        .ok_or("Limit is missing.")?;
+    let before = border.clone();
+    if !border.hard_limit && border.stretch_ceiling.is_some() {
+        border.stretch_ceiling = Some(new)
+    } else {
+        border.label = refresh_border_label(&border.label, border.ceiling, new);
+        border.ceiling = new;
+    }
+    if preview_joint(graph, request).status != JointStatus::AlreadyFeasible {
+        return Err("Adoption did not reproduce the preview.".into());
+    }
+    Ok(before)
+}
+
+impl Session {
+    /// Pure projection. Callers publish the scratch session using the original
+    /// revision as a compare-and-swap token, or simply drop it after preview.
+    pub fn project(
+        &self,
+        id: &str,
+        action: &str,
+        patch: &Patch,
+        intent: Intent,
+    ) -> Result<Self, String> {
+        let mut next = self.clone();
+        let revision = self.revision.checked_add(1).ok_or("Revision overflow.")?;
+        next.decisions
+            .apply(&mut next.graph, id, revision, action, patch, intent)?;
+        if let Some(main) = next.decisions.decision("main") {
+            next.goal = main.objective.clone();
+        }
+        Ok(next)
+    }
+}

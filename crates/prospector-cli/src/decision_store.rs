@@ -138,7 +138,9 @@ pub(crate) struct Store {
 impl Store {
     pub(crate) fn local() -> Result<Self, StoreError> {
         let root = match std::env::var_os("PROSPECTOR_WORKSPACES") {
-            Some(root) if root.is_empty() => return Err(StoreError::UnsafePath),
+            // CLI, Studio and MCP can have different working directories.
+            // Never place private state inside an arbitrary launch directory.
+            Some(root) if !Path::new(&root).is_absolute() => return Err(StoreError::UnsafePath),
             Some(root) => PathBuf::from(root),
             None => std::env::home_dir()
                 .ok_or(StoreError::Io)?
