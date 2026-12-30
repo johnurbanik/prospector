@@ -265,6 +265,7 @@ fn run(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
+    crate::decision_service::cancel_turn::check()?;
     if Instant::now() >= deadline {
         return Err(TIMEOUT.into());
     }
@@ -361,16 +362,13 @@ fn exchange(
         .map_err(|_| IO_ERROR)?;
     let mut bytes = None;
     for _ in 0..2 {
-        let result = rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|e| match e {
-                mpsc::RecvTimeoutError::Timeout => TIMEOUT,
-                mpsc::RecvTimeoutError::Disconnected => IO_ERROR,
-            })??;
+        let result =
+            crate::decision_service::cancel_turn::receive(&rx, deadline, TIMEOUT, IO_ERROR)??;
         bytes = bytes.or(result);
     }
     let bytes = bytes.ok_or(IO_ERROR)?;
     loop {
+        crate::decision_service::cancel_turn::check()?;
         if Instant::now() >= deadline {
             return Err(TIMEOUT.into());
         }

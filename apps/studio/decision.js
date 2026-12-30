@@ -29,7 +29,7 @@ const decisionById = id => state.decisions.find(d => d.id === id);
 const nameOf = id => brief(decisionById(id)?.objective || id);
 const editor = $('editor');
 let state = null;
-let panel = 'map';
+let panel = 'decision';
 let busy = false;
 let retry = null;
 let refreshJob;
@@ -45,7 +45,8 @@ function updateHint() {
   const temporary = state ? state.inline : $('temporary').checked;
   const storage = temporary ? 'This workspace lasts only in this tab.' : state ? 'Saved locally.' : 'Saved locally when you start.';
   const automatic = !mock && state && state.experiments?.settings?.enabled && !state.experiments.settings.require_approval;
-  $(state ? 'followInfo' : 'info').textContent = `${storage} ${mode}${automatic ? ' Numerical experiments may run automatically.' : ''}`;
+  const recovery = temporary ? '' : ' This tab can recover unsent messages on reload.';
+  $(state ? 'followInfo' : 'info').textContent = `${storage}${recovery} ${mode}${automatic ? ' Numerical experiments may run automatically.' : ''}`;
 }
 function clearError() {
   for (const el of [$('notice'), $('problem')]) {
@@ -102,7 +103,11 @@ async function post(payload, write = false) {
     const problem = new Error();
     problem.stale = stale;
     // Never echo provider diagnostics, subprocess output or arbitrary response bodies.
-    if (stale) problem.public = 'This workspace changed elsewhere. Refresh and review the latest decision before editing.';
+    if (data.code === 'canceled') {
+      if (write) retry = null;
+      problem.public = 'Canceled before saving. Your draft is still here.';
+    }
+    else if (stale) problem.public = 'This workspace changed elsewhere. Refresh and review the latest decision before editing.';
     else if (response.status === 413) problem.public = 'This request exceeds the local server’s size limit. Try a smaller file or a shorter excerpt.';
     else if (payload.action === 'inspect') problem.public = 'Check the project directory, relative filename and line range. Choose up to 100 existing lines of nonsensitive text.';
     else if (payload.action === 'import') problem.public = 'This file could not be imported. Choose a valid graph, session or portable workspace in JSON format.';
@@ -149,13 +154,45 @@ async function run(message, operation) {
 function fetchDecision(focus = state.focus) {
   return post({action: 'get', ...context(), decision_id: focus});
 }
+// Leave the original request connected until the server reports the winner
+// of a race between cancellation and the final save.
+async function requestTurn(payload) {
+  const pending = $('pending');
+  const started = Date.now();
+  const request = post(payload, true);
+  pending.innerHTML = html`<div class="row">
+    <span><progress aria-label="Waiting for a decision"></progress><span id="turnStatus">Waiting for ${$('provider').selectedOptions[0].textContent}…</span>
+    <span id="turnTime" aria-hidden="true"></span></span>
+    <button id="stopTurn" class="danger">Cancel request</button></div>`;
+  const button = $('stopTurn');
+  const status = $('turnStatus');
+  const time = $('turnTime');
+  const timer = setInterval(() => {
+    time.textContent = Math.floor((Date.now() - started) / 1000) + ' s';
+  }, 1000);
+  button.onclick = async () => {
+    button.disabled = true;
+    status.textContent = 'Requesting cancellation…';
+    try {
+      const answer = await post({action: 'cancel_turn', operation_id: payload.operation_id});
+      status.textContent = answer.canceled ? 'Canceling…' : 'Waiting for the server to confirm the result…';
+      button.disabled = answer.canceled;
+    } catch {
+      status.textContent = 'Could not confirm cancellation. Still waiting for the result…';
+      button.disabled = false;
+    }
+  };
+  try { return await request; }
+  finally { clearInterval(timer); }
+}
 function edit(action, fields, done, message = 'Saving…') {
   return run(message, async () => {
     const base = state ? {...context(), revision: state.revision, decision_id: state.focus} : {};
     const payload = {action, ...base, ...fields};
     if (fields.patch) payload.intent = state.decision.intent || $('intent').value;
     const result = action === 'approve' || action === 'experiment'
-      ? await launchJob(payload) : await post(payload, true);
+      ? await launchJob(payload) : action === 'decide' && fields.provider && fields.provider !== 'mock'
+        ? await requestTurn(payload) : await post(payload, true);
     if (result.preview) return offerPreviews([result], [], fields.text);
     if (!result.decision) {
       issue(result.clarification || 'Please add more detail to your draft.');
@@ -172,6 +209,41 @@ function edit(action, fields, done, message = 'Saving…') {
   });
 }
 function draftKey() { return state.workspace_id + '/' + state.focus; }
+// Recover just the visible composer on reload. Never cache workspaces,
+// editor contents, temporary sessions, or pending what-if previews.
+function recoveryKey() {
+  return 'prospector.draft.v1.' + (state ? draftKey() : 'new');
+}
+function messageKey(text) {
+  const base = state ? {...context(), revision: state.revision, decision_id: state.focus} : {};
+  return JSON.stringify({action: 'decide', ...base, text, intent: $('intent').value, provider: $('provider').value});
+}
+window.addEventListener('pagehide', event => {
+  if (event.persisted || pendingPreviews || (state ? state.inline : $('temporary').checked)) return;
+  const text = $(state ? 'reply' : 'seed').value;
+  if (!text.trim() || text.length > 32768) return;
+  try {
+    sessionStorage.setItem(recoveryKey(), JSON.stringify({
+      text, revision: state?.revision, intent: $('intent').value,
+      operation: retry?.key === messageKey(text) ? retry.id : null, provider: $('provider').value
+    }));
+  } catch { /* Storage is optional. */ }
+});
+function recoverDraft() {
+  if (state?.inline) return;
+  const box = $(state ? 'reply' : 'seed');
+  try {
+    const draft = JSON.parse(sessionStorage.getItem(recoveryKey()));
+    sessionStorage.removeItem(recoveryKey());
+    if (!draft || box.value || typeof draft.text !== 'string') return;
+    box.value = draft.text;
+    if ([...$('intent').options].some(o => o.value === draft.intent)) $('intent').value = draft.intent;
+    if (draft.operation && draft.provider === $('provider').value && draft.revision === state?.revision)
+      retry = {key: messageKey(draft.text), id: draft.operation};
+    issue(draft.revision === state?.revision ? 'Recovered your message. Review it before sending.'
+      : 'Recovered a message from an earlier revision. Check History before sending again.');
+  } catch { /* Storage is optional. */ }
+}
 function updateAddress() {
   const url = new URL(location.href);
   url.search = '';
@@ -196,7 +268,7 @@ function show(result) {
   updateAddress();
   const d = state.decision;
   if (switchFocus) {
-    panel = 'map';
+    panel = 'decision';
     showAll = false;
     $('reply').value = drafts.get(draftKey()) || '';
     if (d.intent) $('intent').value = d.intent;
@@ -231,6 +303,7 @@ function show(result) {
   if (switchFocus) {
     window.scrollTo(0, 0);
     $('recommendation').focus({preventScroll: true});
+    recoverDraft();
   }
   if (state.clarification) $('follow').scrollIntoView({block: 'center'});
 }
@@ -280,7 +353,7 @@ function home() {
 }
 $('home').onclick = $('new').onclick = home;
 // Refreshing the same tab should not silently switch Local capture back
-// to a provider. Keep just the selector value, never the decision or draft.
+// to a provider. Keep the selector separate from the workspace.
 const providerKey = 'prospector.provider.v1';
 try {
   const selected = sessionStorage.getItem(providerKey);
@@ -414,6 +487,13 @@ window.addEventListener('beforeunload', event => {
 });
 
 // Keep check verdicts authoritative, including unsupported and missing evidence.
+function predictionWarning(d) {
+  const results = d.claim_results || [];
+  const claim = results.find(r => r.status === 'contradicted') || results.find(r => r.status === 'unresolved');
+  if (!claim) return '';
+  const text = d.claims?.find(c => c.id === claim.id)?.text || claim.id;
+  return `Prediction ${claim.status} · ${brief(text, 140)}`;
+}
 function answer(snapshot) {
   const d = snapshot.decision;
   const latest = snapshot.changes.at(-1);
@@ -426,12 +506,14 @@ function answer(snapshot) {
   const leading = d.results?.find(r => r.id === snapshot.leading_check);
   const highlight = ((applicable || leading?.status !== 'met') && leading) || failure;
   const blocked = failure?.status === 'failed';
-  const lead = comparison || applicable || (failure ? blocked ? 'The current plan misses a requirement.' :
+  const warning = predictionWarning(d);
+  const lead = warning || comparison || applicable || (failure ? blocked ? 'The current plan misses a requirement.' :
     'One requirement still needs evidence.'
     : attention ? d.results?.[0]?.summary || 'Review this decision before relying on it.'
     : d.recommendation || d.commitment || snapshot.answer || d.objective);
   return html`<h1 id="recommendation" tabindex="-1" class="${lead.length > 155 ? 'long' : ''}">${lead}</h1>
-    ${attention ? html`<p class="warning">The decision changed. Review the current checks and any earlier commitments before relying on the advice.</p>` : ''}
+    ${warning ? html`<button class="link" data-inspect="decision">Review predictions and supporting evidence</button>`
+      : attention ? html`<p class="warning">The decision changed. Review the current checks and any earlier commitments before relying on the advice.</p>` : ''}
     ${highlight && highlight.summary !== lead ? html`<p class="${highlight.status === 'met' ? 'ok' : 'flag'}"><b>${highlight.label} · ${pretty(highlight.status)}</b> ${highlight.summary}</p>` : ''}
     ${snapshot.verification_note ? html`<p class="muted">${snapshot.verification_note}</p>` : ''}
     ${impact ? html`<p class="muted">${latest.facts.length ? brief(latest.summary, 170) : ''} <button class="link" data-inspect="history">Review ${latest.affected.length} affected decision${latest.affected.length === 1 ? '' : 's'}</button></p>` : ''}
@@ -538,12 +620,13 @@ function quantity(f) {
 }
 function inspect(name, scroll = false) {
   panel = name;
-  $('changes').textContent = pendingPreviews ? 'Changes (' + pendingPreviews.trials.length + ')' : 'Changes';
-  for (const el of $('inspect').children) el.setAttribute('aria-pressed', String(el.dataset.panel === panel));
+  $('changes').textContent = pendingPreviews ? 'History (' + pendingPreviews.trials.length + ')' : 'History';
+  for (const el of document.querySelectorAll('[data-panel]')) el.setAttribute('aria-pressed', String(el.dataset.panel === panel));
+  $('experiments').setAttribute('aria-pressed', String(panel === 'experiments'));
   const d = state.decision;
   const host = $('panel');
   boardObserver.disconnect();
-  const views = {map: mapView, sources: sourcesView, choices: choicesView, history: historyView, experiments: jobsView};
+  const views = {decision: decisionView, map: mapView, sources: sourcesView, choices: choicesView, history: historyView, experiments: jobsView};
   host.innerHTML = views[name](d);
   if ($('board')) {
     boardObserver.observe($('board'));
@@ -553,6 +636,96 @@ function inspect(name, scroll = false) {
     host.scrollTop = 0;
     $('inspect').scrollIntoView({block: 'nearest'});
   }
+}
+function decisionView(d) {
+  const selected = d.selection?.action;
+  const immediate = d.selection?.immediate;
+  const step = immediate || selected;
+  const review = d.stale || d.status === 'needs_review';
+  const open = (d.owners || []).filter(o => o.status === 'open' && o.consequential);
+  const alternative = d.reasoning?.alternatives?.[0];
+  const next = review ? 'Review what changed before relying on the earlier plan.'
+    : step && !['recommend', 'ask'].includes(step.kind) ? step.text
+      : d.next_test || (selected?.kind === 'ask' ? 'Your answer will settle the open choice.' :
+        d.commitment ? 'Return here if the evidence changes.' :
+          d.selection?.stop ? 'Review the recommendation and commit when ready.' : 'Add evidence or a constraint to continue.');
+  const failed = (d.results || []).filter(r => r.status !== 'met');
+  return html`<section class="next-move"><h3>${review ? 'Needs review' : 'Next step'}</h3><p>${next}</p>
+    ${review ? html`<button class="link" data-inspect="history">See what changed</button>`
+      : immediate?.reason ? html`<p class="muted">${immediate.reason}</p>` : ''}
+    ${!review && step?.kind === 'experiment' ? html`<button class="link" data-inspect="experiments">Review experiments</button>` : ''}
+    </section>
+    ${!d.stale && alternative ? html`<h3>Another approach</h3><p>${alternative}</p>` : ''}
+    ${alternativeButton(d)}
+    ${open.length ? html`<h3>Still yours to decide</h3>${bulletList(open.map(o => o.question))}` : ''}
+    ${failed.length ? html`<h3>Open checks</h3>
+      ${failed.map(r => html`<button class="link" data-proof="${r.id}">${r.label} · ${pretty(r.status)}</button>`)}` : ''}
+    ${claimList(d)}
+    <div class="row"><button class="link" data-claim>Add a prediction</button>
+    <button class="link" data-links>Edit links</button></div>
+    ${d.depends_on.map(id => html`<p>Depends on <button class="link" data-decision="${id}">${nameOf(id)}</button></p>`)}
+    ${pendingPreviews ? html`<button data-resume>Review unsaved previews</button>` : ''}`;
+}
+function claimList(d) {
+  if (!d.claims?.length) return '';
+  return html`<h3>Predictions</h3>${d.claims.map(c => {
+    const result = d.claim_results?.find(r => r.id === c.id);
+    const status = d.stale && result?.status === 'supported' ? 'needs review' : result?.status || 'unresolved';
+    return html`<section class="entry prediction">
+      <small class="${status === 'supported' ? 'ok' : 'flag'}">${pretty(status)}</small>
+      <p>${c.text}</p>
+      ${c.reverse_if ? html`<p><b>Reconsider if</b> ${c.reverse_if}</p>` : ''}
+      ${result?.reasons?.length ? bulletList(result.reasons) : ''}
+      <details><summary>What this depends on</summary>
+        ${(c.facts || []).map(id => html`<button class="link" data-fact="${id}">${factById(id)?.text || id}</button>`)}
+        ${(c.checks || []).map(id => html`<button class="link" data-proof="${id}">${d.results?.find(r => r.id === id)?.label || id}</button>`)}
+        ${(c.depends_on || []).map(id => html`<p>${d.claims.find(a => a.id === id)?.text || id}</p>`)}
+      </details>
+      <button class="link" data-outcome="${c.id}">Record outcome</button>
+      <button class="link" data-claim="${c.id}">Revise prediction</button>
+    </section>`;
+  })}`;
+}
+function editClaim(id) {
+  const d = state.decision;
+  const claims = d.claims || [];
+  const old = claims.find(c => c.id === id);
+  if (id && !old) return issue('Refresh this decision to see its latest predictions.', true);
+  const facts = d.sources.map(factById).filter(f => f && (!f.withdrawn || old?.facts?.includes(f.id)));
+  if (!facts.length && !d.results?.length && !d.claims?.length) {
+    return modal('Add a prediction', html`<p>Link evidence or add a check first so we can revisit this prediction.</p>
+      <button data-fact="">Add evidence</button> <button data-check>Add a check</button>`);
+  }
+  form(old ? 'Revise prediction' : 'Add a prediction', html`
+    <label>What do you expect to happen?<textarea name="text" rows="3" required autofocus maxlength="512">${old?.text}</textarea></label>
+    <label>What would make you reconsider?<input name="reverse" value="${old?.reverse_if}" maxlength="512"></label>
+    <fieldset><legend>What supports this prediction?</legend>
+      ${facts.map(f => checkbox('facts', f.id, f.withdrawn ? 'Withdrawn · ' + f.id : f.text, old?.facts?.includes(f.id)))}
+      ${(d.results || []).map(r => checkbox('checks', r.id, r.label, old?.checks?.includes(r.id)))}
+      ${claims.filter(c => c.id !== id).map(c => checkbox('depends_on', c.id, c.text, old?.depends_on?.includes(c.id)))}
+    </fieldset>`, 'Save prediction', data => {
+      const claim = {id: id || 'prediction-' + crypto.randomUUID(), text: data.get('text').trim(),
+        reverse_if: data.get('reverse').trim(), facts: data.getAll('facts'),
+        checks: data.getAll('checks'), depends_on: data.getAll('depends_on')};
+      if (!claim.text || !(claim.facts.length || claim.checks.length || claim.depends_on.length))
+        return issue('Describe the prediction and select at least one supporting item.');
+      const revised = old ? claims.map(c => c.id === id ? claim : c) : [...claims, claim];
+      edit('decide', {patch: {claims: revised}}, () => { panel = 'decision'; });
+    });
+}
+function recordOutcome(id) {
+  const claim = state.decision.claims?.find(c => c.id === id);
+  if (!claim) return issue('Refresh this decision to see its latest predictions.', true);
+  form('Record outcome', html`<p>${claim.text}</p>
+    <label>What actually happened?<textarea name="text" rows="4" maxlength="512" autofocus required></textarea></label>
+    <label>How does it compare?<select name="verdict" required>
+      <option value="">Choose an outcome</option><option value="confirmed">Confirmed</option>
+      <option value="contradicted">Contradicted</option><option value="inconclusive">Inconclusive</option>
+    </select></label>`, 'Save outcome', data => {
+      const text = data.get('text').trim();
+      if (!text) return issue('Describe what happened.');
+      edit('decide', {patch: {outcome: {claim_id: id, text, verdict: data.get('verdict')}}}, () => { panel = 'history'; });
+    });
 }
 function sourcesView(d) {
   const ordered = [...state.facts].sort((a, b) => Number(d.sources.includes(b.id)) - Number(d.sources.includes(a.id)));
@@ -593,6 +766,9 @@ function historyView() {
   const check = changedCheck(previous, state.decision, state.leading_check);
   return html`${pendingPreviews ? html`<button data-resume>Review unsaved previews</button>` : ''}
     <h3>${nameOf(state.focus)}</h3>
+    ${[...(state.decision.outcomes || [])].reverse().map(o => html`<section class="entry prediction">
+      <small>Outcome · ${pretty(o.verdict)} · r${o.revision}</small>
+      <p><b>Predicted</b> · ${o.prediction}</p><p><b>Observed</b> · ${o.text}</p></section>`)}
     <dl class="changes">
       ${previous ? detail('Previous · r' + previous.revision, conclusion(previous, check)) : ''}
       ${detail('Current · r' + state.decision.revision, conclusion(state.decision, check))}
@@ -647,7 +823,7 @@ function conclusion(d, check) {
     ((!issue || d.active_condition != null) && d.recommendation));
   const finding = result ? `${result.label} · ${pretty(result.status)}. ${result.summary}` :
     issue?.summary || (!advice && d.results?.[0]?.summary) || (d.stale ? 'A fresh assessment is needed.' : '');
-  return [decision, advice, finding].filter(Boolean).join('\n') || 'No conclusion yet.';
+  return [decision, predictionWarning(d), advice, finding].filter(Boolean).join('\n') || 'No conclusion yet.';
 }
 function evidenceVersion(f, label) {
   return html`<p>${label} · r${f.revision} · ${f.withdrawn ? 'Withdrawn' : pretty(f.kind)}</p>
@@ -818,10 +994,11 @@ function links() {
   const d = state.decision;
   const others = state.decisions.filter(other => other.id !== d.id);
   const used = new Set((d.results || []).flatMap(r => Object.keys(r.inputs || {})));
+  for (const c of d.claims || []) for (const id of c.facts || []) used.add(id);
   form('Change dependencies', html`<p>${d.objective}</p>
     <fieldset><legend>Uses these sources</legend>
       ${state.facts.map(f => used.has(f.id) ?
-        html`<p>${f.withdrawn ? 'Withdrawn · ' : ''}${f.text} <small>Required by a check</small></p>` :
+        html`<p>${f.withdrawn ? 'Withdrawn · ' : ''}${f.text} <small>Required by a check or prediction</small></p>` :
         checkbox('sources', f.id, (f.withdrawn ? 'Withdrawn · ' : '') + f.text, d.sources.includes(f.id)))}
       <button type="button" data-fact="" class="link">Add evidence</button>
     </fieldset>
@@ -837,6 +1014,7 @@ function links() {
 const qualities = ['unknown', 'exact', 'hard_bound', 'estimate', 'point', 'first_crossing', 'above_through', 'sample'];
 const kinds = ['supplied', 'observed', 'assumption', 'unresolved', 'derived'];
 function factEditor(id) {
+  if (id && !factById(id)) return issue('This evidence is unavailable. Refresh the decision.', true);
   const f = factById(id) || {};
   const refs = state.decisions.filter(d => d.sources.includes(id)).map(d => brief(d.objective));
   form(id ? 'Review evidence' : 'Add evidence', html`
@@ -1586,14 +1764,17 @@ document.addEventListener('click', event => {
   else if ('links' in data) links();
   else if ('fact' in data) factEditor(data.fact);
   else if ('withdraw' in data) withdraw(data.withdraw);
+  else if ('claim' in data) editClaim(data.claim);
+  else if ('outcome' in data) recordOutcome(data.outcome);
   else if ('check' in data) checkEditor();
   else if ('menu' in data) menuEditor();
   else if ('joint' in data) jointEditor();
   else if ('alternatives' in data) compareAlternatives();
   else if ('proof' in data) {
     inspect('choices', true);
-    const index = state.decision.results.findIndex(r => r.id === data.proof);
+    const index = state.decision.results?.findIndex(r => r.id === data.proof);
     const row = $('panel').querySelectorAll('.result')[index];
+    if (!row) return issue('This check is unavailable. Refresh the decision.', true);
     row.open = true;
     row.querySelector('summary').focus();
   } else if ('expand' in data) {
@@ -1625,4 +1806,7 @@ if (route.get('workspace')) {
     updateAddress();
     recent();
   });
-} else recent();
+} else {
+  recoverDraft();
+  recent();
+}

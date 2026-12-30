@@ -2,6 +2,7 @@
 //! outside the file lock. Save always rechecks the revision under that lock.
 use crate::decision_store::{Saved, Store, StoreError};
 use prospector_core::decisions::{Check, Decision, Fact, Patch, validate_id};
+pub(crate) mod cancel_turn;
 mod canvas;
 pub(crate) mod chat;
 mod handoff;
@@ -241,6 +242,7 @@ fn save(
     temporary: bool,
     fresh: bool,
 ) -> Result<Saved> {
+    cancel_turn::before_save()?;
     if temporary {
         state.decisions.workspace_id = "temporary".into();
         state.revision = state.revision.checked_add(1).ok_or("Revision overflow.")?;
@@ -529,6 +531,7 @@ fn execute(body: Value) -> Result<Value> {
                 .collect::<Vec<_>>();
             let enabled = !temporary && !fresh && research::book(&state)?.settings.enabled;
             let context = json!({"decision":d,"facts":facts,"temporary":temporary,"experiments_enabled":enabled});
+            cancel_turn::begin(&req.operation_id)?;
             let proposed = crate::decision_provider::propose(
                 provider,
                 req.model.as_deref(),
