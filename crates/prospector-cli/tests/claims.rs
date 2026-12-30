@@ -146,6 +146,28 @@ fn preview_correction_withdrawal_and_undo_recompute_claim_support() {
 }
 
 #[test]
+fn short_answers_lead_with_unresolved_conflicts_and_retain_menu_inputs() {
+    let ws = Local::new();
+    let mut body = request();
+    let menu = json!({"evidence":"exact_additive","units":["KiB"],"caps":[4],"fixed":[0],
+        "target":"KiB","groups":[{"basic":[4],"full":[6]}],"banned":[],"locked":[]});
+    body["patch"]["menu"] = menu.clone();
+    let first = ws.call("decide", body.clone());
+    let failed = ws.edit(&first, "decide", json!({"patch":{"outcome":{
+        "claim_id":"launch","verdict":"contradicted","text":"Scratch allocation failed."}}}));
+    let retry = ws.edit(&failed, "decide", json!({"max_words":32,"patch":{"outcome":{
+        "claim_id":"launch","verdict":"confirmed","text":"Launch passed. ".repeat(24)}}}));
+    assert_eq!(status(&retry, "launch"), "contradicted");
+    assert!(retry["answer"].as_str().unwrap().starts_with("Claim launch is contradicted"));
+    body["patch"]["facts"][1]["kind"] = json!("assumption");
+    let uncertain = Local::new().call("decide", body);
+    for view in [failed, retry, uncertain] {
+        assert_eq!(view["decision"]["menu"], menu);
+        assert!(view["decision"]["comparison"].is_null());
+    }
+}
+
+#[test]
 fn outcomes_keep_the_prediction_and_replay_across_portable_import() {
     let ws = Local::new();
     let first = ws.call("decide", request());
