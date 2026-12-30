@@ -341,6 +341,7 @@ fn parse(raw: &str, text: &str, context: &Value) -> Result<Proposal, &'static st
                 | "next_test"
                 | "owners"
                 | "reasoning"
+                | "claims"
                 | "checks"
                 | "primary_check"
                 | "contingencies"
@@ -417,6 +418,9 @@ fn parse(raw: &str, text: &str, context: &Value) -> Result<Proposal, &'static st
 // changes the meaning of past evidence. Either needs explicit adoption.
 fn changes_model(patch: &Patch, context: &Value) -> bool {
     let current = &context["decision"];
+    if patch.claims.is_some() && current["claims"].as_array().is_some_and(|list| !list.is_empty()) {
+        return true;
+    }
     if let Some(branches) = &patch.contingencies
         && current["contingencies"].is_array()
         && current["contingencies"] != json!(branches)

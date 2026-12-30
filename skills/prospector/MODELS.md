@@ -29,3 +29,9 @@ Only submit an experiment within current permissions. The queue starts empty. Ea
 ```json
 {"experiment":{"purpose":"Does the queue lose any items under a repeated burst?","expected_cost":"Eight simulated ticks","fact_refs":[],"outcomes":[{"label":"No drops","effect":"Trial the current rate"},{"label":"Drops","effect":"Test a faster service rate"}],"input":{"backend":"numerical","spec":{"kind":"queue","arrivals":[7,7,1,1],"service_per_tick":4,"capacity":4,"repeats":2}}}}
 ```
+
+## Revisit a prediction
+
+Include a claim only for a prediction worth revisiting. For example, use `"claims":[{"id":"launch","text":"The simulation will start.","checks":["fits"],"reverse_if":"scratch allocation fails"}]` in a patch. Link at least one check, fact (`facts`) or prerequisite claim (`depends_on`) by ID. Inspect the current decision first and preserve other claims when replacing this list.
+
+When the owner reports a result, use a separate `decide` with only `{"outcome":{"claim_id":"launch","verdict":"contradicted","text":"Scratch allocation failed."}}` in the patch. Use confirmed, contradicted or inconclusive. Never infer an observation from a prediction. Explain which conclusions still hold and what needs another test.

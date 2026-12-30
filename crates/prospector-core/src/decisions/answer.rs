@@ -69,10 +69,28 @@ impl Decision {
         .then_some("No replayable calculation is attached to these figures.")
     }
 
+    fn claim_warning(&self) -> Option<String> {
+        let result = self.open_claim()?;
+        let claim = self.claims.iter().find(|c| c.id == result.id)?;
+        let mut note = format!(
+            "Claim {} is {} — {} {}",
+            claim.id,
+            result.status.label(),
+            claim.text,
+            result.reasons.join(" ")
+        );
+        if !claim.reverse_if.is_empty() {
+            note.push_str(&format!(" Reconsider if {}", claim.reverse_if));
+        }
+        Some(note)
+    }
+
     fn has_open_checks(&self) -> bool {
-        self.results
-            .iter()
-            .any(|r| r.evaluation.status != Verdict::Met)
+        self.has_open_claims()
+            || self
+                .results
+                .iter()
+                .any(|r| r.evaluation.status != Verdict::Met)
             || self
                 .witness
                 .as_ref()
@@ -358,6 +376,9 @@ impl History {
         {
             parts.push(proposed.rationale.clone());
         }
+        if let Some(note) = proposed.claim_warning() {
+            parts.insert(1, note);
+        }
         Ok(fit(parts, None, limit))
     }
 
@@ -489,6 +510,20 @@ impl History {
         }
         if let Some(test) = d.reasoning.counterexamples.first() {
             parts.push(format!("Could overturn this — {test}"))
+        }
+        if let Some(note) = d.claim_warning() {
+            parts.insert(0, note);
+        }
+        if let Some(event) = d.outcomes.last().filter(|o| o.revision == d.revision) {
+            parts.insert(
+                0,
+                format!(
+                    "Prediction — {} Reported {} — {}",
+                    event.prediction,
+                    event.verdict.label(),
+                    event.text
+                ),
+            );
         }
         if parts.iter().all(|s| s.is_empty()) {
             parts.push(d.objective.clone())

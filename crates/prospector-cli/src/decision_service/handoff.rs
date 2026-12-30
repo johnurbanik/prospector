@@ -230,6 +230,29 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
                 if d.id != id {
                     paragraphs.push(format!("Depends on {}\n{}", d.id, h.answer(&d.id, 220)?))
                 }
+                for result in &d.claim_results {
+                    if let Some(claim) = d.claims.iter().find(|c| c.id == result.id) {
+                        paragraphs.push(format!(
+                            "Claim {} ({}) — {} {}",
+                            result.id,
+                            result.status.label(),
+                            claim.text,
+                            result.reasons.join(" ")
+                        ));
+                        if !claim.reverse_if.is_empty() {
+                            paragraphs.push(format!("Reconsider if {}", claim.reverse_if));
+                        }
+                    }
+                }
+                for event in &d.outcomes {
+                    paragraphs.push(format!(
+                        "Prediction at {} — {} Reported {} — {}",
+                        event.revision,
+                        event.prediction,
+                        event.verdict.label(),
+                        event.text
+                    ));
+                }
                 for item in &d.reasoning.alternatives {
                     paragraphs.push(format!("Alternative — {item}"))
                 }
@@ -409,7 +432,7 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
                     .collect::<Vec<_>>();
                 json!({"decision_id":d.id,"preserve":d.priority,"depends_on":d.depends_on,
                     "requires_owner_review":d.status==prospector_core::decisions::Status::NeedsReview,
-                    "unresolved_choices":d.selection.open_owners,"checks":checks,
+                    "unresolved_choices":d.selection.open_owners,"checks":checks,"claim_results":d.claim_results,
                     "current_conditions":d.active_condition.and_then(|i|d.contingencies.get(i)).map(|c|&c.when),
                     "reversal_conditions":d.contingencies.iter().enumerate().filter(|(i,_)|Some(*i)!=d.active_condition).map(|(_,c)|c).collect::<Vec<_>>(),
                     "counterexamples":d.reasoning.counterexamples,"next_test":d.next_test})

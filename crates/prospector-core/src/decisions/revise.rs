@@ -14,6 +14,10 @@ use std::collections::BTreeSet;
 #[serde(default, deny_unknown_fields)]
 pub struct Patch {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub claims: Option<Vec<Claim>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<OutcomeReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub objective: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
@@ -160,6 +164,16 @@ impl Patch {
     /// A commitment is a distinct, explicit owner act. Preview adoption
     /// cannot smuggle a change to it into a factual edit.
     fn validate(&self, action: &str) -> Result<(), String> {
+        if self.outcome.is_some()
+            && (action != "decide"
+                || *self
+                    != Self {
+                        outcome: self.outcome.clone(),
+                        ..Default::default()
+                    })
+        {
+            return Err("Record an actual outcome alone using decide on an existing claim.".into());
+        }
         let valid = match action {
             "commit" => {
                 self.commitment
@@ -284,6 +298,7 @@ impl Decision {
             sources,
             owners,
             reasoning,
+            claims,
             checks,
             primary_check,
             contingencies
@@ -307,6 +322,11 @@ impl Decision {
             .facts
             .iter()
             .map(|f| f.id.clone())
+            .chain(
+                self.claims
+                    .iter()
+                    .flat_map(|claim| claim.facts.iter().cloned()),
+            )
             .chain(self.checks.iter().flat_map(|c| c.rule.references()))
         {
             if !self.sources.contains(&id) {
@@ -364,8 +384,32 @@ impl Decision {
     pub fn evaluate(&mut self, history: &History, graph: &ProspectGraph) -> Result<(), String> {
         self.comparison = None;
         self.witness = None;
-        self.results = self.checks.iter().map(|c| history.evaluate(c)).collect();
+        self.results = self
+            .checks
+            .iter()
+            .map(|c| {
+                history
+                    .reusable_check(&self.id, self.revision, c)
+                    .cloned()
+                    .unwrap_or_else(|| history.evaluate(c))
+            })
+            .collect();
         self.apply_contingencies()?;
+        self.evaluate_claims(history)?;
+        if let Some(result) = self.open_claim() {
+            let next_test = format!(
+                "Review the evidence for ‘{}’ before relying on this prediction.",
+                result.id
+            );
+            let branches = std::mem::take(&mut self.contingencies);
+            // Keep the request needed to replay a graph limit adoption.
+            // Its witness stays hidden while the decision needs review.
+            let joint = self.joint.take();
+            self.outdated();
+            self.joint = joint;
+            self.contingencies = branches;
+            self.next_test = next_test;
+        }
         if self.stale && self.next_test.is_empty() {
             use crate::calculation::Status as Verdict;
             self.next_test = if let Some(c) = self
@@ -410,6 +454,7 @@ impl Decision {
         unique(&self.depends_on)?;
         unique(&self.sources)?;
         unique(self.checks.iter().map(|c| &c.id))?;
+        self.validate_claims()?;
         if !self.primary_check.is_empty() && !self.checks.iter().any(|c| c.id == self.primary_check)
         {
             return Err("The primary check must identify a check on this decision.".into());
@@ -442,6 +487,31 @@ impl Decision {
 }
 
 impl History {
+    /// Only a saved predecessor can supply a result. Portable replay builds
+    /// an anonymous history and inline sessions are provided by the caller.
+    fn reusable_check(&self, id: &str, revision: u64, check: &Check) -> Option<&Checked> {
+        if self.workspace_id.is_empty() || self.workspace_id == "temporary" {
+            return None;
+        }
+        let prior = self.decision(id)?;
+        if prior.revision >= revision {
+            return None;
+        }
+        let index = prior.checks.iter().position(|old| old == check)?;
+        let result = prior.results.get(index)?;
+        // Include withdrawn versions. Retraction, restoration and correction
+        // each consume a new revision even if the number stays the same.
+        (result.id == check.id
+            && check.rule.references().iter().all(|key| {
+                self.evidence
+                    .get(key)
+                    .and_then(|v| v.last())
+                    .map(|f| &f.revision)
+                    == result.inputs.get(key)
+            }))
+        .then_some(result)
+    }
+
     fn update_facts(&mut self, patch: &Patch, revision: u64) -> Result<Vec<String>, String> {
         let mut changed = Vec::new();
         for id in &patch.withdraw {
@@ -700,6 +770,9 @@ impl History {
             None
         };
         let previous_priority = decision.priority.clone();
+        if let Some(report) = &patch.outcome {
+            decision.record_outcome(report, revision)?;
+        }
         decision.update(patch);
         decision.validate_links(self)?;
         let invalidates = old.as_ref().is_some_and(|prior| {
@@ -709,6 +782,7 @@ impl History {
                 || decision.objective != prior.objective
                 || decision.scope != prior.scope
                 || decision.checks != prior.checks
+                || prior.claims.iter().any(|c| !decision.claims.contains(c))
                 || decision.sources != prior.sources
                 || decision.owners != prior.owners
                 || decision.menu != prior.menu
@@ -729,6 +803,7 @@ impl History {
                 && prior.sources == decision.sources
                 && prior.depends_on == decision.depends_on
                 && prior.checks == decision.checks
+                && prior.claims == decision.claims
                 && prior.menu.is_none()
                 && prior.joint.is_none()
                 && patch.menu.is_none()
@@ -779,10 +854,17 @@ impl History {
             decision.scope = Decision::graph_scope(graph);
         }
         decision.intent = intent;
-        decision.evaluate(self, graph)?;
         decision.revision = revision;
+        decision.evaluate(self, graph)?;
         let summary = if let Some(limit) = &border {
             format!("Adopted the verified change to {}.", limit.label)
+        } else if let Some(report) = &patch.outcome {
+            format!(
+                "Outcome for {} — {}. {}",
+                report.claim_id,
+                report.verdict.label(),
+                report.text
+            )
         } else if let Some(c) = &patch.commitment {
             format!("Owner committed to {}.", c.trim())
         } else if previous_priority != decision.priority {
@@ -882,5 +964,64 @@ impl Session {
             next.goal.clone_from(&root.objective);
         }
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_reuse_matching_predicates_and_input_versions_on_local_edits() {
+        let mut history = History {
+            workspace_id: "local".into(),
+            ..Default::default()
+        };
+        let check = Check {
+            id: "tail".into(),
+            label: "Tail latency".into(),
+            rule: Rule::NearestRank {
+                percentile: "p".into(),
+                threshold: "limit".into(),
+            },
+        };
+        for id in ["p", "limit", "other"] {
+            history.evidence.insert(
+                id.into(),
+                vec![Fact {
+                    id: id.into(),
+                    revision: 1,
+                    ..Default::default()
+                }],
+            );
+        }
+        let original = Decision {
+            id: "d".into(),
+            revision: 1,
+            checks: vec![check.clone()],
+            results: vec![history.evaluate(&check)],
+            ..Default::default()
+        };
+        history.decisions.insert("d".into(), vec![original]);
+        history.evidence.get_mut("other").unwrap()[0].revision = 2;
+        assert!(history.reusable_check("d", 2, &check).is_some());
+        let mut changed = check.clone();
+        changed.rule = Rule::NearestRank {
+            percentile: "p".into(),
+            threshold: "other".into(),
+        };
+        assert!(history.reusable_check("d", 2, &changed).is_none());
+        for workspace in ["", "temporary"] {
+            history.workspace_id = workspace.into();
+            assert!(history.reusable_check("d", 2, &check).is_none());
+        }
+        history.workspace_id = "local".into();
+        history.evidence.get_mut("limit").unwrap().push(Fact {
+            id: "limit".into(),
+            withdrawn: true,
+            revision: 2,
+            ..Default::default()
+        });
+        assert!(history.reusable_check("d", 2, &check).is_none());
     }
 }

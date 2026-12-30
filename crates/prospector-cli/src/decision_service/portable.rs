@@ -3,7 +3,9 @@
 //! fact attribution. A portable history must reproduce each dated check.
 use super::Session;
 use prospector_core::{
-    decisions::{Change, Decision, History, Patch, Status, apply_limit, validate_id},
+    decisions::{
+        Change, Decision, History, OutcomeReport, Patch, Status, apply_limit, validate_id,
+    },
     models::{DecisionStatus, ProspectGraph, ResourceBorder},
 };
 use serde::de::DeserializeOwned;
@@ -69,6 +71,7 @@ pub(super) fn import(mut value: Value) -> Result<Session, String> {
                 for key in [
                     "selection",
                     "results",
+                    "claim_results",
                     "comparison",
                     "witness",
                     "active_condition",
@@ -130,7 +133,7 @@ pub(super) fn export(s: &Session) -> Result<Value, String> {
                     })
                 })
                 .collect::<Vec<_>>();
-            json!({"decision_id":d.id,"checks":checks,"next_test":d.next_test,
+            json!({"decision_id":d.id,"checks":checks,"next_test":d.next_test,"claim_results":d.claim_results,
             "reversal_conditions":d.reasoning.counterexamples,"conditional_advice":d.contingencies,
             "open_choices":d.selection.open_owners})
         })
@@ -353,6 +356,9 @@ fn validate_version(id: &str, d: &Decision, change: &Change, h: &History) -> Res
         return Err("A decision can be archived only by undo.".into());
     }
     let prior = h.decision(id);
+    if d.outcomes != prior.map_or(&[][..], |p| p.outcomes.as_slice()) {
+        return Err(format!("Missing outcome change for '{id}'."));
+    }
     if d.commitment.as_ref() != prior.and_then(|p| p.commitment.as_ref()) {
         return Err(format!("Missing commitment change for '{id}'."));
     } else if d.status == Status::Committed
@@ -363,6 +369,7 @@ fn validate_version(id: &str, d: &Decision, change: &Change, h: &History) -> Res
                 || p.objective != d.objective
                 || p.scope != d.scope
                 || p.checks != d.checks
+                || p.claims.iter().any(|c| !d.claims.contains(c))
                 || p.sources != d.sources
                 || p.owners != d.owners
                 || p.joint != d.joint
@@ -379,6 +386,7 @@ fn validate_version(id: &str, d: &Decision, change: &Change, h: &History) -> Res
 
 fn without_cache(mut d: Decision) -> Decision {
     d.results.clear();
+    d.claim_results.clear();
     d.comparison = None;
     d.witness = None;
     d.selection = Default::default();
@@ -402,6 +410,9 @@ fn replay_transition(
             .and_then(|v| v.last())
             .ok_or("Missing decision version.")
     };
+    let outcome = change.kind == "decide"
+        && proposed()?.outcomes.len()
+            > state.decisions.decision(id).map_or(0, |d| d.outcomes.len());
     match change.kind.as_str() {
         "import" => {
             if !state.decisions.changes.is_empty() {
@@ -410,12 +421,21 @@ fn replay_transition(
             state.decisions = upgrade(&state.graph, &proposed()?.objective, change.revision)?;
             evaluate_affected(&mut state.decisions, &state.graph, change)?;
         }
-        "commit" | "undo" => {
+        "commit" | "undo" | "decide" if change.kind != "decide" || outcome => {
             let mut patch = Patch::default();
             let mut intent = Default::default();
             if change.kind == "commit" {
                 let d = proposed()?;
                 patch.commitment.clone_from(&d.commitment);
+                intent = d.intent;
+            } else if outcome {
+                let d = proposed()?;
+                let report = d.outcomes.last().ok_or("Missing outcome.")?;
+                patch.outcome = Some(OutcomeReport {
+                    claim_id: report.claim_id.clone(),
+                    verdict: report.verdict,
+                    text: report.text.clone(),
+                });
                 intent = d.intent;
             }
             // Local settings and jobs may have consumed intervening revisions.

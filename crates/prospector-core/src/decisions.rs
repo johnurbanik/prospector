@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod choice;
+mod claims;
 pub use choice::ChoiceChange;
+pub use claims::{Claim, ClaimResult, ClaimStatus, OutcomeRecord, OutcomeReport, OutcomeVerdict};
 mod revise;
 pub use revise::{Patch, apply_limit, validate_contingencies, validate_id};
 mod answer;
@@ -105,6 +107,12 @@ pub enum Status {
 #[serde(default, deny_unknown_fields)]
 pub struct Decision {
     pub id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<Claim>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub claim_results: Vec<ClaimResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<OutcomeRecord>,
     pub objective: String,
     pub priority: String,
     pub revision: u64,
@@ -193,6 +201,7 @@ impl Decision {
             }
         };
         let advisory = !self.stale
+            && !self.has_open_claims()
             && (self.active_condition.is_some()
                 || self
                     .results
