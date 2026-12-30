@@ -31,6 +31,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 const EPS: f64 = 1e-9;
+/// Integers through this bound, and their adjacent values, are exactly
+/// representable in the kernel's f64 storage.
+pub(crate) const MAX_RESOURCE_TICKS: u64 = (1 << 53) - 1;
 
 /// Stable identifier of a constraint (used as a QuickXplain / MCS assumption literal).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -388,6 +391,45 @@ impl ConstraintStore {
 
     pub fn constraints(&self) -> &[Constraint] {
         &self.constraints
+    }
+
+    /// Convert a private preview store to integral resource units. Keep
+    /// schedules in their native units. Bound even intermediate sums in
+    /// propagation so comparisons, pruning and reported totals all see
+    /// exact integers. An unsuccessful conversion consumes the partial copy.
+    pub(crate) fn with_resource_ticks(
+        mut self,
+        ticks: impl Fn(&str, f64) -> Result<u64, String>,
+    ) -> Result<Self, String> {
+        let mut sums = BTreeMap::<String, u64>::new();
+        for constraint in &mut self.constraints {
+            match &mut constraint.kind {
+                ConstraintKind::BorderCap { border, ceiling, .. } => {
+                    let cap = ticks(border, *ceiling)?;
+                    if cap > MAX_RESOURCE_TICKS {
+                        return Err(format!("Limit '{border}' exceeds the exact numeric range."));
+                    }
+                    *ceiling = cap as f64;
+                }
+                ConstraintKind::Draw { border, terms } => {
+                    let sum = sums.entry(border.clone()).or_default();
+                    for term in terms {
+                        let lower = ticks(border, term.lower)?;
+                        let upper = ticks(border, term.upper)?;
+                        // Include alternatives too. This conservative bound
+                        // covers every partial assignment and replacement.
+                        if lower > upper || upper > MAX_RESOURCE_TICKS - *sum {
+                            return Err(format!("Costs on '{border}' exceed the exact numeric range."));
+                        }
+                        *sum += upper;
+                        term.lower = lower as f64;
+                        term.upper = upper as f64;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(self)
     }
 
     pub fn constraint(&self, id: &ConstraintId) -> Option<&Constraint> {

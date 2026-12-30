@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{DecisionStatus, ProspectGraph, ResourceBorder};
 use crate::morphology::EXACT_ENUMERATION_LIMIT;
-use crate::solvers::constraint_store::{ConstraintId, ConstraintKind, ConstraintStore, Model};
+use crate::solvers::constraint_store::{
+    ConstraintId, ConstraintKind, ConstraintStore, MAX_RESOURCE_TICKS, Model,
+};
 use crate::solvers::stnu::{LinkKind, check_dynamic_controllability};
 use crate::workspace_solver::{
     can_bind_deadline, cap_id, compile_with_envelope, effective_temporal_links,
@@ -127,7 +129,7 @@ pub fn joint_witness(
     claim: JointClaim,
 ) -> Result<JointWitness, Vec<String>> {
     let check = || {
-        let problem = Problem::new(graph, claim, &BTreeMap::new())?;
+        let problem = Problem::new(graph, claim, &BTreeMap::new(), None)?;
         let model = problem.model(None)?.ok_or_else(|| {
             Failure::impossible("No configuration satisfies all current limits and commitments.")
         })?;
@@ -167,7 +169,12 @@ pub fn preview_joint(graph: &ProspectGraph, request: &JointRequest) -> JointResu
                 .to_owned()
                 .into());
         }
-        let problem = Problem::new(graph, request.claim, &request.locks)?;
+        let problem = Problem::new(
+            graph,
+            request.claim,
+            &request.locks,
+            Some((&target.id, request.resolution)),
+        )?;
         result.independent_minimum = problem.independent_minimum(&target.id);
         problem.preview(target, request.resolution)
     };
@@ -217,6 +224,7 @@ struct Problem<'a> {
     graph: Cow<'a, ProspectGraph>,
     store: ConstraintStore,
     active: Vec<ConstraintId>,
+    units: BTreeMap<String, DecimalUnit>,
     claim: JointClaim,
     contingent: bool,
 }
@@ -244,13 +252,14 @@ impl<'a> Problem<'a> {
             )
             .ok()??;
         let minimum = self.claim.amount(*model.border_usage.get(target)?);
-        minimum.is_finite().then_some(minimum)
+        self.units[target].amount(minimum as u64).ok()
     }
 
     fn new(
         graph: &'a ProspectGraph,
         claim: JointClaim,
         locks: &BTreeMap<String, String>,
+        step: Option<(&str, f64)>,
     ) -> Result<Self, Failure> {
         validate_coverage(graph)?;
         validate_locks(graph, locks)?;
@@ -287,10 +296,17 @@ impl<'a> Problem<'a> {
                 return Err(reason.into());
             }
         }
+        // Convert only the compiled resource constraints. In particular,
+        // deadline synthesis above must see the original physical units.
+        let units = resource_units(&compiled.store, step)?;
+        let store = compiled
+            .store
+            .with_resource_ticks(|id, amount| units[id].ticks(amount))?;
         Ok(Self {
             graph,
-            active: compiled.store.all_ids(),
-            store: compiled.store,
+            active: store.all_ids(),
+            store,
+            units,
             claim,
             contingent,
         })
@@ -335,12 +351,19 @@ impl<'a> Problem<'a> {
             )));
         };
         let minimum = self.claim.amount(best.border_usage[&target.id]);
-        let (passing, failing) = grid_points(base, minimum, step)?;
+        let unit = self.units[&target.id];
+        let (pass_ticks, fail_ticks) =
+            grid_points(unit.ticks(base)?, minimum as u64, unit.ticks(step)?)?;
+        let passing = unit.amount(pass_ticks)?;
+        let failing = unit.amount(fail_ticks)?;
         let model = self
-            .check_at(&target.id, passing, "passing")?
+            .check_at(&target.id, pass_ticks, "passing")?
             .ok_or_else(|| "The proposed limit failed its full recheck.".to_owned())?;
         let witness = self.witness(model, Some((&target.id, passing)))?;
-        if self.check_at(&target.id, failing, "preceding")?.is_some() {
+        if self
+            .check_at(&target.id, fail_ticks, "preceding")?
+            .is_some()
+        {
             return Err(
                 "The preceding step also passed. Minimality could not be verified."
                     .to_owned()
@@ -356,7 +379,7 @@ impl<'a> Problem<'a> {
     fn check_at(
         &mut self,
         border: &str,
-        ceiling: f64,
+        ticks: u64,
         label: &str,
     ) -> Result<Option<Model>, Failure> {
         let cap = self.store.add_constraint(
@@ -364,7 +387,7 @@ impl<'a> Problem<'a> {
             label,
             ConstraintKind::BorderCap {
                 border: border.into(),
-                ceiling,
+                ceiling: ticks as f64,
                 robust: self.claim == JointClaim::Robust,
             },
         )?;
@@ -385,10 +408,8 @@ impl<'a> Problem<'a> {
                 .border_usage
                 .get(&border.id)
                 .ok_or_else(|| format!("Missing model total for '{}'.", border.id))?;
-            if !lower.is_finite()
-                || !upper.is_finite()
-                || !fits(self.claim.amount((lower, upper)), ceiling)
-            {
+            let unit = self.units[&border.id];
+            if self.claim.amount((lower, upper)) > unit.ticks(ceiling)? as f64 {
                 return Err(
                     format!("Could not verify the reported total for '{}'.", border.id).into(),
                 );
@@ -396,8 +417,8 @@ impl<'a> Problem<'a> {
             totals.push(JointTotal {
                 border_id: border.id.clone(),
                 unit: border.unit.clone(),
-                lower,
-                upper,
+                lower: unit.amount(lower as u64)?,
+                upper: unit.amount(upper as u64)?,
                 ceiling,
             });
         }
@@ -408,29 +429,97 @@ impl<'a> Problem<'a> {
     }
 }
 
-// Permit floating-point roundoff on decimal inputs, not an absolute
-// tolerance that could swallow an entire small resource unit.
-fn fits(amount: f64, cap: f64) -> bool {
-    amount <= cap || (amount - cap) <= 4.0 * f64::EPSILON * cap.abs()
+/// The inputs arrive as f64. Use their shortest round-tripping decimal
+/// representations as stated amounts, without multiplying or adding floats.
+/// Each border gets one common decimal unit for costs, caps and grid steps.
+#[derive(Clone, Copy, Default)]
+struct DecimalUnit(u32);
+
+const RANGE_ERROR: &str =
+    "Cannot represent these costs, limits and resolution in exact decimal units.";
+
+fn decimal_parts(value: f64) -> Result<(u64, u32), String> {
+    if !(0.0..=MAX_RESOURCE_TICKS as f64).contains(&value) {
+        return Err(RANGE_ERROR.into());
+    }
+    if value.fract() == 0.0 {
+        return Ok((value as u64, 0));
+    }
+    let decimal = value.to_string();
+    let (whole, fraction) = decimal.split_once('.').ok_or(RANGE_ERROR)?;
+    let digits = format!("{whole}{fraction}")
+        .parse::<u64>()
+        .map_err(|_| RANGE_ERROR)?;
+    Ok((digits, fraction.len() as u32))
 }
 
-fn grid_points(base: f64, minimum: f64, step: f64) -> Result<(f64, f64), String> {
-    let steps = ((minimum - base) / step).ceil();
-    // Grid indices beyond 2^53 can no longer distinguish adjacent integers.
-    if !(1.0..=9_007_199_254_740_992.0).contains(&steps) {
-        return Err("The requested grid is outside the supported numeric range.".into());
+impl DecimalUnit {
+    fn ticks(self, amount: f64) -> Result<u64, String> {
+        let (digits, places) = decimal_parts(amount)?;
+        if digits == 0 {
+            return Ok(0);
+        }
+        self.0
+            .checked_sub(places)
+            .and_then(|shift| 10_u64.checked_pow(shift))
+            .and_then(|scale| digits.checked_mul(scale))
+            .filter(|&n| n <= MAX_RESOURCE_TICKS)
+            .ok_or_else(|| RANGE_ERROR.into())
     }
-    // E.g. (0.4 - 0.1) / 0.1 can be just above 3. The independent
-    // satisfiability checks below still decide both boundaries.
-    let n = if steps > 1.0 && fits(minimum, (steps - 1.0).mul_add(step, base)) {
-        steps - 1.0
-    } else {
-        steps
+
+    fn amount(self, ticks: u64) -> Result<f64, String> {
+        if self.0 == 0 {
+            return Ok(ticks as f64);
+        }
+        let value = format!("{ticks}e-{}", self.0)
+            .parse::<f64>()
+            .map_err(|_| RANGE_ERROR)?;
+        if self.ticks(value)? != ticks {
+            return Err("The exact result cannot be represented in the original units.".into());
+        }
+        Ok(value)
+    }
+}
+
+fn resource_units(
+    store: &ConstraintStore,
+    step: Option<(&str, f64)>,
+) -> Result<BTreeMap<String, DecimalUnit>, String> {
+    let mut units = BTreeMap::<String, DecimalUnit>::new();
+    let mut include = |id: &str, value: f64| -> Result<(), String> {
+        let unit = units.entry(id.to_owned()).or_default();
+        unit.0 = unit.0.max(decimal_parts(value)?.1);
+        Ok(())
     };
-    let passing = n.mul_add(step, base);
-    let failing = (n - 1.0).mul_add(step, base);
-    if !passing.is_finite() || failing >= passing || failing < base {
-        return Err("The requested resolution does not give distinct finite limits.".into());
+    for constraint in store.constraints() {
+        match &constraint.kind {
+            ConstraintKind::BorderCap {
+                border, ceiling, ..
+            } => include(border, *ceiling)?,
+            ConstraintKind::Draw { border, terms } => {
+                for term in terms {
+                    include(border, term.lower)?;
+                    include(border, term.upper)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((id, resolution)) = step {
+        include(id, resolution)?;
+    }
+    Ok(units)
+}
+
+fn grid_points(base: u64, minimum: u64, step: u64) -> Result<(u64, u64), String> {
+    if step == 0 || minimum <= base {
+        return Err("Could not bracket the minimum on the requested grid.".into());
+    }
+    // The largest grid point strictly below the integral minimum.
+    let failing = base + ((minimum - base - 1) / step) * step;
+    let passing = failing + step;
+    if passing > MAX_RESOURCE_TICKS {
+        return Err(RANGE_ERROR.into());
     }
     Ok((passing, failing))
 }
@@ -449,7 +538,6 @@ fn validate_coverage(graph: &ProspectGraph) -> Result<(), String> {
         .collect();
     let mut fixed = BTreeSet::new();
     let mut costs = BTreeSet::new();
-    let mut maxima = BTreeMap::<&str, f64>::new();
     for module in &graph.modules {
         for (id, draw) in &module.resource_draws {
             let border = borders
@@ -468,7 +556,6 @@ fn validate_coverage(graph: &ProspectGraph) -> Result<(), String> {
                 ));
             }
             fixed.insert(id.as_str());
-            *maxima.entry(id).or_default() += draw.upper;
         }
     }
     for cost in &graph.morphology_commitments.option_costs {
@@ -486,9 +573,6 @@ fn validate_coverage(graph: &ProspectGraph) -> Result<(), String> {
             cost.dimension.as_str(),
             cost.option.as_str(),
         ));
-        // Conservative overflow check even when an expensive assignment is
-        // eliminated before a witness can be constructed.
-        *maxima.entry(&cost.border_id).or_default() += cost.upper;
     }
     let dimensions = graph
         .morphology
@@ -511,9 +595,6 @@ fn validate_coverage(graph: &ProspectGraph) -> Result<(), String> {
                 .is_some_and(|s| !s.is_finite() || s < border.ceiling)
         {
             return Err(format!("Invalid ceiling or stretch ceiling on '{id}'."));
-        }
-        if maxima.get(id).is_some_and(|sum| !sum.is_finite()) {
-            return Err(format!("Costs on '{id}' must have finite additive bounds."));
         }
         if dimensions.is_empty() && !fixed.contains(id) {
             return Err(format!("Missing resource draws for '{id}'."));
@@ -900,6 +981,37 @@ mod tests {
         toml::from_str("id = 'fixed'\nname = 'Enclosure'\npurpose = 'Housing'").unwrap()
     }
 
+    // The two choices in examples/joint.json, shortened to exercise names
+    // that also occur within ordinary event identifiers.
+    fn codecs() -> ProspectGraph {
+        let mut g = graph();
+        g.resource_borders = vec![limit("ram", 20., "MiB"), limit("time", 25., "ms")];
+        g.morphology = Some(MorphologicalField {
+            dimensions: vec![MorphologicalDimension {
+                id: "Codec".into(),
+                label: "Codec".into(),
+                options: vec!["S".into(), "L".into()],
+            }],
+            ..Default::default()
+        });
+        g.morphology_commitments.option_costs = [
+            ("S", "ram", 16., 18.),
+            ("S", "time", 23., 29.),
+            ("L", "ram", 23., 24.),
+            ("L", "time", 19., 20.),
+        ]
+        .into_iter()
+        .map(|(option, id, lower, upper)| OptionCost {
+            dimension: "Codec".into(),
+            option: option.into(),
+            border_id: id.into(),
+            lower,
+            upper,
+        })
+        .collect();
+        g
+    }
+
     fn assert_rejected(g: &ProspectGraph, r: &JointRequest, status: JointStatus) -> JointResult {
         let result = preview_joint(g, r);
         assert_eq!(result.status, status, "{result:?}");
@@ -908,6 +1020,129 @@ mod tests {
         assert_eq!(result.passing_ceiling, None);
         assert_eq!(result.nearest_failing_ceiling, None);
         result
+    }
+
+    #[test]
+    fn locking_a_codec_never_drops_unconditional_schedule_requirements() {
+        let mut g = codecs();
+        let mut r = request("ram");
+        assert_eq!(preview_joint(&g, &r).passing_ceiling, Some(24.));
+        g.temporal_links = [("min", 4., 5.), ("max", 0., 2.)]
+            .into_iter()
+            .map(|(id, lower, upper)| TemporalLink {
+                id: id.into(),
+                source_event: "start".into(),
+                target_event: "end".into(),
+                lower,
+                upper,
+                kind: LinkKind::Requirement,
+            })
+            .collect();
+        assert_rejected(&g, &r, JointStatus::Impossible);
+        r.locks.insert("Codec".into(), "L".into());
+        assert_rejected(&g, &r, JointStatus::Impossible);
+        g.morphology_commitments.locked = r.locks;
+        assert_eq!(effective_temporal_links(&g), g.temporal_links);
+        g.temporal_links[0].id = "s_lead".into();
+        assert_rejected(&g, &request("ram"), JointStatus::Impossible);
+        assert!(joint_witness(&g, JointClaim::Robust).is_err());
+    }
+
+    #[test]
+    fn only_a_unique_contingent_lead_identifier_can_deactivate_a_link() {
+        let mut g = codecs();
+        g.morphology_commitments
+            .locked
+            .insert("Codec".into(), "L".into());
+        g.temporal_links.push(TemporalLink {
+            id: "parts".into(),
+            source_event: "start".into(),
+            target_event: "end".into(),
+            lower: 1.,
+            upper: 3.,
+            kind: LinkKind::Contingent,
+        });
+        assert_eq!(effective_temporal_links(&g), g.temporal_links);
+        g.temporal_links[0].id = "s_lead".into();
+        assert!(effective_temporal_links(&g).is_empty());
+        g.morphology.as_mut().unwrap().dimensions[0]
+            .options
+            .push("s".into());
+        assert_eq!(effective_temporal_links(&g), g.temporal_links);
+    }
+
+    #[test]
+    fn inclusive_limit_and_preceding_step_agree_across_physical_units() {
+        for (unit, codec, fixed, deadline, below, step) in [
+            (
+                "ms",
+                10_000_000.3,
+                10_000_000.4,
+                20_000_000.7,
+                20_000_000.6,
+                0.1,
+            ),
+            (
+                "us",
+                10_000_000_300.,
+                10_000_000_400.,
+                20_000_000_700.,
+                20_000_000_600.,
+                100.,
+            ),
+        ] {
+            let mut g = codecs();
+            g.resource_borders[1] = limit("time", deadline, unit);
+            for row in &mut g.morphology_commitments.option_costs {
+                if row.border_id == "time" {
+                    row.lower = codec;
+                    row.upper = codec;
+                }
+            }
+            let mut m = module();
+            m.resource_draws.insert(
+                "time".into(),
+                CredalInterval::new(fixed, fixed, unit).unwrap(),
+            );
+            g.modules.push(m);
+            for id in ["ram", "time"] {
+                let result = preview_joint(&g, &request(id));
+                assert_eq!(result.status, JointStatus::AlreadyFeasible, "{result:?}");
+                let witness = result.witness.unwrap();
+                assert_eq!(witness.assignment["Codec"], "S");
+                assert_eq!(witness.totals[1].upper, deadline);
+                assert_eq!(witness, joint_witness(&g, JointClaim::Robust).unwrap());
+            }
+            g.resource_borders[1].ceiling = below;
+            assert_rejected(&g, &request("ram"), JointStatus::Impossible);
+            let mut r = request("time");
+            r.resolution = step;
+            let result = preview_joint(&g, &r);
+            assert_eq!(result.independent_minimum, Some(deadline));
+            assert_eq!(result.passing_ceiling, Some(deadline));
+            assert_eq!(result.nearest_failing_ceiling, Some(below));
+        }
+    }
+
+    #[test]
+    fn sub_nanounit_draws_remain_distinct_during_optimization_and_rechecks() {
+        let mut g = codecs();
+        for row in &mut g.morphology_commitments.option_costs {
+            if row.border_id == "ram" {
+                row.lower = if row.option == "S" { 8e-10 } else { 1e-10 };
+                row.upper = row.lower;
+            }
+        }
+        let mut r = request("ram");
+        assert_eq!(preview_joint(&g, &r).independent_minimum, Some(1e-10));
+        g.resource_borders[0].ceiling = 0.;
+        r.resolution = 1e-10;
+        let result = preview_joint(&g, &r);
+        assert_eq!(result.passing_ceiling, Some(1e-10));
+        assert_eq!(result.nearest_failing_ceiling, Some(0.));
+        assert_eq!(result.witness.unwrap().assignment["Codec"], "L");
+        g.resource_borders[0].ceiling = 1e12;
+        assert_rejected(&g, &r, JointStatus::Unsupported);
     }
 
     #[test]
