@@ -8,6 +8,12 @@ pi -e ./integrations/pi/index.ts
 
 The extension announces automatic conversation capture to the [shared skill](../../skills/prospector/SKILL.md). Ask an ordinary advice question. Pi can answer directly. After the answer, the extension queues the prompt and visible reply and starts a local `prospector decision decide --json -` process in the background. The structured patch needs no second provider. Explicit saves, formal checks, revisions, commitments and previews still use the assistant's synchronous Prospector tools. Keep those tools available.
 
+## Local arithmetic
+
+The extension registers `prospect_check`. Include it when explicitly selecting Pi tools with `--tools`. It translates up to six short comparisons into unsaved Rust `compare` requests. For example, `{"lines":"(90-4)*220 >= 9600+78*120; (90-4)*220 >= 9000+78*120"}` checks an original scenario and a correction. Each comparison has its own result, so a syntax error can be repaired independently. A failed inequality is a valid calculation. An unsupported or unchecked line establishes nothing.
+
+Use common units and explicit multiplication. The tool treats the proposed numbers as dimensionless scenario inputs. It cannot certify their source, units, rounding, completeness or applicability. No expressions run as code. When this tool is active, a short message containing a plausible numerical limit may also trigger a local, read-only `model` request before the reply. A miss leaves the usual conversation intact.
+
 ## Choosing how much to check
 
 The extension classifies each text prompt locally, after stripping the expanded skill. The following examples illustrate the English phrase matching.
@@ -36,4 +42,4 @@ Pending message IDs and operation IDs live in Pi's session journal alongside sav
 
 ## Tests
 
-Run `node --test integrations/pi/capture.test.mjs` with Node 22.19 or newer. Set `PROSPECTOR_BIN` for the real CLI replay test. It uses a fresh temporary workspace directory. The other tests simulate Pi events and delayed or invalid replies without a provider.
+Run `node --test integrations/pi/capture.test.mjs integrations/pi/check.test.mjs` with Node 22.19 or newer. Set `PROSPECTOR_BIN` for the real CLI replay test. It uses a fresh temporary workspace directory. The other tests simulate Pi events and delayed or invalid replies without a provider.

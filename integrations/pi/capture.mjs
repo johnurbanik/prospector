@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { autoModel, checkTool } from "./check.mjs";
 import { route, guidance, citeRead } from "./routing.mjs";
 
 const journal = "prospector.capture.v1";
@@ -144,6 +145,7 @@ function open(pi, ctx, save) {
 }
 
 export function install(pi, save = decide) {
+  pi.registerTool?.(checkTool);
   let chat, active = false, previous = [], plan, readCount;
   pi.on("session_start", (_, ctx) => { chat = open(pi, ctx, save); });
   pi.on("before_agent_start", event => {
@@ -154,10 +156,19 @@ export function install(pi, save = decide) {
     if (sensitive(prompt)) chat.pause();
     plan = route(prompt);
     readCount = 0;
-    const canRead = pi.getActiveTools().includes("read");
-    return { systemPrompt: event.systemPrompt + "\n\n" + guidance(plan, chat.isPaused(), canRead) };
+    const tools = pi.getActiveTools();
+    const check = tools.includes("prospect_check");
+    const systemPrompt = event.systemPrompt + "\n\n" + guidance(plan, chat.isPaused(), tools.includes("read"), check);
+    if (check && plan.careful && !sensitive(prompt)) {
+      return autoModel(prompt).then(result => ({ systemPrompt: result ? systemPrompt + "\n" + result : systemPrompt }));
+    }
+    return { systemPrompt };
   });
   pi.on("tool_call", event => {
+    if (active && event.toolName === "mcp__prospector__prospect_decision" &&
+        event.input.action === "compare" && typeof event.input.text === "string") {
+      return { block: true, reason: "Compare needs a structured rule and facts, or a menu. Use prospect_check if available for numeric inequalities. For a complete capacity sentence use model with text only." };
+    }
     if (!active || !plan.sources || event.toolName !== "read") return;
     if (++readCount > 3) return { block: true, reason: "Source lookup limit reached. Report any remaining uncertainty." };
     const { offset = 1, limit = 100 } = event.input;

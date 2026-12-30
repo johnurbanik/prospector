@@ -9,11 +9,12 @@ const technical = /\b(?:technical|architectures?|engineering|production|deploy\w
 export function route(prompt) {
   const explicit = action.test(prompt) || ownerChoice.test(prompt);
   const sources = evidence.test(prompt) || technical.test(prompt);
-  const careful = sources || limits.test(prompt) || ambiguity.test(prompt);
+  const careful = sources || limits.test(prompt) || ambiguity.test(prompt) ||
+    /\b(?:correction|recompute|recalculate|revised?|instead|erratum)\b/i.test(prompt);
   return { explicit, sources, careful, notes: !explicit && !careful };
 }
 
-export function guidance(plan, paused, canRead) {
+export function guidance(plan, paused, canRead, check = false) {
   const rules = [
     paused ? "Do not persist this conversation to Prospector. For model send only action and text. It never writes. Use temporary:true for temporary workspaces only." :
       plan.notes ? "Prospector automatic conversation capture is enabled for simple advice." :
@@ -24,10 +25,15 @@ export function guidance(plan, paused, canRead) {
     rules.push("Use synchronous Prospector tools for requested workspace actions. Clarify an ambiguous change before writing.");
   }
   if (plan.careful) {
+    if (check) rules.push(
+      "For a material calculation use prospect_check before replying unless already checked. Supply lines like '8*12+4 <= 110; 9*12+4 <= 110'. Include the closest rival or counterexample and changed values. Recalculate after updates.",
+      "Use numbers in common units. Cite the source, show decisive margins and flag anything unchecked. On a syntax error fix just the failed line once. For exact additive groups use compare with menu instead.",
+    );
     rules.push(
       "Identify the decisive ambiguity or hard limit. Contrast the strongest rival under the same constraints.",
       "Use prospect_decision directly (CLI fallback: prospector decision ACTION --json -).",
-      "For a single total budget or capacity, try model with text. If unmatched or more complex, use compare with facts and rule or menu when the calculation could change the answer.",
+      check ? "Never send free text to compare. Use model with text only for a complete simple limit." :
+        "For a single total budget or capacity, try model with text. If unmatched or more complex, use compare with facts and rule or menu when the calculation could change the answer.",
       "Ground each input in its source, verbatim quote, units and quality. Separate assumptions from observations.",
       "Report the actual result or say what remains unchecked. Ask at most one decision-changing question after giving a conditional recommendation.",
     );
