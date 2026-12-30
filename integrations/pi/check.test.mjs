@@ -72,6 +72,19 @@ test("reward sensitivity respects fixed costs, forbidden pairs and the original 
     assert.equal(better.increase, 2);
   });
 
+test("a tied threshold selects the strongest newly feasible plan",
+  { skip: !process.env.PROSPECTOR_BIN }, async () => {
+    for (const maximize of [false, true]) {
+      const plan = {columns:"value=* cost=5", target:"value", maximize,
+        rows:["group A 5 5","group B 4 6","group C 1 6","group D 6 6","group E 9 6"]};
+      const {details} = await optionsTool.execute("test", plan);
+      const flip = details.sensitivity.flips[0];
+      assert.equal(flip.firstBetter.increase, 1);
+      assert.deepEqual(flip.firstBetter.options, [maximize ? "E" : "C"]);
+      assert.equal(flip.objectiveAtThreshold, maximize ? 9 : 1);
+    }
+  });
+
 test("partial mistakes never erase successful comparisons", { skip: !process.env.PROSPECTOR_BIN }, async () => {
   const reply = await checkTool.execute("check", {
     lines: "(90-4)*220 >= 9600+78*120; x; 1/0=5; 0.5*2=1; 3<3; 3<=3"

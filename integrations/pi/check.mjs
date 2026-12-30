@@ -137,7 +137,23 @@ async function sensitivity(menu, winner, signal) {
     try {
       const { result } = await local("compare", {menu: {...better, target}}, signal);
       const best = result.outcome.best;
-      flips.push({ target, firstBetter: best && { ...best, totals: best.totals.slice(0, menu.units.length) } });
+      if (!best) {
+        flips.push({ target, firstBetter: null });
+        continue;
+      }
+      // A minimum relaxation can admit several designs. Rank them again by
+      // the original objective instead of returning an arbitrary threshold tie.
+      const j = menu.units.indexOf(target);
+      const caps = menu.caps.map((cap, i) => i === j ? best.at : cap);
+      const { result: ranked } = await local("compare", {menu: {...menu, caps}}, signal);
+      const plan = ranked.outcome.best;
+      const improves = plan && (menu.maximize_within_limit ? plan.at > winner.at : plan.at < winner.at);
+      if (!improves || plan.increase || plan.totals[j] !== best.at) {
+        flips.push({ target, unchecked: true });
+        continue;
+      }
+      flips.push({ target, firstBetter: { ...best, options: plan.options, totals: plan.totals },
+        objectiveAtThreshold: plan.at });
     } catch {
       flips.push({ target, unchecked: true });
     }
@@ -188,7 +204,7 @@ export const optionsTool = {
     const objectiveBound = { base: menu.fixed[index], independent, direction: menu.maximize_within_limit ? "upper" : "lower" };
     const details = { ...result, rivals, objectiveBound, omittedExclusions: Math.max(0, changes.length - exclusionBudget),
       sensitivity: await sensitivity(menu, winner, signal) };
-    const scope = "Only listed inputs. Check each cap and any required increase. The objective bound uses the best individual contribution of every group, ignoring all constraints. If no exclusions are omitted or unchecked, every alternative misses at least one winning option, so the best feasible exclusion is the fallback. Give the exclusion bounds by name. Each sensitivity flip relaxes only its named cap. A null firstBetter means that cap alone cannot admit a strictly better plan. Resolve ties against the stated secondary objective separately.";
+    const scope = "Only listed inputs. Check each cap and any required increase. The objective bound uses the best individual contribution of every group, ignoring all constraints. If no exclusions are omitted or unchecked, every alternative misses at least one winning option, so the best feasible exclusion is the fallback. Give the exclusion bounds by name. Each sensitivity flip relaxes only its named cap, then reoptimizes the original objective there. A null firstBetter means that cap alone cannot admit a strictly better plan. Resolve ties against the stated secondary objective separately.";
     return { content: [{ type: "text", text: JSON.stringify({scope,...details}) }], details };
   }
 };
