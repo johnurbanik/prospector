@@ -204,6 +204,7 @@ fn simultaneous_previews_cannot_leak_or_override_newer_choice() {
     let fresh = ws.call("get", json!({"workspace_id":id}));
     assert_eq!(fresh["decision"], chosen["decision"]);
     let doc = ws.call("compile", json!({"workspace_id":id,"target":"agent"}));
+    assert_eq!(doc["document"]["adopted_inputs"], json!(["latency"]));
     assert!(
         doc["document"]["history"]["changes"][1]["summary"]
             .as_str()
@@ -599,6 +600,109 @@ fn spatial_edits_are_versioned_and_never_promote_brainstorming_notes_to_evidence
         undo["decision"]["objective"],
         active["decision"]["objective"]
     );
+    let exported = ws.call("compile", json!({"workspace_id":id,"target":"portable"}));
+    let imported = ws.call(
+        "import",
+        json!({"legacy":exported["document"],"operation_id":"copy-board"}),
+    );
+    let reopened = ws.call("canvas", json!({"workspace_id":imported["workspace_id"]}));
+    assert_eq!(payload(&reopened), payload(&saved));
+}
+
+#[test]
+fn unverified_figures_and_changed_checks_stay_visible_in_short_replies() {
+    let ws = Local::new();
+    let plan = ws.call("decide",json!({"operation_id":"proposal","patch":{"objective":"Recover space","recommendation":"Set aside 4 MiB."}}));
+    assert!(
+        plan["verification_note"]
+            .as_str()
+            .is_some_and(|note| plan["answer"].as_str().unwrap().contains(note))
+    );
+    let city = ws.start(CITY);
+    assert!(city["verification_note"].is_null());
+    for (ms, lead) in [
+        (29, "inline-speed"),
+        (31, "inline-speed"),
+        (22, "raw-speed"),
+    ] {
+        let p=ws.call("preview",json!({"workspace_id":city["workspace_id"], "revision":1, "patch":{"facts":[fact("latency",ms as f64,"ms","hard_bound")]}}));
+        assert_eq!(p["leading_check"], lead);
+    }
+    let changed = ws.call(
+        "preview",
+        json!({"workspace_id":city["workspace_id"],"revision":1,"max_words":100,
+        "patch":{"facts":[fact("latency",29.0,"ms","hard_bound")]}}),
+    );
+    let text = changed["answer"].as_str().unwrap();
+    assert!(text.split_whitespace().count() <= 100, "{text}");
+    for expected in [
+        "Current result for inline burst — failed",
+        "inline burst (met)",
+        "margin of 0 ms",
+        "latency = 25 ms",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    let adopted = ws.edit(
+        &city,
+        "adopt",
+        json!({"preview":changed["preview"], "max_words":100}),
+    );
+    let text = adopted["answer"].as_str().unwrap();
+    assert!(
+        text.split_whitespace().count() <= 100 && text.contains("inline burst (met)"),
+        "{text}"
+    );
+    assert!(
+        text.find("inline burst (met)").unwrap() < text.find("raw storage").unwrap_or(usize::MAX),
+        "{text}"
+    );
+}
+
+#[test]
+fn highlighting_one_contract_keeps_other_results_live_and_does_not_adopt_a_preview() {
+    let ws = Local::new();
+    let city = ws.start(CITY);
+    let input = |key: &str| {
+        json!({"workspace_id":city["workspace_id"],"revision":1, "max_words":90,
+            "patch":{"primary_check":key,"facts":[fact("latency",30.0,"ms","hard_bound")]}})
+    };
+    let preview = ws.call("preview", input("raw-speed"));
+    assert_eq!(preview["leading_check"], "raw-speed");
+    assert!(
+        preview["answer"]
+            .as_str()
+            .unwrap()
+            .contains("raw burst (met)")
+    );
+    let other = &preview["decision"]["results"];
+    assert_eq!(other.as_array().unwrap().len(), 4);
+    assert!(
+        other
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "raw-space" && r["status"] == "failed")
+    );
+    ws.run("preview", input("unknown"), false);
+    let live = ws.call("get", json!({"workspace_id":city["workspace_id"]}));
+    assert!(live["decision"].get("primary_check").is_none());
+    assert_eq!(live["revision"], 1);
+}
+
+#[test]
+fn a_relative_workspace_override_never_creates_private_files_in_the_launch_directory() {
+    let ws = Local::new();
+    fs::create_dir_all(&ws.root).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_prospector"))
+        .args(["decide", "--provider", "mock", "Only in my private store"])
+        .current_dir(&ws.root)
+        .env("PROSPECTOR_WORKSPACES", "workspace")
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("absolute workspace"));
+    assert!(!ws.root.join("workspace").exists());
 }
 
 #[test]
@@ -715,6 +819,58 @@ fn one_request_cannot_mix_a_read_an_edit_and_execution_authority() {
     );
     assert_eq!(off["experiments"]["settings"]["enabled"], false);
     assert_ne!(off["experiments"]["jobs"][0]["status"], "succeeded");
+}
+
+#[test]
+fn portable_preserves_experiment_evidence_without_importing_jobs_or_authority() {
+    let ws = Local::new();
+    let first = ws.start(AUDIO);
+    let enabled = ws.edit(
+        &first,
+        "settings",
+        json!({"settings":{"enabled":true,"root":ws.root}}),
+    );
+    let done = ws.edit(&enabled, "experiment", experiment());
+    let output = &done["experiments"]["jobs"][0];
+    assert_eq!(output["status"], "succeeded");
+    assert!(output["limitations"].as_str().unwrap().contains("grid"));
+    let doc = ws.call(
+        "compile",
+        json!({"workspace_id":first["workspace_id"],"target":"portable"}),
+    )["document"]
+        .clone();
+    assert!(!doc.to_string().contains("prospector-decision-"));
+    let report = &doc["experiment_history"][0];
+    assert_eq!(report["verification"], "host_unverified");
+    assert_eq!(report["result"], output["result"]["value"]);
+    assert_eq!(report["method"], output["proposal"]["input"]);
+    let target = Local::new();
+    let cloned = target.call("import", json!({"legacy":doc,"operation_id":"transfer"}));
+    assert_eq!(cloned["experiments"]["archived"][0], *report);
+    assert_eq!(cloned["experiments"]["jobs"], json!([]));
+    assert_eq!(cloned["experiments"]["settings"]["enabled"], false);
+    assert!(cloned["experiments"]["settings"]["root"].is_null());
+    let agent = target.call(
+        "compile",
+        json!({"workspace_id":cloned["workspace_id"],"target":"agent"}),
+    );
+    assert_eq!(agent["document"]["experiment_history"][0], *report);
+    assert_eq!(agent["document"]["experiments"], json!([]));
+    let mut invalid = doc.clone();
+    invalid["experiment_history"][0]["verification"] = json!("succeeded");
+    target.run(
+        "import",
+        json!({"legacy":invalid,"operation_id":"injected"}),
+        false,
+    );
+    let mut unsafe_method = doc.clone();
+    unsafe_method["experiment_history"][0]["method"] =
+        json!({"backend":"container","spec":{"argv":["echo","hello"]}});
+    target.run(
+        "import",
+        json!({"legacy":unsafe_method,"operation_id":"inject-command"}),
+        false,
+    );
 }
 
 #[test]

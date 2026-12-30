@@ -1,6 +1,6 @@
 # Prospector System Architecture
 
-Prospector is a **visual-first neuro-symbolic sensemaking, decision, and specification compiler**. It replaces unstructured whiteboards (Miro/Lucid) and stateless chat interviews (`/grill-me`) with an interactive spatial workspace backed by deterministic formal solvers and active experimental design.
+Prospector supports an ongoing conversation about a decision and an interactive spatial workspace. A single Rust service handles private Studio, the CLI and chat clients. The [private decision architecture](adr/0003-private-decisions.md) extends the graph and elicitation loop described below.
 
 ---
 

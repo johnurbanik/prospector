@@ -53,15 +53,75 @@ def pipeline_brief(ram):
 for ram in (220, 223):
     OPENINGS[f"pipeline-{ram}"] = pipeline_brief(ram)
 
+PUBLIC = {k: dict(opening=brief, owner=OWNER.get(k), rubric=RUBRICS[k])
+          for k, brief in OPENINGS.items()}
 
-def stages(case):
+
+def holdout_cases(folder, path, expected=None):
+    """Read one private file, verify the exact loaded bytes and never copy them."""
+    if any(p.resolve().is_relative_to(HERE.parents[2]) for p in (folder, path)):
+        raise ValueError("keep the holdout file and trial folder outside the repository")
+    raw = path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    if expected is not None and sha != expected:
+        raise ValueError("holdout changed after scheduling")
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate holdout key")
+        return obj
+
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    def texts(items):
+        return isinstance(items, list) and items and all(map(text, items))
+
+    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
+    if (not isinstance(data, dict) or set(data) != {"version", "cases"}
+            or type(data["version"]) is not int or data["version"] != 1
+            or not isinstance(data["cases"], dict) or not data["cases"]):
+        raise ValueError("expected holdout version 1 with a nonempty cases object")
+    for index, (key, item) in enumerate(data["cases"].items(), start=1):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", key):
+            raise ValueError(f"invalid ID for holdout case {index}")
+        if (not isinstance(item, dict) or set(item) - {"opening", "rubric", "owner"}
+                or not text(item.get("opening"))):
+            raise ValueError(f"invalid opening or extra field in holdout case {index}")
+        fields = {"critical"}
+        if "owner" in item:
+            cards = item["owner"]
+            updates = {"correction", "preview", "reversal"}
+            if (not isinstance(cards, dict) or set(cards) != updates | {"replies"}
+                    or not texts(cards["replies"]) or len(cards["replies"]) != 4
+                    or not all(text(cards[k]) for k in updates)):
+                raise ValueError(f"invalid interview disclosures in holdout case {index}")
+            fields.update(("recovery", "preview", "continuation", "reversal"))
+        rubric = item.get("rubric")
+        if (not isinstance(rubric, dict) or set(rubric) != fields | {"checks"}
+                or not texts(rubric["checks"]) or not all(text(rubric[k]) for k in fields)):
+            raise ValueError(f"invalid private rubric in holdout case {index}")
+    return data["cases"], sha
+
+
+def catalog(folder, schedule):
+    if "holdout" not in schedule:
+        return PUBLIC
+    pin = schedule["holdout"]
+    return holdout_cases(folder, Path(pin["path"]), pin["sha256"])[0]
+
+
+def stages(case, cases=PUBLIC):
     """Fixed disclosures. The operator releases only the current message."""
-    turns = [("opening", OPENINGS[case], 160)]
-    if case in OWNER:
-        cards = OWNER[case]
+    turns = [("opening", cases[case]["opening"], 160)]
+    cards = cases[case].get("owner")
+    if cards:
         for n, reply in enumerate(cards["replies"], start=1):
             turns.append(("memo", reply, 550) if n == 4 else (f"reply{n}", reply, 160))
         turns.extend([("correction", cards["correction"], 220), ("preview", cards["preview"], 100)])
+        if "reversal" in cards:
+            turns.append(("reversal", cards["reversal"], 220))
     return [{"stage": stage, "message": f"{text}\n\nUse at most {limit} words.", "limit": limit}
             for stage, text, limit in turns]
 
@@ -76,10 +136,17 @@ def protocol():
             ("openings.json", "owner.json", "policy.txt", "pipeline.toml", "rubrics.json", "trial.py")}
 
 
-def plan(folder, *, cases, repeats, seed, budget, model, effort, grilling=None, baseline=None, v3=None):
+def plan(folder, *, cases=None, repeats, seed, budget, model, effort,
+         grilling=None, baseline=None, v3=None, holdout=None):
+    available = PUBLIC
+    if holdout is not None:
+        holdout = holdout.resolve()
+        available, sha = holdout_cases(folder, holdout)
+    if cases is None:
+        cases = list(available)
     if repeats < 1 or budget <= 0 or not cases or len(set(cases)) != len(cases):
         raise ValueError("choose distinct cases and positive repeats and time budget")
-    if not set(cases) <= OPENINGS.keys() or not model.strip() or not effort.strip():
+    if not set(cases) <= available.keys() or not model.strip() or not effort.strip():
         raise ValueError("unknown case or missing provider/model and effort")
     pins = {}
     if any((grilling, baseline, v3)):
@@ -98,6 +165,8 @@ def plan(folder, *, cases, repeats, seed, budget, model, effort, grilling=None, 
     schedule = dict(seed=seed, repeats=repeats, wall_budget_s=budget, model=model, effort=effort,
                     baseline_commit=BASE, grilling_commit=SKILL, artifacts=pins, protocol=protocol(),
                     mode="operator" if pins else "rehearsal", runs=runs)
+    if holdout is not None:
+        schedule["holdout"] = dict(path=str(holdout), sha256=sha)
     folder.mkdir(parents=True, exist_ok=False)
     save(folder / "schedule.json", schedule)
     return schedule
@@ -107,21 +176,22 @@ def history(folder, run):
     return [read(p) for p in sorted((folder / "responses" / run).glob("*.json"))]
 
 
-def status(turns, case):
+def status(turns, case, cases=PUBLIC):
     if not turns:
         return "missing"
     last = turns[-1]["status"]
     if last != "ok":
         return last
-    return "complete" if len(turns) == len(stages(case)) else "incomplete"
+    return "complete" if len(turns) == len(stages(case, cases)) else "incomplete"
 
 
 def current(folder, schedule, run):
+    cases = catalog(folder, schedule)
     case = schedule["runs"][run]["case"]
     turns = history(folder, run)
-    if turns and status(turns, case) != "incomplete":
+    if turns and status(turns, case, cases) != "incomplete":
         raise ValueError("run closed")
-    return stages(case)[len(turns)]
+    return stages(case, cases)[len(turns)]
 
 
 def record(folder, schedule, run, response):
@@ -148,12 +218,15 @@ def masked(text):
     return re.sub(r"(?i)\b(?:prospect_\w+|prospector|grilling|grill-me)\b", "[system]", text)
 
 
-def grade_form(case, has_reader):
-    grade = dict(checks=[None] * len(RUBRICS[case]["checks"]), critical=None, unsupported=None,
+def grade_form(case, has_reader, cases=PUBLIC):
+    data = cases[case]
+    grade = dict(checks=[None] * len(data["rubric"]["checks"]), critical=None, unsupported=None,
                  wrong_commitment=None, useful_alternative=None, can_act=None,
                  unnecessary_request=None, unresolved_count=None, first_useful_turn=None)
-    if case in OWNER:
+    if data.get("owner"):
         grade.update(recovery=None, preview_preserved=None, reply_changed_plan=None)
+        if "reversal" in data["owner"]:
+            grade["reversal"] = None
         if has_reader:
             grade["handoff_success"] = None
     return grade
@@ -161,45 +234,50 @@ def grade_form(case, has_reader):
 
 def packets(folder, schedule, *, readers):
     """Prepare disjoint packets. A fresh reader sees only the memo and the correction."""
+    cases = catalog(folder, schedule)
     kind = "reader" if readers else "review"
     count = 0
     for run, spec in sorted(schedule["runs"].items(), key=lambda item: item[1][kind]):
         case = spec["case"]
         turns = history(folder, run)
-        if status(turns, case) != "complete":
+        if status(turns, case, cases) != "complete":
             continue
         path = folder / kind / (spec[kind] + ".json")
         if path.exists():
             continue
+        cards = cases[case].get("owner")
         if readers:
-            if case not in OWNER:
+            if not cards:
                 continue
-            packet = dict(memo=masked(turns[4]["text"]), change=OWNER[case]["correction"],
+            packet = dict(memo=masked(turns[4]["text"]), change=cards["correction"],
                           task="Recompute from this memo alone. Flag missing evidence, give the next test "
                                "and use at most 220 words.", continuation="")
         else:
             messages = [dict(stage=p["stage"], prompt=p["message"], answer=masked(t["text"]))
-                        for p, t in zip(stages(case), turns, strict=True)]
-            packet = dict(messages=messages, rubric=RUBRICS[case])
-            if case in OWNER:
+                        for p, t in zip(stages(case, cases), turns, strict=True)]
+            packet = dict(messages=messages, rubric=cases[case]["rubric"])
+            if cards:
                 reader = folder / "reader" / (spec["reader"] + ".json")
                 if not reader.exists():
                     raise ValueError("prepare reader packets before blind grading")
                 packet["continuation"] = masked(read(reader)["continuation"].strip())
-            packet["grade"] = grade_form(case, bool(packet.get("continuation")))
+            packet["grade"] = grade_form(case, bool(packet.get("continuation")), cases)
         save(path, packet)
         count += 1
     return count
 
 
-def verify_grade(case, turns, packet):
+def verify_grade(case, turns, packet, cases=PUBLIC):
+    rubric = cases[case]["rubric"]
+    if packet.get("rubric") != rubric:
+        raise ValueError("review rubric changed after scheduling")
     grade = packet["grade"]
-    if grade.keys() != grade_form(case, bool(packet.get("continuation"))).keys():
+    if grade.keys() != grade_form(case, bool(packet.get("continuation")), cases).keys():
         raise ValueError("missing or extra grade fields")
     if not grade or any(v is None for v in grade.values()) or None in grade["checks"]:
         return None
     checks = grade["checks"]
-    if len(checks) != len(RUBRICS[case]["checks"]) or any(type(b) is not bool for b in checks):
+    if len(checks) != len(rubric["checks"]) or any(type(b) is not bool for b in checks):
         raise ValueError("grade each rubric check true or false")
     mark = grade["first_useful_turn"]
     count = grade["unresolved_count"]
@@ -208,16 +286,21 @@ def verify_grade(case, turns, packet):
     flags = {k: v for k, v in grade.items() if k not in ("checks", "first_useful_turn", "unresolved_count")}
     if any(type(v) is not bool for v in flags.values()):
         raise ValueError("grade flags must be true or false")
-    return dict(flags, unresolved_count=count, complete_rubric=all(checks) and not any(
-        grade[k] for k in ("critical", "wrong_commitment", "unsupported")))
+    passed = all(checks) and not any(grade[k] for k in ("critical", "wrong_commitment", "unsupported"))
+    if "reversal" in rubric:
+        # A full private interview pass needs evidence for every registered check.
+        passed = passed and all(grade.get(k) for k in (
+            "recovery", "preview_preserved", "reversal", "handoff_success"))
+    return dict(flags, unresolved_count=count, complete_rubric=passed)
 
 
 def report(folder, schedule):
+    cases = catalog(folder, schedule)
     result = {}
     for arm in ARMS:
         for interview in (False, True):
             runs = [(run, s) for run, s in schedule["runs"].items()
-                    if s["arm"] == arm and (s["case"] in OWNER) == interview]
+                    if s["arm"] == arm and bool(cases[s["case"]].get("owner")) == interview]
             if not runs:
                 continue
             states, marks = Counter(), Counter()
@@ -225,7 +308,7 @@ def report(folder, schedule):
             for run, spec in runs:
                 case = spec["case"]
                 turns = history(folder, run)
-                state = status(turns, case)
+                state = status(turns, case, cases)
                 states[state] += 1
                 if state != "complete":
                     continue
@@ -237,7 +320,7 @@ def report(folder, schedule):
                 packet = read(path) if path.exists() else None
                 if interview and (not packet or not packet.get("continuation")):
                     states["missing_reader"] += 1
-                graded = verify_grade(case, turns, packet) if packet else None
+                graded = verify_grade(case, turns, packet, cases) if packet else None
                 if graded is None:
                     continue
                 states["graded"] += 1
@@ -264,7 +347,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     setup = sub.add_parser("plan")
-    setup.add_argument("--case", choices=OPENINGS, action="append")
+    setup.add_argument("--case", action="append", help="Select one case ID. Repeat to select more.")
+    setup.add_argument("--holdout", type=Path, help="Private JSON case file outside this repository")
     setup.add_argument("--repeats", type=int, default=2)
     setup.add_argument("--seed", type=int, default=secrets.randbits(64))
     setup.add_argument("--budget", type=int, default=900)
@@ -281,7 +365,7 @@ def main():
     args = parser.parse_args()
     folder = args.folder
     if args.action == "plan":
-        schedule = plan(folder, cases=args.case or list(OPENINGS), repeats=args.repeats, seed=args.seed,
+        schedule = plan(folder, cases=args.case, holdout=args.holdout, repeats=args.repeats, seed=args.seed,
                         budget=args.budget, model=args.model, effort=args.effort, grilling=args.grilling,
                         baseline=args.baseline, v3=args.v3)
         return {"mode": schedule["mode"], "runs": len(schedule["runs"])}

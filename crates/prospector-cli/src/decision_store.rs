@@ -239,7 +239,8 @@ impl Store {
             Err(err) => return Err(err),
         }
         state.decisions.workspace_id = id;
-        state.revision = 1;
+        // An imported history retains its watermark and gets fresh receipts.
+        state.revision = state.revision.max(1);
         Stored {
             state,
             operation_receipts: vec![],

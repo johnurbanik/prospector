@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+mod archive;
+pub(crate) use archive::Report;
+
 const MAX_JOBS: usize = 64;
 const MAX_BOOK_BYTES: usize = 24 * 1024 * 1024;
 const MAX_PLAN_BYTES: usize = 64 * 1024;
@@ -387,6 +390,8 @@ impl Job {
 pub struct Book {
     pub settings: Settings,
     pub jobs: Vec<Job>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) archived: Vec<Report>,
 }
 
 impl Book {
@@ -408,6 +413,46 @@ impl Book {
             return Err("Invalid experiment list".into());
         }
         Ok(book)
+    }
+
+    pub(crate) fn from_reports(
+        archived: Vec<Report>,
+        history: &prospector_core::decisions::History,
+        revision: u64,
+    ) -> Result<Self, String> {
+        for report in &archived {
+            if history.decision(&report.decision_id).is_none()
+                || !(1..=revision).contains(&report.revision)
+                || !text(&report.id, 128)
+                || !text(&report.purpose, 2048)
+                || !text(&report.expected_cost, 512)
+                || !(2..=16).contains(&report.outcomes.len())
+                || report.observations.len() > MAX_OBSERVATIONS
+                || report.fact_refs.len() > 64
+            {
+                return Err("Invalid historical experiment reference.".into());
+            }
+            match &report.method {
+                archive::Method::Numerical(spec) => {
+                    spec.validate()?;
+                    if report.container_exit.is_some()
+                        || report.result.as_ref().is_some_and(|r| {
+                            r.metrics.len() > 64 || r.points.len() > 1024 || r.steps > 1_000_000
+                        })
+                    {
+                        return Err("Invalid historical numerical report.".into());
+                    }
+                }
+                archive::Method::Container if report.result.is_some() => {
+                    return Err("Invalid historical container report.".into());
+                }
+                archive::Method::Container => {}
+            }
+        }
+        Ok(Self {
+            archived,
+            ..Self::default()
+        })
     }
 
     pub fn encode(&self) -> Result<String, String> {

@@ -1,0 +1,89 @@
+# Decision operations v1
+
+Use `prospector decision ACTION --json FILE`, call the `prospect_decision` tool on `prospector mcp`, or send a same-origin JSON POST from private Studio to `/api/decision`. The CLI also reads `-` from stdin. The CLI inserts the action and rejects a conflicting one. Other transports require `action`. Version 1 is the default. Duplicate JSON keys and unknown request fields fail.
+
+## Save, preview and resume
+
+A first write needs a globally unique `operation_id`. Use a UUID or another unique token of 1–256 bytes. A saved edit also requires `workspace_id` and the exact latest `revision`. A decision ID is stable within the workspace. The first defaults to `main`. Subsequent calls default to the workspace's focus.
+
+```json
+{
+  "version": 1,
+  "action": "decide",
+  "operation_id": "example-editor-2026-a",
+  "patch": {
+    "objective": "How can two offline writers keep both endings?",
+    "recommendation": "Store both replacements against their shared base before selecting an ending.",
+    "reasoning": {
+      "alternatives": ["Give each ending its own edition."],
+      "counterexamples": ["All replicas can agree while a writer's alternative is hidden."]
+    },
+    "owners": [{
+      "id": "publication",
+      "status": "open",
+      "consequential": true,
+      "question": "Who decides which ending is published?"
+    }]
+  }
+}
+```
+
+Read `workspace_id`, `revision`, `focus`, `answer` and `decision` from the response. Subsequent examples use placeholders for the workspace and revision. A read with `decision_id` can select a decision without changing the saved focus. Use `focus` to persist a switch. Use a new decision ID with `patch.depends_on` for a dependent decision.
+
+```json
+{
+  "version": 1,
+  "action": "preview",
+  "workspace_id": "0123456789abcdef0123456789abcdef",
+  "revision": 1,
+  "patch": {"priority": "Preserve both endings even if publication waits."}
+}
+```
+
+The preview contains a hypothetical view and a `preview` object. Keep the saved revision. To adopt, send that object unchanged with `action: "adopt"`, the original workspace, current revision and a new operation ID. A changed base requires a new preview. Discard locally or request `discard` to reread the saved view.
+
+For temporary work pass `temporary: true` on creation, then round-trip `inline` in place of a workspace ID. Keep the original inline state through previews. Temporary sessions cannot enable or run experiments. The MCP client can use a temporary session, but repeating the state may cost substantial context.
+
+## Operation directory
+
+| Operation | Inputs in addition to identity and revision | Effect |
+| --- | --- | --- |
+| `list`, `get` | No input for list. Saved identity or inline state for get. | Workspace summaries or the current view. |
+| `create`, `decide` | `patch` or `text`. An optional initial `graph`. | Create a baseline or apply a substantive decision turn. CLI and Studio can use a provider with `decide`. MCP requires a patch from the host. |
+| `bulk` | `notes` array of 1–128 strings | Import separate notes explicitly. |
+| `import` | `legacy` graph, earlier session or portable document | Create a new workspace. Use the exported document, without the response envelope. |
+| `focus` | `decision_id` | Change the workspace focus. |
+| `canvas`, `board` | For board, the full `board` object containing `nodes` and `edges`. | Retrieve a projection or save an edit. Retain all generated cards and identifiers. |
+| `compare` | Exactly one of `rule` with `facts`, `menu`, `joint` with a graph or workspace, `reasoning` with optional `owners`. | Return `result` without saving. |
+| `preview`, `adopt`, `discard` | A patch to preview, the returned preview to adopt, or no change to discard. | Evaluate a hypothetical. Only adoption saves. |
+| `correct`, `withdraw` | `patch.facts` or `patch.withdraw` with stable IDs | Replace or withdraw the effective evidence. |
+| `prioritize`, `commit` | `patch.priority` or `patch.commitment` | Record the owner's stated choice. |
+| `undo` | No additional inputs | Append a reversal of the latest reversible change. |
+| `inspect` | `inspect` with relative `file`, inclusive `first` and `last` | Return a bounded source excerpt and digest under an authorized root. |
+| `settings` | Local CLI or private Studio only. Supply the complete `settings` object. | Replace local policy, project root and optional runner settings. |
+| `policy` | `policy` with both `enabled` and `require_approval` booleans | Set experiment switches. Cannot authorize a root or enable a configured container runner. |
+| `experiment` | `experiment` containing purpose, outcomes, expected cost, linked fact IDs and input | Submit a proposal. May execute immediately under the current policy. |
+| `approve`, `cancel`, `import_result` | `job_id` and, for result import, `observation` | Approve the reviewed input, cancel a job or attach an external observation for review. |
+| `compile` | `target` of `short`, `explanation`, `agent` or `portable` | Return a `document` from the current record. |
+
+## Modeling
+
+Use `intent` of `advise`, `challenge` or `investigate`. Set `max_words` from 1 to 10,000 to override the short response budget. The conversational CLI reads a single brief from its arguments or a multiline brief from stdin with `prospector decide -`. The JSON interface is preferable for retryable writes.
+
+Omitted patch fields preserve the current value subject to invalidation. Provided arrays replace earlier ones except facts, which update by ID. Keep fact IDs stable across corrections. Include the quote, source, scope, units and quality. A measured point, an estimate and a guaranteed bound are distinct. The [audio](../examples/decisions/audio.json), [city](../examples/decisions/city.json) and [study](../examples/decisions/study.json) examples include complete inputs, checks and conditional recommendations.
+
+Each contingency supplies a `when` map covering every check exactly once. The values are check statuses. Duplicate conditions fail. A matched condition can propose a replacement and a next test. It cannot change a commitment. No match leaves the advice subject to review.
+
+See [action selection](REASONING.md), [calculations](CALCULATIONS.md), [cost tables](MENU.md) and [experiments](EXPERIMENT_LIFECYCLE.md). The language model can propose a model and natural-language interpretations. The deterministic results cover the submitted model. Inspect omitted constraints and unsupported relationships before promising feasibility.
+
+## Retries and errors
+
+Retry a lost acknowledgement with the same payload and operation ID. The last 32 receipts per workspace detect retries and conflicting token reuse. A replay returns the current view with `replayed: true`. Use the returned revision. Multiple revisions can elapse during an experiment. Never resubmit an experiment with a fresh ID until its saved status is understood.
+
+A stale write reports `code: "stale"` and `current_revision`. Read, reconcile and issue a new operation. For `busy`, retry the original request. For `token_conflict`, inspect what was already saved before choosing a new ID. Failed CLI calls return a nonzero exit code and a JSON error. MCP exposes tool errors. Studio maps stale, busy and conflicting retries to HTTP 409.
+
+Studio retains history for its Changes view. MCP omits full version lists, unrelated facts, private settings and raw runner logs. Use explicit compilation for a handoff. Raw container logs are available locally through the CLI. Inspect those logs before sharing.
+
+For a calculation derived from a graph, [check all resource limits on the same assignment](JOINT.md). For an ordinary additive table see [table intake](MENU_INTAKE.md) and [the menu format](MENU.md). [Arithmetic and interval checks](CALCULATIONS.md) bind to evidence IDs so an edit or withdrawal can change the verdict. A response may include `verification_note` when numerical advice has no replayable calculation. Only the covered check results can substantiate a quantitative guarantee.
+
+When alternatives have different requirements, set `patch.primary_check` to the check ID that tests the current promise. This controls which calculation leads a short reply or scenario comparison. All checks remain active. An empty string restores automatic ordering, which favors changed verdicts and tight margins. The projected `leading_check` identifies the first check in that order.

@@ -1,5 +1,24 @@
 # Prospector Engineering & Product Plan
 
+## General-purpose decision workflow
+
+The current build extends the original roadmap below. The [decision guide](DECISIONS.md) describes the user experience. [ADR 0003](adr/0003-private-decisions.md) records the architecture.
+
+| Phase | Work | Evidence to retain |
+| --- | --- | --- |
+| 1 | Evaluation foundation | Frozen briefs, correction controls, independent calculations and blind grading |
+| 2 | Shared workspaces | Cross-process resume, atomic failure, stale writes and retry tests |
+| 3 | Conversation | Outcome selection, decision loss, investigation and open versus settled owner choices |
+| 4 | Verification | One assignment per reported total, 432 resource profiles and 987 limit interventions |
+| 5 | Revisions | City, audio and research cases through correction, preview, adoption and undo |
+| 6 | Experiments | Default-off execution, approval, cancellation, budgets, stale inputs and unavailable runtime |
+| 7 | Studio and chat | Desktop and mobile browser journeys, plus Codex, Claude Code and Pi using the same workspaces |
+| 8 | Handoff | Replays, import, compatibility and independent continuation |
+
+Use the [verification record](VERIFICATION.md) to distinguish tested paths from release gates. Keep the classic entry points available. The [five-condition comparison](../benchmarks/grill_me_eval/v3/README.md) requires fresh owner tasks before drawing conclusions about switching tools.
+
+## Original roadmap
+
 This plan turns the 140-paper research synthesis (`research/LITERATURE_SYNTHESIS.md`) and locked architectural ADRs (`docs/adr/0001-visual-ui-stack.md`, `docs/adr/0002-neurosymbolic-backend-ecosystem.md`) into an incremental, dogfoodable build sequence for a **small, portable, open-source single-binary tool**.
 
 ---

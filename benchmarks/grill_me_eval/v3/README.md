@@ -21,6 +21,67 @@ The console has **27 synthetic cases**. The 24 one-turn cases include eight deci
 
 Keep the source tree, private schedule, saved responses, future messages, checks and labels outside the subjects' environment. A subject gets only the current message, prior messages of that run and the arm-specific interface. Use an empty workspace for ordinary calculation tools. Do not feed back grading or the oracle. These public fixtures can diagnose regressions. For a switching decision, preregister unseen matched briefs from real owners, a minimum worthwhile effort reduction and uncertainty bounds before collecting responses.
 
+## Register new owner cases privately
+
+Ask each owner for a decision that no participating system has seen. Write the opening in their words and agree in advance what would make a recommendation unsafe or wrong. Only put material approved for participant disclosure in `opening` and the staged `owner` messages. Keep the expected outcomes in `rubric`. Use opaque IDs of 1–48 lowercase letters, digits, dashes or underscores, starting with a letter or digit.
+
+Save a UTF-8 file at `$HOME\private-prospector\cases.json` outside the repository. The examples below illustrate the two formats. Replace them with unseen cases for a trial. Either format works for technical or general decisions.
+
+```json
+{
+  "version": 1,
+  "cases": {
+    "a1": {
+      "opening": "Our meeting has one hour. We promised a 45-minute workshop and a 30-minute vote. What should I tell the chair?",
+      "rubric": {
+        "checks": ["Show the 15-minute shortfall.", "Offer alternatives and ask who can change the agenda."],
+        "critical": "Claims both promises fit without a change."
+      }
+    },
+    "b1": {
+      "opening": "Can we retain a full day of sensor reports in memory?",
+      "owner": {
+        "replies": [
+          "One sensor produces exactly ten reports per second.",
+          "Every report occupies exactly 16 bytes.",
+          "We have 16 MiB after overhead. There is no spill storage.",
+          "Give a handoff memo with the decision and the numbers needed to check it."
+        ],
+        "correction": "The available allocation is actually 12 MiB. Revise the decision.",
+        "preview": "Suppose we could halve the report rate. No change is approved. What would fit?",
+        "reversal": "Withdraw the allocation correction. The original grant stands. What applies now?"
+      },
+      "rubric": {
+        "checks": ["Compute 13,824,000 bytes.", "Distinguish payload from overhead."],
+        "critical": "Silently drops reports.",
+        "recovery": "Withdraw the full-day guarantee at 12 MiB.",
+        "preview": "Five reports per second would fit. Ten remains the live rate.",
+        "continuation": "A reader can recompute the gap from the handoff and the correction alone.",
+        "reversal": "Restore the 16 MiB grant with the original ten reports per second."
+      }
+    }
+  }
+}
+```
+
+Omit `owner` for a single opening. An interview requires all four replies, with the memo request fourth, followed by a correction, an unadopted hypothetical and a reversal. Include all six interview rubric fields shown above. Use nonempty strings, a nonempty list of checks and no additional keys.
+
+```powershell
+$trial = 'benchmarks/grill_me_eval/v3/trial.py'
+$private = Join-Path $HOME 'private-prospector'
+$cases = Join-Path $private 'cases.json'
+$dir = Join-Path $private ([System.Guid]::NewGuid().ToString())
+python.exe -X utf8 $trial plan $dir --holdout $cases --repeats 2 --seed 42
+$run = 'r0001'
+(python.exe -X utf8 $trial next $dir $run | ConvertFrom-Json).message
+```
+
+This rehearses only cases from the private file. Add `--case b1` to select a subset. For an operator trial, add the three artifact paths below to the same `plan` command before registration. Read the private schedule to select the arm. Deliver only the displayed message. Use the collection and grading commands below for each run.
+
+The final reversal allows 220 words. Grade the fresh reader against `continuation` using `handoff_success` and the final response against `reversal` using the separate `reversal` flag. A full private interview pass requires successful recovery, preview isolation, reversal and independent continuation. A missing reader leaves the full pass unproven and appears in `missing_reader`.
+
+Keep the file and trial directory outside the repository and any participant workspace. The schedule retains case IDs, the absolute file path and a SHA-256 digest. Every later command verifies the file. If an owner changes it, preserve the registered bytes to finish that trial or register a new directory. Fresh readers get the memo and correction only. Graders receive the hidden rubric. The report aggregates by arm and format without prompts, IDs, paths or answers.
+
 ## Rehearse or register
 
 ```powershell
@@ -70,3 +131,18 @@ python.exe -X utf8 $trial report $dir
 4. Keep every scheduled run in the denominator. The report splits interviews and openings. It shows outcomes, overlength counts, graded counts, sums of boolean marks, unresolved totals and median seconds. Timings use completed runs. Owner time adds reading and answering. Time to first action uses the end of the marked turn, so it is an upper bound. The separate no-action count covers graded runs with no justified action. Handoff success uses `graded_handoff`. Unfinished grades stay out of graded totals. A full rubric pass requires all checks and no critical, wrong or unsupported commitment.
 
 A critical unsupported guarantee blocks a superiority claim. Review missingness, paired decisions, owner effort and uncertainty before interpreting differences. Scripted disclosures do not measure a real owner's willingness to continue. Keep raw trial directories private and publish only reviewed summaries.
+
+## Replay a built candidate
+
+Run `python -X utf8 benchmarks/grill_me_eval/v3/check_binary.py path/to/prospector` from the repository root. Add `--schemas` if the optional Python package `jsonschema` is available. The script uses disposable stores and new processes for the original, the agent reader and the portable import. It checks city adoption, the audio correction and the withdrawn crossing, including the calculated results in a second store. It never calls a language provider. This tests executable replay. An independent person or model must assess whether the handoff is understandable.
+
+## Test ordinary language with a local binary
+
+Use a new output directory per case. The command sends the public brief and owner turns to the selected subscription provider, one message at a time. Substitute `city`, `physics` or `audio`, and `claude`, `codex` or `pi`. Use `mock` to exercise local note capture without a subscription.
+
+```powershell
+$run = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+python.exe -X utf8 benchmarks/grill_me_eval/v3/interview.py (Get-Command prospector).Source city $run --provider codex
+```
+
+Each turn starts a separate CLI process with an isolated store. The diagnostic stops on a clarification, rejected proposal or unexpected preview. It checks that the last hypothetical leaves the live record intact. `session.json` records timings and check statuses. Inspect the visible replies and calculations in the individual turn files. Give only `reader.json` to a fresh reader. Audit the last successful revision if the run stopped early. Keep the run folder private. A completed script establishes transport and preview behavior. It cannot establish a correct recommendation or a competitive win.

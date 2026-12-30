@@ -5,6 +5,7 @@ use prospector_core::decisions::{Check, Decision, Fact, Patch, validate_id};
 mod canvas;
 pub(crate) mod chat;
 mod handoff;
+mod portable;
 mod protocol;
 pub(crate) use protocol::{compact, parse, tool, trim_logs};
 mod research;
@@ -94,6 +95,7 @@ struct Request {
     job_id: Option<String>,
     inspect: Option<research::Inspect>,
     observation: Option<crate::experiments::Observation>,
+    legacy: Option<Value>,
     notes: Vec<String>,
     board: Option<canvas::Board>,
 }
@@ -101,7 +103,7 @@ struct Request {
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <decide|get|list|create|canvas|board|bulk|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <decide|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
         );
         return ExitCode::SUCCESS;
     }
@@ -163,6 +165,13 @@ fn view(
                     .any(|k| history.evidence.get(k).is_some_and(|v| v.len() > 1)))
     });
     let answer = history.answer(focus, limit.unwrap_or(if correction { 220 } else { 150 }))?;
+    let experiments = research::book(state)?;
+    let mut experiment_view = json!(&experiments);
+    if let Some(jobs) = experiment_view["jobs"].as_array_mut() {
+        for (item, job) in jobs.iter_mut().zip(&experiments.jobs) {
+            item["limitations"] = json!(job.method().limitations());
+        }
+    }
     let mut out = json!({
         "version":history.version,"workspace_id":history.workspace_id,"revision":state.revision,"focus":focus,
         "decision":decision,"answer":answer,"verification_note":decision.verification_note(),
@@ -172,7 +181,7 @@ fn view(
         "decisions":history.current().collect::<Vec<_>>(),
         "facts":history.facts().collect::<Vec<_>>(),
         "changes":history.changes,"replayed":replayed,"undo":history.undo_target(),
-        "experiments":research::book(state)?
+        "experiments":experiment_view
     });
     if temporary {
         out["inline"] = json!(state);
@@ -269,6 +278,7 @@ fn validate_action(req: &Request) -> Result<()> {
         || (req.observation.is_some() && op != "import_result")
         || (req.inspect.is_some() && op != "inspect")
         || (req.job_id.is_some() && !matches!(op, "approve" | "cancel" | "import_result"))
+        || (req.legacy.is_some() && op != "import")
         || (!req.notes.is_empty() && op != "bulk")
         || (req.preview.is_some() && !matches!(op, "adopt" | "discard"))
         || (req.graph.is_some() && !matches!(op, "create" | "decide" | "compare"))
@@ -350,6 +360,20 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
             }
             return view(&state, req.decision_id.as_deref(), false, true, limit);
         }
+    }
+    if req.action == "import" {
+        if !fresh || temporary || req.revision.unwrap_or_default() != 0 {
+            return Err(
+                "Import opens a new private workspace. Omit workspace_id and revision.".into(),
+            );
+        }
+        let imported = portable::import(
+            req.legacy
+                .take()
+                .ok_or("Supply a graph, session or portable document in legacy.")?,
+        )?;
+        let saved = store.create(imported, &req.operation_id, &body)?;
+        return view(&saved.state, None, false, saved.replayed, limit);
     }
     let state = if fresh {
         if req.revision.unwrap_or_default() != 0

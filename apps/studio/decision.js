@@ -366,6 +366,20 @@ function bulkImport() {
   };
   $('notes').oninput();
 }
+$('import').onclick = () => $('importFile').click();
+$('importFile').onchange = event => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file || state) return;
+  if ($('temporary').checked && !confirm('Import creates a private workspace on this computer. Continue with a saved copy?')) return;
+  run('Importing a private copy…', async () => {
+    let legacy;
+    try { legacy = JSON.parse(await readText(file)); }
+    catch { return issue('Choose a valid JSON workspace, graph or session file. The original stays unchanged.'); }
+    if (!legacy || Array.isArray(legacy) || typeof legacy !== 'object') return issue('Choose a JSON file containing one workspace, graph or session.');
+    show(await post({action: 'import', legacy}, true));
+  });
+};
 function submitText(event) {
   event.preventDefault();
   const box = state ? $('reply') : $('seed');
@@ -1060,11 +1074,11 @@ function resumePreviews() {
 function compile() {
   modal('Export decision', html`<form id="exportForm">
     <div class="row fields">
-      <label>Format<select id="target" name="target">${options([['short','Short memo'], ['explanation','Full explanation'], ['agent','Agent bundle (JSON)']])}</select></label>
+      <label>Format<select id="target" name="target">${options([['short','Short memo'], ['explanation','Full explanation'], ['agent','Agent bundle (JSON)'], ['portable','Portable workspace (JSON)']])}</select></label>
       <label id="wordLimit">Maximum words<input name="max_words" type="number" min="1" max="10000" step="1" value="220"></label>
       <button class="primary" id="generate">Generate</button>
-    </div></form><div id="document"></div>`);
-  const limits = {short: '220', explanation: '', agent: ''};
+    </div><p class="muted" id="portableHint" hidden>Includes every decision, previous revisions and quoted evidence. Review before sharing. Use Import workspace to open a private copy.</p></form><div id="document"></div>`);
+  const limits = {short: '220', explanation: '', agent: '', portable: ''};
   let format = $('target').value;
   const words = $('wordLimit').querySelector('input');
   words.placeholder = 'No limit';
@@ -1072,7 +1086,8 @@ function compile() {
     limits[format] = words.value;
     format = $('target').value;
     words.value = limits[format];
-    $('wordLimit').hidden = format === 'agent';
+    $('portableHint').hidden = format !== 'portable';
+    $('wordLimit').hidden = ['agent', 'portable'].includes(format);
     words.disabled = $('wordLimit').hidden;
     $('document').replaceChildren();
   };
@@ -1080,7 +1095,7 @@ function compile() {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     const target = data.get('target');
-    const structured = target === 'agent';
+    const structured = ['agent', 'portable'].includes(target);
     const fields = !structured && data.get('max_words') ? {max_words: Number(data.get('max_words'))} : {};
     run('Preparing handoff…', async () => {
       const result = await post({action: 'compile', ...context(), decision_id: state.focus, revision: state.revision, target, ...fields});
@@ -1320,6 +1335,10 @@ function jobsView() {
       html`<p>${c.text}</p><p class="muted">${c.reason}</p>${s.enabled ? html`<button class="link" data-plan="${c.id}">Plan experiment</button>` : ''}`)}
     <p class="muted">${state.inline ? 'Experiments need a saved workspace.' : !s.enabled ? 'Experiments are off. Enable them in Settings.' :
       s.require_approval ? 'New proposals wait for your approval.' : 'New proposals run immediately.'}</p>
+    ${state.experiments?.archived?.length ? html`<details><summary>Imported experiments · ${state.experiments.archived.length} unverified</summary>
+      <p>Historical reports only. Check the original inputs before relying on these results.</p>
+      ${state.experiments.archived.map(report => html`<details><summary>${report.purpose} · ${pretty(report.reported_status)}</summary>${code(report)}</details>`)}
+    </details>` : ''}
     ${[...jobs()].reverse().map(job => {
       const output = job.result || job.late_result;
       const model = output?.backend === 'numerical' ? output.value : null;
