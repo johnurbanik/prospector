@@ -1482,9 +1482,11 @@ fn reload_from_disk(shared: &Shared) {
     }
 }
 
-struct MutationGuard<'a> {
+struct MutationGuard<'a, F = StateFileLock> {
+    // Rust drops fields in declaration order. Release the OS lock before
+    // waking the next local writer, or its nonblocking lock can fail Busy.
+    _file: F,
     _mutex: MutexGuard<'a, ()>,
-    _file: StateFileLock,
 }
 
 /// THE single critical section (P0/P1-1): in-process mutex + cross-
@@ -1495,7 +1497,7 @@ fn lock_workspace(shared: &Shared) -> Result<MutationGuard<'_>, String> {
     let mutex = shared.mutation_lock.lock().map_err(|_| "workspace lock poisoned".to_string())?;
     let file = StateFileLock::for_shared(shared)?;
     reload_from_disk(shared);
-    Ok(MutationGuard { _mutex: mutex, _file: file })
+    Ok(MutationGuard { _file: file, _mutex: mutex })
 }
 
 /// Rate-window check (pure core of the proposal rate limiter): prune
