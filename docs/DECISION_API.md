@@ -2,6 +2,20 @@
 
 Use `prospector decision ACTION --json FILE`, call the `prospect_decision` tool on `prospector mcp`, or send a same-origin JSON POST from private Studio to `/api/decision`. The CLI also reads `-` from stdin. The CLI inserts the action and rejects a conflicting one. Other transports require `action`. Version 1 is the default. Duplicate JSON keys and unknown request fields fail.
 
+## Choose the reply size
+
+Use `"response_format":"turn"` on a decision request for a short reply suitable for an ongoing conversation. Omit it or choose `"full"` for the usual v1 response on that transport. For example, after a save you can ask for a short reminder.
+
+```json
+{"action":"get","workspace_id":"0123456789abcdef0123456789abcdef","response_format":"turn"}
+```
+
+- A projected view is marked `response_format: "turn"`. Read `answer` together with `verification_note`, `decision.status` and `decision.stale`. It retains the next action, commitment, check summaries and limitations, references to the focused facts, and the latest change. The detailed model and historical versions stay in the workspace.
+- Each check in `decision.results` lists `assumption_ids`, zero-based indices into the shared `decision.assumptions` array in that reply. Look them up before interpreting a verdict. A fact reference identifies the effective revision. A withdrawn reference also includes `withdrawn: true`.
+- Before changing a model or reviewing a pending experiment, request `get` without the projection. Inspect the evidence, conditions and full proposal. Use `compile` for a transferable record. MCP applies its usual focus and log filters even for a full reply.
+- A preview token and a temporary session's `inline` value always travel intact. Either may be large. Operations returning other result types, such as `compile` and `compare`, keep their normal format.
+- Changing the format on a retry keeps the operation identity. An invalid format fails before any action runs.
+
 ## Save, preview and resume
 
 A first write needs a globally unique `operation_id`. Use a UUID or another unique token of 1–256 bytes. A saved edit also requires `workspace_id` and the exact latest `revision`. A decision ID is stable within the workspace. The first defaults to `main`. Subsequent calls default to the workspace's focus.

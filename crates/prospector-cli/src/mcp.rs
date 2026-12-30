@@ -171,7 +171,9 @@ impl McpServer {
                 }
                 match crate::decision_service::dispatch(args) {
                     Ok(mut v)=>{
-                        crate::decision_service::compact(&mut v);
+                        if v.get("response_format").is_none() {
+                            crate::decision_service::compact(&mut v);
+                        }
                         // Returning both representations lets hosts choose their
                         // normal MCP path. Both include revision and identity.
                         let text=v.to_string();

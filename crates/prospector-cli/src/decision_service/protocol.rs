@@ -173,6 +173,144 @@ pub(crate) fn compact(reply: &mut Value) {
     }
 }
 
+fn project(v: &mut Value, keys: &[&str]) {
+    if let Some(map) = v.as_object_mut() {
+        map.retain(|k, _| keys.contains(&k.as_str()));
+    }
+}
+
+/// Only project decision views. Never trim handoffs, comparison operations,
+/// preview tokens or the opaque state used by temporary clients.
+pub(super) fn turn(mut reply: Value) -> Value {
+    if !reply.get("decision").is_some_and(Value::is_object) {
+        return reply;
+    }
+    compact(&mut reply);
+    let fields = reply.as_object_mut().expect("decision view");
+    fields.insert("response_format".into(), json!("turn"));
+    fields.remove("decisions");
+    fields.remove("undo");
+    if let Some(facts) = fields.get_mut("facts").and_then(Value::as_array_mut) {
+        for fact in facts {
+            if let Some(f) = fact.as_object_mut() {
+                f.retain(|k, v| {
+                    matches!(k.as_str(), "id" | "revision")
+                        || (k == "withdrawn" && v.as_bool() == Some(true))
+                });
+            }
+        }
+    }
+    // The answer applies precedence between stored prose, verified results
+    // and stale advice. Do not expose superseded recommendation text.
+    if let Some(decision) = fields.get_mut("decision") {
+        project(
+            decision,
+            &[
+                "id",
+                "revision",
+                "status",
+                "stale",
+                "priority",
+                "commitment",
+                "next_test",
+                "selection",
+                "results",
+                "comparison",
+                "witness",
+                "depends_on",
+                "claim_results",
+                "outcomes",
+            ],
+        );
+        if let Some(selection) = decision.get_mut("selection").and_then(Value::as_object_mut) {
+            selection.remove("assessment");
+        }
+        if let Some(outcomes) = decision.get_mut("outcomes").and_then(Value::as_array_mut) {
+            for entry in outcomes {
+                project(entry, &["claim_id", "revision", "verdict"]);
+            }
+        }
+        if let Some(checks) = decision.get_mut("results").and_then(Value::as_array_mut) {
+            // Several checks often use the same premises. Share their text
+            // once while retaining exact membership and order for each check.
+            let mut premises = Vec::new();
+            let mut ids = std::collections::BTreeMap::new();
+            for check in checks {
+                project(
+                    check,
+                    &["id", "status", "summary", "limitations", "assumptions"],
+                );
+                if let Some(c) = check.as_object_mut()
+                    && let Some(Value::Array(items)) = c.remove("assumptions")
+                {
+                    let indices = items
+                        .into_iter()
+                        .map(|item| {
+                            let key = item.as_str().expect("serialized assumption").to_owned();
+                            let id = ids.entry(key).or_insert_with(|| {
+                                premises.push(item);
+                                premises.len() - 1
+                            });
+                            json!(*id)
+                        })
+                        .collect();
+                    c.insert("assumption_ids".into(), Value::Array(indices));
+                }
+            }
+            if !premises.is_empty() {
+                decision["assumptions"] = Value::Array(premises);
+            }
+        }
+        if let Some(report) = decision.get_mut("comparison") {
+            project(report, &["summary", "target", "examined"]);
+        }
+        if let Some(report) = decision.get_mut("witness") {
+            project(
+                report,
+                &[
+                    "status",
+                    "claim",
+                    "border_id",
+                    "passing_ceiling",
+                    "nearest_failing_ceiling",
+                    "reasons",
+                ],
+            );
+        }
+    }
+    if let Some(book) = fields.get_mut("experiments").and_then(Value::as_object_mut) {
+        if let Some(archived) = book
+            .remove("archived")
+            .and_then(|x| x.as_array().map(Vec::len))
+        {
+            book.insert("archived_count".into(), json!(archived));
+        }
+        if let Some(jobs) = book.get_mut("jobs").and_then(Value::as_array_mut) {
+            for job in jobs {
+                project(
+                    job,
+                    &[
+                        "id",
+                        "revision",
+                        "status",
+                        "limitations",
+                        "reason",
+                        "parent_id",
+                        "result",
+                    ],
+                );
+                if let Some(value) = job
+                    .pointer_mut("/result/value")
+                    .and_then(Value::as_object_mut)
+                {
+                    value.remove("points");
+                }
+            }
+        }
+    }
+    reply
+}
+
 pub(crate) fn tool() -> Value {
     json!({
         "name":"prospect_decision",
@@ -181,6 +319,7 @@ pub(crate) fn tool() -> Value {
             "type":"object","required":["action"],"additionalProperties":false,
             "properties":{
                 "version":{"type":"integer","enum":[1]},
+                "response_format":{"type":"string","enum":["turn","full"],"description":"Use turn for concise decision updates. Omit on get for evidence, models or proposal review."},
                 "action":{"type":"string","enum":["decide","create","canvas","board","bulk","import","import_result","get","list","focus","compare","correct","withdraw","prioritize","commit","preview","adopt","discard","undo","compile","inspect","policy","experiment","approve","cancel"]},
                 "policy":{"type":"object","description":"Only on the owner's explicit request. Controls numerical experiments and never grants local file or container access.","additionalProperties":false,"required":["enabled","require_approval"],"properties":{"enabled":{"type":"boolean"},"require_approval":{"type":"boolean"}}},
                 "operation_id":{"type":"string","description":"Unique per logical write, such as a UUID."},

@@ -297,7 +297,21 @@ fn validate_action(req: &Request) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn dispatch(body: Value) -> Result<Value> {
+pub(crate) fn dispatch(mut body: Value) -> Result<Value> {
+    // Projection is a transport preference, never part of a mutation. A
+    // caller can recover a lost response via another client or format.
+    let format = body
+        .as_object_mut()
+        .and_then(|v| v.remove("response_format"));
+    match format {
+        None => execute(body),
+        Some(v) if v == "full" => execute(body),
+        Some(v) if v == "turn" => execute(body).map(protocol::turn),
+        _ => Err("Choose turn or full for response_format.".into()),
+    }
+}
+
+fn execute(body: Value) -> Result<Value> {
     let mut req: Request = serde_json::from_value(body.clone())?;
     if req.version.is_some_and(|v| v != 1) {
         return Err(StoreError::UnsupportedVersion.into());
