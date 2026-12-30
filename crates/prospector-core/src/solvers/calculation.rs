@@ -47,6 +47,10 @@ pub enum Expr {
     Min(Vec<Expr>),
     Max(Vec<Expr>),
     Floor(Box<Expr>),
+    /// Structural, dimensionless coefficient. Valid only in a product
+    /// with evidence or as the divisor of an evidence-backed expression.
+    #[serde(untagged)]
+    Factor(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -123,6 +127,7 @@ impl Rule {
                         }
                         Expr::Sub(xs) | Expr::Div(xs) => stack.extend(xs.iter()),
                         Expr::Floor(x) => stack.push(x),
+                        Expr::Factor(_) => {}
                     }
                 }
             }
@@ -456,22 +461,45 @@ impl Quantity {
 
 type Values = BTreeMap<String, Quantity>;
 
+struct Work {
+    remaining: usize,
+    factors: BTreeSet<u32>,
+}
+
 impl Expr {
-    fn eval(&self, values: &Values, depth: usize, remaining: &mut usize) -> Check<Quantity> {
-        if depth > 24 || *remaining == 0 {
+    fn eval(
+        &self,
+        values: &Values,
+        depth: usize,
+        work: &mut Work,
+        coefficient: bool,
+    ) -> Check<Quantity> {
+        if depth > 24 || work.remaining == 0 {
             return Err("Comparison exceeds 24 levels or 256 nodes.".into());
         }
-        *remaining -= 1;
-        let mut child = |x: &Expr| x.eval(values, depth + 1, remaining);
+        work.remaining -= 1;
+        let mut child = |x: &Expr, scale| x.eval(values, depth + 1, work, scale);
         match self {
+            Self::Factor(n) => {
+                if *n == 0 || !coefficient {
+                    return Err("Use a fact for a measurement or limit. Only positive integer multipliers and divisors may be bare numbers.".into());
+                }
+                work.factors.insert(*n);
+                let exact = Number::new(i128::from(*n), 1)?;
+                Ok(Quantity {
+                    low: exact,
+                    high: exact,
+                    unit: Unit::default(),
+                })
+            }
             Self::Fact(id) => values
                 .get(id)
                 .cloned()
                 .ok_or_else(|| format!("Missing {id:?}.")),
-            Self::Sub(xs) => child(&xs[0])?.minus(child(&xs[1])?),
-            Self::Div(xs) => child(&xs[0])?.product(child(&xs[1])?, true),
+            Self::Sub(xs) => child(&xs[0], false)?.minus(child(&xs[1], false)?),
+            Self::Div(xs) => child(&xs[0], false)?.product(child(&xs[1], true)?, true),
             Self::Floor(x) => {
-                let q = child(x)?;
+                let q = child(x, false)?;
                 Ok(Quantity {
                     low: q.low.floor(),
                     high: q.high.floor(),
@@ -480,9 +508,11 @@ impl Expr {
             }
             Self::Add(xs) | Self::Mul(xs) | Self::Min(xs) | Self::Max(xs) => {
                 let (head, rest) = xs.split_first().ok_or("An expression has no operands.")?;
-                let mut acc = child(head)?;
+                let scale = matches!(self, Self::Mul(_))
+                    && xs.iter().any(|x| !matches!(x, Self::Factor(_)));
+                let mut acc = child(head, scale)?;
                 for x in rest {
-                    let rhs = child(x)?;
+                    let rhs = child(x, scale)?;
                     if matches!(self, Self::Mul(_)) {
                         acc = acc.product(rhs, false)?;
                         continue;
@@ -513,9 +543,23 @@ fn compare(
         out.summary = out.limitations.join(" ");
         return Ok(());
     }
-    let mut remaining = 256;
-    let a = left.eval(values, 1, &mut remaining)?;
-    let b = right.eval(values, 1, &mut remaining)?;
+    let mut work = Work {
+        remaining: 256,
+        factors: BTreeSet::new(),
+    };
+    let a = left.eval(values, 1, &mut work, false)?;
+    let b = right.eval(values, 1, &mut work, false)?;
+    if !work.factors.is_empty() {
+        let numbers = work
+            .factors
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let note = format!("The calculation assumes fixed dimensionless factors ({numbers}).");
+        out.assumptions.push(note.clone());
+        out.limitations.push(note);
+    }
     a.same_unit(&b)?;
     if a.unit.is_storage() && [a.low, a.high, b.low, b.high].iter().any(|n| n.d != 1) {
         return Err("Storage comparisons require whole bytes.".into());
@@ -1037,6 +1081,64 @@ mod tests {
 
     fn check(left: Expr, op: Op, right: Expr) -> Rule {
         Rule::Compare { left, op, right }
+    }
+
+    #[test]
+    fn fixed_factors_are_conditional_and_preserve_the_live_inputs() {
+        let subtotal = Expr::Sub(Box::new([
+            fact("total"),
+            Expr::Mul(vec![fact("gap"), Expr::Factor(6)]),
+        ]));
+        let rule = check(
+            Expr::Div(Box::new([subtotal, Expr::Factor(7)])),
+            Op::Ge,
+            fact("minimum"),
+        );
+        assert_eq!(rule.references(), ["gap", "minimum", "total"]);
+        let mut facts = BTreeMap::from([
+            ("total".into(), exact(234.0, "min")),
+            ("gap".into(), exact(4.0, "min")),
+            ("minimum".into(), input(30.0, "min", "hard_bound")),
+        ]);
+        let result = compute(&rule, &facts);
+        assert_eq!(result.status, Status::Met);
+        assert_eq!(result.detail["margin"], 0.);
+        assert!(
+            result
+                .summary
+                .contains("fixed dimensionless factors (6, 7)")
+        );
+        facts.insert("total".into(), exact(220.0, "min"));
+        assert_eq!(compute(&rule, &facts).status, Status::Failed);
+        facts.insert("gap".into(), input(4.0, "min", "point"));
+        assert_eq!(compute(&rule, &facts).status, Status::Unresolved);
+        facts.remove("gap");
+        assert_eq!(compute(&rule, &facts).status, Status::Unresolved);
+    }
+
+    #[test]
+    fn integers_cannot_substitute_for_measurements_limits_or_unpriced_terms() {
+        let facts = BTreeMap::from([
+            ("visit".into(), exact(10.0, "min")),
+            ("block".into(), exact(96.0, "min")),
+        ]);
+        let compare = |left| compute(&check(left, Op::Le, fact("block")), &facts);
+        let n = Expr::Factor(10);
+        let result = compare(Expr::Mul(vec![n.clone(), fact("visit")]));
+        assert_eq!(result.status, Status::Failed);
+        assert_eq!(result.detail["gap"], 240.);
+        assert!(result.summary.contains("fixed dimensionless factors (10)"));
+        for expr in [
+            n.clone(),
+            Expr::Add(vec![fact("visit"), n.clone()]),
+            Expr::Mul(vec![n.clone(), n.clone()]),
+            Expr::Mul(vec![Expr::Factor(0), fact("visit")]),
+            Expr::Div(Box::new([n.clone(), fact("visit")])),
+            Expr::Floor(Box::new(n.clone())),
+            Expr::Min(vec![fact("visit"), n]),
+        ] {
+            assert_eq!(compare(expr).status, Status::Unsupported);
+        }
     }
 
     #[test]

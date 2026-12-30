@@ -219,8 +219,6 @@ function show(result) {
   $('detail').innerHTML = evidenceSummary(d);
   const ask = d.selection?.action;
   const asking = !state.clarification && ask?.kind === 'ask' && !d.selection.stop;
-  if (asking || state.clarification) $('followInfo').after($('detail'));
-  else $('follow').before($('detail'));
   $('question').textContent = state.clarification || (asking ? ask.text : '') || 'Continue the decision';
   const outcomes = asking ? ask.outcomes || [] : [];
   $('outcomes').innerHTML = outcomes.length ? html`
@@ -562,11 +560,12 @@ function choicesView(d) {
 function historyView() {
   const current = state.versions?.[state.focus] || [state.decision];
   const previous = current.at(-2);
+  const check = changedCheck(previous, state.decision, state.leading_check);
   return html`${pendingPreviews ? html`<button data-resume>Review unsaved previews</button>` : ''}
     <h3>${nameOf(state.focus)}</h3>
     <dl class="changes">
-      ${previous ? detail('Previous · r' + previous.revision, conclusion(previous)) : ''}
-      ${detail('Current · r' + state.decision.revision, conclusion(state.decision))}
+      ${previous ? detail('Previous · r' + previous.revision, conclusion(previous, check)) : ''}
+      ${detail('Current · r' + state.decision.revision, conclusion(state.decision, check))}
     </dl>
     ${state.undo ? html`<button class="link" data-undo>Undo revision ${state.undo.revision}</button>` : ''}
     ${[...state.changes].reverse().map(c => html`<div class="entry">
@@ -586,20 +585,39 @@ function historyView() {
           const versions = state.versions?.[id] || [];
           const old = versions.findLast(d => d.revision < c.revision);
           const changed = versions.find(d => d.revision === c.revision);
+          const result = changedCheck(old, changed, changed?.primary_check);
           return html`<section class="entry">
             ${decisionById(id) ? html`<button class="link" data-decision="${id}">${nameOf(id)}</button>` : html`<p>${changed?.objective || id}</p>`}
-            ${old ? html`<p><b>Before</b> · ${conclusion(old)}</p>` : ''}
-            ${changed ? html`<p><b>After</b> · ${conclusion(changed)}</p>` : ''}</section>`;
+            ${old ? html`<p><b>Before</b> · ${conclusion(old, result)}</p>` : ''}
+            ${changed ? html`<p><b>After</b> · ${conclusion(changed, result)}</p>` : ''}</section>`;
         })}</details>` : ''}
     </div>`)}`;
 }
-function conclusion(d) {
+// Use the same check for both columns. Prefer a flipped verdict to an
+// unchanged failure on a different alternative.
+function changedCheck(before, after, lead) {
+  if (!before || !after) return lead;
+  const old = new Map((before.results || []).map(r => [r.id, r]));
+  const results = after.results || [];
+  const edits = results.filter(r => {
+    const prior = old.get(r.id);
+    return !prior || prior.status !== r.status || prior.summary !== r.summary;
+  });
+  const flipped = edits.filter(r => old.has(r.id) && old.get(r.id).status !== r.status);
+  const candidates = flipped.length ? flipped : edits;
+  return candidates.find(r => r.id === lead)?.id || candidates[0]?.id ||
+    before.results?.find(r => !results.some(next => next.id === r.id))?.id || lead;
+}
+function conclusion(d, check) {
   if (d.archived) return 'Archived';
   const issue = d.results?.find(r => r.status !== 'met');
+  const result = d.results?.find(r => r.id === check);
   const decision = d.commitment ? `${d.status === 'needs_review' ? 'Needs review' : 'Committed'} · ${d.commitment}` : '';
-  const finding = issue?.summary || d.comparison?.summary || (d.witness && jointSummary(d.witness)) ||
-    d.recommendation || d.results?.[0]?.summary || (d.stale ? 'A fresh assessment is needed.' : '');
-  return [decision, finding].filter(Boolean).join('\n') || 'No conclusion yet.';
+  const advice = !d.stale && (d.comparison?.summary || (d.witness && jointSummary(d.witness)) ||
+    ((!issue || d.active_condition != null) && d.recommendation));
+  const finding = result ? `${result.label} · ${pretty(result.status)}. ${result.summary}` :
+    issue?.summary || (!advice && d.results?.[0]?.summary) || (d.stale ? 'A fresh assessment is needed.' : '');
+  return [decision, advice, finding].filter(Boolean).join('\n') || 'No conclusion yet.';
 }
 function evidenceVersion(f, label) {
   return html`<p>${label} · r${f.revision} · ${f.withdrawn ? 'Withdrawn' : pretty(f.kind)}</p>

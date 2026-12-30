@@ -159,6 +159,11 @@ fn requested_job<'a>(book: &'a Book, req: &Request) -> Result<&'a Job> {
 pub(super) fn job_view(state: &Session, req: &Request, replayed: bool) -> Result<Value> {
     let expected = Book::decode(&state.decisions.experiments)?;
     let job = requested_job(&expected, req)?;
+    if replayed && state.decisions.decision(&job.decision_id).is_none() {
+        // Ownership was checked above. An archived owner has no current
+        // page, so acknowledge the receipt on the live decision.
+        return view(state, None, false, true, req.max_words);
+    }
     projection(state, req, &job.decision_id, replayed)
 }
 
