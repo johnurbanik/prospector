@@ -27,6 +27,8 @@ use prospector_core::models::{
 };
 
 mod brain_miner;
+mod decision_store;
+mod decision_service;
 mod llm_bridge;
 mod mcp;
 mod server;
@@ -385,6 +387,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "decision" => decision_service::command(&args[1..]),
         "session" => session_command(&args[1..]),
         "brain" => brain_command(&args[1..]),
         "mcp" => mcp::run_mcp(),
@@ -480,22 +483,36 @@ pub(crate) fn builtin_domain_packs() -> Vec<DomainPack> {
         .collect()
 }
 
-fn load_state(path: &str) -> Result<ElicitationSessionState, String> {
-    // P0: honor the same cross-process `.lock` as the server so a read
-    // never races another process's atomic rename mid-flight.
-    let _lock = server::StateFileLock::acquire(std::path::Path::new(path));
+fn read_classic_state(path: &str) -> Result<ElicitationSessionState, String> {
     let content = fs::read_to_string(path).map_err(|e| format!("reading state '{path}': {e}"))?;
-    serde_json::from_str::<ElicitationSessionState>(&content).map_err(|e| format!("parsing state '{path}': {e}"))
+    let state: ElicitationSessionState = serde_json::from_str(&content).map_err(|e| format!("parsing state '{path}': {e}"))?;
+    if !state.decisions.is_empty() {
+        return Err("Open managed workspaces via decision get with the workspace ID.".into());
+    }
+    Ok(state)
 }
 
-fn save_state(path: &str, state: &ElicitationSessionState) -> Result<(), String> {
-    // P0: same `.lock` + atomic temp+rename as the server critical
-    // section. Revision was already bumped by apply_turn for steps;
-    // holding the file lock serializes this write against any live
-    // `serve`/`share` process (which reloads disk before its next
-    // revision check, so a CLI bump can never be silently overwritten).
-    let _lock = server::StateFileLock::acquire(std::path::Path::new(path));
-    server::write_session_file(std::path::Path::new(path), state)
+fn load_state(path: &str) -> Result<ElicitationSessionState, String> {
+    let _lock = server::StateFileLock::acquire(std::path::Path::new(path))?;
+    read_classic_state(path)
+}
+
+fn save_state(path: &str, state: &ElicitationSessionState, expected: Option<u64>) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    let _lock = server::StateFileLock::acquire(dest)?;
+    if let Some(revision) = expected {
+        let disk = read_classic_state(path)?;
+        if disk.revision != revision {
+            return Err(format!("Stale session. Reload revision {} and retry.", disk.revision));
+        }
+    } else if dest.is_file()
+        && let Ok(bytes) = fs::read(dest)
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && value.get("decisions").is_some()
+    {
+        return Err("Managed workspace. Use decision commands to update it.".into());
+    }
+    server::write_session_file(dest, state)
 }
 
 /// PR #15: `--answer -` reads the answer from stdin (avoids shell
@@ -1119,7 +1136,7 @@ fn session_init(args: &[String]) -> ExitCode {
     if crate::server::rotate_board_identity_file(std::path::Path::new(&out)).is_none() {
         return fail("could not update the board identity for the new session; the previous board's guest links were left unchanged");
     }
-    if let Err(e) = save_state(&out, &state) { return fail(e); }
+    if let Err(e) = save_state(&out, &state, None) { return fail(e); }
     emit_selection(&state, 0, &out)
 }
 
@@ -1128,6 +1145,7 @@ fn session_step(args: &[String]) -> ExitCode {
     let Some(answer_raw) = flag_value(args, "--answer") else { return fail("missing --answer <text> (or --answer - to read stdin)"); };
     let answer = match resolve_answer_arg(answer_raw) { Ok(a) => a, Err(e) => return fail(e) };
     let mut state = match load_state(&state_path) { Ok(s) => s, Err(e) => return fail(e) };
+    let expected = state.revision;
     // Session-only chip ignores (`--ignore-memory-chip <id>`): applied
     // before the Turn-t prompt is built and persisted in state only;
     // the Brain on disk is never mutated by ignoring a chip.
@@ -1136,7 +1154,8 @@ fn session_step(args: &[String]) -> ExitCode {
     // Already stopped: step is a no-op (no LLM call, no appended turns).
     if state.stopped {
         let out_path = flag_value(args, "--out").unwrap_or_else(|| state_path.clone());
-        if (out_path != state_path || !ignored_now.is_empty()) && let Err(e) = save_state(&out_path, &state) { return fail(e); }
+        if !ignored_now.is_empty() { state.revision = state.revision.saturating_add(1); }
+        if (out_path != state_path || !ignored_now.is_empty()) && let Err(e) = save_state(&out_path, &state, (out_path == state_path).then_some(expected)) { return fail(e); }
         let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
         return emit_selection(&state, turn, &out_path);
     }
@@ -1151,7 +1170,7 @@ fn session_step(args: &[String]) -> ExitCode {
     let _selection = apply_step_core(&mut state, &answer, diff, &StepExtras::default());
     stamp_provider(&mut state, &provider);
     let out_path = flag_value(args, "--out").unwrap_or_else(|| state_path.clone());
-    if let Err(e) = save_state(&out_path, &state) { return fail(e); }
+    if let Err(e) = save_state(&out_path, &state, (out_path == state_path).then_some(expected)) { return fail(e); }
     let turn = state.turn_history.last().map(|t| t.turn).unwrap_or(0);
     emit_selection(&state, turn, &out_path)
 }

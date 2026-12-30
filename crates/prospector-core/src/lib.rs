@@ -2,6 +2,7 @@
 //! and specification compiler engine.
 
 pub mod brain;
+pub mod decisions;
 pub mod compilers;
 pub mod domains;
 pub mod elicitation;

@@ -243,6 +243,9 @@ fn load_workspace_file(path: &std::path::Path) -> Result<(ProspectGraph, Option<
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("reading workspace '{}': {e}", path.display()))?;
     if let Ok(session) = serde_json::from_str::<ElicitationSessionState>(&text) {
+        if !session.decisions.is_empty() {
+            return Err("Managed decision workspaces open through Studio or decision get.".into());
+        }
         let mut session = session;
         ensure_board_populated(&mut session.graph);
         let graph = session.graph.clone();
@@ -254,60 +257,26 @@ fn load_workspace_file(path: &std::path::Path) -> Result<(ProspectGraph, Option<
     Ok((graph, None, None))
 }
 
-/// Cross-process advisory lock on `<state_path>.lock` (PR #15 P0):
-/// shared by every `serve`/`share` server process and by the CLI
-/// `session step`/`finalize` save/load paths, so two processes can
-/// never interleave a read-modify-write of `state.json`. Acquisition
-/// spins briefly, breaks locks stale for >30s (crashed holders), and
-/// times out to unlocked after 10s rather than deadlocking forever
-/// (the in-process mutex still serializes within one process).
+/// The stable sibling survives a crash. Its OS lock does not.
 pub(crate) struct StateFileLock {
-    path: Option<PathBuf>,
+    _file: Option<std::fs::File>,
 }
 
 impl StateFileLock {
-    pub(crate) fn acquire(target: &std::path::Path) -> Self {
-        let lock_path = PathBuf::from(format!("{}.lock", target.display()));
-        let started = Instant::now();
-        loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-                Ok(_file) => return Self { path: Some(lock_path) },
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&lock_path)
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 30));
-                    if stale {
-                        let _ = std::fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    if started.elapsed() > Duration::from_secs(10) {
-                        return Self { path: None };
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => return Self { path: None },
-            }
-        }
+    pub(crate) fn acquire(target: &std::path::Path) -> Result<Self, String> {
+        crate::decision_store::try_lock(target)
+            .map(|file| Self { _file: Some(file) })
+            .map_err(|e| format!("Unable to lock {} ({e:?})", target.display()))
     }
 
-    fn for_shared(shared: &Shared) -> Self {
+    fn for_shared(shared: &Shared) -> Result<Self, String> {
         match &shared.state_path {
             Some(p) => Self::acquire(p),
-            None => Self { path: None },
+            None => Ok(Self { _file: None }),
         }
     }
 }
 
-impl Drop for StateFileLock {
-    fn drop(&mut self) {
-        if let Some(p) = &self.path {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
-/// Atomically persist a session envelope: write a sibling temp file,
-/// then rename over the destination (with a Windows remove-retry).
 pub(crate) fn write_session_file(path: &std::path::Path, session: &ElicitationSessionState) -> Result<(), String> {
     let json = serde_json::to_string_pretty(session).map_err(|e| format!("serializing session: {e}"))?;
     write_atomic_text(path, &format!("{json}\n"))
@@ -322,17 +291,8 @@ pub(crate) fn write_graph_file(path: &std::path::Path, graph: &ProspectGraph) ->
 }
 
 fn write_atomic_text(path: &std::path::Path, contents: &str) -> Result<(), String> {
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    std::fs::write(&tmp, contents)
-        .map_err(|e| format!("writing temp '{}': {e}", tmp.display()))?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path)
-                .map_err(|e| format!("persisting '{}': {e}", path.display()))
-        }
-    }
+    crate::decision_store::atomic_write(path, contents.as_bytes())
+        .map_err(|e| format!("persisting '{}': {e}", path.display()))
 }
 
 fn parse_server_args(
@@ -1483,7 +1443,7 @@ struct MutationGuard<'a> {
 /// every disk-synced read — goes through here exactly once.
 fn lock_workspace(shared: &Shared) -> Result<MutationGuard<'_>, String> {
     let mutex = shared.mutation_lock.lock().map_err(|_| "workspace lock poisoned".to_string())?;
-    let file = StateFileLock::for_shared(shared);
+    let file = StateFileLock::for_shared(shared)?;
     reload_from_disk(shared);
     Ok(MutationGuard { _mutex: mutex, _file: file })
 }
@@ -3920,10 +3880,12 @@ mod tests {
         let target = std::env::temp_dir().join(format!("prospector-{unique}-state.json"));
         let lock_path = PathBuf::from(format!("{}.lock", target.display()));
         {
-            let _guard = StateFileLock::acquire(&target);
-            assert!(lock_path.exists(), "lock file created");
+            let _guard = StateFileLock::acquire(&target).unwrap();
+            assert!(lock_path.exists());
+            assert!(StateFileLock::acquire(&target).is_err(), "live lock must exclude a second writer");
         }
-        assert!(!lock_path.exists(), "lock file removed on drop");
+        assert!(StateFileLock::acquire(&target).is_ok(), "OS releases lock on drop");
+        std::fs::remove_file(lock_path).unwrap();
     }
 
     #[test]

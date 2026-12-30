@@ -5000,6 +5000,9 @@ fn default_proposal_status() -> String { "pending".to_string() }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ElicitationSessionState {
     pub graph: ProspectGraph,
+    /// Versioned decisions live inside the existing session envelope.
+    #[serde(default, skip_serializing_if = "crate::decisions::History::is_empty")]
+    pub decisions: crate::decisions::History,
     #[serde(default)] pub hypotheses: Vec<Hypothesis>,
     #[serde(default)] pub turn_history: Vec<SessionTurn>,
     #[serde(default)] pub diagnostics: Option<WorkspaceDiagnostics>,
@@ -5063,6 +5066,7 @@ pub struct ElicitationSessionState {
 impl ElicitationSessionState {
     pub fn new(graph: ProspectGraph, goal: impl Into<String>) -> Self {
         Self {
+            decisions: Default::default(),
             graph, hypotheses: Vec::new(), turn_history: Vec::new(), diagnostics: None,
             domain_pack: None, goal: goal.into(), provider: String::new(), model: None, base_url: None, tool_calling: false, pointwise: false, thinking: None,
             pending_probe: None, pending_probe_bundle: Vec::new(), probe_bundle_size: DEFAULT_PROBE_BUNDLE_SIZE, candidate_probes: Vec::new(), stopped: false, confirmed_scenario_ids: Vec::new(), stop_reason: None, divergence: None, active_memory_chips: Vec::new(), ignored_memory_ids: Vec::new(), brain_scope: None, revision: 0, guest_proposals: Vec::new(),
