@@ -4,6 +4,14 @@ Start with `prospector studio` and open the loopback address it prints. Use `--p
 
 **Advise** focuses on the next decision. **Challenge** looks for a concrete failure of the plan. **Investigate** looks for observations that distinguish the alternatives. You can type these requests as part of the conversation. There is no required domain or setup form.
 
+## Revisit a decision
+
+In Studio, **Decision** shows the next step and predictions. **Alternatives** compares options. **Evidence** lets you correct inputs. **History** shows revisions and observed outcomes. Open the map when you need to see how the parts connect. Try [the simulation example](CLAIMS.md) to see how a failed launch can change the advice while the memory calculation still holds.
+
+Cancel a pending provider request to stop it before saving. If a save has already begun, check the revision before retrying. A saved workspace can recover unsent composer text in the same browser tab after reload using session storage. Temporary workspaces and previews do not offer this recovery.
+
+The [decision API](DECISION_API.md) accepts `response_format: "turn"` for a compact reply. Keep the workspace ID and revision for your next update. Request the full decision before changing an existing list of checks or predictions.
+
 ## Choose what leaves your machine
 
 - Studio and `prospector decide` use the selected authenticated CLI for language interpretation. The default is Codex. You can select Claude Code or Pi. The model can receive your brief, attachments, relevant decision data and excerpts. Keep credentials and unrelated private material out of these inputs.

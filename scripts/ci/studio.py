@@ -52,6 +52,25 @@ def journey(browser, url, path, store):
     page.click("#undo")
     page.click("#confirmUndo")
     assert revision(5)["status"] == "committed"
+    page.fill("#reply", "Keep this unfinished thought")
+    page.reload()
+    revision(5)
+    expect(page.locator("#reply")).to_have_value("Keep this unfinished thought")
+    page.fill("#reply", "")
+    page.click('[data-panel="decision"]')
+    page.click("[data-claim]")
+    page.fill("#editForm [name=text]", "The first trial will finish on time.")
+    page.locator("#editForm [name=checks]").first.check()
+    page.click("#save")
+    claim = revision(6)["claims"][0]
+    page.click("[data-outcome]")
+    page.fill("#editForm [name=text]", "The trial ran late.")
+    page.select_option("#editForm [name=verdict]", "contradicted")
+    page.click("#save")
+    observation = revision(7)["outcomes"][-1]
+    assert observation["claim_id"] == claim["id"]
+    assert observation["verdict"] == "contradicted"
+    expect(page.locator("#panel")).to_contain_text("The trial ran late.")
     assert not errors, errors
 
 

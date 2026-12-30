@@ -10,10 +10,13 @@ From a checkout with Rust and Cargo installed, build and start the local workspa
 
 ```sh
 cargo install --locked --path crates/prospector-cli
-prospector studio
+prospector doctor
+prospector studio --open
 ```
 
-Open the address printed in the terminal. Paste a brief or attach notes. Choose an authenticated Codex, Claude Code or Pi CLI for conversational advice. The selected provider receives the brief and relevant context. Local capture saves notes without a model.
+See [installation and platform support](docs/INSTALL.md) for native packages, signing and release status. If the browser doesn't open, use the address printed in the terminal. Paste a brief or attach notes. Choose an authenticated Codex, Claude Code or Pi CLI for conversational advice. The selected provider receives the brief and relevant context. Local capture saves notes without a model.
+
+In Studio, open **Decision** to [track a prediction](docs/CLAIMS.md). Link the evidence it depends on and record what actually happened. **History** keeps earlier observations available when the advice changes.
 
 You can also use the terminal directly.
 
