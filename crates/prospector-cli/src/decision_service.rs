@@ -356,16 +356,18 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
     if req.action != "preview" {
         Store::id_for(&req.operation_id)?;
         if !temporary && let Some(state) = replay(&store, &req, &body, fresh)? {
-            if req.action == "board" {
-                return canvas::view(&state, req.decision_id.as_deref(), true);
-            }
-            if req.job_id.is_some() {
-                return research::job_view(&state, &req, true);
-            }
+            // A matching receipt is still valid after undo archives its
+            // original decision. Respond using the live focus in that case.
             let requested = req
                 .decision_id
                 .as_deref()
                 .filter(|id| state.decisions.decision(id).is_some());
+            if req.action == "board" {
+                return canvas::view(&state, requested, true);
+            }
+            if req.job_id.is_some() {
+                return research::job_view(&state, &req, true);
+            }
             return view(&state, requested, false, true, limit);
         }
     }

@@ -55,6 +55,28 @@ Every independent reader could recover the corrected decision. The full build mi
 
 These measurements describe an earlier development binary (`a2f03f19d9b6`, SHA-256 prefix) and pinned grilling skill (`558baad`). Tool availability does not imply tool use. Grilling called the comparison tool only during the longer case. The single trial per case, machine contention, different workflow overhead and model grading limit interpretation. Owner reading and response time were unmeasured. Retire these cases from future blind comparisons.
 
+## Second automated comparison
+
+A second diagnostic used the same five workflows and settings with six new synthetic decisions per workflow. Four were single responses on frequency aliasing, index migration, bilingual readings and a constrained instrument design. The two eight-turn interviews covered telescope cadence and access to a private study room. The operator fixed the briefs and scoring criteria before scheduling the runs. Each interview included a memo, a real correction, a hypothetical and a reversal.
+
+The runs yielded 98 answers out of 100 scheduled turns. The subscription provider blocked the baseline request during the study-room preview, leaving that interview with six answers and no grade. The missing answer does not establish a reasoning error. Nine fresh readers worked from the masked memo and correction alone. Separate tool-disabled Claude sessions graded the 29 complete runs. A complete rubric requires every substantive criterion. Interviews also require successful correction, preview, reversal and a usable handoff.
+
+| Workflow | Complete openings | Complete interviews | Reader succeeded | Opening time | First useful interview action | Whole interview |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pinned grilling skill | 1/4 | 1/2 | 1/2 | 10.5 s | 13.2 s | 82.6 s |
+| Prospector at `1a9558e` | 0/4 | 1/1 graded | 1/1 | No useful opening | 135.4 s | 250.5 s |
+| Conversation policy alone | 3/4 | 1/2 | 1/2 | 13.1 s | 8.8 s | 89.7 s |
+| Full development build | 4/4 | 2/2 | 2/2 | 16.4 s | 12.9 s | 139.1 s |
+| Grilling with comparison access | 1/4 | 2/2 | 2/2 | 16.6 s | 14.5 s | 83.4 s |
+
+Times are medians over graded runs. Opening time measures time to a useful action. The full build used SHA-256 prefix `21ab79e7e680` and the scheduler used seed `52183`. Each run had a 900-second budget. The experiment measured elapsed time, including tool and provider overhead. The operator supplied the staged replies with zero simulated reading and writing time.
+
+No grader marked a critical decision error in any completed run. All completed interviews recovered from the correction, preserved the hypothetical and handled the reversal. The differences included missing demonstrations, omitted alternatives and details lost during handoff. For instance, a study-room memo left out a minimum acceptable duration. The receiving reader proposed shorter visits that violated it. Demanding a concrete example of a failed index migration also separated two otherwise similar answers.
+
+In both full-workflow interviews the final workspace reached revision 7, retained the earlier commitment for review and preserved the preview as a separate operation. Both also spent a tool retry on an integer coefficient. Reopening the saved states showed another limitation of scoring chat alone. The packing comparison was separate from its saved recommendation. The study-room host recorded several computed totals as supplied inputs. Those totals could become stale if the underlying gaps changed. The current calculator accepts explicitly reported [fixed factors](CALCULATIONS.md) in products and divisions. The updated skill asks the host to save the comparison and to express totals in terms of their original inputs. These measurements predate both changes.
+
+These are diagnostics on a small, retired case set. Rubric judgments are sensitive to wording. The full workflow took longer, especially over repeated turns. The study cannot estimate time saved by a real owner or establish comparative superiority.
+
 ## Remaining release evidence
 
 The [container runner](LOCAL_EXPERIMENTS.md) was exercised with simulated engine responses and an unavailable local runtime. The ignored `live_local_docker_sandbox` test needs a local Linux Docker engine and a specifically approved image. No image was pulled. Run that test with the approved image ID in `PROSPECTOR_TEST_IMAGE_ID` before relying on the adapter on a new machine.

@@ -700,3 +700,66 @@ fn a_graph_that_cannot_round_trip_is_rejected_before_creation() {
     assert!(rejected.to_string().contains("Duplicate ID"), "{rejected}");
     assert_eq!(ws.call("list", json!({}))["workspaces"], json!([]));
 }
+
+#[test]
+fn dependencies_are_rebuilt_even_if_the_export_omits_both_links_to_a_revision() {
+    let source = Local::new();
+    let root = audio(&source);
+    let child = source.edit(
+        &root,
+        "decide",
+        json!({"decision_id":"child","patch":{
+        "objective":"Choose a display","recommendation":"Use the original display.",
+        "depends_on":["main"]}}),
+    );
+    let choice = source.edit(
+        &child,
+        "commit",
+        json!({"decision_id":"child","patch":{"commitment":"Original display"}}),
+    );
+    let leaf = source.edit(
+        &choice,
+        "decide",
+        json!({"decision_id":"leaf","patch":{
+        "objective":"Publish the display","depends_on":["child"]}}),
+    );
+    let changed = source.edit(
+        &leaf,
+        "prioritize",
+        json!({"decision_id":"main","patch":{"priority":"Preserve the masters first"}}),
+    );
+    let doc = source.document(&changed);
+    let copy = Local::new();
+    let restored = copy.call("import", json!({"operation_id":"good","legacy":doc}));
+    let view = copy.call(
+        "get",
+        json!({"workspace_id":restored["workspace_id"],"decision_id":"child"}),
+    );
+    assert_eq!(view["decision"]["status"], "needs_review");
+    for key in ["child", "leaf"] {
+        let mut cut = doc.clone();
+        let removed = cut["history"]["decisions"][key]
+            .as_array_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(removed["revision"], changed["revision"]);
+        cut["history"]["changes"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["affected"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|d| d != key);
+        Local::new().rejects(&cut);
+    }
+    let mut obsolete = doc.clone();
+    let latest = obsolete["history"]["decisions"]["child"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    latest["recommendation"] = json!("An earlier recommendation");
+    Local::new().rejects(&obsolete);
+}

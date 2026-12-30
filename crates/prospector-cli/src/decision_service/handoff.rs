@@ -37,24 +37,89 @@ fn adopted_input(h: &History, fact: &Fact) -> bool {
     false
 }
 
-/// Retain only solver-relevant board relationships in a replay request.
-/// Scratch notes and the verbatim board conversation stay on this machine.
+/// Construct a replay from the fields the joint solver consumes. The
+/// real board, notes, scenarios and prose never become a replay source.
 fn replay_graph(original: &ProspectGraph) -> ProspectGraph {
-    let mut graph = original.clone();
-    graph.board_messages.clear();
-    graph.probe_history.clear();
-    graph.board_initialized = false;
-    graph.board_synced_sources.clear();
-    graph.board_synced_states.clear();
+    use prospector_core::models::DecisionStatus;
+    let mut graph = super::seed_session_graph(None, "general", "");
+    graph.morphology.clone_from(&original.morphology);
     graph
+        .morphology_commitments
+        .clone_from(&original.morphology_commitments);
+    graph.temporal_links.clone_from(&original.temporal_links);
+    graph.ordered_checks.clone_from(&original.ordered_checks);
+    graph
+        .resource_borders
+        .clone_from(&original.resource_borders);
+    for limit in &mut graph.resource_borders {
+        limit.label.clone_from(&limit.id);
+    }
+    for check in &mut graph.ordered_checks {
+        check.label.clone_from(&check.id);
+        check.rationale.clear();
+    }
+    for ban in &mut graph.morphology_commitments.nogoods {
+        ban.reason.clear();
+    }
+    if let Some(model) = &mut graph.morphology {
+        for dim in &mut model.dimensions {
+            dim.label.clone_from(&dim.id);
+        }
+        for conflict in &mut model.incompatibilities {
+            conflict.reason.clear();
+        }
+    }
+    // The solver uses draws, argument topology and locks on declared
+    // dimensions. Preserve conflicting locks even for an impossible model.
+    for module in &original.modules {
+        let mut m = module.clone();
+        m.decisions.retain(|d| {
+            d.status == DecisionStatus::Locked
+                && graph
+                    .morphology
+                    .as_ref()
+                    .is_some_and(|f| f.dimensions.iter().any(|dim| dim.id == d.id))
+        });
+        if m.resource_draws.is_empty() && m.arguments.is_empty() && m.decisions.is_empty() {
+            continue;
+        }
+        m.name.clone_from(&m.id);
+        m.purpose.clear();
+        m.aggregate_summary.clear();
+        m.parent_ideas.clear();
+        for draw in m.resource_draws.values_mut() {
+            draw.provenance.clear();
+        }
+        for d in &mut m.decisions {
+            d.title.clone_from(&d.id);
+            d.rationale.clear();
+            d.candidates.clear();
+            d.veto_condition = None;
+        }
+        for a in &mut m.arguments {
+            a.claim.clone_from(&a.id);
+            a.grounds.clear();
+            a.warrant.clear();
+        }
+        graph.modules.push(m);
+    }
+    graph.board_edges = original
         .board_edges
-        .retain(|e| matches!(e.kind, BoardEdgeKind::Clash | BoardEdgeKind::Need));
+        .iter()
+        .filter(|e| matches!(e.kind, BoardEdgeKind::Clash | BoardEdgeKind::Need))
+        .cloned()
+        .collect();
     let required = graph
         .board_edges
         .iter()
         .flat_map(|e| [&e.a, &e.b])
         .collect::<BTreeSet<_>>();
-    graph.board_nodes.retain(|n| required.contains(&n.id));
+    graph.board_nodes = original
+        .board_nodes
+        .iter()
+        .filter(|n| required.contains(&n.id))
+        .cloned()
+        .collect();
     for n in &mut graph.board_nodes {
         n.text.clear();
         n.detail.clear();
@@ -312,7 +377,7 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
                     // Older graphs can infer schedule units from free text.
                     // Never give a reader a materially different problem.
                     if d.witness.as_ref() != Some(&super::joint::preview_joint(&graph, joint)) {
-                        return Err("This check depends on board text. Make the schedule units explicit before exporting a focused replay.".into());
+                        return Err("This check cannot be reproduced without omitted graph context. Make the schedule units and constraints explicit before exporting a focused replay.".into());
                     }
                     replay.push(json!({"decision_id":d.id,"request":{"action":"compare","joint":joint,"graph":graph}}))
                 }

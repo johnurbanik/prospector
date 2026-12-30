@@ -57,10 +57,17 @@ idealized 32 MiB case reaches zero margin after 36.8 seconds.
 
 ## What can a comparison prove?
 
-Every leaf is `{"fact":"id"}`. Use `add`, `mul`, `min` or `max` with a
+Use `{"fact":"id"}` for quantities and limits. Use `add`, `mul`, `min` or `max` with a
 nonempty array of expressions. Use `sub` or `div` with exactly two operands.
 `floor` takes one expression directly. The operations accept no executable
 text. `op` accepts `lt`, `le`, `eq`, `ge` and `gt`.
+
+A fixed number of copies can be a positive integer multiplier. For example,
+`{"mul":[10,{"fact":"visit"}]}` tests a design with ten visits. A fixed
+positive integer divisor works the same way. Each coefficient must fit in
+32 unsigned bits. Prospector prints these dimensionless assumptions with
+the result. Every operand tree still needs evidence. Keep counts that may
+change in facts with unit `1` so a correction will recompute the model.
 
 | Evidence class | Treatment |
 | --- | --- |

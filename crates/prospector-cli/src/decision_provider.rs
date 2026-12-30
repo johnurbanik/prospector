@@ -739,42 +739,7 @@ fn validate_menu(spec: &MenuSpec, text: &str) -> Result<(), &'static str> {
     {
         return Err(INCOMPLETE);
     }
-    // An option appearing in the menu alone does not establish that the
-    // owner requires it, or that it conflicts with another option.
-    let clauses = support.split(['.', ';', '\n']).collect::<Vec<_>>();
-    let locked = |s: &str| {
-        let s = s.to_lowercase();
-        !s.contains("no lock")
-            && ["lock", "locked", "must use", "require", "keep"]
-                .iter()
-                .any(|term| mentions(&s, term))
-    };
-    let banned = |s: &str| {
-        let s = s.to_lowercase();
-        !s.contains("no ban")
-            && [
-                "ban",
-                "banned",
-                "exclude",
-                "incompatible",
-                "forbid",
-                "cannot combine",
-            ]
-            .iter()
-            .any(|term| mentions(&s, term))
-    };
-    if spec
-        .locked
-        .iter()
-        .any(|id| !clauses.iter().any(|s| locked(s) && mentions(s, id)))
-        || spec.banned.iter().any(|pair| {
-            !clauses
-                .iter()
-                .any(|s| banned(s) && pair.iter().all(|id| mentions(s, id)))
-        })
-        || (spec.locked.is_empty() && text.split(['.', ';', '\n']).any(locked))
-        || (spec.banned.is_empty() && text.split(['.', ';', '\n']).any(banned))
-    {
+    if !table::agrees_with_rules(text, spec) {
         return Err(INCOMPLETE);
     }
     let numbers = literals(text, true);

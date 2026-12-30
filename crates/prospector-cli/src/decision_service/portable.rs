@@ -547,13 +547,43 @@ fn rebuild(graph: ProspectGraph, mut input: History, revision: u64) -> Result<Se
             fact.withdrawn = withdrawn;
             h.evidence.entry(id.clone()).or_default().push(fact);
         }
-        for id in &change.affected {
-            let d = next_version(&mut input.decisions, id)?;
+        let id = &change.decision_id;
+        if matches!(change.kind.as_str(), "focus" | "layout") {
+            let d = h.decision(id).ok_or("Missing focused decision.")?;
+            apply_change(&mut state.graph, h, &change, d)?;
+        } else {
+            // Trust only the owner's focused version. Recompute its checks
+            // and every dependent revision. A missing child must not leave
+            // a previously committed choice looking current.
+            let mut d = next_version(&mut input.decisions, id)?;
             validate_version(id, &d, &change, h)?;
-            h.decisions.entry(id.clone()).or_default().push(d);
+            d.validate_links(h)?;
+            let scope = change
+                .border
+                .as_ref()
+                .and_then(|_| h.imported_scope(&state.graph));
+            apply_change(&mut state.graph, h, &change, &d)?;
+            d.evaluate(h, &state.graph)?;
+            let expected = h.propagate_revision(
+                &state.graph,
+                d,
+                &change.facts,
+                change.border.is_some(),
+                scope.as_deref(),
+            )?;
+            if expected != change.affected {
+                return Err(format!(
+                    "Inconsistent affected decisions at revision {rev}."
+                ));
+            }
+            for key in expected.iter().filter(|key| *key != id) {
+                let supplied = next_version(&mut input.decisions, key)?;
+                let actual = h.decision(key).ok_or("Missing dependent decision.")?;
+                if without_cache(supplied) != without_cache(actual.clone()) {
+                    return Err(format!("Invalid dependent revision for '{key}'."));
+                }
+            }
         }
-        apply_change(&mut state.graph, h, &change)?;
-        evaluate_affected(h, &state.graph, &change)?;
         h.focus.clone_from(&change.decision_id);
         h.changes.push(change);
     }
@@ -609,10 +639,12 @@ fn rebuild(graph: ProspectGraph, mut input: History, revision: u64) -> Result<Se
     Ok(state)
 }
 
-fn apply_change(model: &mut ProspectGraph, h: &History, change: &Change) -> Result<(), String> {
-    let d = h
-        .decision(&change.decision_id)
-        .ok_or("Missing focused decision.")?;
+fn apply_change(
+    model: &mut ProspectGraph,
+    h: &History,
+    change: &Change,
+    d: &Decision,
+) -> Result<(), String> {
     if (change.kind == "create" && !h.changes.is_empty())
         || (matches!(change.kind.as_str(), "focus" | "layout")
             && (!change.affected.is_empty() || !change.facts.is_empty()))

@@ -3,6 +3,57 @@
 use super::{Fact, Intent, Patch, Request, Session};
 use prospector_core::decisions::Kind;
 
+/// A local action must be a short selection, not a clause assigning the
+/// preference to someone else or setting a condition for later. Longer
+/// statements can be recorded verbatim through the explicit controls.
+fn bare_choice(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && value.split_whitespace().count() <= 8
+        && value.chars().all(|c| {
+            c.is_alphanumeric() || c.is_whitespace() || matches!(c, '-' | '_' | '+' | '/' | '.')
+        })
+        && !value.split(|c: char| !c.is_alphabetic()).any(|w| {
+            matches!(
+                w,
+                "as" | "on"
+                    | "in"
+                    | "for"
+                    | "to"
+                    | "per"
+                    | "by"
+                    | "from"
+                    | "given"
+                    | "according"
+                    | "under"
+                    | "where"
+                    | "wherever"
+                    | "while"
+                    | "whenever"
+                    | "assuming"
+                    | "supposing"
+                    | "depends"
+                    | "contingent"
+                    | "subject"
+                    | "unless"
+                    | "apparently"
+                    | "reportedly"
+                    | "conditionally"
+                    | "only"
+                    | "otherwise"
+                    | "except"
+                    | "until"
+                    | "pending"
+                    | "says"
+                    | "said"
+                    | "told"
+                    | "requires"
+                    | "asks"
+                    | "asked"
+            )
+        })
+}
+
 fn direct_comparison(line: &str) -> bool {
     let Some((left, right)) = line.split_once(" matters more than ") else {
         return false;
@@ -11,12 +62,13 @@ fn direct_comparison(line: &str) -> bool {
         .strip_prefix("for me, ")
         .or_else(|| left.strip_prefix("to me, "))
         .unwrap_or(left);
-    // Keep only a short, unattributed comparison on the local fast path.
-    !left.is_empty()
-        && !right.is_empty()
+    let right = right
+        .strip_suffix(" for me")
+        .or_else(|| right.strip_suffix(" to me"))
+        .unwrap_or(right);
+    bare_choice(left)
+        && bare_choice(right)
         && !right.contains(" matters more than ")
-        && !left.contains([',', '—', '–', '('])
-        && !right.contains([',', '—', '–', '('])
         && ![
             "my ",
             "our ",
@@ -110,8 +162,14 @@ pub(super) fn route(req: &mut Request, state: &Session, id: &str) -> Option<Stri
     if !what_if && (commitment.is_some() || priority) {
         // A bare comparison can state the owner's priority. Quoted,
         // attributed or conditional preferences need the owner's own answer.
-        let indirect = priority && !line.starts_with("prioritize ") && !direct_comparison(line);
-        let ambiguous = indirect
+        let direct = if let Some(prefix) = commitment {
+            !priority && bare_choice(&line[prefix.len()..])
+        } else if let Some(value) = line.strip_prefix("prioritize ") {
+            bare_choice(value)
+        } else {
+            direct_comparison(line)
+        };
+        let ambiguous = !direct
             || line.contains(['?', '\n', '\r', ';', '“', '”', '"', ':', '‘', '’', '`'])
             || line.strip_prefix("let's ").unwrap_or(line).contains('\'')
             || [

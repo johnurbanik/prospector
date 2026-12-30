@@ -760,6 +760,14 @@ fn questions_conditionals_and_precision_changes_are_not_owner_authority() {
         "Go with compression if the full trace fits.",
         "Go with compression only once the board approves it.",
         "Go with compression subject to their approval.",
+        "Go with compression as long as the test passes.",
+        "Go with compression on condition that it passes.",
+        "Go with compression, provided it survives.",
+        "Prioritize capture for our supplier.",
+        "Speed matters more than safety to our supplier.",
+        "Speed matters more than safety for the venue.",
+        "Speed matters more than safety according to management.",
+        "Speed matters more than safety as long as we can recover.",
         "My manager thinks cost matters more than preserving recordings.",
         "Their director says speed matters more than history.",
         "I was told preserving history matters more than speed.",
@@ -1161,4 +1169,141 @@ fn a_named_root_and_archived_child_keep_their_titles_and_retry_receipts() {
         ws.call("list", json!({}))["workspaces"][0]["goal"],
         "Version one"
     );
+}
+
+#[test]
+fn board_receipt_survives_archiving_the_original_decision() {
+    let ws = Local::new();
+    let main = ws.start(AUDIO);
+    let child = ws.edit(
+        &main,
+        "decide",
+        json!({"decision_id":"mix","patch":{"objective":"Mixdown"}}),
+    );
+    let map = ws.call(
+        "canvas",
+        json!({"workspace_id":main["workspace_id"],"decision_id":"mix"}),
+    );
+    let mut payload = json!({"decision_id":"mix","board":{"nodes":map["graph"]["board_nodes"],"edges":map["graph"]["board_edges"]}});
+    payload["board"]["nodes"][0]["x"] = json!(411.5);
+    let moved = ws.edit(&child, "board", payload.clone());
+    let live = ws.edit(&moved, "undo", json!({"decision_id":"mix"}));
+    assert_eq!(live["focus"], "main");
+    let snapshot = ws.disk(&live["workspace_id"]);
+    let replay = ws.edit(&child, "board", payload);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["focus"], "main");
+    assert_eq!(
+        replay["graph"]["board_nodes"][0]["source_ref"],
+        "decision:main"
+    );
+    assert_eq!(ws.disk(&live["workspace_id"]), snapshot);
+}
+
+#[test]
+fn an_independent_joint_handoff_sends_only_the_required_graph_data() {
+    let ws = Local::new();
+    let source: Value = serde_json::from_str(include_str!("../../../examples/joint.json")).unwrap();
+    let mut graph = source["graph"].clone();
+    graph["title"] = json!("PRIVATE legacy project");
+    graph["non_goals"] = json!(["PRIVATE boundary"]);
+    graph["scenarios"] = json!([{"id":"internal","stimulus":"PRIVATE reminder","expected_outcome":"PRIVATE result"}]);
+    graph["modules"] = json!([
+        {"id":"elsewhere","name":"PRIVATE group","purpose":"PRIVATE purpose",
+         "decisions":[{"id":"unrelated","title":"PRIVATE question","status":"tentative","selected":"PRIVATE idea","rationale":"PRIVATE context"}]},
+        {"id":"fixed","name":"PRIVATE budget","purpose":"PRIVATE owner",
+         "resource_draws":{"ram":{"lower":1,"upper":1,"unit":"MiB","provenance":"PRIVATE org"}},
+         "decisions":[{"id":"Codec","title":"PRIVATE reason","status":"locked","selected":"Fast","rationale":"PRIVATE selection"}]}
+    ]);
+    let main = ws.call(
+        "create",
+        json!({"operation_id":"context","graph":graph,"text":"PRIVATE original"}),
+    );
+    let child = ws.edit(
+        &main,
+        "decide",
+        json!({"decision_id":"child","patch":{"objective":"Choose RAM","joint":source["joint"]}}),
+    );
+    let doc = ws.call(
+        "compile",
+        json!({"workspace_id":main["workspace_id"],"decision_id":"child","target":"agent"}),
+    );
+    assert!(!doc.to_string().contains("PRIVATE"));
+    let replay = &doc["document"]["replay"][0]["request"];
+    assert_eq!(replay["graph"]["modules"].as_array().unwrap().len(), 1);
+    let result = ws.call("compare", replay.clone());
+    assert_eq!(result["result"], child["decision"]["witness"]);
+    assert_eq!(result["result"]["status"], "repaired");
+}
+
+#[test]
+fn an_owner_commitment_keeps_the_check_that_triggered_the_applicable_alternative() {
+    let ws = Local::new();
+    let original = ws.start(CITY);
+    let adopted = ws.edit(
+        &original,
+        "correct",
+        json!({"patch":{"facts":[fact("latency",29.0,"ms","hard_bound")]}}),
+    );
+    let committed = ws.edit(
+        &adopted,
+        "commit",
+        json!({"patch":{"commitment":"Keep the full evidence using compression"}}),
+    );
+    assert_eq!(committed["leading_check"], "inline-speed");
+    let revised = ws.edit(
+        &committed,
+        "correct",
+        json!({"patch":{"facts":[fact("latency",25.0,"ms","hard_bound")]}}),
+    );
+    assert_eq!(revised["leading_check"], "inline-speed");
+    assert_eq!(revised["decision"]["status"], "needs_review");
+    let restored = ws.edit(&revised, "undo", json!({}));
+    assert_eq!(restored["leading_check"], "inline-speed");
+    assert_eq!(restored["decision"]["status"], "committed");
+}
+
+#[test]
+fn integer_factors_round_trip_without_creating_untracked_evidence() {
+    let ws = Local::new();
+    let rule = json!({"kind":"compare","left":{"div":[{"sub":[{"fact":"total"},{"mul":[{"fact":"gap"},6]}]},7]},"op":"ge","right":{"fact":"minimum"}});
+    let start=ws.call("decide",json!({"operation_id":"fixed-factor","patch":{"objective":"Check the equal allocation",
+        "facts":[fact("total",234.0,"min","exact"),fact("gap",4.0,"min","exact"),fact("minimum",30.0,"min","hard_bound")],
+        "checks":[{"id":"slots","label":"Equal access","rule":rule}]}}));
+    let result = &start["decision"]["results"][0];
+    assert_eq!(result["status"], "met");
+    assert_eq!(result["inputs"].as_object().unwrap().len(), 3);
+    assert!(
+        start["answer"]
+            .as_str()
+            .unwrap()
+            .contains("fixed dimensionless factors (6, 7)")
+    );
+    let packet = ws.call(
+        "compile",
+        json!({"workspace_id":start["workspace_id"],"target":"agent"}),
+    );
+    let replay = &packet["document"]["replay"][0]["request"];
+    assert_eq!(&replay["rule"], &rule);
+    assert_eq!(
+        ws.call("compare", replay.clone())["result"]["summary"],
+        result["summary"]
+    );
+    let changed = ws.edit(
+        &start,
+        "correct",
+        json!({"patch":{"facts":[fact("total",220.0,"min","hard_bound")]}}),
+    );
+    assert_eq!(changed["decision"]["results"][0]["status"], "failed");
+    for invalid in [
+        json!(-1),
+        json!(0.5),
+        json!(4294967296u64),
+        json!({"factor":9}),
+        json!({"unknown":2}),
+    ] {
+        let mut body = replay.clone();
+        body["rule"]["left"]["div"][1] = invalid;
+        assert_eq!(ws.run("compare", body, false)["code"], "invalid");
+    }
 }

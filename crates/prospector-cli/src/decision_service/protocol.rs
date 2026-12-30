@@ -176,7 +176,7 @@ pub(crate) fn compact(reply: &mut Value) {
 pub(crate) fn tool() -> Value {
     json!({
         "name":"prospect_decision",
-        "description":"Start or revise a private decision. Give advice from this chat in patch. First decide saves locally and returns workspace_id and revision. For edits also send the latest revision and a unique operation_id, unchanged on retry. Use compare or preview for hypotheticals. Only commit for the owner's explicit choice. A submitted experiment may run under prior local permissions.",
+        "description":"Start or revise a private decision. Give advice from this chat in patch. Save advice and its evidence together with decide using patch.facts and patch.checks or patch.menu. Returns workspace_id and revision. Include operation_id on every write. For edits add revision. Reuse the ID on retry. Compare saves nothing. Use preview for hypotheticals. Only commit for the owner's explicit choice. A submitted experiment may run under prior local permissions.",
         "inputSchema":{
             "type":"object","required":["action"],"additionalProperties":false,
             "properties":{
@@ -190,7 +190,7 @@ pub(crate) fn tool() -> Value {
                 "intent":{"type":"string","enum":["advise","challenge","investigate"]},
                 "temporary":{"type":"boolean"},
                 "inline":{"type":"object","description":"Unmodified inline state of a temporary workspace."},
-                "patch":{"type":"object","description":"Optional fields objective, priority (owner words), recommendation, rationale, scope, next_test, depends_on, sources, facts [{id,text,kind,quote,source,scope,value,upper,unit,quality}], withdraw [ids], owners, reasoning, checks [{id,label,rule}], primary_check (ID to show first), contingencies, menu or joint. Each expression has just one key, e.g. {add:[{fact:'a'},{fact:'b'}]}. Supplied and observed facts require id, text, quote and source. Include unit with value. In preview use supplied for an explicitly proposed value. Reuse the fact ID on correction. Use decide to update facts and advice together. For correct use facts alone. For commit use commitment alone."},
+                "patch":{"type":"object","description":"Optional fields objective, priority (owner words), recommendation, rationale, scope, next_test, depends_on, sources, facts [{id,text,kind,quote,source,scope,value,upper,unit,quality}], withdraw [ids], owners, reasoning, checks [{id,label,rule}], primary_check (ID to show first), contingencies, menu or joint. Use {fact:'id'} for quantities, limits and changing counts. Fixed positive integers can scale a quantity in mul or divide it in div, e.g. {mul:[2,{fact:'visit'}]}. Supplied and observed facts require id, text, verbatim quote and source. Include unit with value. Compute totals from the original operands inside checks. Never quote your own arithmetic as supplied. In preview use supplied for an explicitly proposed value. Reuse the fact ID on correction. Use decide to update facts and advice together. For correct use facts alone. For commit use commitment alone."},
                 "text":{"type":"string","description":"Brief objective if not in patch. Omit transcripts."},
                 "preview":{"type":"object","description":"The returned preview including its base revision. Adopt it unchanged."},
                 "board":{"type":"object","description":"Complete nodes and edges from canvas. Only positions, manual cards and the focused objective are editable."},
