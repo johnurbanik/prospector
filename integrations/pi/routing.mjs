@@ -14,7 +14,7 @@ export function route(prompt) {
   return { explicit, sources, careful, notes: !explicit && !careful };
 }
 
-export function guidance(plan, paused, canRead, check = false) {
+export function guidance(plan, paused, canRead, check = false, options = false) {
   const rules = [
     paused ? "Do not persist this conversation to Prospector. For model send only action and text. It never writes. Use temporary:true for temporary workspaces only." :
       plan.notes ? "Prospector automatic conversation capture is enabled for simple advice." :
@@ -25,9 +25,10 @@ export function guidance(plan, paused, canRead, check = false) {
     rules.push("Use synchronous Prospector tools for requested workspace actions. Clarify an ambiguous change before writing.");
   }
   if (plan.careful) {
+    if (options) rules.push("For additive combinations use prospect_options over all groups first. Re-run on the revised constraints. Check whether the best needs a cap increase and show the strongest legal rival.");
     if (check) rules.push(
       "For a material calculation use prospect_check before replying unless already checked. Supply lines like '8*12+4 <= 110; 9*12+4 <= 110'. Include the closest rival or counterexample and changed values. Recalculate after updates.",
-      "Use numbers in common units. Cite the source, show decisive margins and flag anything unchecked. On a syntax error fix just the failed line once. For exact additive groups use compare with menu instead.",
+      "Use numbers in common units. Cite the source, show decisive margins and flag anything unchecked. On a syntax error fix just the failed line once. Avoid repeating checks already covered by enumeration.",
     );
     rules.push(
       "Identify the decisive ambiguity or hard limit. Contrast the strongest rival under the same constraints.",

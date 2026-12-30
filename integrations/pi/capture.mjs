@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { autoModel, checkTool } from "./check.mjs";
+import { autoModel, checkTool, optionsTool } from "./check.mjs";
 import { route, guidance, citeRead } from "./routing.mjs";
 
 const journal = "prospector.capture.v1";
@@ -146,6 +146,7 @@ function open(pi, ctx, save) {
 
 export function install(pi, save = decide) {
   pi.registerTool?.(checkTool);
+  pi.registerTool?.(optionsTool);
   let chat, active = false, previous = [], plan, readCount;
   pi.on("session_start", (_, ctx) => { chat = open(pi, ctx, save); });
   pi.on("before_agent_start", event => {
@@ -158,7 +159,7 @@ export function install(pi, save = decide) {
     readCount = 0;
     const tools = pi.getActiveTools();
     const check = tools.includes("prospect_check");
-    const systemPrompt = event.systemPrompt + "\n\n" + guidance(plan, chat.isPaused(), tools.includes("read"), check);
+    const systemPrompt = event.systemPrompt + "\n\n" + guidance(plan, chat.isPaused(), tools.includes("read"), check, tools.includes("prospect_options"));
     if (check && plan.careful && !sensitive(prompt)) {
       return autoModel(prompt).then(result => ({ systemPrompt: result ? systemPrompt + "\n" + result : systemPrompt }));
     }

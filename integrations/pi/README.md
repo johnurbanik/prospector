@@ -14,6 +14,16 @@ The extension registers `prospect_check`. Include it when explicitly selecting P
 
 Use common units and explicit multiplication. The tool treats the proposed numbers as dimensionless scenario inputs. It cannot certify their source, units, rounding, completeness or applicability. No expressions run as code. When this tool is active, a short message containing a plausible numerical limit may also trigger a local, read-only `model` request before the reply. A miss leaves the usual conversation intact.
 
+## Compare whole configurations
+
+For a finite additive choice, enable `prospect_options` alongside `prospect_check`. Each row gives the group, globally unique option name and numeric costs in column order. Each group contributes exactly one option. For example:
+
+```json
+{"columns":"cost=* time=9","target":"cost","rows":["chip A 4 6","chip B 7 3","bus X 2 4","bus Y 3 2"],"banned":["B X"]}
+```
+
+This picks A and Y at cost 7 in 8 time units. The Rust solver also checks the alternatives without A and without Y. These searches can overlap. At most four winning choices are removed individually, with omissions counted. A positive required increase is a failed cap. Use `fixed` for a space-separated vector of shared costs, `locked` for required names and `maximize:true` for a higher target. Use only nonnegative exact integer inputs with inclusive caps. The asterisk uses the largest safe integer as an upper bound. Apply secondary tie rules separately.
+
 ## Choosing how much to check
 
 The extension classifies each text prompt locally, after stripping the expanded skill. The following examples illustrate the English phrase matching.

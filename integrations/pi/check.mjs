@@ -7,7 +7,7 @@ const binary = { "+": "add", "-": "sub", "*": "mul", "/": "div" };
 const syntax = "Give one numeric comparison per line, e.g. (90-4)*220 >= 9600+78*120. Use explicit products and common units.";
 
 export function translate(line) {
-  const tokens = line.match(/\d+(?:\.\d+)?|<=|>=|==|\S/g) || [];
+  const tokens = line.match(/\d+(?:\.\d+)?|\.\d+|<=|>=|==|\S/g) || [];
   if (!tokens.length || tokens.length > 64 || line.length > 512) throw Error(syntax);
   let i = 0;
   const facts = [];
@@ -18,7 +18,7 @@ export function translate(line) {
       left = expr();
       if (tokens[i++] !== ")") throw Error(syntax);
     } else {
-      if (!/^\d+(?:\.\d+)?$/.test(token)) throw Error(syntax);
+      if (!/^(?:\d+|\d*\.\d+)$/.test(token)) throw Error(syntax);
       const value = Number(token);
       if (token.replace(/^0+|\./g, "").length > 15 || !Number.isFinite(value) ||
           (value === 0 && /[1-9]/.test(token))) throw Error("Use smaller numbers or rescale first.");
@@ -71,6 +71,77 @@ export async function autoModel(text, run = local) {
   } catch { /* A missing binary must not prevent an ordinary conversation. */ }
   return "";
 }
+
+// Every row belongs to a group. A zero vector must be explicit for a skip option.
+export function menuInput({ columns, target, rows, fixed, banned = [], locked = [], maximize = false }) {
+  const fields = text => text.trim().split(/[\s,]+/);
+  const vector = cells => cells.map(cell => {
+    if (!/^\d+$/.test(cell) || !Number.isSafeInteger(Number(cell)))
+      throw Error("All costs and limits must be exact nonnegative integers. Rescale every row together.");
+    return Number(cell);
+  });
+  const units = [], caps = [], groups = new Map(), seen = new Set();
+  for (const field of fields(columns)) {
+    const pair = field.split("=");
+    if (pair.length !== 2 || !pair[0]) throw Error("List each column as name=limit or name=* for uncapped.");
+    units.push(pair[0]);
+    caps.push(pair[1] === "*" ? Number.MAX_SAFE_INTEGER : vector([pair[1]])[0]);
+  }
+  for (const row of rows) {
+    const [group, id, ...costs] = fields(row);
+    if (!group || !id || costs.length !== units.length || seen.has(id))
+      throw Error("Use one group name, a globally unique option name, then a cost per column. Check row " + row);
+    seen.add(id);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push([id, vector(costs)]);
+  }
+  return { evidence: "exact_additive", units, caps, target,
+    fixed: fixed === undefined ? units.map(() => 0) : vector(fields(fixed)),
+    groups: [...groups.values()].map(group => Object.fromEntries(group)),
+    banned: banned.map(fields), locked, maximize_within_limit: maximize };
+}
+
+const strings = { type: "array", items: { type: "string" } };
+export const optionsTool = {
+  name: "prospect_options",
+  label: "Verify all combinations",
+  description: 'Enumerate exact additive choices with caps, one option per group. Example {"columns":"cost=* time=9","target":"cost","rows":["chip A 4 6","chip B 7 3","bus X 2 4","bus Y 3 2"],"banned":["B X"]}. Lowest target wins unless maximize is true. Include explicit zero-cost skips if optional. Use common integer scales.',
+  parameters: { type: "object", additionalProperties: false, required: ["columns","target","rows"],
+    properties: {
+      columns: {type:"string", description:"Column names and inclusive ceilings, separated by spaces. * means uncapped."},
+      target: {type:"string", description:"One column name."},
+      rows: {...strings, maxItems:64, description:"Each row is group, unique option ID, then costs in column order."},
+      fixed: {type:"string", description:"Base amounts in column order, default all zero."},
+      banned: {...strings, description:"Incompatible pairs of option IDs separated by a space."},
+      locked: {...strings, description:"Required option IDs."},
+      maximize: {type:"boolean"},
+    } },
+  async execute(_id, fields, signal) {
+    const menu = menuInput(fields);
+    const { result } = await local("compare", {menu}, signal);
+    const winner = result.outcome.best;
+    const rivals = [];
+    // Excluding each winning choice in turn covers every distinct alternative.
+    // Keep the number of extra Rust calls bounded and disclose partial coverage.
+    const changes = winner?.options.filter(id => !menu.locked.includes(id) &&
+      menu.groups.some(group => Object.hasOwn(group, id) && Object.keys(group).length > 1)) || [];
+    for (const id of changes.slice(0, 4)) {
+      if (signal?.aborted) throw Error("Cancelled");
+      const reduced = { ...menu, groups: menu.groups.map(g =>
+        Object.fromEntries(Object.entries(g).filter(([name]) => name !== id))),
+        banned: menu.banned.filter(pair => !pair.includes(id)) };
+      try {
+        const { result: other } = await local("compare", {menu: reduced}, signal);
+        rivals.push({ excluded: id, outcome: other.outcome });
+      } catch {
+        rivals.push({ excluded: id, unchecked: true });
+      }
+    }
+    const details = { ...result, rivals, omittedExclusions: Math.max(0, changes.length - 4) };
+    const scope = "Only listed inputs. Check each cap and any required increase. Exclusions can overlap. Resolve ties against the stated secondary objective separately.";
+    return { content: [{ type: "text", text: JSON.stringify({scope,...details}) }], details };
+  }
+};
 
 export const checkTool = {
   name: "prospect_check",

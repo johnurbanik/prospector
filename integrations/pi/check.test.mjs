@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { autoModel, translate, checkTool } from "./check.mjs";
+import { autoModel, translate, checkTool, menuInput, optionsTool } from "./check.mjs";
 
 test("rejects excess data and malformed inputs without executing expressions", () => {
   for (const s of ["2;3", "x + 4 = 5", "1==2==3", "1..1=2", "2e3=4", "3(1)=3",
@@ -26,6 +26,29 @@ test("automatic modeling runs only on a potential limit and does not write", asy
   assert.match(await autoModel(text, run), /Over capacity/);
   assert.deepEqual(seen, [["model", {text}]]);
   assert.equal(await autoModel(text, async () => { throw Error("offline"); }), "");
+});
+
+const grid = { columns:"cost=* time=9",target:"cost",
+  rows:["chip A 4 6","chip B 7 3","bus X 2 4","bus Y 3 2"], banned:["B X"] };
+
+test("option translation preserves grouping and rejects invalid input", () => {
+  assert.deepEqual(menuInput(grid).groups, [{ A:[4,6], B:[7,3] }, { X:[2,4], Y:[3,2] }]);
+  for (const row of ["chip A 9 2","chip Z 2","chip Z -1 3","chip Z 1.9 4"]) {
+    assert.throws(() => menuInput({...grid, rows:[...grid.rows,row]}));
+  }
+  assert.equal(translate(".5 + .5 = 1").facts[0].value, 0.5);
+});
+
+test("verified exclusions retain locks, bans and fixed costs", { skip: !process.env.PROSPECTOR_BIN }, async () => {
+  const {details} = await optionsTool.execute("grid", grid);
+  assert.equal(details.verification.examined, 4);
+  assert.deepEqual(details.outcome.best.options, ["A","Y"]);
+  assert.deepEqual(details.rivals[0].outcome.best.options, ["B","Y"]);
+  assert.equal(details.rivals[1].outcome.best, null);
+  const revised = await optionsTool.execute("grid", {...grid, fixed:"0 2", locked:["Y"]});
+  assert.deepEqual(revised.details.outcome.best.totals, [10,7]);
+  assert.equal(revised.details.rivals.length, 1);
+  assert.equal(revised.details.rivals[0].outcome.best, null);
 });
 
 test("partial mistakes never erase successful comparisons", { skip: !process.env.PROSPECTOR_BIN }, async () => {
