@@ -122,7 +122,7 @@ impl<'a> Cli<'a> {
 
     pub(super) fn complete(&self, prompt: String, deadline: Instant) -> Result<String, String> {
         let scratch = Scratch::new()?;
-        let mut command = executable(self.name).ok_or_else(|| {
+        let mut command = crate::platform::provider(self.name).ok_or_else(|| {
             format!(
                 "Install {} on PATH and sign in to use it for decisions.",
                 self.name
@@ -162,6 +162,7 @@ impl<'a> Cli<'a> {
                 command.env(key, value);
             }
         }
+        crate::platform::set_search_path(&mut command);
         let (status, bytes) = run(command, prompt, deadline)?;
         if !status.success() {
             return Err(format!(
@@ -247,40 +248,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir(&self.0);
     }
-}
-
-fn executable(name: &'static str) -> Option<Command> {
-    let path = env::var_os("PATH")?;
-    let dirs = || env::split_paths(&path).filter(|dir| dir.is_absolute());
-    for dir in dirs() {
-        let path = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
-        if path.is_file() {
-            return Some(Command::new(path));
-        }
-        // Only known npm entrypoints. Never run a batch file or shell, or
-        // treat a model ID or anything from the request as a program path.
-        #[cfg(windows)]
-        if dir.join(format!("{name}.cmd")).is_file() {
-            let scripts: &[&str] = match name {
-                "codex" => &["node_modules/@openai/codex/bin/codex.js"],
-                "pi" => &[
-                    "pi-launcher.js",
-                    "node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
-                    "node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
-                ],
-                "claude" => &["node_modules/@anthropic-ai/claude-code/cli.js"],
-                _ => return None,
-            };
-            if let Some(script) = scripts.iter().map(|s| dir.join(s)).find(|p| p.is_file())
-                && let Some(node) = dirs().map(|d| d.join("node.exe")).find(|p| p.is_file())
-            {
-                let mut command = Command::new(node);
-                command.arg(script);
-                return Some(command);
-            }
-        }
-    }
-    None
 }
 
 fn run(

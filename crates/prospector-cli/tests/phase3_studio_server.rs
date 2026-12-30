@@ -642,12 +642,17 @@ fn serve_concurrent_workspace_posts_exactly_one_wins_p0() {
     let path_str = state_path.to_string_lossy().into_owned();
     let mut server = Server::spawn(&["serve", &path_str, "--port", "0", "--tunnel", "none"], &[]);
     let port = server.port;
+    let writers = std::sync::Barrier::new(16);
     let statuses: Vec<u16> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..16).map(|i| {
+            let writers = &writers;
             let graph = graph_json.replace("PR15 Workspace", &format!("PR15 Writer {i}"));
             scope.spawn(move || {
                 let body = format!(r#"{{"graph":{graph},"revision":3}}"#);
-                http(port, "POST", "/api/workspace", &[], Some(body.as_bytes())).0
+                writers.wait();
+                let (status, _, response) = http(port, "POST", "/api/workspace", &[], Some(body.as_bytes()));
+                assert!(matches!(status, 200 | 409), "writer {i} got {status}: {response}");
+                status
             })
         }).collect();
         handles.into_iter().map(|h| h.join().expect("writer thread")).collect()

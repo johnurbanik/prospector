@@ -35,6 +35,7 @@ mod decision_service;
 mod decision_skill;
 mod llm_bridge;
 mod mcp;
+mod platform;
 mod server;
 
 use llm_bridge::LlmProvider;
@@ -285,7 +286,9 @@ fn print_usage() {
     println!(
         "prospector 0.2.0 — Small, portable neuro-symbolic sensemaking & spec compiler\n\n\
          USAGE:\n\
-           prospector studio [--port N]                Open the private decision workspace\n\
+           prospector studio [--port N] [--open]       Start Studio, optionally launch a browser\n\
+           prospector doctor [--json]                 Check local setup and provider availability\n\
+           prospector --version                       Show the installed version\n\
            prospector decide <brief> [--workspace ID] Ask or revise in ordinary language\n\
            prospector decision <action> --json -      Shared chat, evidence and revision API\n\
            prospector skill [install HOST PROJECT]     Print or install the chat skill\n\
@@ -398,6 +401,11 @@ fn main() -> ExitCode {
         "decide" => decision_service::chat::command(&args[1..]),
         "decision" => decision_service::command(&args[1..]),
         "skill" => decision_skill::command(&args[1..]),
+        "doctor" => platform::doctor(&args[1..]),
+        "--version" | "-V" if args.len() == 1 => {
+            println!("prospector {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         "studio" => server::studio_command(&args[1..]),
         "session" => session_command(&args[1..]),
         "brain" => brain_command(&args[1..]),

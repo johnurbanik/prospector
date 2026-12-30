@@ -16,6 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const MAX_RECEIPTS: usize = 32;
+#[cfg(any(not(unix), test))]
 const STATE: &str = "state.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,7 +114,7 @@ impl Stored {
         }
     }
 
-    fn commit(mut self, dir: &Path, receipt: Receipt) -> Result<Saved, StoreError> {
+    fn commit(mut self, dir: &Directory, receipt: Receipt) -> Result<Saved, StoreError> {
         if self.state.decisions.version != 1 {
             return Err(StoreError::UnsupportedVersion);
         }
@@ -123,7 +124,7 @@ impl Stored {
         self.operation_receipts.push(receipt);
         let mut bytes = serde_json::to_vec_pretty(&self).map_err(|_| StoreError::Corrupt)?;
         bytes.push(b'\n');
-        atomic_write(&dir.join(STATE), &bytes).map_err(|_| StoreError::Io)?;
+        dir.replace(&bytes)?;
         Ok(Saved {
             state: self.state,
             replayed: false,
@@ -136,6 +137,10 @@ pub(crate) struct Store {
 }
 
 impl Store {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn local() -> Result<Self, StoreError> {
         let root = match std::env::var_os("PROSPECTOR_WORKSPACES") {
             // CLI, Studio and MCP can have different working directories.
@@ -156,25 +161,19 @@ impl Store {
     }
 
     pub(crate) fn list(&self) -> Result<Vec<Entry>, StoreError> {
-        let root = match Directory::open(&self.root) {
+        let root = match Directory::open(self.root()) {
             Ok(root) => root,
             Err(StoreError::NotFound) => return Ok(vec![]),
             Err(err) => return Err(err),
         };
         let mut entries = Vec::new();
-        for item in fs::read_dir(&root.path)? {
-            let Some(id) = item?.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if !valid_id(&id) {
-                continue;
-            }
+        for id in root.ids()? {
             // Skip incomplete, unsafe or damaged workspaces. Opening by ID
             // gives the user the specific error without hiding healthy peers.
-            let Ok(dir) = Directory::open(&root.path.join(&id)) else {
+            let Ok(dir) = root.child(&id, false) else {
                 continue;
             };
-            let Ok((stored, updated)) = read_state(&dir.path, &id) else {
+            let Ok((stored, updated)) = read_state(&dir, &id) else {
                 continue;
             };
             entries.push(Entry {
@@ -196,9 +195,9 @@ impl Store {
         if !valid_id(id) {
             return Err(StoreError::InvalidId);
         }
-        let root = Directory::open(&self.root)?;
-        let dir = Directory::open(&root.path.join(id))?;
-        Ok(read_state(&dir.path, id)?.0)
+        let root = Directory::open(self.root())?;
+        let dir = root.child(id, false)?;
+        Ok(read_state(&dir, id)?.0)
     }
 
     /// Early retry check. The writer repeats this under the lock.
@@ -221,13 +220,11 @@ impl Store {
     ) -> Result<Saved, StoreError> {
         let receipt = Receipt::new(token, request)?;
         let id = Self::id_for(token)?;
-        create_dir(&self.root, true)?;
-        let root = Directory::open(&self.root)?;
-        let path = root.path.join(&id);
-        create_dir(&path, false)?;
-        let dir = Directory::open(&path)?;
-        let _lock = try_lock(&dir.path.join(STATE))?;
-        match read_state(&dir.path, &id) {
+        create_dir(self.root(), true)?;
+        let root = Directory::open(self.root())?;
+        let dir = root.child(&id, true)?;
+        let _lock = dir.lock()?;
+        match read_state(&dir, &id) {
             Ok((stored, _)) if stored.contains(&receipt)? => {
                 return Ok(Saved {
                     state: stored.state,
@@ -245,7 +242,7 @@ impl Store {
             state,
             operation_receipts: vec![],
         }
-        .commit(&dir.path, receipt)
+        .commit(&dir, receipt)
     }
 
     pub(crate) fn save(
@@ -260,10 +257,10 @@ impl Store {
             return Err(StoreError::InvalidId);
         }
         let receipt = Receipt::new(token, request)?;
-        let root = Directory::open(&self.root)?;
-        let dir = Directory::open(&root.path.join(id))?;
-        let _lock = try_lock(&dir.path.join(STATE))?;
-        let (mut stored, _) = read_state(&dir.path, id)?;
+        let root = Directory::open(self.root())?;
+        let dir = root.child(id, false)?;
+        let _lock = dir.lock()?;
+        let (mut stored, _) = read_state(&dir, id)?;
         if stored.contains(&receipt)? {
             return Ok(Saved {
                 state: stored.state,
@@ -277,7 +274,7 @@ impl Store {
         }
         state.revision = expected.checked_add(1).ok_or(StoreError::Corrupt)?;
         stored.state = state;
-        stored.commit(&dir.path, receipt)
+        stored.commit(&dir, receipt)
     }
 }
 
@@ -323,7 +320,9 @@ fn private_options() -> OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     #[cfg(windows)]
     {
@@ -335,6 +334,7 @@ fn private_options() -> OpenOptions {
 
 enum Kind {
     Directory,
+    #[cfg(not(unix))]
     State,
     Lock,
 }
@@ -388,11 +388,14 @@ fn open_checked(path: &Path, kind: Kind) -> Result<File, StoreError> {
     Ok(file)
 }
 
-/// Keep the inspected directory alive across subsequent relative operations.
-/// Windows denies delete sharing on the handle. Linux addresses its descriptor
-/// directly so renaming the directory cannot redirect the next file access.
+/// Windows pins the name by denying delete sharing. Unix uses relative
+/// operations on the inspected directory handle.
 struct Directory {
+    #[cfg(unix)]
+    handle: File,
+    #[cfg(not(unix))]
     _handle: File,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     path: PathBuf,
 }
 
@@ -400,19 +403,190 @@ impl Directory {
     fn open(path: &Path) -> Result<Self, StoreError> {
         // A trailing slash can otherwise make lstat follow a directory link.
         let normalized = path.components().collect::<PathBuf>();
-        let path = normalized.as_path();
-        let file = open_checked(path, Kind::Directory)?;
-        #[cfg(target_os = "linux")]
-        let path = {
-            use std::os::fd::AsRawFd;
-            PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let path = path.to_owned();
+        let file = open_checked(&normalized, Kind::Directory)?;
         Ok(Self {
+            #[cfg(unix)]
+            handle: file,
+            #[cfg(not(unix))]
             _handle: file,
-            path,
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            path: normalized,
         })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn ids(&self) -> Result<Vec<String>, StoreError> {
+        let mut ids = Vec::new();
+        for item in fs::read_dir(&self.path)? {
+            if let Some(id) = item?.file_name().to_str()
+                && valid_id(id)
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        Ok(ids)
+    }
+}
+
+#[cfg(not(unix))]
+impl Directory {
+    fn child(&self, id: &str, create: bool) -> Result<Self, StoreError> {
+        let path = self.path.join(id);
+        if create {
+            create_dir(&path, false)?;
+        }
+        Self::open(&path)
+    }
+
+    fn lock(&self) -> Result<File, StoreError> {
+        try_lock(&self.path.join(STATE))
+    }
+
+    fn state(&self) -> Result<File, StoreError> {
+        open_checked(&self.path.join(STATE), Kind::State)
+    }
+
+    fn replace(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        atomic_write(&self.path.join(STATE), bytes).map_err(|_| StoreError::Io)
+    }
+}
+
+#[cfg(unix)]
+mod relative {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    impl Directory {
+        // Only fixed names and validated single-component IDs reach openat.
+        fn file(&self, name: &CStr, flags: libc::c_int) -> Result<File, StoreError> {
+            let flags =
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
+            // SAFETY: the descriptor is live. The mode argument is a promoted
+            // integer for the variadic ABI, including macOS.
+            let fd =
+                unsafe { libc::openat(self.handle.as_raw_fd(), name.as_ptr(), flags, 0o600_u32) };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                return Err(match err.raw_os_error() {
+                    Some(libc::ELOOP | libc::ENOTDIR) => StoreError::UnsafePath,
+                    _ => err.into(),
+                });
+            }
+            // SAFETY: successful openat returned a new owned descriptor.
+            let file = unsafe { File::from_raw_fd(fd) };
+            check_type(&file.metadata()?, flags & libc::O_DIRECTORY != 0)?;
+            Ok(file)
+        }
+
+        pub(super) fn child(&self, id: &str, create: bool) -> Result<Self, StoreError> {
+            if !valid_id(id) {
+                return Err(StoreError::InvalidId);
+            }
+            let name = CString::new(id).map_err(|_| StoreError::InvalidId)?;
+            if create {
+                // SAFETY: name is a validated single component and self owns fd.
+                if unsafe { libc::mkdirat(self.handle.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(err.into());
+                    }
+                } else {
+                    self.handle.sync_all()?;
+                }
+            }
+            let handle = self.file(&name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            Ok(Self {
+                handle,
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                path: self.path.join(id),
+            })
+        }
+
+        pub(super) fn lock(&self) -> Result<File, StoreError> {
+            exclusive(self.file(c"state.json.lock", libc::O_RDWR | libc::O_CREAT)?)
+        }
+
+        pub(super) fn state(&self) -> Result<File, StoreError> {
+            self.file(c"state.json", libc::O_RDONLY)
+        }
+
+        pub(super) fn replace(&self, bytes: &[u8]) -> Result<(), StoreError> {
+            let name = CString::new(temp_name()).map_err(|_| StoreError::Io)?;
+            let mut file = self.file(&name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+            let fd = self.handle.as_raw_fd();
+            let result = file
+                .write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .and_then(|()| {
+                    // SAFETY: the parent fd is borrowed for the whole transaction.
+                    // Both names are terminated leaves in that same directory.
+                    if unsafe { libc::renameat(fd, name.as_ptr(), fd, c"state.json".as_ptr()) } == 0
+                    {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                });
+            if result.is_err() {
+                // SAFETY: remove only the unpublished, exclusively created leaf.
+                unsafe {
+                    libc::unlinkat(fd, name.as_ptr(), 0);
+                }
+                return Err(StoreError::Io);
+            }
+            self.handle.sync_all().map_err(|_| StoreError::Io)
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        pub(super) fn ids(&self) -> Result<Vec<String>, StoreError> {
+            use std::os::fd::IntoRawFd;
+            struct Stream(*mut libc::DIR);
+            impl Drop for Stream {
+                fn drop(&mut self) {
+                    // SAFETY: only this instance owns the directory stream.
+                    unsafe {
+                        libc::closedir(self.0);
+                    }
+                }
+            }
+
+            // A new description has its own directory offset.
+            let file = self.file(c".", libc::O_DIRECTORY | libc::O_RDONLY)?;
+            // SAFETY: fdopendir takes ownership only when it succeeds.
+            let stream = unsafe { libc::fdopendir(file.as_raw_fd()) };
+            if stream.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            let _ = file.into_raw_fd();
+            let stream = Stream(stream);
+            let mut ids = Vec::new();
+            loop {
+                // SAFETY: clear this thread's errno before readdir so null
+                // distinguishes EOF from errors. Copy the name before advancing.
+                unsafe {
+                    #[cfg(target_os = "linux")]
+                    let errno = libc::__errno_location();
+                    #[cfg(target_os = "macos")]
+                    let errno = libc::__error();
+                    *errno = 0;
+                    let item = libc::readdir(stream.0);
+                    if item.is_null() {
+                        return if *errno == 0 {
+                            Ok(ids)
+                        } else {
+                            Err(StoreError::Io)
+                        };
+                    }
+                    if let Ok(id) =
+                        CStr::from_ptr(std::ptr::addr_of!((*item).d_name).cast()).to_str()
+                        && valid_id(id)
+                    {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -431,6 +605,10 @@ pub(crate) fn try_lock(target: &Path) -> Result<File, StoreError> {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => open_checked(&path, Kind::Lock)?,
         Err(err) => return Err(err.into()),
     };
+    exclusive(file)
+}
+
+fn exclusive(file: File) -> Result<File, StoreError> {
     // The OS releases the lock on close, including after a crash. Never unlink
     // this file, steal it based on age, or proceed when locking is unavailable.
     file.try_lock().map_err(|err| match err {
@@ -440,8 +618,8 @@ pub(crate) fn try_lock(target: &Path) -> Result<File, StoreError> {
     Ok(file)
 }
 
-fn read_state(dir: &Path, id: &str) -> Result<(Stored, u64), StoreError> {
-    let mut file = open_checked(&dir.join(STATE), Kind::State)?;
+fn read_state(dir: &Directory, id: &str) -> Result<(Stored, u64), StoreError> {
+    let mut file = dir.state()?;
     let updated = file
         .metadata()?
         .modified()?
@@ -472,14 +650,11 @@ fn read_state(dir: &Path, id: &str) -> Result<(Stored, u64), StoreError> {
     Ok((stored, updated))
 }
 
-/// Publish a complete file in one rename. Callers serialize updates and
-/// validate the destination. A failed rename must leave the old file intact.
-pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
+fn temp_name() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let tmp = parent.join(format!(
+    format!(
         ".prospector-{}-{}-{}.tmp",
         std::process::id(),
         std::time::SystemTime::now()
@@ -487,7 +662,14 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
             .unwrap_or_default()
             .as_nanos(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    )
+}
+
+/// Publish a complete file in one rename. Callers serialize updates and
+/// validate the destination. A failed rename must leave the old file intact.
+pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let tmp = parent.join(temp_name());
     let mut file = private_options().write(true).create_new(true).open(&tmp)?;
     let result = file.write_all(contents).and_then(|()| file.sync_all());
     drop(file);
@@ -794,6 +976,51 @@ mod tests {
         fs::hard_link(dir.join(STATE), &outside).unwrap();
         assert_eq!(store.read(id).unwrap_err(), StoreError::UnsafePath);
         assert!(store.list().unwrap().is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unix_handles_keep_operations_in_the_open_workspace_after_renames() {
+        let scratch = Scratch::new();
+        let store = scratch.store();
+        let state = store
+            .create(session(), "start", &Value::Null)
+            .unwrap()
+            .state;
+        let id = &state.decisions.workspace_id;
+        let root = Directory::open(store.root()).unwrap();
+        let moved = scratch.0.join("moved root");
+        fs::rename(store.root(), &moved).unwrap();
+        fs::create_dir(store.root()).unwrap();
+        assert_eq!(root.ids().unwrap(), [id.clone()]);
+        assert_eq!(root.ids().unwrap(), [id.clone()]);
+
+        let dir = root.child(id, false).unwrap();
+        let old = moved.join(id);
+        let new = moved.join("moved workspace");
+        fs::rename(&old, &new).unwrap();
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join(STATE), b"unrelated").unwrap();
+        assert_eq!(read_state(&dir, id).unwrap().0.state, state);
+        let _guard = dir.lock().unwrap();
+        assert_eq!(try_lock(&new.join(STATE)).unwrap_err(), StoreError::Busy);
+        dir.replace(b"replacement").unwrap();
+        assert_eq!(fs::read(new.join(STATE)).unwrap(), b"replacement");
+        assert_eq!(fs::read(old.join(STATE)).unwrap(), b"unrelated");
+        assert!(!old.join("state.json.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_rename_failure_preserves_destination_and_removes_staging_file() {
+        let scratch = Scratch::new();
+        let dir = Directory::open(&scratch.0).unwrap();
+        let target = scratch.0.join(STATE);
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("old"), b"keep").unwrap();
+        assert_eq!(dir.replace(b"replacement"), Err(StoreError::Io));
+        assert_eq!(fs::read(target.join("old")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

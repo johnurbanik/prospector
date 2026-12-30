@@ -510,30 +510,39 @@ fn parse_server_args(
 
 /// Private decisions are available only on a dedicated loopback listener.
 /// The share and file-backed classic servers never expose this API.
-pub(crate) fn studio_command(args:&[String])->ExitCode {
-    if matches!(args, [arg] if matches!(arg.as_str(),"--help"|"-h")){
-        println!("prospector studio [--port NUMBER]\nStart private Studio on this machine. The default port is 7432.");
-        return ExitCode::SUCCESS
+pub(crate) fn studio_command(args: &[String]) -> ExitCode {
+    const USAGE: &str = "prospector studio [--port NUMBER] [--open]";
+    if matches!(args, [arg] if matches!(arg.as_str(), "--help" | "-h")) {
+        println!("{USAGE}\nStart private Studio on this machine. The default port is 7432.\nUse --open to launch your browser or --port 0 to choose a free port.");
+        return ExitCode::SUCCESS;
     }
-    if !(args.is_empty() || matches!(args,[a] if a.starts_with("--port=")) || matches!(args,[a,_] if a=="--port")){
-        eprintln!("Usage: prospector studio [--port NUMBER]");
-        return ExitCode::FAILURE
+    let mut flags = args.to_vec();
+    let open = if let Some(index) = flags.iter().position(|arg| arg == "--open") {
+        flags.remove(index);
+        true
+    } else {
+        false
+    };
+    if !(flags.is_empty() || matches!(flags.as_slice(),[a] if a.starts_with("--port=")) || matches!(flags.as_slice(),[a,_] if a=="--port")) {
+        eprintln!("Usage: {USAGE}");
+        return ExitCode::FAILURE;
     }
-    let mut flags=args.to_vec();
     flags.push("--empty".into());
-    let result=parse_server_args(&flags,false).and_then(|(_,mut config)|{
-        config.decision_host=true;
-        run_server(&config)
-    });
-    match result {
-        Ok(())=>ExitCode::SUCCESS,
-        Err(e)=>{eprintln!("error: {e}");ExitCode::FAILURE}
+    match parse_server_args(&flags, false).and_then(|(_, mut config)| {
+        config.decision_host = true;
+        run_server(&config, open)
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
 pub(crate) fn serve_command(args: &[String], share: bool) -> ExitCode {
     match parse_server_args(args, share) {
-        Ok((_, config)) => match run_server(&config) {
+        Ok((_, config)) => match run_server(&config, false) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -551,33 +560,7 @@ pub(crate) fn serve_command(args: &[String], share: bool) -> ExitCode {
 // Tunnel management
 // ---------------------------------------------------------------------------
 
-fn resolve_binary(name: &str) -> Option<PathBuf> {
-    let mut exts: Vec<String> = Vec::new();
-    if cfg!(windows) {
-        if let Ok(pathext) = std::env::var("PATHEXT") {
-            exts = pathext
-                .split(';')
-                .filter(|e| !e.is_empty())
-                .map(|e| e.to_ascii_lowercase())
-                .collect();
-        }
-        if exts.is_empty() {
-            exts = vec![".exe".to_string(), ".cmd".to_string(), ".bat".to_string(), ".com".to_string()];
-        }
-    }
-    exts.push(String::new());
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for ext in &exts {
-                let cand = dir.join(format!("{name}{ext}"));
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    None
-}
+use crate::platform::resolve_binary;
 
 fn spawn_tunnel(tunnel: &str, port: u16) -> Result<Child, String> {
     let bin_name = tunnel;
@@ -643,7 +626,7 @@ impl Drop for TunnelGuard {
 // Server loop
 // ---------------------------------------------------------------------------
 
-fn run_server(config: &ServerConfig) -> Result<(), String> {
+fn run_server(config: &ServerConfig, open_browser: bool) -> Result<(), String> {
     // Defense-in-depth invariant (see parse_server_args): a tunnel without
     // a capability token would expose the token-less local server to the
     // internet. Refuse to start no matter how the config was constructed.
@@ -687,6 +670,10 @@ fn run_server(config: &ServerConfig) -> Result<(), String> {
         );
     }
     let _ = std::io::stdout().flush();
+
+    if open_browser && config.decision_host && bound.ip().is_loopback() {
+        crate::platform::open_studio(bound);
+    }
 
     let _tunnel_guard = TunnelGuard(match &config.tunnel {
         Some(tunnel) => Some(spawn_tunnel(tunnel, bound_port)?),
@@ -1482,9 +1469,11 @@ fn reload_from_disk(shared: &Shared) {
     }
 }
 
-struct MutationGuard<'a> {
+struct MutationGuard<'a, F = StateFileLock> {
+    // Rust drops fields in declaration order. Release the OS lock before
+    // waking the next local writer, or its nonblocking lock can fail Busy.
+    _file: F,
     _mutex: MutexGuard<'a, ()>,
-    _file: StateFileLock,
 }
 
 /// THE single critical section (P0/P1-1): in-process mutex + cross-
@@ -1495,7 +1484,7 @@ fn lock_workspace(shared: &Shared) -> Result<MutationGuard<'_>, String> {
     let mutex = shared.mutation_lock.lock().map_err(|_| "workspace lock poisoned".to_string())?;
     let file = StateFileLock::for_shared(shared)?;
     reload_from_disk(shared);
-    Ok(MutationGuard { _mutex: mutex, _file: file })
+    Ok(MutationGuard { _file: file, _mutex: mutex })
 }
 
 /// Rate-window check (pure core of the proposal rate limiter): prune
@@ -3798,6 +3787,25 @@ fn post_compile(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_lock_drops_before_local_writer_can_enter() {
+        struct CheckRelease<'a>(&'a Mutex<()>);
+        impl Drop for CheckRelease<'_> {
+            fn drop(&mut self) {
+                assert!(matches!(
+                    self.0.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+            }
+        }
+        let mutex = Mutex::new(());
+        drop(MutationGuard {
+            _file: CheckRelease(&mutex),
+            _mutex: mutex.lock().unwrap(),
+        });
+        assert!(mutex.try_lock().is_ok());
+    }
 
     #[test]
     fn tokens_are_128bit_hex_and_unique() {

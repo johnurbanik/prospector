@@ -67,28 +67,7 @@ impl Drop for ProgressGuard {
     }
 }
 
-/// Resolve a CLI binary on PATH the way Windows shells do: honour PATHEXT
-/// (`.EXE/.CMD/.BAT/...`) so npm shims like `pi.CMD` are found, not just
-/// extensionless scripts CreateProcess cannot launch.
-fn resolve_binary(name: &str) -> std::path::PathBuf {
-    let mut exts: Vec<String> = Vec::new();
-    if cfg!(windows) {
-        if let Ok(pathext) = std::env::var("PATHEXT") {
-            exts = pathext.split(';').filter(|e| !e.is_empty()).map(|e| e.to_ascii_lowercase()).collect();
-        }
-        if exts.is_empty() { exts = vec![".exe".to_string(), ".cmd".to_string(), ".bat".to_string(), ".com".to_string()]; }
-    }
-    exts.push(String::new());
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for ext in &exts {
-                let cand = dir.join(format!("{name}{ext}"));
-                if cand.is_file() { return cand; }
-            }
-        }
-    }
-    std::path::PathBuf::from(name)
-}
+use crate::platform::resolve_binary;
 
 fn run_resolved(resolved: &std::path::Path, args: &[String], stdin_data: Option<&str>) -> Result<std::process::Output, String> {
     let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -99,8 +78,9 @@ fn run_resolved(resolved: &std::path::Path, args: &[String], stdin_data: Option<
         // (injection + newline truncation). Only direct node invocation
         // of the shim's JS entry is safe; anything else is a clean error
         // telling the user to install a native executable.
-        match node_shim_invocation(resolved) {
-            Some((node, js)) => {
+        match node_shim_entry(resolved) {
+            Some(js) => {
+                let node = crate::platform::native_binary("node").ok_or("Node.js executable not found")?;
                 command = Command::new(node);
                 command.arg(js);
             }
@@ -115,6 +95,7 @@ fn run_resolved(resolved: &std::path::Path, args: &[String], stdin_data: Option<
     } else {
         command = Command::new(resolved);
     }
+    crate::platform::set_search_path(&mut command);
     command.args(args);
     match stdin_data {
         None => command.output().map_err(|e| e.to_string()),
@@ -131,8 +112,8 @@ fn run_resolved(resolved: &std::path::Path, args: &[String], stdin_data: Option<
 }
 
 /// For .cmd/.bat shims of the form `node "%~dp0launcher.js" %*`, extract
-/// (node binary, JS entry path). Handles `%~dp0` and `%dp0%` placeholders.
-fn node_shim_invocation(shim: &std::path::Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+/// the JS entry path. Handles `%~dp0` and `%dp0%` placeholders.
+fn node_shim_entry(shim: &std::path::Path) -> Option<std::path::PathBuf> {
     let text = std::fs::read_to_string(shim).ok()?;
     let dir = shim.parent()?.to_path_buf();
     let mut quoted = text.split('"');
@@ -153,9 +134,7 @@ fn node_shim_invocation(shim: &std::path::Path) -> Option<(std::path::PathBuf, s
     let expanded = token.replace("%~dp0", &dir_str).replace("%dp0%", &dir_str);
     let js_path = if std::path::Path::new(&expanded).is_absolute() { std::path::PathBuf::from(expanded) } else { dir.join(expanded) };
     if !js_path.is_file() { return None; }
-    let node = resolve_binary("node");
-    if node.as_os_str().is_empty() { return None; }
-    Some((node, js_path))
+    Some(js_path)
 }
 
 use serde::de::DeserializeOwned;
@@ -887,7 +866,7 @@ impl LlmProvider {
 
     fn complete_cli_once(&self, prompt: &str) -> Result<String, String> {
         let (bin, args) = self.command_for(prompt).expect("non-mock command");
-        let resolved = resolve_binary(&bin);
+        let resolved = resolve_binary(&bin).ok_or_else(|| format!("failed to launch '{bin}': executable not found on PATH"))?;
         let stdin_data = if self.kind == LlmProviderKind::Pi { Some(prompt) } else { None };
         let _progress = ProgressGuard::start(self.kind_name());
         let output = run_resolved(&resolved, &args, stdin_data)
@@ -2711,8 +2690,8 @@ mod tests {
         std::fs::write(dir.join("launcher.js"), "// stub\n").unwrap();
         let shim = dir.join("tool.cmd");
         std::fs::write(&shim, "@echo off\r\n\"%node%\" \"%~dp0launcher.js\" %*\r\n").unwrap();
-        let found = node_shim_invocation(&shim).expect("shim with %~dp0file.js must resolve");
-        assert_eq!(found.1, dir.join("launcher.js"));
+        let found = node_shim_entry(&shim).expect("shim with %~dp0file.js must resolve");
+        assert_eq!(found, dir.join("launcher.js"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

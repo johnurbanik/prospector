@@ -17,10 +17,32 @@ in the selected image or in the files you approve.
 Use a local Docker engine running Linux containers. The runner looks for
 Docker Desktop at `C:\Program Files\Docker\Docker\resources\bin\docker.exe`
 on Windows. It checks `/usr/bin/docker`, `/usr/local/bin/docker`,
-`/opt/homebrew/bin/docker` and the Docker Desktop app on Unix. It connects
-only to the [default local Docker socket or named pipe](https://docs.docker.com/reference/cli/docker/#specify-daemon-host--h---host).
-It ignores the current context, Docker environment variables and user client
-configuration. Remote and custom endpoints are unsupported.
+`/opt/homebrew/bin/docker` and the Docker Desktop app on Unix. By default it
+uses the [local Docker socket or named pipe](https://docs.docker.com/reference/cli/docker/#specify-daemon-host--h---host).
+The current context, Docker environment variables and user client
+configuration have no effect. Remote endpoints are unsupported.
+
+On Unix, select another trusted local engine by setting
+`PROSPECTOR_DOCKER_SOCKET` in the environment that starts Prospector. Use
+an absolute filesystem path. For example, choose the line matching your
+installation.
+
+```sh
+# Rootless Docker on Linux
+export PROSPECTOR_DOCKER_SOCKET="${XDG_RUNTIME_DIR:?}/docker.sock"
+
+# Docker Desktop on macOS
+export PROSPECTOR_DOCKER_SOCKET="$HOME/.docker/run/docker.sock"
+```
+
+Use the same setting when reopening a decision in another process. Changing
+the socket path changes the approval snapshot. The path cannot be supplied
+by an experiment proposal. The resolved socket and its parent directories
+must belong to you or root. Group- or world-writable directories must have
+the sticky bit. An unavailable endpoint blocks execution without falling
+back to another engine. `prospector doctor` checks local configuration
+without starting Docker. The runtime still has to enforce every resource
+limit and isolation requirement, including on rootless installations.
 
 Identify an image you already have on the **same local engine**. For example,
 if your local test image is named `my-tests`, use one of these commands.
@@ -30,7 +52,7 @@ docker.exe --host npipe:////./pipe/docker_engine image inspect --format '{{.Id}}
 ```
 
 ```sh
-docker --host unix:///var/run/docker.sock image inspect --format '{{.Id}}' my-tests
+docker --host "unix://${PROSPECTOR_DOCKER_SOCKET:-/var/run/docker.sock}" image inspect --format '{{.Id}}' my-tests
 ```
 
 Copy the complete `sha256:` ID followed by 64 lowercase hex digits. The image

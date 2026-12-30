@@ -241,6 +241,25 @@ fn project_root(root: &Path) -> Result<PathBuf, String> {
     {
         return Err("An absolute local project root is required".into());
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // macOS supplies TMPDIR under /var/folders. Resolve only the two
+        // root-owned system aliases, leaving every project component intact
+        // for the same link and private-directory checks as any other root.
+        for (alias, target) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+            if let Ok(rest) = root.strip_prefix(alias) {
+                let meta = fs::symlink_metadata(alias).map_err(|_| BAD_ROOT)?;
+                if meta.file_type().is_symlink() {
+                    let link = fs::read_link(alias).map_err(|_| BAD_ROOT)?;
+                    if meta.uid() != 0 || Path::new("/").join(link) != Path::new(target) {
+                        return Err(BAD_ROOT.into());
+                    }
+                    return project_root(&Path::new(target).join(rest));
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -404,11 +423,19 @@ fn snapshot(
     root: &Path,
     spec: &ContainerSpec,
     stage: Option<(&Path, &Deadline<'_>)>,
+    host: &str,
 ) -> Result<String, String> {
     check_spec(spec)?;
     let root = project_root(root)?;
     let mut hash = Sha256::new();
-    hash.update(b"prospector:container:v1\0");
+    // Existing approvals keep their digest only on the original local endpoint.
+    if host == LOCAL_HOST {
+        hash.update(b"prospector:container:v1\0");
+    } else {
+        hash.update(b"prospector:container:socket:v1\0");
+        hash.update((host.len() as u64).to_le_bytes());
+        hash.update(host.as_bytes());
+    }
     let manifest = serde_json::to_vec(spec).map_err(|_| "Cannot encode container specification")?;
     hash.update((manifest.len() as u64).to_le_bytes());
     hash.update(manifest);
@@ -448,7 +475,7 @@ fn snapshot(
 }
 
 pub fn snapshot_id(root: &Path, spec: &ContainerSpec) -> Result<String, String> {
-    snapshot(root, spec, None)
+    snapshot(root, spec, None, &configured_host()?)
 }
 
 /// Validate policy and all project inputs without contacting a container engine.
@@ -546,6 +573,81 @@ const LOCAL_HOST: &str = "npipe:////./pipe/docker_engine";
 #[cfg(not(windows))]
 const LOCAL_HOST: &str = "unix:///var/run/docker.sock";
 
+// Only the local Prospector process can configure a different socket. Keep
+// project files, Docker contexts and client requests out of this decision.
+fn configured_host() -> Result<String, String> {
+    let Some(path) = std::env::var_os("PROSPECTOR_DOCKER_SOCKET") else {
+        return Ok(LOCAL_HOST.to_owned());
+    };
+    #[cfg(unix)]
+    {
+        socket_host(Path::new(&path))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err("PROSPECTOR_DOCKER_SOCKET is only available on Unix".into())
+    }
+}
+
+#[cfg(unix)]
+fn socket_host(path: &Path) -> Result<String, String> {
+    const INVALID: &str = "Set PROSPECTOR_DOCKER_SOCKET to an absolute local socket path";
+    let name = path.to_str().ok_or(INVALID)?;
+    if !path.is_absolute()
+        || name.contains(['?', '#', '%', '\\'])
+        || name.chars().any(char::is_control)
+        || name
+            .split('/')
+            .skip(1)
+            .any(|s| matches!(s, "" | ".." | "."))
+    {
+        return Err(INVALID.into());
+    }
+    Ok(format!("unix://{name}"))
+}
+
+// Validate the actual local endpoint only at execution or diagnosis. The
+// owner can still prepare and export a proposal when Docker is unavailable.
+#[cfg(unix)]
+fn local_endpoint(host: String) -> Result<String, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    const UNAVAILABLE: &str = "Choose an existing local Docker socket owned by you or root";
+    let path = host.strip_prefix("unix://").ok_or(UNAVAILABLE)?;
+    // Docker Desktop can install a system link into the user's home.
+    let path = fs::canonicalize(path).map_err(|_| UNAVAILABLE)?;
+    // SAFETY: geteuid has no arguments or failure mode.
+    let uid = unsafe { libc::geteuid() };
+    for (i, p) in path.ancestors().enumerate() {
+        let meta = fs::symlink_metadata(p).map_err(|_| UNAVAILABLE)?;
+        if meta.uid() != 0 && meta.uid() != uid {
+            return Err(UNAVAILABLE.into());
+        }
+        if i == 0 {
+            if !meta.file_type().is_socket() {
+                return Err(UNAVAILABLE.into());
+            }
+        } else if !meta.is_dir() || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0) {
+            return Err(
+                "Docker socket directory must be private or protected by the sticky bit".into(),
+            );
+        }
+    }
+    socket_host(&path)
+}
+
+#[cfg(not(unix))]
+fn local_endpoint(host: String) -> Result<String, String> {
+    if host != LOCAL_HOST {
+        return Err("Only the local Docker named pipe is supported".into());
+    }
+    Ok(host)
+}
+
+pub(crate) fn docker_configured() -> bool {
+    docker_binary().is_ok() && configured_host().and_then(local_endpoint).is_ok()
+}
+
 // Never launch a binary or command shim from the experiment's source tree,
 // Docker context, provider arguments, or the current working directory.
 fn docker_binary() -> Result<PathBuf, String> {
@@ -565,12 +667,12 @@ fn docker_binary() -> Result<PathBuf, String> {
         .ok_or_else(|| "Docker CLI unavailable in a standard local installation directory".into())
 }
 
-fn docker_command(binary: &Path, scratch: &Scratch) -> Command {
+fn docker_command(binary: &Path, scratch: &Scratch, host: &str) -> Command {
     let mut cmd = Command::new(binary);
     cmd.env_clear()
         .current_dir(&scratch.base)
         .arg("--host")
-        .arg(LOCAL_HOST)
+        .arg(host)
         .arg("--config")
         .arg(scratch.base.join("client"))
         .stdin(Stdio::null())
@@ -680,6 +782,7 @@ fn drain(mut pipe: impl Read, max: usize) -> io::Result<(String, bool)> {
 
 struct Docker<'a> {
     binary: PathBuf,
+    host: String,
     scratch: &'a Scratch,
 }
 
@@ -692,7 +795,7 @@ impl DockerClient for Docker<'_> {
     ) -> Result<ContainerOutput, String> {
         deadline.check()?;
         let started = Instant::now();
-        let mut child = docker_command(&self.binary, self.scratch)
+        let mut child = docker_command(&self.binary, self.scratch, &self.host)
             .args(args)
             .spawn()
             .map_err(|_| "Cannot start the local Docker CLI")?;
@@ -956,6 +1059,7 @@ pub fn probe(policy: &ContainerPolicy, image: &str, cancelled: &AtomicBool) -> R
     let scratch = Scratch::new()?;
     Docker {
         binary: docker_binary()?,
+        host: local_endpoint(configured_host()?)?,
         scratch: &scratch,
     }
     .check_runtime(image, &deadline)
@@ -975,11 +1079,13 @@ pub fn run(
     let deadline = Deadline::new(cancelled, policy.timeout_secs);
     deadline.check()?;
     let scratch = Scratch::new()?;
-    if snapshot(root, spec, Some((&scratch.input(), &deadline)))? != expected_snapshot_id {
+    let host = configured_host()?;
+    if snapshot(root, spec, Some((&scratch.input(), &deadline)), &host)? != expected_snapshot_id {
         return Err("Container inputs changed. Review the new snapshot before running".into());
     }
     let docker = Docker {
         binary: docker_binary()?,
+        host: local_endpoint(host)?,
         scratch: &scratch,
     };
     let mut output = run_container(&docker, &scratch, policy, spec, &deadline)?;
@@ -1252,8 +1358,13 @@ mod tests {
         }
         let flag = AtomicBool::new(false);
         let deadline = Deadline::new(&flag, 0);
-        let error =
-            snapshot(&root.input(), &request, Some((&staged.input(), &deadline))).unwrap_err();
+        let error = snapshot(
+            &root.input(),
+            &request,
+            Some((&staged.input(), &deadline)),
+            LOCAL_HOST,
+        )
+        .unwrap_err();
         assert!(error.contains("timed out"));
         assert!(staged.input().read_dir().unwrap().next().is_none());
         assert!(
@@ -1261,6 +1372,25 @@ mod tests {
                 .unwrap_err()
                 .contains("8 MiB")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_system_aliases_allow_inspection_without_following_project_links() {
+        use std::os::unix::fs::symlink;
+        for (alias, target) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+            assert_eq!(project_root(Path::new(alias)).unwrap(), Path::new(target));
+        }
+        let scratch = Scratch::in_directory(Path::new("/tmp")).unwrap();
+        let alias = Path::new("/tmp").join(&scratch.name);
+        fs::write(scratch.input().join("limit.txt"), "29 ms").unwrap();
+        assert_eq!(
+            inspect_source(&alias.join("input"), "limit.txt").unwrap(),
+            "29 ms"
+        );
+        symlink(scratch.input(), alias.join("redirect")).unwrap();
+        assert!(inspect_source(&alias.join("redirect"), "limit.txt").is_err());
+        assert!(project_root(&alias.join("input/..")).is_err());
     }
 
     #[cfg(unix)]
@@ -1301,7 +1431,13 @@ mod tests {
         let flag = AtomicBool::new(false);
         let deadline = Deadline::new(&flag, 15);
         assert_eq!(
-            snapshot(&root.input(), &spec(), Some((&staged_path, &deadline))).unwrap(),
+            snapshot(
+                &root.input(),
+                &spec(),
+                Some((&staged_path, &deadline)),
+                &configured_host().unwrap()
+            )
+            .unwrap(),
             approved
         );
         assert!(!staged_path.join("ignored.txt").exists());
@@ -1326,11 +1462,63 @@ mod tests {
         assert!(!staged_path.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn explicit_local_socket_is_bound_to_approval_and_checked_at_execution() {
+        use std::os::unix::net::UnixListener;
+        for bad in [
+            "",
+            "relative",
+            "tcp://localhost:1234",
+            "unix:///run/docker.sock",
+            "//host/run/docker.sock",
+            "/tmp/../docker.sock",
+            "/tmp/%2F",
+            "/tmp/a?b",
+            "/tmp/#foo",
+            "/tmp/abc\n",
+        ] {
+            assert!(socket_host(Path::new(bad)).is_err(), "{bad:?}");
+        }
+        let root = Scratch::in_directory(Path::new("/tmp")).unwrap();
+        let path = root.base.join("docker.sock");
+        let host = socket_host(&path).unwrap();
+        let request = ContainerSpec {
+            files: vec![],
+            ..spec()
+        };
+        let approved = snapshot(&root.input(), &request, None, &host).unwrap();
+        assert_ne!(
+            approved,
+            snapshot(&root.input(), &request, None, LOCAL_HOST).unwrap()
+        );
+        assert_ne!(
+            approved,
+            snapshot(
+                &root.input(),
+                &request,
+                None,
+                "unix:///run/user/1/docker.sock"
+            )
+            .unwrap()
+        );
+        assert!(local_endpoint(host.clone()).is_err());
+        assert!(local_endpoint("tcp://localhost:1234".into()).is_err());
+        fs::write(&path, "test").unwrap();
+        assert!(local_endpoint(host.clone()).is_err());
+        fs::remove_file(&path).unwrap();
+        let _socket = UnixListener::bind(&path).unwrap();
+        let endpoint = local_endpoint(host.clone()).unwrap();
+        assert_eq!(endpoint, host);
+        let cmd = docker_command(Path::new("docker"), &root, &endpoint);
+        assert_eq!(cmd.get_args().nth(1), Some(std::ffi::OsStr::new(&host)));
+    }
+
     #[test]
     fn docker_flags_and_environment_are_separate_from_inline_script_arguments() {
         let scratch = Scratch::new().unwrap();
         let binary = Path::new("test-docker-binary");
-        let cmd = docker_command(binary, &scratch);
+        let cmd = docker_command(binary, &scratch, LOCAL_HOST);
         assert_eq!(cmd.get_program(), binary);
         assert_eq!(cmd.get_current_dir(), Some(scratch.base.as_path()));
         assert!(cmd.get_envs().all(|(key, _)| key == "SystemRoot"));
