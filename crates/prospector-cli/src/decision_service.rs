@@ -156,6 +156,7 @@ fn view(
     let mut out = json!({
         "version":history.version,"workspace_id":history.workspace_id,"revision":state.revision,"focus":focus,
         "decision":decision,"answer":answer,"verification_note":decision.verification_note(),
+        "commit_options":prospector_core::decisions::ChoiceChange::available(&state.graph,focus),
         "leading_check": history.ordered_checks(focus).first().map(|r|&r.id),
         "resource_borders":state.graph.resource_borders,
         "versions":history.decisions,"evidence":history.evidence,
@@ -315,7 +316,11 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
     if req.action != "preview" {
         Store::id_for(&req.operation_id)?;
         if !temporary && let Some(state) = replay(&store, &req, &body, fresh)? {
-            return view(&state, req.decision_id.as_deref(), false, true, limit);
+            let requested = req
+                .decision_id
+                .as_deref()
+                .filter(|id| state.decisions.decision(id).is_some());
+            return view(&state, requested, false, true, limit);
         }
     }
     let state = if fresh {
