@@ -34,6 +34,17 @@ pub struct Proposal {
     pub experiment: Option<Experiment>,
 }
 
+pub(crate) fn table_model(text: &str) -> Option<Patch> {
+    let menu = table::extract(text)?;
+    let target = &menu.target;
+    Some(Patch {
+        objective: Some(format!("Find the smallest {target} concession that keeps all other limits.")),
+        menu: Some(menu),
+        scope: Some("One option per row. Exact additive base costs and all supplied exclusions. Check the extracted model before adopting a change.".into()),
+        ..Default::default()
+    })
+}
+
 pub fn propose(
     provider: &str,
     model: Option<&str>,
@@ -53,19 +64,13 @@ pub fn propose(
     // proposal review before displacing any rules, locks or priorities.
     if context["decision"].is_null()
         && matches!(provider, "codex" | "pi" | "claude")
-        && let Some(menu) = table::extract(text)
+        && let Some(patch) = table_model(text)
     {
-        let target = menu.target.clone();
-        return Ok(Proposal{
-            patch:Some(Patch{
-                objective:Some(format!("Find the smallest {target} concession that keeps all other limits.")),
-                menu:Some(menu),
-                scope:Some("One option per row. Exact additive base costs and all supplied exclusions. Check the extracted model before adopting a change.".into()),
-                ..Default::default()
-            }),
-            clarification:None,
-            preview:hypothetical(text),
-            experiment:None,
+        return Ok(Proposal {
+            patch: Some(patch),
+            clarification: None,
+            preview: hypothetical(text),
+            experiment: None,
         });
     }
     let cli = subscription::Cli::new(provider, model)?;
@@ -97,15 +102,41 @@ fn instructions_for(input: &Value) -> String {
     let text = input["text"].as_str().unwrap_or_default().to_lowercase();
     let quantitative = input["experiments_enabled"] == true
         || text.contains(|c: char| c.is_ascii_digit())
-        || input["facts"].as_array().is_some_and(|facts| facts.iter().any(|f| f["value"].is_number()))
+        || input["facts"]
+            .as_array()
+            .is_some_and(|facts| facts.iter().any(|f| f["value"].is_number()))
         || ["checks", "menu", "contingencies"].iter().any(|key| {
             let item = &input["decision"][*key];
             !item.is_null() && item.as_array().is_none_or(|a| !a.is_empty())
         })
-        || ["budget", "threshold", "limit", "cost", "recurring", "percentile"].iter().any(|word| text.contains(word));
-    INSTRUCTIONS.replace("\r\n", "\n").split("\n\n")
-        .take_while(|part| input["experiments_enabled"] == true || !part.starts_with("Optional numerical experiment"))
-        .filter(|part| quantitative || !["Every feasibility calculation", "For a nearest-rank", "For recurring decisions", "Optional patch.menu"].iter().any(|prefix| part.starts_with(prefix)))
+        || [
+            "budget",
+            "threshold",
+            "limit",
+            "cost",
+            "recurring",
+            "percentile",
+        ]
+        .iter()
+        .any(|word| text.contains(word));
+    INSTRUCTIONS
+        .replace("\r\n", "\n")
+        .split("\n\n")
+        .take_while(|part| {
+            input["experiments_enabled"] == true
+                || !part.starts_with("Optional numerical experiment")
+        })
+        .filter(|part| {
+            quantitative
+                || ![
+                    "Every feasibility calculation",
+                    "For a nearest-rank",
+                    "For recurring decisions",
+                    "Optional patch.menu",
+                ]
+                .iter()
+                .any(|prefix| part.starts_with(prefix))
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -117,7 +148,10 @@ fn match_instructions_to_the_active_decision() {
     assert!(!simple.contains("Every feasibility calculation"));
     assert!(numeric.contains("Every feasibility calculation"));
     assert!(!numeric.contains("Optional numerical experiment"));
-    assert!(instructions_for(&json!({"experiments_enabled":true})).contains("Optional numerical experiment"));
+    assert!(
+        instructions_for(&json!({"experiments_enabled":true}))
+            .contains("Optional numerical experiment")
+    );
 }
 
 fn translate(
@@ -418,7 +452,11 @@ fn parse(raw: &str, text: &str, context: &Value) -> Result<Proposal, &'static st
 // changes the meaning of past evidence. Either needs explicit adoption.
 fn changes_model(patch: &Patch, context: &Value) -> bool {
     let current = &context["decision"];
-    if patch.claims.is_some() && current["claims"].as_array().is_some_and(|list| !list.is_empty()) {
+    if patch.claims.is_some()
+        && current["claims"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty())
+    {
         return true;
     }
     if let Some(branches) = &patch.contingencies

@@ -6,6 +6,8 @@ Start with a question in your own words. Prospector keeps the options, evidence 
 
 ## Try a decision
 
+For a quick offline check, pipe `{"text":"Can 3 files at 8 MiB each plus a 2 MiB reserve fit in a 24 MiB budget?"}` to `prospector decision model --json -`. This reports a 2 MiB shortfall without saving. The [decision API](docs/DECISION_API.md) also covers verified option comparisons and searching named project files for evidence that could change your answer.
+
 From a checkout with Rust and Cargo installed, build and start the local workspace.
 
 ```sh

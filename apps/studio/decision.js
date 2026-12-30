@@ -109,6 +109,7 @@ async function post(payload, write = false) {
     }
     else if (stale) problem.public = 'This workspace changed elsewhere. Refresh and review the latest decision before editing.';
     else if (response.status === 413) problem.public = 'This request exceeds the local server’s size limit. Try a smaller file or a shorter excerpt.';
+    else if (payload.action === 'investigate') problem.public = 'Check the project root and choose up to eight distinct relative paths to readable text files.';
     else if (payload.action === 'inspect') problem.public = 'Check the project directory, relative filename and line range. Choose up to 100 existing lines of nonsensitive text.';
     else if (payload.action === 'import') problem.public = 'This file could not be imported. Choose a valid graph, session or portable workspace in JSON format.';
     else if (payload.action === 'bulk') problem.public = 'These notes could not be imported. Check the number and size of the notes, then try again.';
@@ -493,9 +494,9 @@ window.addEventListener('beforeunload', event => {
 });
 
 // Keep check verdicts authoritative, including unsupported and missing evidence.
-function predictionWarning(d) {
+function predictionWarning(d, scope) {
   const results = d.claim_results || [];
-  const claim = results.find(r => r.status === 'contradicted') || results.find(r => r.status === 'unresolved');
+  const claim = results.find(r => r.id === scope?.blocking_claim) || results.find(r => r.status === 'contradicted') || results.find(r => r.status === 'unresolved');
   if (!claim) return '';
   const text = d.claims?.find(c => c.id === claim.id)?.text || claim.id;
   return `Prediction ${claim.status} · ${brief(text, 140)}`;
@@ -505,20 +506,22 @@ function answer(snapshot) {
   const latest = snapshot.changes.at(-1);
   const impact = latest?.revision > 1 && latest.affected.includes(d.id) && (latest.facts?.length || latest.affected.length > 1);
   const attention = d.stale || d.status === 'needs_review';
-  const failed = (d.results || []).filter(r => r.status !== 'met');
+  const scope = snapshot.advice_support;
+  const failed = (d.results || []).filter(r => r.status !== 'met' && (!scope || scope.checks.includes(r.id)));
   const comparison = !d.stale && (d.comparison?.summary || (d.witness && jointSummary(d.witness)));
   const applicable = !comparison && !d.stale && d.active_condition != null && d.recommendation;
   const failure = failed.find(r => r.status === 'failed') || failed[0];
   const leading = d.results?.find(r => r.id === snapshot.leading_check);
   const highlight = ((applicable || leading?.status !== 'met') && leading) || failure;
   const blocked = failure?.status === 'failed';
-  const warning = predictionWarning(d);
-  const lead = warning || comparison || applicable || (failure ? blocked ? 'The current plan misses a requirement.' :
+  const warning = predictionWarning(d, scope);
+  const blocker = scope && !scope.blocking_claim ? '' : warning;
+  const lead = blocker || comparison || applicable || (failure ? blocked ? 'The current plan misses a requirement.' :
     'One requirement still needs evidence.'
     : attention ? d.results?.[0]?.summary || 'Review this decision before relying on it.'
     : d.recommendation || d.commitment || snapshot.answer || d.objective);
   return html`<h1 id="recommendation" tabindex="-1" class="${lead.length > 155 ? 'long' : ''}">${lead}</h1>
-    ${warning ? html`<button class="link" data-inspect="decision">Review predictions and supporting evidence</button>`
+    ${warning ? html`<button class="link" data-inspect="decision">${blocker ? 'Review predictions and supporting evidence' : warning + ' · Review separate prediction'}</button>`
       : attention ? html`<p class="warning">The decision changed. Review the current checks and any earlier commitments before relying on the advice.</p>` : ''}
     ${highlight && highlight.summary !== lead ? html`<p class="${highlight.status === 'met' ? 'ok' : 'flag'}"><b>${highlight.label} · ${pretty(highlight.status)}</b> ${highlight.summary}</p>` : ''}
     ${snapshot.verification_note ? html`<p class="muted">${snapshot.verification_note}</p>` : ''}
@@ -568,6 +571,7 @@ function menuReport(d, expanded = false) {
   return html`<details class="result"${expanded ? " open" : ""}><summary>Compare designs · ${report.examined} examined</summary>
     ${d.stale ? html`<p class="flag">Previous comparison. Review the changed evidence first.</p>` : ''}
     <p>${report.summary}</p>
+    ${report.verification ? html`<p class="ok">Independently checked all ${report.verification.examined} combinations against the supplied model. Input accuracy still needs review.</p>` : ''}
     ${d.menu?.locked?.length ? html`<p>Locked choices · ${d.menu.locked.join(', ')}</p>` : ''}
     ${plans.map(([label, plan]) => html`<div class="entry"><b>${label}</b>
       ${plan ? html`<p>${plan.options.join(' · ')}</p>
@@ -661,12 +665,14 @@ function decisionView(d) {
       : immediate?.reason ? html`<p class="muted">${immediate.reason}</p>` : ''}
     ${!review && step?.kind === 'experiment' ? html`<button class="link" data-inspect="experiments">Review experiments</button>` : ''}
     </section>
+    ${researchCard()}
     ${!d.stale && alternative ? html`<h3>Another approach</h3><p>${alternative}</p>` : ''}
     ${alternativeButton(d)}
     ${open.length ? html`<h3>Still yours to decide</h3>${bulletList(open.map(o => o.question))}` : ''}
     ${failed.length ? html`<h3>Open checks</h3>
       ${failed.map(r => html`<button class="link" data-proof="${r.id}">${r.label} · ${pretty(r.status)}</button>`)}` : ''}
     ${claimList(d)}
+    ${d.claims?.length ? html`<button class="link" data-support>Advice depends on ${d.advice_claims?.length || 'all'} predictions</button>` : ''}
     <div class="row"><button class="link" data-claim>Add a prediction</button>
     <button class="link" data-links>Edit links</button></div>
     ${d.depends_on.map(id => html`<p>Depends on <button class="link" data-decision="${id}">${nameOf(id)}</button></p>`)}
@@ -1384,6 +1390,44 @@ $('compile').onclick = compile;
 const policy = () => state.experiments?.settings || {};
 const jobs = () => state.experiments?.jobs || [];
 const lines = value => value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+function supportForm() {
+  const d = state.decision;
+  form('Which predictions must hold?', html`<p>Select the predictions this advice depends on. Their prerequisites count too. Leave all unchecked to require every prediction.</p>
+    ${d.claims.map(c => checkbox('requiredClaim', c.id, c.text, d.advice_claims?.includes(c.id)))}
+    <p class="muted">Unclassified evidence still matters. Changes to this scope may require a new review. Complete branch tables and comparisons always use all evidence.</p>`, 'Update dependencies', data => {
+      edit('decide', {patch: {advice_claims: data.getAll('requiredClaim')}}, () => { panel = 'decision'; });
+    });
+}
+function researchCard() {
+  const gap = state.investigation;
+  if (!gap) return '';
+  return html`<section class="entry"><h3>What could change the decision?</h3>
+    <p>${gap.question}</p><p class="muted">${gap.rationale}</p>
+    ${gap.outcomes.map(o => html`<p><b>${pretty(o.label)}</b> · ${o.consequence}</p>`)}
+    ${!state.inline && policy().root ? html`<button data-search>Find project evidence</button>`
+      : html`<button class="link" data-inspect="sources">Review evidence</button>`}</section>`;
+}
+function searchSources() {
+  form('Find project evidence', html`<p>${state.investigation.question}</p>
+    <label>Project files, one relative path per line<textarea name="files" required rows="4" autofocus></textarea></label>
+    <p class="muted">Choose up to eight files in ${policy().root}. Search is local. Review each match before saving evidence.</p>`, 'Find passages', data => {
+    const files = data.get('files').split(/\r?\n/).map(f => f.trim()).filter(Boolean);
+    if (!files.length || files.length > 8) return issue('Choose one to eight files.');
+    const snapshot = state;
+    run('Finding passages…', async () => {
+      const result = await post({action:'investigate', ...context(), decision_id:state.focus, revision:state.revision, files});
+      if (state !== snapshot || state.revision !== result.revision) return issue('Refresh the decision before continuing.', true);
+      modal('Project passages', html`<p>${result.scope}</p>
+        ${result.matches.length ? result.matches.map((hit, i) => html`<section class="entry">
+          <b>${hit.file} · line ${hit.first}</b><blockquote>${hit.quote}</blockquote>
+          <button data-passage="${i}">Inspect passage</button></section>`) : html`<p>No matching lines found.</p>`}
+        <button data-search>Search again</button>`);
+      for (const button of $('content').querySelectorAll('[data-passage]')) {
+        button.onclick = () => inspectSource(result.matches[Number(button.dataset.passage)]);
+      }
+    });
+  });
+}
 function inspectSource(range = {}) {
   if (!policy().root) return settings(true);
   form('Inspect a project file', html`<p>Read up to 100 lines in <b>${policy().root}</b>.</p>
@@ -1396,6 +1440,8 @@ function inspectSource(range = {}) {
       if (!inspect.file || inspect.last < inspect.first || inspect.last - inspect.first >= 100) return issue('Choose a relative filename and 1 to 100 consecutive lines.');
       run('Reading excerpt…', async () => {
         const source = await post({action: 'inspect', ...context(), revision: state.revision, inspect});
+        if (range.digest && inspect.file === range.file && source.digest !== range.digest)
+          return issue('The file changed after search. Search again before using this passage.');
         if (source.revision != null && source.revision !== state.revision) return issue('The workspace changed. Refresh before inspecting again.', true);
         let number = 1;
         while (factById('file-' + number)) number++;
@@ -1756,6 +1802,8 @@ document.addEventListener('click', event => {
   else if ('list' in data) recent();
   else if ('bulk' in data) bulkImport();
   else if ('file' in data) inspectSource();
+  else if ('search' in data) searchSources();
+  else if ('support' in data) supportForm();
   else if ('resume' in data) resumePreviews();
   else if ('undo' in data) $('undo').click();
   else if ('reply' in data) {

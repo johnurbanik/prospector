@@ -218,6 +218,7 @@ pub(super) fn turn(mut reply: Value) -> Value {
                 "comparison",
                 "witness",
                 "depends_on",
+                "advice_claims",
                 "claim_results",
                 "outcomes",
             ],
@@ -262,7 +263,7 @@ pub(super) fn turn(mut reply: Value) -> Value {
             }
         }
         if let Some(report) = decision.get_mut("comparison") {
-            project(report, &["summary", "target", "examined"]);
+            project(report, &["summary", "target", "examined", "verification"]);
         }
         if let Some(report) = decision.get_mut("witness") {
             project(
@@ -312,15 +313,15 @@ pub(super) fn turn(mut reply: Value) -> Value {
 }
 
 pub(crate) fn tool() -> Value {
-    json!({
+    let mut schema = json!({
         "name":"prospect_decision",
-        "description":"Start or revise a private decision. Give advice from this chat in patch. Save advice and its evidence together with decide using patch.facts and patch.checks or patch.menu. Returns workspace_id and revision. Include operation_id on every write. For edits add revision. Reuse the ID on retry. Compare saves nothing. Use preview for hypotheticals. Only commit for the owner's explicit choice. A submitted experiment may run under prior local permissions.",
+        "description":"Start or revise a private decision. Give advice from this chat in patch. Save advice and its evidence together with decide using patch.facts and patch.checks or patch.menu. Returns workspace_id and revision. Include operation_id on every write. For edits add revision. Reuse the ID on retry. Model checks a complete cost or capacity brief using text only. Investigate ranks missing evidence and optionally searches named project files. Model, investigate and compare save nothing. Use preview for hypotheticals. Only commit for the owner's explicit choice. A submitted experiment may run under prior local permissions.",
         "inputSchema":{
             "type":"object","required":["action"],"additionalProperties":false,
             "properties":{
                 "version":{"type":"integer","enum":[1]},
                 "response_format":{"type":"string","enum":["turn","full"],"description":"Use turn for concise decision updates. Omit on get for evidence, models or proposal review."},
-                "action":{"type":"string","enum":["decide","create","canvas","board","bulk","import","import_result","get","list","focus","compare","correct","withdraw","prioritize","commit","preview","adopt","discard","undo","compile","inspect","policy","experiment","approve","cancel"]},
+                "action":{"type":"string","enum":["decide","model","investigate","create","canvas","board","bulk","import","import_result","get","list","focus","compare","correct","withdraw","prioritize","commit","preview","adopt","discard","undo","compile","inspect","policy","experiment","approve","cancel"]},
                 "policy":{"type":"object","description":"Only on the owner's explicit request. Controls numerical experiments and never grants local file or container access.","additionalProperties":false,"required":["enabled","require_approval"],"properties":{"enabled":{"type":"boolean"},"require_approval":{"type":"boolean"}}},
                 "operation_id":{"type":"string","description":"Unique per logical write, such as a UUID."},
                 "revision":{"type":"integer","minimum":0},
@@ -329,7 +330,7 @@ pub(crate) fn tool() -> Value {
                 "intent":{"type":"string","enum":["advise","challenge","investigate"]},
                 "temporary":{"type":"boolean"},
                 "inline":{"type":"object","description":"Unmodified inline state of a temporary workspace."},
-                "patch":{"type":"object","description":"Optional fields objective, priority (owner words), recommendation, rationale, scope, next_test, depends_on, sources, facts [{id,text,kind,quote,source,scope,value,upper,unit,quality}], withdraw [ids], owners, reasoning, checks [{id,label,rule}], primary_check (ID to show first), contingencies, claims, outcome, menu or joint. Fact kind is provenance (supplied, observed, assumption, derived or unresolved). Set quality separately (e.g. hard_bound). menu.banned lists pairs of incompatible IDs. Use {fact:'id'} for quantities, limits and changing counts. Fixed positive integers can scale a quantity in mul or divide it in div, e.g. {mul:[2,{fact:'visit'}]}. Supplied and observed facts require id, text, verbatim quote and source. Include unit with value. Compute totals from the original operands inside checks. Never quote your own arithmetic as supplied. In preview use supplied for an explicitly proposed value. Reuse the fact ID on correction. Use decide to update facts and advice together. For correct use facts alone. For commit use commitment alone."},
+                "patch":{"type":"object","description":"Optional fields objective, priority (owner words), recommendation, rationale, scope, next_test, depends_on, sources, facts [{id,text,kind,quote,source,scope,value,upper,unit,quality}], withdraw [ids], owners, reasoning, checks [{id,label,rule}], primary_check (ID to show first), contingencies, claims, advice_claims (explicit claim IDs supporting advice), outcome, menu or joint. Fact kind is provenance (supplied, observed, assumption, derived or unresolved). Set quality separately (e.g. hard_bound). menu.banned lists pairs of incompatible IDs. Use {fact:'id'} for quantities, limits and changing counts. Fixed positive integers can scale a quantity in mul or divide it in div, e.g. {mul:[2,{fact:'visit'}]}. Supplied and observed facts require id, text, verbatim quote and source. Include unit with value. Compute totals from the original operands inside checks. Never quote your own arithmetic as supplied. In preview use supplied for an explicitly proposed value. Reuse the fact ID on correction. Use decide to update facts and advice together. For correct use facts alone. For commit use commitment alone."},
                 "text":{"type":"string","description":"Brief objective if not in patch. Omit transcripts."},
                 "preview":{"type":"object","description":"The returned preview including its base revision. Adopt it unchanged."},
                 "board":{"type":"object","description":"Complete nodes and edges from canvas. Only positions, manual cards and the focused objective are editable."},
@@ -346,7 +347,9 @@ pub(crate) fn tool() -> Value {
                 "job_id":{"type":"string"}
             }
         }
-    })
+    });
+    schema["inputSchema"]["properties"]["files"] = json!({"type":"array","maxItems":8,"uniqueItems":true,"items":{"type":"string"},"description":"Only for investigate. Explicitly authorized project-relative filenames."});
+    schema
 }
 
 #[test]

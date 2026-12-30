@@ -110,6 +110,8 @@ pub struct Decision {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<Claim>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advice_claims: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub claim_results: Vec<ClaimResult>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outcomes: Vec<OutcomeRecord>,
@@ -201,19 +203,19 @@ impl Decision {
             }
         };
         let advisory = !self.stale
-            && !self.has_open_claims()
+            && self.open_advice_claim().is_none()
             && (self.active_condition.is_some()
                 || self
                     .results
                     .iter()
+                    .filter(|r| self.advice_check(&r.id))
                     .all(|c| c.evaluation.status == Verdict::Met));
         // Only compare branches differing in one unresolved requirement.
         // A consequence from another configuration is not a valid prediction.
-        for (i, check) in self
-            .results
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.evaluation.status == Verdict::Unresolved)
+        for (i, check) in
+            self.results.iter().enumerate().filter(|(_, c)| {
+                self.advice_check(&c.id) && c.evaluation.status == Verdict::Unresolved
+            })
         {
             let outcomes: Vec<_> = [Verdict::Met, Verdict::Failed]
                 .into_iter()
@@ -287,6 +289,7 @@ impl Decision {
             && let Some(result) = self
                 .results
                 .iter()
+                .filter(|r| self.advice_check(&r.id))
                 .find(|r| matches!(r.evaluation.status, Verdict::Failed | Verdict::Unsupported))
         {
             let failed = result.evaluation.status == Verdict::Failed;

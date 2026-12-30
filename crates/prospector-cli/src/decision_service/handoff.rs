@@ -432,7 +432,7 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
                     .collect::<Vec<_>>();
                 json!({"decision_id":d.id,"preserve":d.priority,"depends_on":d.depends_on,
                     "requires_owner_review":d.status==prospector_core::decisions::Status::NeedsReview,
-                    "unresolved_choices":d.selection.open_owners,"checks":checks,"claim_results":d.claim_results,
+                    "unresolved_choices":d.selection.open_owners,"checks":checks,"claim_results":d.claim_results,"advice_claims":d.advice_claims,
                     "current_conditions":d.active_condition.and_then(|i|d.contingencies.get(i)).map(|c|&c.when),
                     "reversal_conditions":d.contingencies.iter().enumerate().filter(|(i,_)|Some(*i)!=d.active_condition).map(|(_,c)|c).collect::<Vec<_>>(),
                     "counterexamples":d.reasoning.counterexamples,"next_test":d.next_test})

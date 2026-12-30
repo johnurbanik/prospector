@@ -71,7 +71,60 @@ def journey(browser, url, path, store):
     assert observation["claim_id"] == claim["id"]
     assert observation["verdict"] == "contradicted"
     expect(page.locator("#panel")).to_contain_text("The trial ran late.")
+    page.click('[data-panel="decision"]')
+    page.click("[data-support]")
+    page.check("#editForm [name=requiredClaim]")
+    page.click("#save")
+    assert revision(8)["advice_claims"] == [claim["id"]]
     assert not errors, errors
+
+
+def evidence_journey(browser, url, project, store):
+    project.mkdir()
+    source = project / "limits.txt"
+    source.write_text("Results\nPeak allocation was 7 MiB.\n", encoding="utf8")
+    patch = {
+        "objective": "Allocate buffer",
+        "facts": [
+            dict(id="need", text="Peak allocation", kind="assumption", quality="unknown",
+                 unit="MiB", source="Brief", quote="Peak unknown"),
+            dict(id="limit", text="Maximum", quality="exact", value=8,
+                 unit="MiB", source="Brief", quote="8 MiB"),
+        ],
+        "checks": [dict(id="fits", label="Peak allocation", rule=dict(
+            kind="compare", left={"fact": "need"}, op="le", right={"fact": "limit"}))],
+        "contingencies": [
+            dict(when={"fits": "met"}, recommendation="Allocate the full buffer.", next_test="Check rollover."),
+            dict(when={"fits": "failed"}, recommendation="Reduce the buffer.", next_test="Measure smaller sizes."),
+        ],
+    }
+    initial = invoke(RELEASE, store, "decide", operation_id="gap", patch=patch)
+    workspace = initial["workspace_id"]
+    ready = invoke(RELEASE, store, "settings", operation_id="root", workspace_id=workspace,
+                   revision=initial["revision"], settings={"root": str(project)})
+    page = browser.new_page()
+    page.set_default_timeout(5000)
+    page.goto(url + "?workspace=" + workspace)
+    page.click('[data-panel="decision"]')
+
+    def find_line():
+        page.click("[data-search]")
+        page.fill("#editForm [name=files]", "limits.txt")
+        page.click("#save")
+        page.click("[data-passage]")
+        expect(page.locator("#editForm [name=first]")).to_have_value("2")
+
+    find_line()
+    source.write_text("Results\nPeak allocation was 9 MiB.\n", encoding="utf8")
+    page.click("#save")
+    expect(page.locator("#problem")).to_contain_text("The file changed after search")
+    page.click("#close")
+    source.write_text("Results\nPeak allocation was 7 MiB.\n", encoding="utf8")
+    find_line()
+    page.click("#save")
+    expect(page.locator("#editForm blockquote")).to_contain_text("Peak allocation was 7 MiB.")
+    assert invoke(RELEASE, store, "get", workspace_id=workspace)["revision"] == ready["revision"]
+    page.close()
 
 
 def test_engine(engine):
@@ -94,6 +147,7 @@ def test_engine(engine):
                 browser = engine.launch()
                 try:
                     journey(browser, match[1], path, dest)
+                    evidence_journey(browser, match[1], root / "project", dest)
                 finally:
                     browser.close()
             finally:

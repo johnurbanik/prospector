@@ -70,7 +70,8 @@ impl Decision {
     }
 
     fn claim_warning(&self) -> Option<String> {
-        let result = self.open_claim()?;
+        let blocking = self.open_advice_claim();
+        let result = blocking.or_else(|| self.open_claim())?;
         let claim = self.claims.iter().find(|c| c.id == result.id)?;
         let mut note = format!(
             "Claim {} is {} — {} {}",
@@ -82,15 +83,18 @@ impl Decision {
         if !claim.reverse_if.is_empty() {
             note.push_str(&format!(" Reconsider if {}", claim.reverse_if));
         }
+        if blocking.is_none() {
+            note.push_str(" This prediction is outside the declared support for the advice.");
+        }
         Some(note)
     }
 
     fn has_open_checks(&self) -> bool {
-        self.has_open_claims()
+        self.open_advice_claim().is_some()
             || self
                 .results
                 .iter()
-                .any(|r| r.evaluation.status != Verdict::Met)
+                .any(|r| r.evaluation.status != Verdict::Met && self.advice_check(&r.id))
             || self
                 .witness
                 .as_ref()
@@ -116,7 +120,7 @@ impl Decision {
         if self
             .results
             .iter()
-            .any(|r| r.evaluation.status == Verdict::Unsupported)
+            .any(|r| r.evaluation.status == Verdict::Unsupported && self.advice_check(&r.id))
         {
             return None;
         }

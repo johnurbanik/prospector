@@ -1,12 +1,28 @@
 # Automatic conversation notes for Pi
 
-Use this optional extension in a **dedicated, persistent decision chat**. From the repository root, start Pi with the v4 Prospector executable on PATH. To choose another location, set `PROSPECTOR_BIN` to an absolute executable path first.
+Use this optional extension in a **dedicated, persistent decision chat**. From the repository root, start Pi with the current Prospector executable on PATH. To choose another location, set `PROSPECTOR_BIN` to an absolute executable path first.
 
 ```sh
 pi -e ./integrations/pi/index.ts
 ```
 
 The extension announces automatic conversation capture to the [shared skill](../../skills/prospector/SKILL.md). Ask an ordinary advice question. Pi can answer directly. After the answer, the extension queues the prompt and visible reply and starts a local `prospector decision decide --json -` process in the background. The structured patch needs no second provider. Explicit saves, formal checks, revisions, commitments and previews still use the assistant's synchronous Prospector tools. Keep those tools available.
+
+## Choosing how much to check
+
+The extension classifies each text prompt locally, after stripping the expanded skill. The following examples illustrate the English phrase matching.
+
+| Request | What Pi is asked to do |
+| --- | --- |
+| Which title should I choose? | Answer directly and let the extension queue the exchange. |
+| Can we fit both visits within three hours? | Check a single total with `model`. For a more complex calculation, use `compare` with quoted inputs. |
+| I'm torn between two priorities. | Contrast the strongest alternatives and ask only about a difference that changes the decision. |
+| Should we migrate to SQLite? Cite the specification. | Check a relevant authorized local source and quote the decisive passage. |
+| I choose B. Commit it. | Handle the request synchronously and confirm the receipt. |
+
+Only the first route queues new notes. On all other routes the extension skips capture even if the assistant never calls a tool. It gives the current model guidance, so always check the returned evidence before relying on a conclusion. Short follow-ups, unfamiliar terminology and non-English requests can be misclassified. A conversation note can never create a formal commitment.
+
+For technical and evidence prompts, the model can use `inspect` in an authorized workspace or `investigate` with named files for an evidence gap. When Pi exposes `read`, the extension limits it to three attempts that turn and caps each at 100 lines. This also affects unrelated reads in a matching turn. Pi's permissions still apply. For successful, nonempty text excerpts up to 16 KiB, the extension appends a reference such as `docs/spec.md#L8-L12` to the tool result using the lines actually returned. Images, failures and truncated results receive no reference. The model should quote the source and disclose missing evidence. The extension opens no files itself, starts no network search and grants no new permissions. The prompts guide the assistant's use of other tools. They do not sandbox Pi.
 
 **What gets saved** — Each eligible exchange becomes one revision of a separate `pi-notes` decision. The question is the objective and the reply is the recommendation. These are unverified conversation notes. Use the workspace ID from the footer or `/prospector-status` to open the notes in Studio. Only confirmed revisions count as saved. The extension never silently rebases over other edits. Keep this workspace read-only outside Pi.
 

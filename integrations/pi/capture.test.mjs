@@ -8,7 +8,7 @@ import { install, decide } from "./capture.mjs";
 const first = { workspace_id: "a".repeat(32), revision: 1, focus: "pi-notes" };
 const answer = content => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: content }] });
 
-function harness(save, entries = [], id = "chat", persistent = true) {
+function harness(save, entries = [], id = "chat", persistent = true, tools = ["read"]) {
   const hooks = {}, notices = [];
   const ctx = {
     sessionManager: {
@@ -19,6 +19,7 @@ function harness(save, entries = [], id = "chat", persistent = true) {
     hasUI: true, ui: { setStatus() {}, notify: value => notices.push(value) },
   };
   install({
+    getActiveTools: () => tools,
     on: (name, fn) => { hooks[name] = fn; },
     registerCommand: (name, spec) => { hooks[name] = spec.handler; },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
@@ -35,9 +36,57 @@ function harness(save, entries = [], id = "chat", persistent = true) {
     entries.push({ type: "message", message, id: String(entries.length) });
     hooks.agent_end({ messages: [message] }, ctx);
   }
-  return { entries, notices, turn, retry, close: hooks.session_shutdown,
+  return { entries, notices, hooks, turn, retry, close: hooks.session_shutdown,
     status: async () => { await hooks["prospector-status"]("", ctx); return notices.at(-1); } };
 }
+
+test("routes material limits, uncertainty, sources and owner actions away from automatic notes", async () => {
+  const calls = [];
+  const chat = harness(request => calls.push(request));
+  for (const prompt of ["Can we fit 7 MiB under 8 MiB?", "Unsure which trade-off matters"]) {
+    const policy = chat.turn(prompt, answer("A"));
+    assert.match(policy, /model with text.*compare.*verbatim quote/);
+    assert.doesNotMatch(policy, /Pi read is available/);
+  }
+  for (const prompt of ["Cite the evidence", "Should we use SQLite?"]) {
+    assert.match(chat.turn(prompt, answer("B")), /inspect.*investigate.*Pi read is available.*exact quote/);
+  }
+  for (const prompt of ["Commit to B", "Save this", "I choose A", "Let's go with B"]) {
+    assert.match(chat.turn(prompt, answer("OK")), /synchronous Prospector/);
+  }
+  const policy = chat.turn("Private, verify this", answer("A"));
+  assert.match(policy, /Do not persist.*temporary:true/);
+  assert.doesNotMatch(policy, /workspace_id/);
+  await chat.close();
+  assert.equal(calls.length, 0);
+  assert.match(harness(assert.fail, [], "new", true, []).turn("Cite sources", answer("A")), /Pi read is unavailable/);
+});
+
+test("limits evidence reads and cites only successful text using actual returned line counts", () => {
+  const hooks = harness(assert.fail).hooks;
+  const start = prompt => hooks.before_agent_start({ messageType: "user", prompt, systemPrompt: "" });
+  start("Which database should I choose?");
+  const event = { toolName: "read", input: { path: "docs/spec.md", offset: 8, limit: 700 } };
+  assert.equal(hooks.tool_call(event), undefined);
+  assert.equal(event.input.limit, 100);
+  const content = [{ type: "text", text: "one\ntwo" }];
+  const cite = (extra = {}) => hooks.tool_result({ ...event, content, ...extra });
+  assert.match(cite().content.at(-1).text, /docs\/spec.md#L8-L9/);
+  assert.equal(cite({ isError: true }), undefined);
+  assert.equal(cite({ details: { truncation: {} } }), undefined);
+  assert.equal(cite({ content: [{ type: "image" }] }), undefined);
+  assert.equal(cite({ content: [{ type: "text", text: "x".repeat(16385) }] }), undefined);
+  assert.equal(hooks.tool_call({ toolName: "read", input: { limit: -1 } }).block, true);
+  assert.equal(hooks.tool_call(event), undefined);
+  assert.equal(hooks.tool_call(event).block, true);
+  start("Please cite the current docs");
+  assert.equal(hooks.tool_call(event), undefined);
+  start("How do I start?");
+  event.input.limit = 500;
+  assert.equal(hooks.tool_call(event), undefined);
+  assert.equal(event.input.limit, 500);
+  assert.equal(cite(), undefined);
+});
 
 test("returns before CLI completion, serializes and drains writes, isolates forks", async () => {
   const gate = Promise.withResolvers(), calls = [];

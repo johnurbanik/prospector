@@ -2,6 +2,22 @@
 
 Use `prospector decision ACTION --json FILE`, call the `prospect_decision` tool on `prospector mcp`, or send a same-origin JSON POST from private Studio to `/api/decision`. The CLI also reads `-` from stdin. The CLI inserts the action and rejects a conflicting one. Other transports require `action`. Version 1 is the default. Duplicate JSON keys and unknown request fields fail.
 
+## Check a model or find evidence without saving
+
+```json
+{"action":"model","text":"Can 3 files at 8 MiB each plus a 2 MiB reserve fit in a 24 MiB budget?"}
+```
+
+This returns `matched`, `saved:false` and, on success, a proposed patch, checks, comparison and answer. It uses no provider. It recognizes constrained integer totals with one limit and supported additive option tables. Ambiguous wording can return a miss. A fresh advice request with this total and no patch can also create the model directly. Existing decisions need explicit corrections. For exact additive menus, `comparison.verification` (or `result.verification` on compare) records a separate enumeration of the supplied options. Both solvers share input validation. They cannot detect missing options or inaccurate costs.
+
+```json
+{"action":"investigate","workspace_id":"0123456789abcdef0123456789abcdef","revision":3,"files":["limits.txt","history/limits.txt"]}
+```
+
+Omit files to get just the leading investigation. A check whose outcomes switch recommendations takes priority. Other checks stay fixed for this comparison. The investigation can be null. Configure a project root through settings before searching. Select at most eight distinct relative files. The response includes up to two keyword matches per file with line numbers, a digest and a quote. Lines over 2048 bytes are skipped. Review applicability and contradictory passages before using `inspect` and recording evidence. Search never updates facts or contacts a provider.
+
+See [prediction dependencies](CLAIMS.md) for selective revision.
+
 ## Choose the reply size
 
 Use `"response_format":"turn"` on a decision request for a short reply suitable for an ongoing conversation. Omit it or choose `"full"` for the usual v1 response on that transport. For example, after a save you can ask for a short reminder.

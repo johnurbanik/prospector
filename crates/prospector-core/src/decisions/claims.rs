@@ -112,6 +112,9 @@ impl Decision {
                 ));
             }
         }
+        if !distinct(&self.advice_claims) || self.advice_claims.iter().any(|id| !ids.contains(id)) {
+            return Err("Advice requires distinct, existing claim IDs.".into());
+        }
         self.claim_order().map(|_| ())
     }
 
@@ -153,15 +156,104 @@ impl Decision {
         Ok(())
     }
 
-    pub(super) fn open_claim(&self) -> Option<&ClaimResult> {
+    // A branch table, literal cost model or graph comparison can rely on
+    // inputs beyond the declared prediction. Keep their full evidence gate.
+    fn scoped_advice(&self) -> bool {
+        !self.advice_claims.is_empty()
+            && self.contingencies.is_empty()
+            && self.menu.is_none()
+            && self.joint.is_none()
+    }
+
+    /// Predictions that gate advice, including transitive prerequisites.
+    pub fn advice_support(&self) -> BTreeSet<&str> {
+        if !self.scoped_advice() {
+            return self.claims.iter().map(|c| c.id.as_str()).collect();
+        }
+        let mut pending: Vec<_> = self.advice_claims.iter().map(String::as_str).collect();
+        let mut support = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if support.insert(id)
+                && let Some(c) = self.claims.iter().find(|c| c.id == id)
+            {
+                pending.extend(c.depends_on.iter().map(String::as_str));
+            }
+        }
+        support
+    }
+
+    pub fn advice_check(&self, id: &str) -> bool {
+        if !self.scoped_advice() {
+            return true;
+        }
+        let support = self.advice_support();
+        let mut linked = false;
+        for c in &self.claims {
+            if c.checks.iter().any(|key| key == id) {
+                linked = true;
+                if support.contains(c.id.as_str()) {
+                    return true;
+                }
+            }
+        }
+        !linked
+    }
+
+    /// Only evidence used exclusively by explicitly separate predictions
+    /// may change without reopening the decision. Unclassified sources and
+    /// standalone checks remain requirements.
+    pub(super) fn advice_uses_changes(&self, changed: &[String]) -> bool {
+        let relevant = self.sources.iter().filter(|id| changed.contains(id));
+        if !self.scoped_advice() {
+            return relevant.count() != 0;
+        }
+        let support = self.advice_support();
+        for id in relevant {
+            let mut classified = false;
+            for c in &self.claims {
+                if c.facts.contains(id) {
+                    classified = true;
+                    if support.contains(c.id.as_str()) {
+                        return true;
+                    }
+                }
+            }
+            for check in &self.checks {
+                if check.rule.references().contains(id) {
+                    classified = true;
+                    if self.advice_check(&check.id) {
+                        return true;
+                    }
+                }
+            }
+            if !classified {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn first_open(&self, include: impl Fn(&ClaimResult) -> bool) -> Option<&ClaimResult> {
         self.claim_results
             .iter()
-            .find(|r| r.status == ClaimStatus::Contradicted)
+            .find(|r| r.status == ClaimStatus::Contradicted && include(r))
             .or_else(|| {
                 self.claim_results
                     .iter()
-                    .find(|r| r.status == ClaimStatus::Unresolved)
+                    .find(|r| r.status == ClaimStatus::Unresolved && include(r))
             })
+    }
+
+    pub(super) fn open_claim(&self) -> Option<&ClaimResult> {
+        self.first_open(|_| true)
+    }
+
+    pub fn open_advice_claim(&self) -> Option<&ClaimResult> {
+        if !self.scoped_advice() {
+            return self.open_claim();
+        }
+        let support = self.advice_support();
+        self.first_open(|r| support.contains(r.id.as_str()))
     }
 
     pub fn has_open_claims(&self) -> bool {

@@ -6,6 +6,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+mod verification;
+pub use verification::{MenuVerification, MenuVerificationScope, verify};
+
 const MAX_COLUMNS: usize = 8;
 const MAX_GROUPS: usize = 16;
 const MAX_OPTIONS: usize = u64::BITS as usize;
@@ -152,6 +155,8 @@ pub struct MenuReport {
     pub outcome: MenuOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<MenuRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<MenuVerification>,
     pub summary: String,
 }
 
@@ -541,7 +546,7 @@ pub fn compare(spec: &MenuSpec) -> Result<MenuReport, String> {
     let range = menu.range(&rows);
     let outcome = menu.outcome(&mut rows, range.as_ref())?;
     let summary = menu.describe(&outcome, range.as_ref());
-    Ok(MenuReport {
+    let mut report = MenuReport {
         units: spec.units.clone(),
         target: spec.target.clone(),
         caps: spec.caps.clone(),
@@ -549,8 +554,11 @@ pub fn compare(spec: &MenuSpec) -> Result<MenuReport, String> {
         eligible: rows.len() as u64,
         outcome,
         range,
+        verification: None,
         summary,
-    })
+    };
+    report.verification = Some(verify(spec, &report)?);
+    Ok(report)
 }
 
 impl Menu<'_> {
@@ -872,6 +880,74 @@ mod tests {
             ],
             &[["B1", "D2"], ["B2", "M1"], ["M2", "L1"], ["L2", "D3"]],
         )
+    }
+
+    #[test]
+    fn replay_rejects_suboptimal_missing_and_noncanonical_witnesses() {
+        let mut m = menu(
+            ["hours", "kg", "crates"],
+            [10, 2, 1],
+            [1, 0, 0],
+            vec![
+                group(&[
+                    ("A", [2, 1, 0]),
+                    ("B", [2, 1, 0]),
+                    ("C", [5, 1, 0]),
+                    ("D", [0, 1, 0]),
+                    ("E", [0, 3, 0]),
+                ]),
+                group(&[("locked", [1, 0, 0]), ("unused", [0, 0, 0])]),
+            ],
+            &[["D", "locked"]],
+        );
+        m.locked = names(&["locked"]);
+        let mut report = compare(&m).unwrap();
+        let receipt = report.verification.take().unwrap();
+        assert_eq!((receipt.examined, receipt.eligible), (10, 3));
+        assert!(!receipt.better_alternative_found);
+        assert_eq!(verify(&m, &report).unwrap(), receipt);
+        let range = report.range.clone().unwrap();
+        report.outcome = MenuOutcome::Exact { best: range.most };
+        assert!(verify(&m, &report).unwrap_err().contains("A"));
+        report.outcome = MenuOutcome::Exact { best: None };
+        assert!(verify(&m, &report).is_err());
+        let mut tied = range.least.unwrap();
+        tied.options[0] = "B".into();
+        report.outcome = MenuOutcome::Exact { best: Some(tied) };
+        assert!(verify(&m, &report).is_err());
+
+        m.maximize_within_limit = true;
+        let mut report = compare(&m).unwrap();
+        report.outcome = MenuOutcome::Exact {
+            best: report.range.as_ref().unwrap().least.clone(),
+        };
+        assert!(verify(&m, &report).unwrap_err().contains("C"));
+    }
+
+    #[test]
+    fn replay_rejects_false_receipts_and_conditional_claims() {
+        let mut m = tent();
+        let mut report = compare(&m).unwrap();
+        report.verification.as_mut().unwrap().eligible += 1;
+        assert!(verify(&m, &report).is_err());
+        m.condition = Some(MenuCondition::Choice {
+            require: "B2".into(),
+        });
+        let mut report = compare(&m).unwrap();
+        let MenuOutcome::Choice { free, required, .. } = &mut report.outcome else {
+            panic!()
+        };
+        *required = free.clone();
+        assert!(verify(&m, &report).is_err());
+        for unit in ["hours", "kg"] {
+            m.condition = fee(unit, &["B1", "M3"]);
+            let mut report = compare(&m).unwrap();
+            let MenuOutcome::Extra { steps, .. } = &mut report.outcome else {
+                panic!()
+            };
+            steps[0].through = Some(steps[0].through.unwrap() + 1);
+            assert!(verify(&m, &report).is_err());
+        }
     }
 
     #[test]

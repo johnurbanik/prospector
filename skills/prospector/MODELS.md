@@ -1,5 +1,9 @@
 # Models and operations
 
+Use `{"action":"model","text":"Can 3 files at 8 MiB each plus a 2 MiB reserve fit in a 24 MiB budget?"}` to preview a local calculation. On a match, verify the inferred patch against the source. A miss leaves the question open. Exact additive menu reports include a second enumeration under `verification`. It checks the declared options, costs and constraints only.
+
+On an existing workspace, `investigate` returns a prioritized gap and possible effects. Supply `files` as up to eight relative paths under its configured project root for local keyword matches. Review conflicting quotes and recheck the digest with `inspect` before recording observations. Neither operation saves evidence.
+
 For inspectable numerical claims, place `facts` and `checks` in the patch. Each supplied or observed fact needs an ID, short claim in `text`, verbatim `quote` and a `source` naming its origin. Use the same fact ID for a correction. Arrays replace except facts, which update by ID. Use `kind` supplied, observed, assumption, derived or unresolved. Use `quality` exact, hard_bound, estimate, point, sample, first_crossing, above_through or unknown. Units belong to the values. Keep the check result authoritative over prose. With multiple checks, set `primary_check` to the ID testing the exact promise at issue. Retain the checks for other options.
 
 ```json

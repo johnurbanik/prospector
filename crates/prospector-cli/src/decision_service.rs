@@ -2,10 +2,13 @@
 //! outside the file lock. Save always rechecks the revision under that lock.
 use crate::decision_store::{Saved, Store, StoreError};
 use prospector_core::decisions::{Check, Decision, Fact, Patch, validate_id};
+mod auto_model;
 pub(crate) mod cancel_turn;
 mod canvas;
 pub(crate) mod chat;
 mod handoff;
+mod investigate;
+mod lookup;
 mod portable;
 mod protocol;
 pub(crate) use protocol::{compact, parse, tool, trim_logs};
@@ -95,6 +98,7 @@ struct Request {
     experiment: Option<crate::experiments::Proposal>,
     job_id: Option<String>,
     inspect: Option<research::Inspect>,
+    files: Vec<String>,
     observation: Option<crate::experiments::Observation>,
     legacy: Option<Value>,
     notes: Vec<String>,
@@ -104,7 +108,7 @@ struct Request {
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <decide|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <decide|model|investigate|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
         );
         return ExitCode::SUCCESS;
     }
@@ -185,10 +189,59 @@ fn view(
         "changes":history.changes,"replayed":replayed,"undo":history.undo_target(),
         "experiments":experiment_view
     });
+    if !decision.advice_claims.is_empty() {
+        out["advice_support"] = json!({
+            "claims":decision.advice_claims,
+            "blocking_claim":decision.open_advice_claim().map(|r| &r.id),
+            "checks":decision.checks.iter().filter(|c|decision.advice_check(&c.id)).map(|c| &c.id).collect::<Vec<_>>()
+        });
+    }
+    if let Some(plan) = probe(history, decision) {
+        out["investigation"] = plan;
+    }
     if temporary {
         out["inline"] = json!(state);
     }
     Ok(out)
+}
+
+fn probe(history: &prospector_core::decisions::History, d: &Decision) -> Option<Value> {
+    if d.checks.is_empty() && d.claims.is_empty() {
+        return None;
+    }
+    let facts = d
+        .sources
+        .iter()
+        .filter_map(|id| history.evidence.get(id)?.last().cloned())
+        .collect::<Vec<_>>();
+    investigate::plan(d, &facts)
+}
+
+fn model(text: &str) -> Result<Value> {
+    if text.trim().is_empty() || text.len() > 32 * 1024 {
+        return Err("Supply a message of 1 to 32768 bytes.".into());
+    }
+    let Some(patch) =
+        auto_model::infer(text).or_else(|| crate::decision_provider::table_model(text))
+    else {
+        return Ok(
+            json!({"matched":false,"saved":false,"reason":"No complete supported model. Keep the original brief and clarify missing constraints."}),
+        );
+    };
+    let state = Session::new(seed_session_graph(None, "general", ""), "").project(
+        "main",
+        "decide",
+        &patch,
+        Intent::Advise,
+    )?;
+    let d = state
+        .decisions
+        .decision("main")
+        .ok_or("Missing decision.")?;
+    Ok(
+        json!({"matched":true,"saved":false,"patch":patch,"checks":d.results,
+        "comparison":d.comparison,"answer":state.decisions.answer("main",150)?}),
+    )
 }
 
 fn check_revision(req: &Request, state: &Session) -> Result<u64> {
@@ -279,6 +332,7 @@ fn validate_action(req: &Request) -> Result<()> {
         || (req.policy.is_some() && op != "policy")
         || (req.experiment.is_some() && op != "experiment")
         || (req.observation.is_some() && op != "import_result")
+        || (!req.files.is_empty() && op != "investigate")
         || (req.inspect.is_some() && op != "inspect")
         || (req.job_id.is_some() && !matches!(op, "approve" | "cancel" | "import_result"))
         || (req.legacy.is_some() && op != "import")
@@ -291,7 +345,7 @@ fn validate_action(req: &Request) -> Result<()> {
                 op,
                 "create" | "decide" | "correct" | "withdraw" | "prioritize" | "commit" | "preview"
             ))
-        || (!req.text.is_empty() && !matches!(op, "create" | "decide"))
+        || (!req.text.is_empty() && !matches!(op, "create" | "decide" | "model"))
         || (!req.owners.is_empty() && req.reasoning.is_none())
     {
         return Err("Send only the inputs for one decision action at a time.".into());
@@ -362,6 +416,15 @@ fn execute(body: Value) -> Result<Value> {
         return Err(StoreError::UnsupportedVersion.into());
     }
     validate_action(&req)?;
+    if req.action == "model" {
+        if body.as_object().is_some_and(|map| {
+            map.keys()
+                .any(|k| !matches!(k.as_str(), "version" | "action" | "text"))
+        }) {
+            return Err("Model takes only the original text. It never writes a workspace.".into());
+        }
+        return model(&req.text);
+    }
     if req.action == "compare" {
         return compare(req);
     }
@@ -392,11 +455,16 @@ fn execute(body: Value) -> Result<Value> {
     let limit = req.max_words;
     if matches!(
         req.action.as_str(),
-        "get" | "discard" | "compile" | "inspect" | "canvas"
+        "get" | "discard" | "compile" | "inspect" | "investigate" | "canvas"
     ) {
         let state = open(&mut req, &store)?;
         if req.revision.is_some() {
             check_revision(&req, &state)?;
+        }
+        if req.action == "investigate" {
+            let focus = req.decision_id.as_deref().unwrap_or(&state.decisions.focus);
+            let d = state.decisions.decision(focus).ok_or("Unknown decision.")?;
+            return lookup::search(&state, d, probe(&state.decisions, d), &req.files);
         }
         if req.action == "inspect" {
             return research::inspect(&state, req.inspect.ok_or("Supply inspect details.")?);
@@ -537,6 +605,17 @@ fn execute(body: Value) -> Result<Value> {
         req.action = "decide".into();
     } else if !req.notes.is_empty() {
         return Err("Import notes explicitly with bulk.".into());
+    }
+    if fresh
+        && req.action == "decide"
+        && req.patch.is_none()
+        && req.intent == Intent::Advise
+        && matches!(
+            req.provider.as_deref(),
+            None | Some("codex" | "claude" | "pi" | "mock")
+        )
+    {
+        req.patch = auto_model::infer(&req.text);
     }
     let mut experiment = None;
     let mut patch = match req.action.as_str() {

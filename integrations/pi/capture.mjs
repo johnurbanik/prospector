@@ -1,15 +1,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { route, guidance, citeRead } from "./routing.mjs";
 
 const journal = "prospector.capture.v1";
-const policy = [
-  "Prospector automatic conversation capture is enabled for simple advice.",
-  "Answer directly. Do not call tools solely to save advice or claim it has been saved.",
-  "Use synchronous Prospector tools for requested saves, checks, corrections, commitments,",
-  "previews and other explicit workspace actions. Confirm their results before reporting them.",
-  "Conversation notes are separate from checked decisions. Never treat notes as verification.",
-].join(" ");
-const privateMode = "Do not persist this conversation to Prospector. Use temporary checks only.";
 const reads = new Set(["read", "grep", "ls", "find"]);
 const privacy = /\b(?:temporary|private|incognito|off[- ]the[- ]record|no[- ]?(?:save|saving|logging|storage|persistence)|(?:not|don['’]t|never)\s+(?:save|record|log|store|persist|remember|retain))\b/i;
 const credentials = /\b(?:password|secret|api[-_ ]?key|access[-_ ]?token|bearer|credentials?)\b|(?:sk-|ghp_|github_pat_)[\w-]{12,}/i;
@@ -130,11 +123,12 @@ function open(pi, ctx, save) {
   start();
   return {
     status, pause, isPaused: () => paused, wait: () => running,
-    capture(messages) {
+    capture(messages, plan) {
       const turn = messages.filter(message => message.role !== "system");
       if (paused || !eligible(turn)) return;
       const prompt = question(turn[0]), answer = text(turn.at(-1));
       if (sensitive(prompt) || sensitive(answer)) return pause();
+      if (!plan.notes || !route(prompt).notes) return;
       if (!prompt.trim() || !answer.trim() || /^[/!<]/.test(prompt)) return;
       if ([prompt, answer].some(value => Buffer.byteLength(value) > 16384)) {
         return warn("Prospector skipped an oversized turn (16 KiB per message).");
@@ -150,14 +144,30 @@ function open(pi, ctx, save) {
 }
 
 export function install(pi, save = decide) {
-  let chat, active = false, previous = [];
+  let chat, active = false, previous = [], plan, readCount;
   pi.on("session_start", (_, ctx) => { chat = open(pi, ctx, save); });
   pi.on("before_agent_start", event => {
     previous = [];
     active = event.messageType === "user" && !event.images?.length;
     if (!active) return;
-    if (sensitive(question({ content: event.prompt }))) chat.pause();
-    return { systemPrompt: event.systemPrompt + "\n\n" + (chat.isPaused() ? privateMode : policy) };
+    const prompt = question({ content: event.prompt });
+    if (sensitive(prompt)) chat.pause();
+    plan = route(prompt);
+    readCount = 0;
+    const canRead = pi.getActiveTools().includes("read");
+    return { systemPrompt: event.systemPrompt + "\n\n" + guidance(plan, chat.isPaused(), canRead) };
+  });
+  pi.on("tool_call", event => {
+    if (!active || !plan.sources || event.toolName !== "read") return;
+    if (++readCount > 3) return { block: true, reason: "Source lookup limit reached. Report any remaining uncertainty." };
+    const { offset = 1, limit = 100 } = event.input;
+    if (!Number.isSafeInteger(offset) || offset < 1 || !Number.isSafeInteger(limit) || limit < 1) {
+      return { block: true, reason: "Provide a positive integer offset and limit." };
+    }
+    event.input.limit = Math.min(limit, 100);
+  });
+  pi.on("tool_result", event => {
+    if (active && plan.sources && event.toolName === "read") return citeRead(event);
   });
   pi.on("agent_end", event => {
     if (!active) return;
@@ -171,7 +181,7 @@ export function install(pi, save = decide) {
     }
     previous = [];
     active = false;
-    chat.capture(messages);
+    chat.capture(messages, plan);
   });
   pi.on("session_shutdown", async () => {
     active = false;

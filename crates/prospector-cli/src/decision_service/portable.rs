@@ -365,18 +365,7 @@ fn validate_version(id: &str, d: &Decision, change: &Change, h: &History) -> Res
         && prior.is_some_and(|p| {
             p.status == Status::NeedsReview
                 || change.decision_id != id
-                || p.priority != d.priority
-                || p.objective != d.objective
-                || p.scope != d.scope
-                || p.checks != d.checks
-                || p.claims.iter().any(|c| !d.claims.contains(c))
-                || p.sources != d.sources
-                || p.owners != d.owners
-                || p.joint != d.joint
-                || p.menu != d.menu
-                || change.border.is_some()
-                || p.depends_on != d.depends_on
-                || p.sources.iter().any(|s| change.facts.contains(s))
+                || d.invalidates(p, &change.facts, change.border.is_some(), h)
         })
     {
         return Err(format!("Commitment '{id}' requires owner review."));

@@ -16,6 +16,8 @@ pub struct Patch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claims: Option<Vec<Claim>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub advice_claims: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<OutcomeReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub objective: Option<String>,
@@ -299,6 +301,7 @@ impl Decision {
             owners,
             reasoning,
             claims,
+            advice_claims,
             checks,
             primary_check,
             contingencies
@@ -333,6 +336,40 @@ impl Decision {
                 self.sources.push(id)
             }
         }
+    }
+
+    /// Shared with portable validation so a replay cannot silently retain
+    /// an owner commitment after its support or scope changes.
+    pub fn invalidates(
+        &self,
+        prior: &Self,
+        changed: &[String],
+        graph_change: bool,
+        history: &History,
+    ) -> bool {
+        prior.advice_uses_changes(changed)
+            || self.advice_claims != prior.advice_claims
+            || self.priority != prior.priority
+            || self.depends_on != prior.depends_on
+            || self.objective != prior.objective
+            || self.scope != prior.scope
+            || self.checks != prior.checks
+            || prior.claims.iter().any(|c| !self.claims.contains(c))
+            || self.sources != prior.sources
+            || self.owners != prior.owners
+            || self.menu != prior.menu
+            || self.joint != prior.joint
+            || graph_change
+            // A correction made on a child can also change an ancestor.
+            // Decision links refer to the whole parent, even when the
+            // child's local prediction is outside the advice scope.
+            || (!self.advice_claims.is_empty()
+                && !changed.is_empty()
+                && !self.depends_on.is_empty()
+                && {
+                    let impacted = history.impacted(&self.id, changed, false);
+                    self.depends_on.iter().any(|p| impacted.contains(p))
+                })
     }
 
     fn outdated(&mut self) {
@@ -396,7 +433,7 @@ impl Decision {
             .collect();
         self.apply_contingencies()?;
         self.evaluate_claims(history)?;
-        if let Some(result) = self.open_claim() {
+        if let Some(result) = self.open_advice_claim() {
             let next_test = format!(
                 "Review the evidence for ‘{}’ before relying on this prediction.",
                 result.id
@@ -708,7 +745,12 @@ impl History {
             } else {
                 None
             };
-            d.outdated();
+            if graph_change
+                || d.depends_on.iter().any(|p| impacted.contains(p))
+                || d.advice_uses_changes(changed)
+            {
+                d.outdated();
+            }
             if joint.is_some() {
                 d.joint = joint;
                 d.stale = false;
@@ -780,20 +822,9 @@ impl History {
         }
         decision.update(patch);
         decision.validate_links(self)?;
-        let invalidates = old.as_ref().is_some_and(|prior| {
-            prior.sources.iter().any(|s| changed.contains(s))
-                || decision.priority != prior.priority
-                || decision.depends_on != prior.depends_on
-                || decision.objective != prior.objective
-                || decision.scope != prior.scope
-                || decision.checks != prior.checks
-                || prior.claims.iter().any(|c| !decision.claims.contains(c))
-                || decision.sources != prior.sources
-                || decision.owners != prior.owners
-                || decision.menu != prior.menu
-                || decision.joint != prior.joint
-                || border.is_some()
-        });
+        let invalidates = old
+            .as_ref()
+            .is_some_and(|prior| decision.invalidates(prior, &changed, border.is_some(), self));
         let explains = patch
             .recommendation
             .as_ref()
@@ -809,6 +840,7 @@ impl History {
                 && prior.depends_on == decision.depends_on
                 && prior.checks == decision.checks
                 && prior.claims == decision.claims
+                && prior.advice_claims == decision.advice_claims
                 && prior.menu.is_none()
                 && prior.joint.is_none()
                 && patch.menu.is_none()

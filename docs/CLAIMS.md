@@ -65,8 +65,18 @@ a relationship that can be evaluated again with corrected values.
 The `reverse_if` field is a written review trigger. Use a check for an
 executable threshold.
 
-An open claim suppresses advice and flags an existing commitment for owner
-review. A `confirmed` report cannot override conflicting evidence or earlier
+By default an open claim suppresses advice and flags an existing commitment for owner review.
+In Studio, choose **Advice depends on** to select required predictions. With the API,
+send `"advice_claims":["launch"]` in the patch. The selected predictions and
+their prerequisites gate advice. Evidence used solely by a separate prediction can
+change without reopening the commitment. Its failed prediction stays visible.
+Unclassified facts, standalone checks and decision dependencies remain relevant.
+Contingencies, menu and joint comparisons keep the full evidence requirement.
+Omit the field to keep the scope or use `[]` to restore the default.
+The full view reports the effective checks and blocking prediction under `advice_support`
+when a selection exists.
+
+A `confirmed` report cannot override conflicting evidence or earlier
 reports. Record a new prediction when the scope changes. Use `undo` to
 reverse the latest mistaken edit. Local revisions reuse checks with the
 same definition and input revisions. Portable import replays observations
