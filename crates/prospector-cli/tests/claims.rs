@@ -149,7 +149,8 @@ fn preview_correction_withdrawal_and_undo_recompute_claim_support() {
 fn short_answers_lead_with_unresolved_conflicts_and_retain_menu_inputs() {
     let ws = Local::new();
     let mut body = request();
-    let menu = json!({"evidence":"exact_additive","units":["KiB"],"caps":[4],"fixed":[0],
+    let menu = json!({"status":"model","condition":null,"support":[],
+        "evidence":"exact_additive","units":["KiB"],"caps":[4],"fixed":[0],
         "target":"KiB","groups":[{"basic":[4],"full":[6]}],"banned":[],"locked":[]});
     body["patch"]["menu"] = menu.clone();
     let first = ws.call("decide", body.clone());
