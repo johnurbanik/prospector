@@ -9,5 +9,6 @@ pub mod elicitation;
 pub mod epistemic;
 pub mod models;
 pub mod morphology;
+pub mod reasoning;
 pub mod solvers;
 pub mod workspace_solver;

@@ -1,5 +1,6 @@
 //! Stable workspace identities and append-only versions. The enclosing
 //! session owns the compare-and-swap revision shared by all clients.
+use crate::reasoning::{Intent, OwnerChoice, ReasoningInput, Selection, select_action_for};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -58,10 +59,23 @@ pub struct Decision {
     pub rationale: String,
     pub scope: String,
     pub next_test: String,
+    pub intent: Intent,
+    pub reasoning: ReasoningInput,
+    pub owners: Vec<OwnerChoice>,
+    pub selection: Selection,
     pub depends_on: Vec<String>,
     pub sources: Vec<String>,
     pub stale: bool,
     pub archived: bool,
+}
+
+impl Decision {
+    /// Keep the prescribed owner fork distinct from the model's preferred
+    /// technical action. A shared first step cannot close a policy decision.
+    pub fn select(&mut self) -> Result<(), String> {
+        self.selection = select_action_for(&self.reasoning, &self.owners, self.intent)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -4,6 +4,7 @@ use crate::decision_store::{Saved, Store, StoreError};
 use prospector_core::decisions::{Change, Decision};
 use prospector_core::elicitation::{ElicitationSessionState as Session, seed_session_graph};
 use prospector_core::models::ProspectGraph;
+use prospector_core::reasoning::{Intent, OwnerChoice, ReasoningInput, select_action_for};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -63,12 +64,15 @@ struct Request {
     graph: Option<ProspectGraph>,
     inline: Option<Session>,
     temporary: bool,
+    reasoning: Option<ReasoningInput>,
+    owners: Vec<OwnerChoice>,
+    intent: Intent,
 }
 
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <list|get|create|focus> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <list|get|create|focus|compare> --json -\nUse - for stdin or supply a JSON request file."
         );
         return ExitCode::SUCCESS;
     }
@@ -195,6 +199,10 @@ fn save(
 
 pub(crate) fn dispatch(body: Value) -> Result<Value> {
     let mut req: Request = serde_json::from_value(body.clone())?;
+    if req.action == "compare" {
+        let input = req.reasoning.as_ref().ok_or("Supply a reasoning model.")?;
+        return Ok(json!({"result":select_action_for(input,&req.owners,req.intent)?}));
+    }
     let store = Store::local()?;
     if req.action == "list" {
         return Ok(json!({"workspaces":store.list()?}));
