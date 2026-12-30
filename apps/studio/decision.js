@@ -199,6 +199,7 @@ function edit(action, fields, done, message = 'Saving…') {
       return;
     }
     const hasNewJob = fields.provider && state && result.experiments?.jobs?.some(j => !jobs().some(previous => previous.id === j.id));
+    if (fields.text) clearRecovery();
     done?.(result);
     if (hasNewJob) panel = 'experiments';
     show(result);
@@ -218,17 +219,22 @@ function messageKey(text) {
   const base = state ? {...context(), revision: state.revision, decision_id: state.focus} : {};
   return JSON.stringify({action: 'decide', ...base, text, intent: $('intent').value, provider: $('provider').value});
 }
-window.addEventListener('pagehide', event => {
-  if (event.persisted || pendingPreviews || (state ? state.inline : $('temporary').checked)) return;
+function clearRecovery() {
+  try { sessionStorage.removeItem(recoveryKey()); } catch { /* Optional. */ }
+}
+function saveDraft() {
+  if (pendingPreviews || (state ? state.inline : $('temporary').checked)) return;
   const text = $(state ? 'reply' : 'seed').value;
-  if (!text.trim() || text.length > 32768) return;
+  if (!text.trim() || text.length > 32768) return clearRecovery();
   try {
     sessionStorage.setItem(recoveryKey(), JSON.stringify({
       text, revision: state?.revision, intent: $('intent').value,
       operation: retry?.key === messageKey(text) ? retry.id : null, provider: $('provider').value
     }));
   } catch { /* Storage is optional. */ }
-});
+}
+$('reply').addEventListener('input', saveDraft);
+window.addEventListener('pagehide', event => { if (!event.persisted) saveDraft(); });
 function recoverDraft() {
   if (state?.inline) return;
   const box = $(state ? 'reply' : 'seed');
@@ -1287,6 +1293,7 @@ function offerPreviews(trials, boundaries = [], draft) {
     trials = [pendingPreviews.trials[0], ...trials];
     boundaries = [pendingPreviews.boundaries[0], ...boundaries];
   }
+  clearRecovery();
   pendingPreviews = {trials, boundaries, draft};
   inspect(panel);
   resumePreviews();

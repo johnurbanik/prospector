@@ -37,7 +37,9 @@ def verify(system, folder):
     fresh = invoke(exe, clean, "decide", **request)
     assert fresh["revision"] == 1
     env = dict(os.environ, PROSPECTOR_WORKSPACES=str(clean))
-    for args in [["domains"], ["studio", "--help"], ["doctor", "--help"]]:
+    packs = subprocess.check_output([exe, "domains"], cwd=folder, env=env, timeout=20)
+    assert b"hardware-design" in packs and b"research" in packs
+    for args in [["studio", "--help"], ["doctor", "--help"]]:
         subprocess.run([exe, *args], check=True, cwd=folder, env=env, timeout=20)
 
     previous = ROOT / "previous/target/release" / name
