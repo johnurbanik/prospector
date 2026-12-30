@@ -149,6 +149,36 @@ fn only_sourced_exact_menus_can_be_proposed_and_replacements_require_adoption() 
 }
 
 #[test]
+fn a_partial_or_negated_set_of_model_constraints_cannot_certify_a_minimum() {
+    let quote = "Exact additive costs in hours. Cap 8, fixed 1. A costs 6, B costs 7. C costs 20, D costs 25.";
+    let check = |rules: &str, locks: Value, bans: Value| {
+        let text = format!("{quote} {rules}");
+        let proposal = json!({"patch":{"menu":{"evidence":"exact_additive","units":["hours"],"caps":[8],
+            "fixed":[1],"target":"hours","groups":[{"A":[6],"B":[7]},{"C":[20],"D":[25]}],
+            "locked":locks,"banned":bans,"support":[text]}}});
+        parse(&proposal.to_string(), &text, &Value::Null).is_ok()
+    };
+    let locks = "Require A. Require D.";
+    assert!(check(locks, json!(["D", "A"]), json!([])));
+    assert!(!check(locks, json!(["A"]), json!([])));
+    let bans = "A conflicts with C. Ban B with D.";
+    assert!(check(bans, json!([]), json!([["D", "B"], ["A", "C"]])));
+    assert!(!check(bans, json!([]), json!([["C", "A"]])));
+    assert!(!check(
+        "Require A. Require D?",
+        json!(["A", "D"]),
+        json!([])
+    ));
+    assert!(!check("I doubt we must use A.", json!(["A"]), json!([])));
+    assert!(!check("No locks. Require A.", json!(["A"]), json!([])));
+    assert!(!check(
+        "Require A. No one voted to require D.",
+        json!(["A"]),
+        json!([])
+    ));
+}
+
+#[test]
 fn rebinding_an_existing_check_requires_preview_but_an_updated_fact_does_not() {
     let check = json!({"id":"rate","label":"Under limit",
         "rule":{"kind":"compare","left":{"fact":"actual"},"op":"le","right":{"fact":"limit"}}});

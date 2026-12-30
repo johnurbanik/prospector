@@ -31,7 +31,7 @@ fn label(s: &str) -> bool {
         })
         && !has_word(
             s,
-            "must require lock locked exclude excluded fixed except only use choose keep extra if or and unless without may some any most at up to per each all every one two zero plus minus less more double half max maximum minimum contingent",
+            "must require required requires lock locked exclude excluded excluding excludes forbid forbidden ban banning banned unavailable prohibited restricted out omit omitting excepting but not no refuse reject avoid skipping skip fixed except only use choose keep extra if or and unless without may some any most at up to per each all every one two zero plus minus less more double half max maximum minimum contingent",
         )
 }
 
@@ -413,12 +413,89 @@ fn rule_ids<'a>(s: &'a str, spec: &MenuSpec) -> Option<Vec<&'a str>> {
     Some(ids)
 }
 
+/// Matching a suffix is insufficient in negated, conditional, quoted or
+/// disputed language. Accept only the entire affirmative declaration.
+fn lock_id(clause: &str) -> Option<&str> {
+    let (verb, id) = clause.rsplit_once(' ')?;
+    matches!(
+        verb.to_ascii_lowercase().as_str(),
+        "require"
+            | "lock"
+            | "keep"
+            | "must use"
+            | "we must use"
+            | "our collaborators voted to require"
+    )
+    .then_some(id)
+}
+
+fn pair(a: &str, b: &str) -> [String; 2] {
+    let mut ids = [a.to_owned(), b.to_owned()];
+    ids.sort();
+    ids
+}
+
+/// Cross-check *all* constraints in a provider's proposed menu. A second
+/// rule may be decisive even when the first was correctly extracted.
+pub(super) fn agrees_with_rules(text: &str, spec: &MenuSpec) -> bool {
+    use std::collections::BTreeSet;
+    let mut locks = BTreeSet::new();
+    let mut bans = BTreeSet::new();
+    let (mut no_locks, mut no_bans) = (false, false);
+    for raw in text.split_inclusive(['.', ';', '\n', '?', '!']) {
+        let clause = raw.trim_end_matches(['.', ';', '\n', '!']).trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let lower = clause.to_ascii_lowercase();
+        match lower.as_str() {
+            "no locks or bans" | "no bans or locks" => {
+                no_locks = true;
+                no_bans = true;
+                continue;
+            }
+            "no locks" => {
+                no_locks = true;
+                continue;
+            }
+            "no bans" | "no exclusions" | "no forbidden pairs" | "no conflicts" => {
+                no_bans = true;
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(id) = lock_id(clause) {
+            locks.insert(id);
+            continue;
+        }
+        if let Some(excluded) = exclusions(clause) {
+            bans.extend(excluded.iter().map(|[a, b]| pair(a, b)));
+            continue;
+        }
+        if has_word(
+            &lower,
+            "allow allows ban bans banned cannot choose conflict conflicts exclude excludes excluded excluding forbid forbids forbidden incompatible keep lock locks locked must need needs omit only prohibit prohibited require required requires restrict restricted skip unavailable unless without",
+        ) || lower.contains("can't")
+        {
+            return false;
+        }
+    }
+    (!no_locks || locks.is_empty())
+        && (!no_bans || bans.is_empty())
+        && locks == spec.locked.iter().map(String::as_str).collect()
+        && bans == spec.banned.iter().map(|[a, b]| pair(a, b)).collect()
+}
+
 fn exclusions(s: &str) -> Option<Vec<[String; 2]>> {
     let mut pairs = Vec::new();
     let list = [
         "The forbidden pairs are ",
         "Forbidden pairs: ",
         "Banned pairs: ",
+        "Ban ",
+        "Forbid ",
+        "Exclude ",
+        "Cannot combine ",
         "No ",
     ]
     .iter()
@@ -618,13 +695,7 @@ fn rules(
                     return None;
                 }
             } else if let [id] = ids.as_slice()
-                && (s.ends_with(&format!("voted to require {id}"))
-                    || s.ends_with(&format!("must use {id}"))
-                    || s == format!("Require {id}"))
-                && !any(
-                    l,
-                    &[" if ", " or ", " might ", " maybe ", "unless ", "whether "],
-                )
+                && lock_id(s) == Some(*id)
             {
                 spec.locked.push((*id).to_owned());
             } else {
@@ -667,7 +738,7 @@ pub(super) fn excludes_exact_addition(text: &str) -> bool {
     lower.contains(['<', '>', '~', '%', '±'])
         || has_word(
             &lower,
-            "uncertain sampled inexact not nonadditive instead exclusive strictly incomplete discount discounted twice weighted unless optional optionally omit skip maybe includes included absorbed prepaid waived rebate average partial sometimes",
+            "uncertain sampled inexact not nonadditive instead exclusive strictly incomplete discount discounted twice weighted unless optional optionally omit skip maybe includes included absorbed prepaid waived rebate average partial sometimes excluding unavailable omitting",
         )
         || any(
             &lower,
@@ -834,6 +905,42 @@ CB conflicts with MY.";
         assert_eq!(spec.target, "kg");
         assert_eq!(spec.units, ["days", "USD", "kg"]);
         assert!(spec.banned.is_empty());
+    }
+
+    #[test]
+    fn distinguishes_required_choices_from_qualifiers_and_disputes() {
+        for clause in [
+            "Require MY.",
+            "Our collaborators voted to require MY.",
+            "We must use MY.",
+        ] {
+            let spec = extract(&format!("{EXAMPLE}\n{clause}")).unwrap();
+            assert_eq!(spec.locked, ["MY"]);
+        }
+        for clause in [
+            "No one voted to require MY.",
+            "I doubt we must use MY.",
+            "We might have voted to require MY.",
+            "Require MY?",
+        ] {
+            assert!(
+                extract(&format!("{EXAMPLE}\n{clause}")).is_none(),
+                "{clause}"
+            );
+        }
+        for name in [
+            "Motors excluding",
+            "Motors without",
+            "Unavailable",
+            "Motors except",
+            "Motors banning",
+            "Motors skip",
+        ] {
+            assert!(
+                extract(&EXAMPLE.replace("Motors MX", &format!("{name} MX"))).is_none(),
+                "{name}"
+            );
+        }
     }
 
     #[test]
