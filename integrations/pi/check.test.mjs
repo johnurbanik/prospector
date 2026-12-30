@@ -45,11 +45,31 @@ test("verified exclusions retain locks, bans and fixed costs", { skip: !process.
   assert.deepEqual(details.outcome.best.options, ["A","Y"]);
   assert.deepEqual(details.rivals[0].outcome.best.options, ["B","Y"]);
   assert.equal(details.rivals[1].outcome.best, null);
+  const flip = details.sensitivity.flips[0].firstBetter;
+  assert.equal(flip.increase, 1);
+  assert.deepEqual(flip.options, ["A","X"]);
+  assert.deepEqual(flip.totals, [6,10]);
   const revised = await optionsTool.execute("grid", {...grid, fixed:"0 2", locked:["Y"]});
   assert.deepEqual(revised.details.outcome.best.totals, [10,7]);
   assert.equal(revised.details.rivals.length, 1);
   assert.equal(revised.details.rivals[0].outcome.best, null);
 });
+
+test("reward sensitivity respects fixed costs, forbidden pairs and the original reward cap",
+  { skip: !process.env.PROSPECTOR_BIN }, async () => {
+    const plan = {columns:"reward=19 cost=8 mass=10", target:"reward", maximize:true,
+      fixed:"2 1 1", rows:["chip A 5 4 3","chip B 10 7 5","chip C 17 7 4",
+        "bus X 4 2 1","bus Y 7 2 6"], banned:["B X"]};
+    const {details} = await optionsTool.execute("test", plan);
+    assert.deepEqual(details.outcome.best.options, ["A","Y"]);
+    // B+Y breaches both resource caps, B+X is forbidden, C exceeds the reward cap.
+    assert.deepEqual(details.sensitivity.flips.map(f => f.firstBetter), [null, null]);
+    const relaxed = await optionsTool.execute("test", {...plan, columns:"reward=19 cost=8 mass=12"});
+    const better = relaxed.details.sensitivity.flips[0].firstBetter;
+    assert.deepEqual(better.totals, [19,10,12]);
+    assert.deepEqual(better.options, ["B","Y"]);
+    assert.equal(better.increase, 2);
+  });
 
 test("partial mistakes never erase successful comparisons", { skip: !process.env.PROSPECTOR_BIN }, async () => {
   const reply = await checkTool.execute("check", {

@@ -102,10 +102,53 @@ export function menuInput({ columns, target, rows, fixed, banned = [], locked = 
 }
 
 const strings = { type: "array", items: { type: "string" } };
+// Ask the same verified minimizer what one resource must cost to strictly
+// beat the incumbent. Other caps, bans, base amounts and locks stay active.
+function strictImprovement(menu, winner) {
+  const j = menu.units.indexOf(menu.target);
+  const next = winner.totals[j] + (menu.maximize_within_limit ? 1 : -1);
+  if (next < 0 || next > menu.caps[j]) return null;
+  if (!menu.maximize_within_limit) {
+    return { ...menu, caps: menu.caps.map((c, i) => i === j ? next : c) };
+  }
+  // A minimum reward becomes a maximum shortfall from per-group maxima.
+  // Keep the original reward column so its upper limit still applies.
+  const peaks = menu.groups.map(group => Math.max(...Object.values(group).map(v => v[j])));
+  const ceiling = peaks.reduce((a, b) => a + b, menu.fixed[j]);
+  if (!Number.isSafeInteger(ceiling) || menu.units.length === 8) return undefined;
+  if (ceiling < next) return null;
+  let label = "shortfall";
+  while (menu.units.includes(label)) label += "1";
+  return { ...menu, maximize_within_limit: false,
+    units: [...menu.units, label], caps: [...menu.caps, ceiling - next], fixed: [...menu.fixed, 0],
+    groups: menu.groups.map((g, i) => Object.fromEntries(Object.entries(g).map(
+      ([id, values]) => [id, [...values, peaks[i] - values[j]]]))) };
+}
+
+async function sensitivity(menu, winner, signal) {
+  if (!winner || winner.increase) return { skipped: "No feasible winner." };
+  const better = strictImprovement(menu, winner);
+  if (better === null) return { impossible: "No strict improvement within the objective bounds." };
+  if (!better) return { skipped: "Cannot represent a lower bound in the available columns or precision." };
+  const targets = menu.units.filter((u, i) => u !== menu.target && menu.caps[i] < Number.MAX_SAFE_INTEGER);
+  const flips = [];
+  for (const target of targets.slice(0, 3)) {
+    if (signal?.aborted) throw Error("Cancelled");
+    try {
+      const { result } = await local("compare", {menu: {...better, target}}, signal);
+      const best = result.outcome.best;
+      flips.push({ target, firstBetter: best && { ...best, totals: best.totals.slice(0, menu.units.length) } });
+    } catch {
+      flips.push({ target, unchecked: true });
+    }
+  }
+  return { flips, omitted: Math.max(0, targets.length - flips.length) };
+}
+
 export const optionsTool = {
   name: "prospect_options",
   label: "Verify all combinations",
-  description: 'Enumerate exact additive choices with caps, one option per group. Example {"columns":"cost=* time=9","target":"cost","rows":["chip A 4 6","chip B 7 3","bus X 2 4","bus Y 3 2"],"banned":["B X"]}. Lowest target wins unless maximize is true. Include explicit zero-cost skips if optional. Use common integer scales.',
+  description: 'Find the best, alternatives and minimum single-cap relaxations for a strict improvement. One option per additive group. Example {"columns":"cost=* time=9","target":"cost","rows":["chip A 4 6","chip B 7 3","bus X 2 4","bus Y 3 2"],"banned":["B X"]}. Lowest target wins unless maximize is true. Include explicit zero-cost skips if optional. Use common integer scales.',
   parameters: { type: "object", additionalProperties: false, required: ["columns","target","rows"],
     properties: {
       columns: {type:"string", description:"Column names and inclusive ceilings, separated by spaces. * means uncapped."},
@@ -137,8 +180,9 @@ export const optionsTool = {
         rivals.push({ excluded: id, unchecked: true });
       }
     }
-    const details = { ...result, rivals, omittedExclusions: Math.max(0, changes.length - 4) };
-    const scope = "Only listed inputs. Check each cap and any required increase. Exclusions can overlap. Resolve ties against the stated secondary objective separately.";
+    const details = { ...result, rivals, omittedExclusions: Math.max(0, changes.length - 4),
+      sensitivity: await sensitivity(menu, winner, signal) };
+    const scope = "Only listed inputs. Check each cap and any required increase. Exclusions can overlap. Each sensitivity flip relaxes only its named cap. A null firstBetter means that cap alone cannot admit a strictly better plan. Resolve ties against the stated secondary objective separately.";
     return { content: [{ type: "text", text: JSON.stringify({scope,...details}) }], details };
   }
 };

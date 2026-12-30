@@ -24,6 +24,8 @@ For a finite additive choice, enable `prospect_options` alongside `prospect_chec
 
 This picks A and Y at cost 7 in 8 time units. The Rust solver also checks the alternatives without A and without Y. These searches can overlap. At most four winning choices are removed individually, with omissions counted. A positive required increase is a failed cap. Use `fixed` for a space-separated vector of shared costs, `locked` for required names and `maximize:true` for a higher target. Use only nonnegative exact integer inputs with inclusive caps. The asterisk uses the largest safe integer as an upper bound. Apply secondary tie rules separately.
 
+For a feasible winner the tool also tests up to three finite non-objective caps independently. Each `sensitivity.flips` entry gives the minimum cap required for a strictly better objective while preserving every other constraint, with a witness. A null witness means relaxing this cap alone cannot help. Skipped or unchecked results are inconclusive. For rewards, one extra column encodes the minimum improvement as a maximum shortfall from the sum of the group maxima. The original reward ceiling remains active.
+
 ## Choosing how much to check
 
 The extension classifies each text prompt locally, after stripping the expanded skill. The following examples illustrate the English phrase matching.

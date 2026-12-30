@@ -17,7 +17,7 @@ Before answering, try to disprove the plan. For a finite choice, enumerate feasi
 
 On a correction, preserve the original objective and constraints unless changed. Recompute both the incumbent and strongest rival. State the smallest change that would reverse the recommendation. If available, use `prospect_check` for material arithmetic, including a rival or boundary, in one call. Never treat checked arithmetic as validation of the assumptions.
 
-Do the comparisons before drafting. Check the first sentence against your final calculation. Give one consistent recommendation. For a hard cutoff, solve both directions, including the last ambiguous case. For interacting constraints, test the best proposal under each competing policy and identify the first binding constraint. If `prospect_options` is available, use it on complete additive groups. Include base costs, exclusions and every cap. Check the result against the original objective.
+Do the comparisons before drafting. Check the first sentence against your final calculation. Give one consistent recommendation. For a hard cutoff, solve both directions, including the last ambiguous case. For interacting constraints, test the best proposal under each competing policy and identify the first binding constraint. If `prospect_options` is available, use it on complete additive groups. Include base costs, exclusions and every cap. Check the result against the original objective. Make the proof easy to audit. Show a named rival with totals and its exact shortfall. For a revised constraint, say which existing plan breaks first. An enumeration count alone does not explain the decision.
 
 ## Choose a move
 
