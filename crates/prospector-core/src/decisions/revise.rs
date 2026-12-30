@@ -405,7 +405,12 @@ impl Decision {
             // Keep the request needed to replay a graph limit adoption.
             // Its witness stays hidden while the decision needs review.
             let joint = self.joint.take();
+            let menu = self.menu.take();
+            if let Some(spec) = &menu {
+                menu::compare(spec)?;
+            }
             self.outdated();
+            self.menu = menu;
             self.joint = joint;
             self.contingencies = branches;
             self.next_test = next_test;
