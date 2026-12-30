@@ -511,9 +511,6 @@ impl History {
         if let Some(test) = d.reasoning.counterexamples.first() {
             parts.push(format!("Could overturn this — {test}"))
         }
-        if let Some(note) = d.claim_warning() {
-            parts.insert(0, note);
-        }
         if let Some(event) = d.outcomes.last().filter(|o| o.revision == d.revision) {
             parts.insert(
                 0,
@@ -524,6 +521,9 @@ impl History {
                     event.text
                 ),
             );
+        }
+        if let Some(note) = d.claim_warning() {
+            parts.insert(0, note);
         }
         if parts.iter().all(|s| s.is_empty()) {
             parts.push(d.objective.clone())
