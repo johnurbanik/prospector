@@ -814,6 +814,7 @@ pub(super) fn extract(text: &str) -> Option<MenuSpec> {
         units,
         caps,
         fixed: vec![],
+        maximize_within_limit: false,
         target,
         groups,
         banned: vec![],
