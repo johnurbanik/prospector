@@ -241,6 +241,25 @@ fn project_root(root: &Path) -> Result<PathBuf, String> {
     {
         return Err("An absolute local project root is required".into());
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // macOS supplies TMPDIR under /var/folders. Resolve only the two
+        // root-owned system aliases, leaving every project component intact
+        // for the same link and private-directory checks as any other root.
+        for (alias, target) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+            if let Ok(rest) = root.strip_prefix(alias) {
+                let meta = fs::symlink_metadata(alias).map_err(|_| BAD_ROOT)?;
+                if meta.file_type().is_symlink() {
+                    let link = fs::read_link(alias).map_err(|_| BAD_ROOT)?;
+                    if meta.uid() != 0 || Path::new("/").join(link) != Path::new(target) {
+                        return Err(BAD_ROOT.into());
+                    }
+                    return project_root(&Path::new(target).join(rest));
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
