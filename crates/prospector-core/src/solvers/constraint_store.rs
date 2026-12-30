@@ -436,6 +436,36 @@ impl ConstraintStore {
         })
     }
 
+    /// First witness, or the exact optimum of one (border, upper-envelope)
+    /// objective. Reaching the preview budget cannot prove infeasibility or
+    /// minimality, even if branch and bound has found an incumbent.
+    pub(crate) fn bounded_model(
+        &self,
+        assumptions: &[ConstraintId],
+        minimize: Option<(&str, bool)>,
+        max_nodes: usize,
+    ) -> Result<Option<Model>, String> {
+        let act = self.compile(assumptions)?;
+        if act.contradiction.is_some() {
+            return Ok(None);
+        }
+        let goal = match minimize {
+            None => Goal::First,
+            Some((border, robust)) => {
+                let index = act.borders.iter().position(|b| b.id == border)
+                    .ok_or_else(|| format!("No costs found for '{border}'."))?;
+                if robust { Goal::MinimizeBorderUpper(index) } else { Goal::MinimizeBorder(index) }
+            }
+        };
+        let mut search = Search::new(&act, goal);
+        search.max_nodes = max_nodes;
+        search.dfs(act.init_domains.clone());
+        if search.nodes > max_nodes {
+            return Err(format!("Search exceeded the preview budget of {max_nodes} nodes."));
+        }
+        Ok(search.best.map(|assignment| self.build_model(&act, &assignment)))
+    }
+
     /// Boolean oracle for QuickXplain / MCS. Unknown ids count as inconsistent.
     pub fn is_consistent(&self, assumptions: &[ConstraintId]) -> bool {
         matches!(self.check_sat(assumptions), Ok(o) if o.satisfiable)
@@ -1135,6 +1165,7 @@ struct Search<'a> {
     act: &'a Active,
     goal: Goal,
     nodes: usize,
+    max_nodes: usize,
     best_value: f64,
     best: Option<Vec<usize>>,
 }
@@ -1145,6 +1176,7 @@ impl<'a> Search<'a> {
             act,
             goal,
             nodes: 0,
+            max_nodes: usize::MAX,
             best_value: f64::INFINITY,
             best: None,
         }
@@ -1153,6 +1185,9 @@ impl<'a> Search<'a> {
     /// Returns `true` when the search should stop.
     fn dfs(&mut self, mut doms: Vec<Vec<bool>>) -> bool {
         self.nodes += 1;
+        if self.nodes > self.max_nodes {
+            return true;
+        }
         if !propagate(self.act, &mut doms) {
             return false;
         }

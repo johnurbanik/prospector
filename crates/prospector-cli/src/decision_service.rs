@@ -1,10 +1,11 @@
 //! Transport-neutral decision operations. Model calls and experiments happen
 //! outside the file lock. Save always rechecks the revision under that lock.
 use crate::decision_store::{Saved, Store, StoreError};
-use prospector_core::decisions::{Change, Decision};
+use prospector_core::decisions::{Change, Check, Decision, Fact};
 use prospector_core::elicitation::{ElicitationSessionState as Session, seed_session_graph};
 use prospector_core::models::ProspectGraph;
 use prospector_core::reasoning::{Intent, OwnerChoice, ReasoningInput, select_action_for};
+use prospector_core::{calculation, joint, menu};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -65,6 +66,10 @@ struct Request {
     inline: Option<Session>,
     temporary: bool,
     reasoning: Option<ReasoningInput>,
+    menu: Option<menu::MenuSpec>,
+    joint: Option<joint::JointRequest>,
+    rule: Option<calculation::Rule>,
+    facts: Vec<Fact>,
     owners: Vec<OwnerChoice>,
     intent: Intent,
 }
@@ -200,8 +205,7 @@ fn save(
 pub(crate) fn dispatch(body: Value) -> Result<Value> {
     let mut req: Request = serde_json::from_value(body.clone())?;
     if req.action == "compare" {
-        let input = req.reasoning.as_ref().ok_or("Supply a reasoning model.")?;
-        return Ok(json!({"result":select_action_for(input,&req.owners,req.intent)?}));
+        return compare(req);
     }
     let store = Store::local()?;
     if req.action == "list" {
@@ -275,4 +279,72 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
     });
     let saved = save(&store, &req, &body, state, temporary, fresh)?;
     view(&saved.state, None, temporary, saved.replayed)
+}
+
+fn compare(mut req: Request) -> Result<Value> {
+    if [
+        req.joint.is_some(),
+        req.reasoning.is_some(),
+        req.menu.is_some(),
+        req.rule.is_some(),
+    ]
+    .into_iter()
+    .filter(|x| *x)
+    .count()
+        != 1
+    {
+        return Err("Compare exactly one joint, reasoning, menu or rule model.".into());
+    }
+    if req.rule.is_none() && !req.facts.is_empty() || req.joint.is_none() && req.graph.is_some() {
+        return Err("Use facts with a rule or a graph with a joint request.".into());
+    }
+    let state = if req.workspace_id.is_some() || req.inline.is_some() {
+        if req.graph.is_some() {
+            return Err("Do not override the workspace graph.".into());
+        }
+        let state = open(&mut req, &Store::local()?)?;
+        if req.revision.is_some() {
+            check_revision(&req, &state)?;
+        }
+        Some(state)
+    } else {
+        None
+    };
+    let result = if let Some(menu) = req.menu {
+        json!(menu::compare(&menu)?)
+    } else if let Some(rule) = req.rule {
+        let mut history = state
+            .as_ref()
+            .map(|s| s.decisions.clone())
+            .unwrap_or_default();
+        let mut ids = std::collections::BTreeSet::new();
+        for mut fact in req.facts {
+            if !ids.insert(fact.id.clone()) || fact.id.is_empty() {
+                return Err("Supply one value per named fact.".into());
+            }
+            fact.revision = 0;
+            history.evidence.insert(fact.id.clone(), vec![fact]);
+        }
+        json!(history.evaluate(&Check {
+            id: "preview".into(),
+            label: "Comparison".into(),
+            rule
+        }))
+    } else if let Some(request) = req.joint {
+        let graph = state
+            .as_ref()
+            .map(|s| &s.graph)
+            .or(req.graph.as_ref())
+            .ok_or("Supply a graph or workspace_id.")?;
+        json!(joint::preview_joint(graph, &request))
+    } else {
+        let input = req.reasoning.as_ref().ok_or("Supply a reasoning model.")?;
+        json!(select_action_for(input, &req.owners, req.intent)?)
+    };
+    let mut reply = json!({"result":result});
+    if let Some(s) = state {
+        reply["workspace_id"] = json!(s.decisions.workspace_id);
+        reply["revision"] = json!(s.revision);
+    }
+    Ok(reply)
 }

@@ -4,9 +4,11 @@
 //! - Kernel 2 (epistemic & elicitation): [`min_kl`], [`simplex`], [`eig`], [`outranking`].
 //! - Kernel 3 (graph & temporal): [`dsm`], [`stnu`].
 
+pub mod calculation;
 pub mod constraint_store;
 pub mod dsm;
 pub mod eig;
+pub mod menu;
 pub mod min_kl;
 pub mod outranking;
 pub mod quickxplain;

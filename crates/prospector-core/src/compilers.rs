@@ -1297,7 +1297,7 @@ fn accounting_suffix(graph: &ProspectGraph, border: &crate::models::ResourceBord
         format!(" (lower total {} {})", fmt_amt(a.total_lower), border.unit)
     } else { String::new() };
     let exact_txt = match a.exact_minimum_ceiling {
-        Some(ex) if a.total_upper > a.effective_ceiling + 1e-9 => format!(" \u{2014} exact minimum feasible ceiling {} {}", fmt_amt(ex), border.unit),
+        Some(ex) if a.total_upper > a.effective_ceiling + 1e-9 => format!(" \u{2014} independent minimum {} {} (other limits excluded)", fmt_amt(ex), border.unit),
         _ => String::new(),
     };
     format!(

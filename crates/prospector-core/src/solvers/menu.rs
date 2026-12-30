@@ -1,0 +1,1181 @@
+//! Kernel 1. Exact finite menus with one negotiable ceiling. Costs stay
+//! integral throughout. A conditional amount is symbolic and never guessed.
+
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+const MAX_COLUMNS: usize = 8;
+const MAX_GROUPS: usize = 16;
+const MAX_OPTIONS: usize = u64::BITS as usize;
+const MAX_COMBINATIONS: u64 = 65_536;
+const MAX_STEPS: usize = 128;
+
+// Keep every serialized integer exact even for JSON clients using doubles.
+const MAX_INTEGER: u64 = (1 << 53) - 1;
+
+/// Only an explicit claim of exact, complete additive base costs admits a solve.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuEvidence {
+    ExactAdditive,
+    IndividualP99,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuStatus {
+    #[default]
+    Model,
+    Check,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MenuCondition {
+    Choice { require: String },
+    Extra { unit: String, when: Vec<String> },
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct MenuGroup(pub BTreeMap<String, Vec<u64>>);
+
+// Deriving Deserialize for a BTreeMap would silently accept duplicate option IDs.
+impl<'de> Deserialize<'de> for MenuGroup {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct GroupVisitor;
+        impl<'de> Visitor<'de> for GroupVisitor {
+            type Value = MenuGroup;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object of option IDs and cost vectors")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut group = BTreeMap::new();
+                while let Some((id, costs)) = map.next_entry()? {
+                    if group.len() == MAX_OPTIONS || group.insert(id, costs).is_some() {
+                        return Err(de::Error::custom("too many options or duplicate option ID"));
+                    }
+                }
+                Ok(MenuGroup(group))
+            }
+        }
+        deserializer.deserialize_map(GroupVisitor)
+    }
+}
+
+/// No default costs, commitments or exclusions. All vectors use the unit order.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MenuSpec {
+    #[serde(default)]
+    pub status: MenuStatus,
+    pub evidence: MenuEvidence,
+    pub units: Vec<String>,
+    pub caps: Vec<u64>,
+    pub fixed: Vec<u64>,
+    pub target: String,
+    pub groups: Vec<MenuGroup>,
+    pub banned: Vec<[String; 2]>,
+    pub locked: Vec<String>,
+    pub condition: Option<MenuCondition>,
+    #[serde(default)]
+    pub support: Vec<String>,
+}
+
+/// A witness and its tight lower bound. In a fee branch these are base values.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuPlan {
+    pub options: Vec<String>,
+    pub totals: Vec<u64>,
+    pub at: u64,
+    pub limit: u64,
+    pub increase: u64,
+}
+
+/// Inclusive integer interval. A null upper endpoint means unbounded. When
+/// adds_extra is true, add the full unknown amount once to the indicated unit.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuStep {
+    pub from: u64,
+    pub through: Option<u64>,
+    pub adds_extra: bool,
+    pub base: Option<MenuPlan>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MenuOutcome {
+    Exact {
+        best: Option<MenuPlan>,
+    },
+    Choice {
+        require: String,
+        free: Option<MenuPlan>,
+        required: Option<MenuPlan>,
+    },
+    Extra {
+        unit: String,
+        when: Vec<String>,
+        safe: Option<MenuPlan>,
+        affected: Option<MenuPlan>,
+        changes_answer: bool,
+        switch: Option<u64>,
+        steps: Vec<MenuStep>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuReport {
+    pub units: Vec<String>,
+    pub target: String,
+    pub caps: Vec<u64>,
+    /// The complete Cartesian product, including forbidden combinations.
+    pub examined: u64,
+    /// Choices respecting all rules and non-target ceilings at zero extra cost.
+    pub eligible: u64,
+    pub outcome: MenuOutcome,
+    pub summary: String,
+}
+
+fn valid_label(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.trim() == s && !s.chars().any(char::is_control)
+}
+
+fn amount(value: u64) -> Result<u64, String> {
+    if value > MAX_INTEGER {
+        return Err(
+            "An amount exceeds the exact JSON integer range. Use a coarser unit only if the conversion is exact.".into(),
+        );
+    }
+    Ok(value)
+}
+
+fn column(spec: &MenuSpec, unit: &str) -> Result<usize, String> {
+    spec.units
+        .iter()
+        .position(|u| u == unit)
+        .ok_or_else(|| "Use an existing unit for the target and any extra amount.".into())
+}
+
+struct Menu<'a> {
+    spec: &'a MenuSpec,
+    target: usize,
+    count: u64,
+    options: Vec<(&'a str, &'a [u64])>,
+    banned: Vec<u64>,
+    locked: u64,
+    trigger: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    selected: u64,
+    totals: [u64; MAX_COLUMNS],
+}
+
+impl<'a> Menu<'a> {
+    fn prepare(spec: &'a MenuSpec) -> Result<Self, String> {
+        match spec.evidence {
+            MenuEvidence::ExactAdditive => {}
+            MenuEvidence::IndividualP99 => return Err("Individual p99s cannot establish an end-to-end p99. Obtain joint traces or a measured end-to-end guarantee for each candidate.".into()),
+            MenuEvidence::Unknown => return Err("Confirm exact additive costs and all interactions before comparing this menu.".into()),
+        }
+        if spec.support.len() > 16
+            || spec
+                .support
+                .iter()
+                .any(|s| s.len() > 1024 || s.trim().is_empty())
+        {
+            return Err(
+                "Provide up to 16 nonempty supporting quotes of at most 1024 bytes.".into(),
+            );
+        }
+        let width = spec.units.len();
+        if !(1..=MAX_COLUMNS).contains(&width)
+            || spec.caps.len() != width
+            || spec.fixed.len() != width
+            || spec.units.iter().any(|s| !valid_label(s))
+            || spec.units.iter().collect::<BTreeSet<_>>().len() != width
+        {
+            return Err("Use 1–8 distinct units with a cap and fixed cost for each.".into());
+        }
+        let target = column(spec, &spec.target)?;
+        for &value in spec.caps.iter().chain(&spec.fixed) {
+            amount(value)?;
+        }
+        if !(1..=MAX_GROUPS).contains(&spec.groups.len()) || spec.banned.len() > 256 {
+            return Err("Use 1–16 groups and at most 256 forbidden pairs.".into());
+        }
+        let mut count = 1_u64;
+        let mut options = Vec::new();
+        let mut positions = BTreeMap::new();
+        for (stage, group) in spec.groups.iter().enumerate() {
+            if group.0.is_empty() || group.0.len() > MAX_OPTIONS - options.len() {
+                return Err(
+                    "Each group needs an option. The menu allows at most 64 in total.".into(),
+                );
+            }
+            count = count
+                .checked_mul(group.0.len() as u64)
+                .filter(|n| *n <= MAX_COMBINATIONS)
+                .ok_or("More than 65,536 combinations. Reduce the menu before comparing.")?;
+            for (id, costs) in &group.0 {
+                let bit = 1_u64 << options.len();
+                if !valid_label(id) || positions.insert(id.as_str(), (stage, bit)).is_some() {
+                    return Err("Use unique, nonempty option IDs of at most 64 bytes.".into());
+                }
+                if costs.len() != width {
+                    return Err(format!("Supply a cost in every unit for {id}."));
+                }
+                for &value in costs {
+                    amount(value)?;
+                }
+                options.push((id.as_str(), costs.as_slice()));
+            }
+        }
+        let mask = |ids: &[String]| -> Result<u64, String> {
+            if ids.len() > spec.groups.len() {
+                return Err("Reference at most one option per group in each rule.".into());
+            }
+            let mut seen = BTreeSet::new();
+            let mut selected = 0;
+            for id in ids {
+                let &(stage, bit) = positions
+                    .get(id.as_str())
+                    .ok_or("A rule references an unknown option.")?;
+                if !seen.insert(stage) {
+                    return Err(
+                        "A rule repeats a group. Reference at most one option per group.".into(),
+                    );
+                }
+                selected |= bit;
+            }
+            Ok(selected)
+        };
+        let locked = mask(&spec.locked)?;
+        let mut banned = BTreeSet::new();
+        for pair in &spec.banned {
+            if !banned.insert(mask(pair)?) {
+                return Err("List each forbidden pair only once.".into());
+            }
+        }
+        let trigger = match &spec.condition {
+            None => 0,
+            Some(MenuCondition::Choice { require }) => {
+                let bit = mask(std::slice::from_ref(require))?;
+                if locked & bit != 0 {
+                    return Err(
+                        "The proposed requirement is already locked. Resolve this contradiction."
+                            .into(),
+                    );
+                }
+                bit
+            }
+            Some(MenuCondition::Extra { unit, when }) => {
+                column(spec, unit)?;
+                if when.is_empty() {
+                    return Err("Name the options that together incur the extra amount.".into());
+                }
+                mask(when)?
+            }
+        };
+        Ok(Self {
+            spec,
+            target,
+            count,
+            options,
+            banned: banned.into_iter().collect(),
+            locked,
+            trigger,
+        })
+    }
+
+    fn eligible(&self) -> Result<Vec<Candidate>, String> {
+        let mut rows = Vec::new();
+        let width = self.spec.units.len();
+        // Decode a mixed-radix index in group order. Sorting the option IDs in
+        // each group makes equal minima deterministic across JSON encoders.
+        for mut index in 0..self.count {
+            let mut row = Candidate {
+                selected: 0,
+                totals: [0; MAX_COLUMNS],
+            };
+            row.totals[..width].copy_from_slice(&self.spec.fixed);
+            let mut start = self.options.len();
+            for group in self.spec.groups.iter().rev() {
+                let size = group.0.len();
+                start -= size;
+                let slot = start + index as usize % size;
+                index /= size as u64;
+                row.selected |= 1_u64 << slot;
+                for (total, cost) in row.totals.iter_mut().zip(self.options[slot].1) {
+                    *total = amount(total.checked_add(*cost).ok_or("Cost overflow.")?)?;
+                }
+            }
+            if row.selected & self.locked == self.locked
+                && !self.banned.iter().any(|pair| row.selected & pair == *pair)
+                && self
+                    .spec
+                    .caps
+                    .iter()
+                    .enumerate()
+                    .all(|(i, cap)| i == self.target || row.totals[i] <= *cap)
+            {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    fn plan(&self, row: &Candidate) -> MenuPlan {
+        let at = row.totals[self.target];
+        let cap = self.spec.caps[self.target];
+        let options = self
+            .options
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| row.selected & (1_u64 << i) != 0)
+            .map(|(_, (id, _))| (*id).to_owned())
+            .collect();
+        MenuPlan {
+            options,
+            totals: row.totals[..self.spec.units.len()].to_vec(),
+            at,
+            limit: cap.max(at),
+            increase: at.saturating_sub(cap),
+        }
+    }
+
+    fn triggered(&self, row: &Candidate) -> bool {
+        row.selected & self.trigger == self.trigger
+    }
+}
+
+impl Menu<'_> {
+    fn outcome(&self, rows: &mut [Candidate]) -> Result<MenuOutcome, String> {
+        let best = |required: bool| {
+            rows.iter()
+                .filter(|row| !required || self.triggered(row))
+                .min_by_key(|row| row.totals[self.target])
+                .map(|row| self.plan(row))
+        };
+        match &self.spec.condition {
+            None => Ok(MenuOutcome::Exact { best: best(false) }),
+            Some(MenuCondition::Choice { require }) => Ok(MenuOutcome::Choice {
+                require: require.clone(),
+                free: best(false),
+                required: best(true),
+            }),
+            Some(MenuCondition::Extra { unit, when }) => {
+                let col = column(self.spec, unit)?;
+                // Among ties, prefer an exempt plan, then the most headroom.
+                rows.sort_by_key(|row| {
+                    (
+                        row.totals[self.target],
+                        self.triggered(row),
+                        row.totals[col],
+                    )
+                });
+                let first = |charged| {
+                    rows.iter()
+                        .find(|r| self.triggered(r) == charged)
+                        .map(|r| self.plan(r))
+                };
+                let affected = first(true);
+                let safe = first(false);
+                let changes_answer = affected
+                    .as_ref()
+                    .is_some_and(|a| safe.as_ref().is_none_or(|s| a.increase < s.increase));
+                let (switch, steps) = if col == self.target {
+                    target_steps(affected.as_ref(), safe.as_ref())
+                } else {
+                    (None, self.hard_steps(rows, col)?)
+                };
+                Ok(MenuOutcome::Extra {
+                    unit: unit.clone(),
+                    when: when.clone(),
+                    safe,
+                    affected,
+                    changes_answer,
+                    switch,
+                    steps,
+                })
+            }
+        }
+    }
+
+    // A charged row only loses feasibility as the amount rises. In ascending
+    // target order it wins exactly the portion of its prefix [0, slack] that
+    // earlier rows did not cover. The first exempt row covers the entire tail.
+    fn hard_steps(&self, rows: &[Candidate], col: usize) -> Result<Vec<MenuStep>, String> {
+        let mut steps = Vec::new();
+        let mut from = 0;
+        for row in rows {
+            let charged = self.triggered(row);
+            let through = charged.then(|| self.spec.caps[col] - row.totals[col]);
+            if through.is_some_and(|end| end < from) {
+                continue;
+            }
+            steps.push(MenuStep {
+                from,
+                through,
+                adds_extra: charged,
+                base: Some(self.plan(row)),
+            });
+            let Some(end) = through else { return Ok(steps) };
+            if steps.len() >= MAX_STEPS {
+                return Err(
+                    "More than 128 optimal ranges. Reduce the menu before comparing.".into(),
+                );
+            }
+            from = amount(end.checked_add(1).ok_or("Threshold overflow.")?)?;
+        }
+        steps.push(MenuStep {
+            from,
+            through: None,
+            adds_extra: false,
+            base: None,
+        });
+        Ok(steps)
+    }
+}
+
+// Every affected target cost rises at the same rate. At equality use the
+// constant fallback, while preserving the tie in the report.
+fn target_steps(
+    affected: Option<&MenuPlan>,
+    safe: Option<&MenuPlan>,
+) -> (Option<u64>, Vec<MenuStep>) {
+    let switch = match (affected, safe) {
+        (Some(a), Some(s)) => s.at.checked_sub(a.at),
+        _ => None,
+    };
+    let mut steps = Vec::new();
+    if affected.is_some() && safe.is_none() {
+        steps.push(MenuStep {
+            from: 0,
+            through: None,
+            adds_extra: true,
+            base: affected.cloned(),
+        });
+    } else {
+        if let Some(end) = switch.and_then(|tie| tie.checked_sub(1)) {
+            steps.push(MenuStep {
+                from: 0,
+                through: Some(end),
+                adds_extra: true,
+                base: affected.cloned(),
+            });
+        }
+        steps.push(MenuStep {
+            from: switch.unwrap_or(0),
+            through: None,
+            adds_extra: false,
+            base: safe.cloned(),
+        });
+    }
+    (switch, steps)
+}
+
+/// Compare complete menus only. An invalid model or exhausted budget returns
+/// an error, never a partial optimum. An infeasible branch has a null witness.
+pub fn compare(spec: &MenuSpec) -> Result<MenuReport, String> {
+    let menu = Menu::prepare(spec)?;
+    let mut rows = menu.eligible()?;
+    let outcome = menu.outcome(&mut rows)?;
+    let summary = menu.describe(&outcome);
+    Ok(MenuReport {
+        units: spec.units.clone(),
+        target: spec.target.clone(),
+        caps: spec.caps.clone(),
+        examined: menu.count,
+        eligible: rows.len() as u64,
+        outcome,
+        summary,
+    })
+}
+
+impl Menu<'_> {
+    fn describe_plan(&self, plan: Option<&MenuPlan>) -> String {
+        let unit = &self.spec.target;
+        let Some(plan) = plan else {
+            return format!("no plan works by changing {unit} alone");
+        };
+        let ids = plan.options.join(" + ");
+        let remaining = self
+            .spec
+            .units
+            .iter()
+            .zip(&plan.totals)
+            .filter(|(name, _)| *name != unit)
+            .map(|(name, value)| format!("{value} {name}"))
+            .collect::<Vec<_>>();
+        let totals = if remaining.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", remaining.join(", "))
+        };
+        if plan.increase == 0 {
+            format!("{ids} uses {} {unit} (no increase){totals}", plan.at)
+        } else {
+            format!(
+                "{ids} needs {} {unit} (+{} {unit}){totals}",
+                plan.at, plan.increase
+            )
+        }
+    }
+
+    fn describe(&self, outcome: &MenuOutcome) -> String {
+        let mut answer = match outcome {
+            MenuOutcome::Exact { best } => {
+                let plan = self.describe_plan(best.as_ref());
+                match best {
+                    Some(p) if p.increase > 0 => format!("{plan}. No smaller increase works."),
+                    Some(_) => format!("{plan}."),
+                    None => format!("Under the fixed rules, {plan}."),
+                }
+            }
+            MenuOutcome::Choice {
+                require,
+                free,
+                required,
+            } => {
+                let open = self.describe_plan(free.as_ref());
+                let restricted = self.describe_plan(required.as_ref());
+                match (free, required) {
+                    (None, None) => format!("Under either policy for {require}, {open}."),
+                    (Some(a), Some(b)) if a.increase == b.increase => format!(
+                        "Under either policy, {restricted}. Requiring {require} leaves the minimum increase unchanged."
+                    ),
+                    _ => format!(
+                        "With free choice, {open}. With {require} required, {restricted}. The owner must settle that policy."
+                    ),
+                }
+            }
+            MenuOutcome::Extra {
+                changes_answer: false,
+                safe,
+                ..
+            } => {
+                let plan = self.describe_plan(safe.as_ref());
+                match safe {
+                    Some(_) => format!(
+                        "No measurement needed. For every nonnegative extra, {plan}. Even at zero extra, no plan needs a smaller increase."
+                    ),
+                    None => format!("Even at zero extra, {plan}. Measuring it cannot help."),
+                }
+            }
+            MenuOutcome::Extra {
+                unit,
+                when,
+                affected: Some(a),
+                safe,
+                switch,
+                ..
+            } if unit == &self.spec.target => {
+                let cap = self.spec.caps[self.target];
+                let ids = a.options.join(" + ");
+                let fee = when.join(" + ");
+                let increase = if a.at >= cap {
+                    format!("{} + d", a.increase)
+                } else {
+                    format!("max(0, {} + d - {cap})", a.at)
+                };
+                let mut s = format!(
+                    "Measure the extra d in {unit} for {fee}. {ids} uses {} + d {unit} (increase {increase} {unit}).",
+                    a.at
+                );
+                if let (Some(tie), Some(fallback)) = (switch, safe) {
+                    let other = self.describe_plan(Some(fallback));
+                    s.push_str(&format!(
+                        " Below {tie} {unit} this wins. The plans tie at {tie} {unit}. From there, {other} regardless of d."
+                    ));
+                } else {
+                    s.push_str(" No unaffected plan exists.");
+                }
+                s
+            }
+            MenuOutcome::Extra {
+                unit,
+                when,
+                steps,
+                safe,
+                ..
+            } => {
+                let mut s = match safe {
+                    Some(plan) => format!(
+                        "Guaranteed fallback under the listed bounds — {}.",
+                        self.describe_plan(Some(plan))
+                    ),
+                    None => "No plan is guaranteed for an unbounded extra cost.".into(),
+                };
+                s.push_str(&format!(
+                    " Establish an upper bound on the extra {unit} for {}.",
+                    when.join(" + ")
+                ));
+                for step in steps.iter().take(4) {
+                    let range = match step.through {
+                        Some(end) if end == step.from => format!("{end} {unit}"),
+                        Some(end) => format!("{}–{end} {unit}", step.from),
+                        None => format!("{} {unit} or more", step.from),
+                    };
+                    if step.base == *safe && safe.is_some() {
+                        s.push_str(&format!(" At {range}, use the fallback."));
+                    } else {
+                        let base = if step.adds_extra {
+                            " before the extra charge"
+                        } else {
+                            ""
+                        };
+                        s.push_str(&format!(
+                            " At {range}, {}{base}.",
+                            self.describe_plan(step.base.as_ref())
+                        ));
+                    }
+                }
+                if steps.len() > 4 {
+                    s.push_str(" See the full list of ranges for larger amounts.");
+                }
+                s
+            }
+        };
+        if self.count == 1 {
+            answer.push_str(" Checked the only combination.");
+        } else {
+            answer.push_str(&format!(" Checked all {} combinations.", self.count));
+        }
+        answer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|&id| id.to_owned()).collect()
+    }
+
+    fn group(options: &[(&str, [u64; 3])]) -> MenuGroup {
+        MenuGroup(
+            options
+                .iter()
+                .map(|(id, v)| (id.to_string(), v.to_vec()))
+                .collect(),
+        )
+    }
+
+    fn menu(
+        units: [&str; 3],
+        caps: [u64; 3],
+        fixed: [u64; 3],
+        groups: Vec<MenuGroup>,
+        banned: &[[&str; 2]],
+    ) -> MenuSpec {
+        MenuSpec {
+            status: MenuStatus::Model,
+            evidence: MenuEvidence::ExactAdditive,
+            units: names(&units),
+            caps: caps.to_vec(),
+            fixed: fixed.to_vec(),
+            groups,
+            target: units[0].into(),
+            banned: banned.iter().map(|pair| pair.map(String::from)).collect(),
+            locked: vec![],
+            condition: None,
+            support: vec![],
+        }
+    }
+
+    fn fee(unit: &str, when: &[&str]) -> Option<MenuCondition> {
+        Some(MenuCondition::Extra {
+            unit: unit.into(),
+            when: names(when),
+        })
+    }
+
+    fn tent() -> MenuSpec {
+        menu(
+            ["hours", "kg", "crates"],
+            [19, 250, 10],
+            [3, 10, 1],
+            vec![
+                group(&[("B1", [3, 94, 1]), ("B2", [7, 58, 2]), ("B3", [8, 39, 4])]),
+                group(&[("M1", [2, 82, 1]), ("M2", [4, 60, 3]), ("M3", [6, 29, 2])]),
+                group(&[("L1", [4, 90, 2]), ("L2", [5, 52, 4]), ("L3", [9, 49, 1])]),
+                group(&[("D1", [4, 51, 1]), ("D2", [7, 22, 2]), ("D3", [2, 71, 4])]),
+            ],
+            &[["B1", "D2"], ["B2", "M1"], ["M2", "L1"], ["L2", "D3"]],
+        )
+    }
+
+    #[test]
+    fn exhibit_accounts_for_setup_once_and_charges_the_whole_trigger_once() {
+        let mut m = tent();
+        let report = compare(&m).unwrap();
+        assert_eq!((report.examined, report.eligible), (81, 17));
+        let MenuOutcome::Exact { best: Some(best) } = report.outcome else {
+            panic!()
+        };
+        assert_eq!(best.options, ["B1", "M3", "L2", "D1"]);
+        assert_eq!(best.totals, [21, 236, 9]);
+        assert_eq!((best.at, best.limit, best.increase), (21, 21, 2));
+
+        m.condition = fee("hours", &["M3", "B1"]);
+        let report = compare(&m).unwrap();
+        let MenuOutcome::Extra {
+            affected,
+            safe: Some(safe),
+            switch,
+            changes_answer,
+            steps,
+            ..
+        } = report.outcome
+        else {
+            panic!()
+        };
+        assert!(changes_answer);
+        assert_eq!(affected, Some(best));
+        assert_eq!(safe.options, ["B2", "M3", "L1", "D1"]);
+        assert_eq!(safe.totals, [24, 238, 8]);
+        assert_eq!(safe.increase, 5);
+        assert_eq!(switch, Some(3));
+        assert_eq!(steps.len(), 2);
+        assert_eq!(
+            (steps[0].from, steps[0].through, steps[0].adds_extra),
+            (0, Some(2), true)
+        );
+        assert_eq!(
+            (steps[1].from, steps[1].through, steps[1].adds_extra),
+            (3, None, false)
+        );
+        assert!(report.summary.contains("2 + d"));
+    }
+
+    #[test]
+    fn exempt_exhibit_beats_the_fee_even_at_zero() {
+        let mut m = tent();
+        m.condition = fee("hours", &["B2"]);
+        let report = compare(&m).unwrap();
+        let MenuOutcome::Extra {
+            affected: Some(a),
+            safe: Some(s),
+            changes_answer,
+            steps,
+            ..
+        } = report.outcome
+        else {
+            panic!()
+        };
+        assert_eq!((s.at, a.at), (21, 24));
+        assert!(!changes_answer);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].base, Some(s));
+        assert!(report.summary.contains("No measurement needed"));
+    }
+
+    #[test]
+    fn allocation_keeps_the_owner_fork_separate_from_a_binding_commitment() {
+        let mut m = menu(
+            ["GPUh", "GiB", "slots"],
+            [300, 192, 35],
+            [10, 12, 1],
+            vec![
+                group(&[
+                    ("P1", [42, 70, 8]),
+                    ("P2", [60, 38, 12]),
+                    ("P3", [92, 22, 5]),
+                ]),
+                group(&[
+                    ("S1", [31, 56, 13]),
+                    ("S2", [54, 45, 6]),
+                    ("S3", [80, 28, 4]),
+                ]),
+                group(&[
+                    ("L1", [78, 97, 12]),
+                    ("L2", [115, 67, 7]),
+                    ("L3", [145, 44, 16]),
+                ]),
+                group(&[
+                    ("C1", [26, 53, 6]),
+                    ("C2", [47, 37, 11]),
+                    ("C3", [60, 23, 4]),
+                ]),
+            ],
+            &[["P3", "S1"], ["S2", "L3"], ["P2", "C3"], ["L1", "C2"]],
+        );
+        m.condition = Some(MenuCondition::Choice {
+            require: "S2".into(),
+        });
+        let report = compare(&m).unwrap();
+        let MenuOutcome::Choice {
+            free: Some(free),
+            required: Some(required),
+            ..
+        } = report.outcome
+        else {
+            panic!()
+        };
+        assert_eq!(free.options, ["P2", "S3", "L2", "C2"]);
+        assert_eq!(free.totals, [312, 182, 35]);
+        assert_eq!(required.options, ["P3", "S2", "L2", "C2"]);
+        assert_eq!(required.totals, [318, 183, 30]);
+        assert_eq!((free.increase, required.increase), (12, 18));
+        assert!(report.summary.contains("owner"));
+        m.locked.push("S2".into());
+        assert!(compare(&m).is_err());
+        m.condition = None;
+        assert_eq!(
+            compare(&m).unwrap().outcome,
+            MenuOutcome::Exact {
+                best: Some(required)
+            }
+        );
+    }
+
+    #[test]
+    fn projector_deadline_includes_nine_microseconds_but_excludes_ten() {
+        let mut m = menu(
+            ["KiB", "us", "mW"],
+            [400, 500, 100],
+            [16, 20, 3],
+            vec![
+                group(&[
+                    ("G1", [72, 110, 31]),
+                    ("G2", [91, 92, 33]),
+                    ("G3", [123, 104, 19]),
+                    ("G4", [66, 150, 13]),
+                ]),
+                group(&[
+                    ("V1", [63, 155, 11]),
+                    ("V2", [90, 83, 18]),
+                    ("V3", [105, 113, 9]),
+                    ("V4", [83, 132, 29]),
+                ]),
+                group(&[
+                    ("A1", [121, 55, 8]),
+                    ("A2", [56, 133, 28]),
+                    ("A3", [76, 92, 29]),
+                    ("A4", [103, 78, 21]),
+                ]),
+                group(&[
+                    ("E1", [64, 139, 17]),
+                    ("E2", [78, 88, 13]),
+                    ("E3", [92, 60, 26]),
+                    ("E4", [83, 99, 24]),
+                ]),
+                group(&[
+                    ("F1", [56, 113, 14]),
+                    ("F2", [85, 73, 21]),
+                    ("F3", [73, 100, 26]),
+                    ("F4", [82, 86, 11]),
+                ]),
+            ],
+            &[
+                ["G2", "A1"],
+                ["G3", "F4"],
+                ["V1", "E2"],
+                ["V3", "A2"],
+                ["A3", "F1"],
+                ["E3", "F2"],
+                ["G1", "E2"],
+                ["V2", "F2"],
+            ],
+        );
+        m.condition = fee("us", &["G4"]);
+        let report = compare(&m).unwrap();
+        assert_eq!((report.examined, report.eligible), (1024, 49));
+        let MenuOutcome::Extra {
+            safe: Some(safe),
+            affected: Some(charged),
+            steps,
+            changes_answer,
+            ..
+        } = report.outcome
+        else {
+            panic!()
+        };
+        assert!(changes_answer);
+        assert_eq!(charged.options, ["G4", "V2", "A3", "E3", "F4"]);
+        assert_eq!(charged.totals, [422, 491, 100]);
+        assert_eq!(safe.options, ["G1", "V2", "A1", "E4", "F1"]);
+        assert_eq!(safe.totals, [438, 480, 98]);
+        assert_eq!((charged.increase, safe.increase), (22, 38));
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].through, Some(9));
+        assert_eq!(steps[1].from, 10);
+        assert_eq!(steps[1].through, None);
+        m.condition = None;
+        for (delay, expected) in [(0, &charged), (9, &charged), (10, &safe)] {
+            m.groups[0].0.get_mut("G4").unwrap()[1] = 150 + delay;
+            let MenuOutcome::Exact { best: Some(best) } = compare(&m).unwrap().outcome else {
+                panic!()
+            };
+            assert_eq!(best.options, expected.options);
+            assert!(best.totals[1] <= 500);
+        }
+    }
+
+    fn small() -> MenuSpec {
+        menu(
+            ["power", "time", "cost"],
+            [0, 4, 0],
+            [0; 3],
+            vec![
+                group(&[("always", [1, 0, 0])]),
+                group(&[
+                    ("p", [0, 4, 0]),
+                    ("q", [2, 2, 0]),
+                    ("r", [3, 0, 0]),
+                    ("dominated", [4, 4, 0]),
+                ]),
+            ],
+            &[],
+        )
+    }
+
+    #[test]
+    fn every_hard_range_matches_concrete_rechecks_including_an_infeasible_tail() {
+        let mut m = small();
+        m.condition = fee("time", &["always"]);
+        let MenuOutcome::Extra {
+            safe,
+            changes_answer,
+            steps,
+            ..
+        } = compare(&m).unwrap().outcome
+        else {
+            panic!()
+        };
+        assert!(safe.is_none() && changes_answer);
+        assert_eq!(
+            steps.iter().map(|s| s.from).collect::<Vec<_>>(),
+            [0, 1, 3, 5]
+        );
+        m.condition = None;
+        for delay in 0..=7 {
+            m.groups[0].0.get_mut("always").unwrap()[1] = delay;
+            let MenuOutcome::Exact { best } = compare(&m).unwrap().outcome else {
+                panic!()
+            };
+            let mut matches = steps
+                .iter()
+                .filter(|step| step.from <= delay && step.through.is_none_or(|end| delay <= end));
+            let mut predicted = matches.next().unwrap().base.clone();
+            assert!(matches.next().is_none());
+            if let Some(p) = &mut predicted {
+                p.totals[1] += delay;
+            }
+            assert_eq!(best, predicted);
+        }
+    }
+
+    #[test]
+    fn an_unbounded_target_fee_needs_a_measurement_unless_a_safe_plan_fits() {
+        let mut m = small();
+        m.caps[0] = 5;
+        m.condition = fee("power", &["always"]);
+        let report = compare(&m).unwrap();
+        assert!(report.summary.contains("max(0, 1 + d - 5)"));
+        let MenuOutcome::Extra {
+            safe: None,
+            changes_answer: true,
+            steps,
+            ..
+        } = report.outcome
+        else {
+            panic!()
+        };
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].adds_extra && steps[0].through.is_none());
+        m.condition = fee("power", &["p"]);
+        let MenuOutcome::Extra {
+            safe: Some(safe),
+            changes_answer: false,
+            switch: Some(2),
+            ..
+        } = compare(&m).unwrap().outcome
+        else {
+            panic!()
+        };
+        assert_eq!((safe.at, safe.limit, safe.increase), (3, 5, 0));
+    }
+
+    #[test]
+    fn a_tie_at_zero_favors_the_exempt_option_and_never_needs_measurement() {
+        let mut m = small();
+        m.groups[1].0.get_mut("q").unwrap()[0] = 0;
+        m.condition = fee("power", &["p"]);
+        let MenuOutcome::Extra {
+            changes_answer: false,
+            switch: Some(0),
+            steps,
+            ..
+        } = compare(&m).unwrap().outcome
+        else {
+            panic!()
+        };
+        assert_eq!(steps.len(), 1);
+        assert!(!steps[0].adds_extra);
+        assert_eq!(steps[0].base.as_ref().unwrap().options, ["always", "q"]);
+    }
+
+    #[test]
+    fn moving_the_target_does_not_relax_other_caps_or_forbidden_pairs() {
+        let mut m = small();
+        m.target = "time".into();
+        m.caps = vec![3, 1, 0];
+        m.banned.push(["always".into(), "q".into()]);
+        m.condition = Some(MenuCondition::Choice {
+            require: "q".into(),
+        });
+        let MenuOutcome::Choice {
+            free: Some(p),
+            required: None,
+            ..
+        } = compare(&m).unwrap().outcome
+        else {
+            panic!()
+        };
+        assert_eq!((p.at, p.limit, p.increase), (4, 4, 3));
+        m.condition = None;
+        m.fixed[0] = 4;
+        let report = compare(&m).unwrap();
+        assert_eq!(report.eligible, 0);
+        assert_eq!(report.outcome, MenuOutcome::Exact { best: None });
+    }
+
+    #[test]
+    fn refuses_nonadditive_and_incomplete_evidence() {
+        let mut m = small();
+        m.evidence = MenuEvidence::IndividualP99;
+        assert!(compare(&m).unwrap_err().contains("end-to-end"));
+        m.evidence = MenuEvidence::Unknown;
+        assert!(compare(&m).is_err());
+        let input = r#"
+units = ["hours"]
+caps = [3]
+fixed = [1]
+target = "hours"
+groups = [{ A = [3], B = [5] }]
+banned = []
+locked = []
+"#;
+        assert!(toml::from_str::<MenuSpec>(input).is_err());
+        let complete = format!("{input}evidence = 'exact_additive'");
+        let m = toml::from_str::<MenuSpec>(&complete).unwrap();
+        let MenuOutcome::Exact { best: Some(p) } = compare(&m).unwrap().outcome else {
+            panic!()
+        };
+        assert_eq!((p.at, p.increase), (4, 1));
+        for invalid in [
+            complete.replace("fixed = [1]", "fixed = [-1]"),
+            complete.replace("A = [3]", "A = [3.5]"),
+            complete.replace("locked = []", ""),
+            complete.replace("banned = []", ""),
+            complete.replace("fixed = [1]", ""),
+            format!("{complete}\nstatus = 'unsupported'"),
+            format!("{complete}\ncondition = {{type = 'choice', require = 'A', extra = 42}}"),
+            format!("{complete}\nother_cost = 42"),
+        ] {
+            assert!(toml::from_str::<MenuSpec>(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn refuses_bad_references_shapes_and_unsafe_integers_without_returning_a_partial_bound() {
+        let mutations: &[fn(&mut MenuSpec)] = &[
+            |m| m.groups.clear(),
+            |m| m.groups[0].0.clear(),
+            |m| {
+                m.groups[0].0.insert("p".into(), vec![1; 3]);
+            },
+            |m| {
+                m.groups[0].0.insert("\n".into(), vec![1; 3]);
+            },
+            |m| {
+                m.groups[0].0.insert("free".into(), vec![]);
+            },
+            |m| m.caps.clear(),
+            |m| m.fixed.push(0),
+            |m| m.units[0] = "cost".into(),
+            |m| m.target = "missing".into(),
+            |m| m.banned.push(["always".into(), "ghost".into()]),
+            |m| m.banned = vec![["always".into(), "p".into()], ["p".into(), "always".into()]],
+            |m| m.locked = names(&["p", "q"]),
+            |m| m.condition = fee("cost", &[]),
+            |m| m.condition = fee("missing", &["p"]),
+            |m| m.condition = fee("time", &["p", "p"]),
+            |m| m.condition = fee("time", &["p", "q"]),
+            |m| m.condition = fee("time", &["ghost"]),
+            |m| m.fixed[0] = MAX_INTEGER,
+            |m| m.caps[0] = u64::MAX,
+            |m| {
+                m.groups[1].0.get_mut("dominated").unwrap()[0] = MAX_INTEGER;
+            },
+        ];
+        for (i, change) in mutations.iter().enumerate() {
+            let mut m = small();
+            change(&mut m);
+            assert!(compare(&m).is_err(), "mutation {i}");
+        }
+    }
+
+    #[test]
+    fn the_last_allowed_option_can_be_locked_and_the_owner_can_defer_an_immaterial_rule() {
+        let mut m = small();
+        m.groups = vec![MenuGroup(
+            (0..64)
+                .map(|i| (format!("item{i:02}"), vec![i, 0, 0]))
+                .collect(),
+        )];
+        m.caps[0] = 100;
+        m.condition = Some(MenuCondition::Choice {
+            require: "item63".into(),
+        });
+        let report = compare(&m).unwrap();
+        assert!(report.summary.contains("unchanged"));
+        let MenuOutcome::Choice {
+            free: Some(a),
+            required: Some(b),
+            ..
+        } = report.outcome
+        else {
+            panic!()
+        };
+        assert_eq!((a.at, b.at, a.increase, b.increase), (0, 63, 0, 0));
+        m.condition = None;
+        m.locked = names(&["item63"]);
+        let report = compare(&m).unwrap();
+        assert_eq!((report.examined, report.eligible), (64, 1));
+        assert_eq!(report.outcome, MenuOutcome::Exact { best: Some(b) });
+        m.groups[0].0.insert("extra".into(), vec![0; 3]);
+        assert!(compare(&m).is_err());
+    }
+
+    #[test]
+    fn refuses_excessive_products_and_excessive_breakpoints() {
+        let mut m = small();
+        m.groups.truncate(1);
+        for i in 0..8 {
+            let weight = 1_u64 << i;
+            m.groups.push(MenuGroup(BTreeMap::from([
+                (format!("a{i}"), vec![weight, 0, 0]),
+                (format!("b{i}"), vec![0, weight, 0]),
+            ])));
+        }
+        m.caps[1] = 255;
+        m.condition = fee("time", &["always"]);
+        assert!(compare(&m).unwrap_err().contains("128 optimal ranges"));
+        for i in 8..14 {
+            m.groups.push(MenuGroup(
+                (0..3).map(|j| (format!("c{i}-{j}"), vec![0; 3])).collect(),
+            ));
+        }
+        assert!(compare(&m).unwrap_err().contains("65,536"));
+    }
+}

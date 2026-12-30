@@ -123,8 +123,9 @@ pub struct BorderStatus {
     #[serde(default)]
     pub slack: f64,
     /// Exact minimum ceiling (robust, locks/rules kept, caps excluded) that
-    /// makes this border fit — the verified 1-click repair target. `None`
-    /// when no configuration satisfies the non-cap constraints at all.
+    /// makes this border fit in isolation. Use [`crate::joint::preview_joint`]
+    /// to preserve the other caps. `None` when no configuration satisfies
+    /// the non-cap constraints or costs are absent.
     #[serde(default)]
     pub exact_minimum_ceiling: Option<f64>,
     /// True when ZERO fixed or option draws are booked against this border:
@@ -481,7 +482,7 @@ impl WorkspaceSolver {
                     )
                 } else {
                     format!(
-                        "Border '{}' overrun: cheapest feasible configuration needs {:.2} {} > {:.2} (effective ceiling).",
+                        "Border '{}' overrun: even the independent lower bound requires {:.2} {} > {:.2} (effective ceiling).",
                         b.label,
                         optimum.as_ref().map_or(0.0, |o| o.min_lower),
                         b.unit,
@@ -746,7 +747,7 @@ fn report(members: Vec<ConflictMember>) -> ConflictReport {
     }
 }
 
-fn cap_id(border: &str) -> String {
+pub(crate) fn cap_id(border: &str) -> String {
     format!("cap:{border}")
 }
 
@@ -854,6 +855,10 @@ fn is_recurring_capacity_border(b: &crate::models::ResourceBorder) -> bool {
         return labor_context || hours_scale;
     }
     false
+}
+
+pub(crate) fn can_bind_deadline(b: &crate::models::ResourceBorder) -> bool {
+    time_unit_days_factor(&b.unit).is_some() && looks_like_deadline_border(b)
 }
 
 fn looks_like_deadline_border(b: &crate::models::ResourceBorder) -> bool {
@@ -1150,8 +1155,7 @@ pub fn effective_temporal_links(graph: &ProspectGraph) -> Vec<crate::solvers::st
         .filter(|b| {
             b.ceiling.is_finite()
                 && b.ceiling > 0.0
-                && time_unit_days_factor(&b.unit).is_some()
-                && looks_like_deadline_border(b)
+                && can_bind_deadline(b)
         })
         .collect();
     if schedule_like.is_empty() { return active_links; }
@@ -1258,6 +1262,12 @@ pub fn verify_exact_ceiling_repair(graph: &ProspectGraph, border_id: &str, candi
 
 /// Compile a graph into the unified Kernel-1 store. Malformed references become warnings.
 pub fn compile_workspace(graph: &ProspectGraph) -> CompiledWorkspace {
+    compile_with_envelope(graph, false)
+}
+
+/// Use one envelope for all resource caps. Diagnostic callers retain the
+/// original optimistic check, while a joint preview may require upper bounds.
+pub(crate) fn compile_with_envelope(graph: &ProspectGraph, robust: bool) -> CompiledWorkspace {
     let mut store = ConstraintStore::new();
     let mut warnings = Vec::new();
     let mut hard = Vec::new();
@@ -1616,7 +1626,7 @@ pub fn compile_workspace(graph: &ProspectGraph) -> CompiledWorkspace {
             ConstraintKind::BorderCap {
                 border: b.id.clone(),
                 ceiling: cap_ceiling,
-                robust: false,
+                robust,
             },
         ) {
             tiers[if b.hard_limit { t_caps } else { t_elastic }].push(id);
@@ -1905,11 +1915,11 @@ pub fn render_diagnostics(d: &WorkspaceDiagnostics) -> String {
             };
             // PR #15: ONE reconciliation everywhere — fixed + option =
             // total vs ceiling, slack, exact repair, unaccounted flag.
-            let exact_txt = b.exact_minimum_ceiling.map_or_else(String::new, |v| format!("; exact minimum feasible ceiling {v:.2} {}", b.unit));
+            let exact_txt = b.exact_minimum_ceiling.map_or_else(String::new, |v| format!("; independent exact minimum feasible ceiling {v:.2} {} (other caps excluded)", b.unit));
             let unacct_txt = if b.unaccounted { "; UNACCOUNTED (0 booked fixed+option draws — cap unverifiable)" } else { "" };
             let _ = writeln!(
                 out,
-                "- {} [{:?}]: fixed {:.2} + option {:.2} = total {:.2} {} (lower total {:.2}) vs effective ceiling {:.2} {} — slack {:.2}{exact_txt}{unacct_txt}; cheapest feasible {min} (upper {up}, robust min upper {robust}); fixed module draws {:.2}..{:.2}",
+                "- {} [{:?}]: fixed {:.2} + option {:.2} = total {:.2} {} (lower total {:.2}) vs effective ceiling {:.2} {} — slack {:.2}{exact_txt}{unacct_txt}; independent lower bound {min} (upper {up}, robust min upper {robust}); fixed module draws {:.2}..{:.2}",
                 b.label, b.state, b.fixed_draw, b.option_draw, b.total_draw, b.unit, b.total_lower, effective, b.unit, b.slack, b.fixed_lower, b.fixed_upper
             );
         }
