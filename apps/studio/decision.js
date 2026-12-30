@@ -279,7 +279,18 @@ function home() {
   $('seed').focus();
 }
 $('home').onclick = $('new').onclick = home;
-$('temporary').onchange = $('provider').onchange = updateHint;
+// Refreshing the same tab should not silently switch Local capture back
+// to a provider. Keep just the selector value, never the decision or draft.
+const providerKey = 'prospector.provider.v1';
+try {
+  const selected = sessionStorage.getItem(providerKey);
+  if (selected && [...$('provider').options].some(o => o.value === selected)) $('provider').value = selected;
+} catch { /* Browser storage may be disabled. The selector still works. */ }
+$('temporary').onchange = updateHint;
+$('provider').onchange = () => {
+  try { sessionStorage.setItem(providerKey, $('provider').value); } catch { /* Current page only. */ }
+  updateHint();
+};
 function readText(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -458,7 +469,12 @@ function menuReport(d, expanded = false) {
   const report = d.comparison;
   if (!report) return '';
   const out = report.outcome;
-  const plans = out.kind === 'exact' ? [['Best plan', out.best]]
+  const bounds = report.range;
+  const plans = bounds ? [
+    ...(bounds.least && bounds.least.at !== bounds.most?.at ? [['Lowest use', bounds.least]] : []),
+    ...(bounds.most ? [['Highest within limit', bounds.most]] : []),
+    ...(bounds.next ? [['Next above limit', bounds.next]] : [])
+  ] : out.kind === 'exact' ? [['Lowest use', out.best]]
     : out.kind === 'choice' ? [['Free choice', out.free], ['Require ' + out.require, out.required]]
     : [['No extra charge applies', out.safe], ['Before the extra charge', out.affected]];
   return html`<details class="result"${expanded ? " open" : ""}><summary>Compare designs · ${report.examined} examined</summary>
@@ -745,9 +761,10 @@ function ownerEdit(key) {
   const commit = key === 'commitment';
   const choices = commit && state.commit_options;
   const label = commit ? 'Commit decision' : 'Save priority';
+  const concerns = commit && d.results?.filter(r => r.status !== 'met');
   form(commit ? 'Your commitment' : 'Your priority', html`
     <p>${d.objective}</p>
-    ${commit && d.results?.some(r => r.status !== 'met') ? html`<p class="warning">Some checks have not passed. Committing does not change their results.</p>` : ''}
+    ${concerns?.length ? html`<p class="warning">${concerns.slice(0, 3).map(r => `${r.label} · ${pretty(r.status)}`).join(' / ')}${concerns.length > 3 ? ` and ${concerns.length - 3} more` : ''}. Review whether these checks apply to your choice.</p>` : ''}
     <label>${commit ? 'What are you committing to?' : 'What must be protected if a trade-off is necessary?'}
       ${choices ? html`<select required autofocus name="value">
         <option value="">Choose an option</option>
@@ -900,14 +917,21 @@ function menuEditor() {
   const menu = state.decision.menu;
   form('Compare design ceilings', html`
     <p>Change the limits to test. Every cost, lock and exclusion stays in force.</p>
-    <label>Which ceiling can increase?<select name="target">${options(menu.units, menu.target)}</select></label>
+    <label>Compare by<select name="target">${options(menu.units, menu.target)}</select></label>
+    ${!menu.condition ? html`<label>Goal<select name="goal">${options([
+      ['least','Lowest use or smallest increase'],
+      ['most','Highest use within all limits']
+    ], menu.maximize_within_limit ? 'most' : 'least')}</select></label>` : ''}
     <div class="row fields">${menu.units.map((unit,i) => html`<label>${unit}
       <input name="cap" type="number" min="0" max="9007199254740991" required value="${menu.caps[i]}"></label>`)}</div>
     ${menu.locked.length ? html`<p class="muted">Locked choices · ${menu.locked.join(', ')}</p>` : ''}
     <details><summary>Costs and exclusions</summary>${code({groups: menu.groups, fixed: menu.fixed, banned: menu.banned})}</details>`,
     'Preview ceilings', data => {
       const caps = data.getAll('cap').map(Number);
-      preview([{menu: {...menu, target: data.get('target'), caps}}]);
+      const next = {...menu, target: data.get('target'), caps};
+      if (data.get('goal') === 'most') next.maximize_within_limit = true;
+      else delete next.maximize_within_limit;
+      preview([{menu: next}]);
     });
 }
 function jointEditor() {
