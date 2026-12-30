@@ -201,6 +201,9 @@ impl Patch {
             _ => false,
         };
         if !valid {
+            if action == "correct" && self.commitment.is_none() {
+                return Err("Use correct with facts alone. Use decide to revise the facts and advice in one change.".into());
+            }
             return Err(format!(
                 "Invalid or empty patch for {action}. Only an explicit commit may replace a commitment."
             ));
@@ -238,6 +241,34 @@ impl Patch {
 }
 
 impl Decision {
+    /// The display scope for an imported graph follows its effective limits.
+    /// A later owner-written scope remains independent of this projection.
+    pub fn graph_scope(graph: &ProspectGraph) -> String {
+        let mut constraints = graph
+            .non_goals
+            .iter()
+            .map(|s| format!("Exclude {s}."))
+            .collect::<Vec<_>>();
+        for b in &graph.resource_borders {
+            let kind = if b.provisional {
+                "Provisional"
+            } else if b.hard_limit {
+                "Hard"
+            } else {
+                "Elastic"
+            };
+            let mut description =
+                format!("{kind} limit on {} is {} {}.", b.label, b.ceiling, b.unit);
+            if !b.hard_limit
+                && let Some(limit) = b.stretch_ceiling
+            {
+                description.push_str(&format!(" Stretch limit is {limit} {}.", b.unit));
+            }
+            constraints.push(description);
+        }
+        constraints.join(" ")
+    }
+
     fn update(&mut self, patch: &Patch) {
         macro_rules! replace {
             ($($name:ident),*)=>{$(if let Some(value)=&patch.$name {self.$name=value.clone()})*}
@@ -443,7 +474,12 @@ impl History {
         let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for d in self.current() {
             if d.sources.iter().any(|item| changed.contains(item))
-                || (graph_change && d.joint.is_some())
+                || (graph_change
+                    && (d.joint.is_some()
+                        || self
+                            .changes
+                            .first()
+                            .is_some_and(|c| c.kind == "import" && c.decision_id == d.id)))
             {
                 queue.push(&d.id);
             }
@@ -486,6 +522,9 @@ impl History {
             .undo_target()
             .ok_or("No earlier decision edit to undo.")?
             .clone();
+        if let Some(change) = &target.choice {
+            change.restore(graph, &target.decision_id)?;
+        }
         if let Some(old) = &target.border {
             let border = graph
                 .resource_borders
@@ -580,6 +619,17 @@ impl History {
             ..Default::default()
         });
         let changed = self.update_facts(patch, revision)?;
+        let automatic_scope = self
+            .changes
+            .first()
+            .filter(|c| {
+                c.kind == "import" && patch.joint.is_some() && matches!(action, "adopt" | "preview")
+            })
+            .filter(|c| {
+                self.decision(&c.decision_id)
+                    .is_some_and(|d| d.scope == Decision::graph_scope(graph))
+            })
+            .map(|c| c.decision_id.clone());
         let border = if matches!(action, "adopt" | "preview") {
             patch
                 .joint
@@ -597,6 +647,7 @@ impl History {
                 || decision.priority != prior.priority
                 || decision.depends_on != prior.depends_on
                 || decision.objective != prior.objective
+                || decision.scope != prior.scope
                 || decision.checks != prior.checks
                 || decision.sources != prior.sources
                 || decision.owners != prior.owners
@@ -613,6 +664,7 @@ impl History {
             !changed.is_empty()
                 && prior.priority == decision.priority
                 && prior.objective == decision.objective
+                && prior.scope == decision.scope
                 && prior.owners == decision.owners
                 && prior.sources == decision.sources
                 && prior.depends_on == decision.depends_on
@@ -649,9 +701,22 @@ impl History {
         if explains || patch.joint.is_some() || patch.menu.is_some() {
             decision.stale = false;
         }
+        let mut choice = None;
         if let Some(value) = &patch.commitment {
+            choice = ChoiceChange::apply(graph, id, value.trim())?;
+            if choice.is_some() {
+                // A tentative graph selection may have been displayed as advice.
+                // Do not present the earlier option alongside the new lock.
+                decision.recommendation.clear();
+                decision.rationale.clear();
+                decision.contingencies.clear();
+                decision.active_condition = None;
+            }
             decision.commitment = Some(value.trim().into());
             decision.status = Status::Committed;
+        }
+        if automatic_scope.as_deref() == Some(id) && patch.scope.is_none() {
+            decision.scope = Decision::graph_scope(graph);
         }
         decision.intent = intent;
         decision.evaluate(self, graph)?;
@@ -660,11 +725,11 @@ impl History {
         if let Some(prior) = &mut old {
             prior.primary_check.clone_from(&decision.primary_check);
         }
-        let impacted = if old.as_ref() == Some(&decision) && changed.is_empty() && border.is_none()
-        {
+        let graph_change = border.is_some() || choice.is_some();
+        let impacted = if old.as_ref() == Some(&decision) && changed.is_empty() && !graph_change {
             BTreeSet::from([id.to_owned()])
         } else {
-            self.impacted(id, &changed, border.is_some())
+            self.impacted(id, &changed, graph_change)
         };
         decision.revision = revision;
         let summary = if let Some(limit) = &border {
@@ -709,7 +774,22 @@ impl History {
                 .ok_or("Missing affected decision.")?
                 .clone();
             d.revision = revision;
+            // A lock or a limit changes the feasible set. Re-evaluate a
+            // dependent joint comparison on the new graph. Old prose is
+            // invalid, even if the same assignment happens to win.
+            let joint = if graph_change && changed.is_empty() {
+                d.joint.take()
+            } else {
+                None
+            };
             d.outdated();
+            if joint.is_some() {
+                d.joint = joint;
+                d.stale = false;
+            }
+            if automatic_scope.as_ref() == Some(key) {
+                d.scope = Decision::graph_scope(graph);
+            }
             d.evaluate(self, graph)?;
             self.decisions.entry(key.clone()).or_default().push(d);
         }
@@ -721,6 +801,7 @@ impl History {
             facts: changed,
             summary,
             border,
+            choice,
             ..Default::default()
         });
         Ok(())
@@ -768,8 +849,10 @@ impl Session {
         let revision = self.revision.checked_add(1).ok_or("Revision overflow.")?;
         next.decisions
             .apply(&mut next.graph, id, revision, action, patch, intent)?;
-        if let Some(main) = next.decisions.decision("main") {
-            next.goal = main.objective.clone();
+        if let Some(first) = next.decisions.changes.first()
+            && let Some(root) = next.decisions.decision(&first.decision_id)
+        {
+            next.goal.clone_from(&root.objective);
         }
         Ok(next)
     }
