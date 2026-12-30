@@ -1,4 +1,4 @@
-# Find the smallest increase to one ceiling
+# Compare finite choices under resource limits
 
 Use `prospector_core::menu::compare(&MenuSpec)` when the owner can raise one
 ceiling and each stage has a finite list of options. The solver keeps all
@@ -76,14 +76,41 @@ proposed requirement. `units`, `caps` and `target` preserve the input order.
 Every plan lists its `options` by stage and `totals` by unit. The target total
 is `at`. The smallest ceiling that keeps the current allowance is
 `limit = max(cap, at)`, and `increase = limit - cap`. If the current ceiling
-already works, the increase is zero. A null plan means no allowed increase
+already works, the increase is zero. By default a null plan means no allowed increase
 can make that branch feasible.
 
-The solver checks every selection and minimizes the target total among
+By default the solver checks every selection and minimizes the target total among
 eligible ones. The selected plan attains this lower bound. Any smaller
 target total would have appeared in the enumeration. Ties use option ID
 order within the original stage order. When an extra charge applies, ties
 prefer an exempt plan, then a plan with more room for the charge.
+
+### Choose the longest visit that fits
+
+When the owner wants more of the target itself and the cap is firm, ask
+for the maximum within all limits. This requires exact costs and settled
+rules. A conditional menu must resolve its unknown first.
+
+```json
+{
+  "evidence": "exact_additive", "units": ["minutes"], "caps": [240],
+  "fixed": [24], "target": "minutes", "maximize_within_limit": true,
+  "groups": [{"7 at 28": [196], "7 at 29": [203], "7 at 30": [210],
+              "7 at 31": [217], "7 at 32": [224]}],
+  "locked": [], "banned": []
+}
+```
+
+Seven visits at 30 minutes with six four-minute gaps need 234 minutes.
+The next option needs 241. The cheapest option uses only 220 minutes.
+Maximizing use is appropriate here because the gaps and number of visits
+are fixed. Lowering the cap to 219 yields a null `best` and the first
+over-limit option at 220. Prospector leaves the cap unchanged.
+
+For an unconditional menu, `range` shows the least and most use that fits
+and the next eligible option above the cap. It appears when the endpoints
+differ or maximization is requested. Endpoints can be absent. They describe
+the options supplied, with no assumption that intermediate amounts exist.
 
 ### Compare an owner's two policies
 

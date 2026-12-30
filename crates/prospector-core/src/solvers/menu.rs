@@ -78,6 +78,9 @@ pub struct MenuSpec {
     pub caps: Vec<u64>,
     pub fixed: Vec<u64>,
     pub target: String,
+    /// Opt in only when more of the target is valuable and its cap is firm.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maximize_within_limit: bool,
     pub groups: Vec<MenuGroup>,
     pub banned: Vec<[String; 2]>,
     pub locked: Vec<String>,
@@ -129,6 +132,15 @@ pub enum MenuOutcome {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuRange {
+    /// Endpoints of the feasible set. Intermediate amounts can have gaps.
+    pub least: Option<MenuPlan>,
+    pub most: Option<MenuPlan>,
+    /// First eligible amount above the target cap, if any.
+    pub next: Option<MenuPlan>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct MenuReport {
     pub units: Vec<String>,
     pub target: String,
@@ -138,6 +150,8 @@ pub struct MenuReport {
     /// Choices respecting all rules and non-target ceilings at zero extra cost.
     pub eligible: u64,
     pub outcome: MenuOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<MenuRange>,
     pub summary: String,
 }
 
@@ -183,6 +197,9 @@ impl<'a> Menu<'a> {
             MenuEvidence::ExactAdditive => {}
             MenuEvidence::IndividualP99 => return Err("Individual p99s cannot establish an end-to-end p99. Obtain joint traces or a measured end-to-end guarantee for each candidate.".into()),
             MenuEvidence::Unknown => return Err("Confirm exact additive costs and all interactions before comparing this menu.".into()),
+        }
+        if spec.maximize_within_limit && spec.condition.is_some() {
+            return Err("Maximizing within a limit requires known costs and settled choices. Resolve the condition first.".into());
         }
         if spec.support.len() > 16
             || spec
@@ -356,7 +373,36 @@ impl<'a> Menu<'a> {
 }
 
 impl Menu<'_> {
-    fn outcome(&self, rows: &mut [Candidate]) -> Result<MenuOutcome, String> {
+    // Never infer that spending more is preferable to spending less. Expose
+    // both ends of the feasible set when they lead to different decisions.
+    fn range(&self, rows: &[Candidate]) -> Option<MenuRange> {
+        if self.spec.condition.is_some() {
+            return None;
+        }
+        let cost = |row: &&Candidate| row.totals[self.target];
+        let cap = self.spec.caps[self.target];
+        let feasible = rows.iter().filter(|row| cost(row) <= cap);
+        let least = feasible.clone().min_by_key(cost);
+        // Unlike max_by_key this preserves the first witness on a tie.
+        let most = feasible.min_by_key(|row| std::cmp::Reverse(cost(row)));
+        if !self.spec.maximize_within_limit
+            && least.map(|r| r.totals[self.target]) == most.map(|r| r.totals[self.target])
+        {
+            return None;
+        }
+        let next = rows.iter().filter(|row| cost(row) > cap).min_by_key(cost);
+        Some(MenuRange {
+            least: least.map(|row| self.plan(row)),
+            most: most.map(|row| self.plan(row)),
+            next: next.map(|row| self.plan(row)),
+        })
+    }
+
+    fn outcome(
+        &self,
+        rows: &mut [Candidate],
+        range: Option<&MenuRange>,
+    ) -> Result<MenuOutcome, String> {
         let best = |required: bool| {
             rows.iter()
                 .filter(|row| !required || self.triggered(row))
@@ -364,7 +410,13 @@ impl Menu<'_> {
                 .map(|row| self.plan(row))
         };
         match &self.spec.condition {
-            None => Ok(MenuOutcome::Exact { best: best(false) }),
+            None => Ok(MenuOutcome::Exact {
+                best: if self.spec.maximize_within_limit {
+                    range.and_then(|r| r.most.clone())
+                } else {
+                    best(false)
+                },
+            }),
             Some(MenuCondition::Choice { require }) => Ok(MenuOutcome::Choice {
                 require: require.clone(),
                 free: best(false),
@@ -486,8 +538,9 @@ fn target_steps(
 pub fn compare(spec: &MenuSpec) -> Result<MenuReport, String> {
     let menu = Menu::prepare(spec)?;
     let mut rows = menu.eligible()?;
-    let outcome = menu.outcome(&mut rows)?;
-    let summary = menu.describe(&outcome);
+    let range = menu.range(&rows);
+    let outcome = menu.outcome(&mut rows, range.as_ref())?;
+    let summary = menu.describe(&outcome, range.as_ref());
     Ok(MenuReport {
         units: spec.units.clone(),
         target: spec.target.clone(),
@@ -495,6 +548,7 @@ pub fn compare(spec: &MenuSpec) -> Result<MenuReport, String> {
         examined: menu.count,
         eligible: rows.len() as u64,
         outcome,
+        range,
         summary,
     })
 }
@@ -529,14 +583,44 @@ impl Menu<'_> {
         }
     }
 
-    fn describe(&self, outcome: &MenuOutcome) -> String {
+    fn describe(&self, outcome: &MenuOutcome, range: Option<&MenuRange>) -> String {
         let mut answer = match outcome {
             MenuOutcome::Exact { best } => {
-                let plan = self.describe_plan(best.as_ref());
-                match best {
-                    Some(p) if p.increase > 0 => format!("{plan}. No smaller increase works."),
-                    Some(_) => format!("{plan}."),
-                    None => format!("Under the fixed rules, {plan}."),
+                if let Some(r) = range {
+                    let mut text = String::new();
+                    if !self.spec.maximize_within_limit {
+                        text.push_str(&format!(
+                            "Lowest use — {}. ",
+                            self.describe_plan(r.least.as_ref())
+                        ));
+                    }
+                    if let Some(plan) = &r.most {
+                        text.push_str(&format!(
+                            "Highest within the limit — {}.",
+                            self.describe_plan(Some(plan))
+                        ));
+                    } else {
+                        text.push_str("No option fits within the current limits.");
+                    }
+                    if let Some(plan) = &r.next {
+                        text.push_str(&format!(
+                            " Next above the limit — {}.",
+                            self.describe_plan(Some(plan))
+                        ));
+                    } else if r.most.is_none() {
+                        text.push_str(&format!(
+                            " Changing {} alone cannot help.",
+                            self.spec.target
+                        ));
+                    }
+                    text
+                } else {
+                    let plan = self.describe_plan(best.as_ref());
+                    match best {
+                        Some(p) if p.increase > 0 => format!("{plan}. No smaller increase works."),
+                        Some(_) => format!("{plan}."),
+                        None => format!("Under the fixed rules, {plan}."),
+                    }
                 }
             }
             MenuOutcome::Choice {
@@ -684,6 +768,7 @@ mod tests {
             fixed: fixed.to_vec(),
             groups,
             target: units[0].into(),
+            maximize_within_limit: false,
             banned: banned.iter().map(|pair| pair.map(String::from)).collect(),
             locked: vec![],
             condition: None,
@@ -696,6 +781,82 @@ mod tests {
             unit: unit.into(),
             when: names(when),
         })
+    }
+
+    #[test]
+    fn least_cost_and_largest_feasible_allocation_are_distinct() {
+        // Two equal-cost witnesses, a gap in the menu, a locked choice, a
+        // forbidden pairing and an otherwise attractive over-budget row.
+        let mut m = menu(
+            ["minutes", "rooms", "staff"],
+            [240, 1, 2],
+            [24, 0, 0],
+            vec![
+                group(&[
+                    ("7 at 28", [196, 1, 1]),
+                    ("7 at 30", [210, 1, 1]),
+                    ("7 at 30b", [210, 1, 2]),
+                    ("too many rooms", [215, 2, 1]),
+                    ("excluded", [216, 1, 1]),
+                    ("7 at 31", [217, 1, 1]),
+                ]),
+                group(&[("reserved", [0, 0, 0]), ("other", [6, 0, 0])]),
+            ],
+            &[["excluded", "reserved"]],
+        );
+        m.locked = names(&["reserved"]);
+        let base = compare(&m).unwrap();
+        let range = base.range.unwrap();
+        assert_eq!(
+            base.outcome,
+            MenuOutcome::Exact {
+                best: range.least.clone()
+            }
+        );
+        assert_eq!(range.least.unwrap().at, 220);
+        let high = range.most.unwrap();
+        assert_eq!(high.options, ["7 at 30", "reserved"]);
+        assert_eq!(high.totals, [234, 1, 1]);
+        assert_eq!(range.next.unwrap().at, 241);
+        assert!(base.summary.contains("Highest within the limit"));
+
+        m.maximize_within_limit = true;
+        for cap in 218..=245 {
+            m.caps[0] = cap;
+            let result = compare(&m).unwrap();
+            let MenuOutcome::Exact { best } = result.outcome else {
+                panic!()
+            };
+            let range = result.range.unwrap();
+            assert_eq!(range.most, best);
+            let amounts = [220, 234, 241];
+            assert_eq!(
+                best.map(|p| p.at),
+                amounts.into_iter().filter(|&at| at <= cap).max()
+            );
+            assert_eq!(
+                range.next.map(|p| p.at),
+                amounts.into_iter().find(|&at| at > cap)
+            );
+        }
+        m.condition = fee("minutes", &["7 at 31"]);
+        assert!(compare(&m).unwrap_err().contains("condition"));
+    }
+
+    #[test]
+    fn maximizing_with_no_permissible_choice_does_not_relax_other_limits() {
+        let mut m = menu(
+            ["min", "slots", "people"],
+            [24, 0, 1],
+            [0; 3],
+            vec![group(&[("visit", [15, 1, 1])])],
+            &[],
+        );
+        m.maximize_within_limit = true;
+        let report = compare(&m).unwrap();
+        assert_eq!(report.outcome, MenuOutcome::Exact { best: None });
+        assert_eq!(report.range.unwrap().next, None);
+        assert!(report.summary.contains("cannot help"));
     }
 
     fn tent() -> MenuSpec {
