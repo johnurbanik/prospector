@@ -329,10 +329,15 @@ fn main() -> ExitCode {
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("domains"));
-            match load_domain_packs(&dir) {
+            let packs = if args.get(1).is_none() && !dir.exists() {
+                Ok(builtin_domain_packs())
+            } else {
+                load_domain_packs(&dir).map(|packs| packs.into_values().collect())
+            };
+            match packs {
                 Ok(packs) => {
                     println!("Loaded {} Prospector Domain Packs:", packs.len());
-                    for pack in packs.values() {
+                    for pack in packs {
                         let priv_tag = if pack.local_only_default {
                             " [local-only vault default]"
                         } else {
