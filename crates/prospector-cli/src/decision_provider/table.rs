@@ -22,37 +22,45 @@ fn tuple(s: &str) -> Option<Vec<u64>> {
     s.split('/').map(integer).collect()
 }
 
+// Descriptions can name things, never change the arithmetic or scope.
+fn label(s: &str) -> bool {
+    (1..=3).contains(&s.split_whitespace().count())
+        && s.split_whitespace().all(|word| {
+            word.split('-')
+                .all(|part| !part.is_empty() && part.chars().all(char::is_alphabetic))
+        })
+        && !has_word(
+            s,
+            "must require lock locked exclude excluded fixed except only use choose keep extra if or and unless without may some any most at up to per each all every one two zero plus minus less more double half max maximum minimum contingent",
+        )
+}
+
 // Row headings are optional. After the heading consume every token as a
 // pair. One datum missing in the last option declines the whole table.
-fn row(line: &str) -> Option<MenuGroup> {
+fn row(line: &str) -> Option<(String, MenuGroup)> {
     let mut group = BTreeMap::new();
+    let mut heading = String::new();
     for (i, entry) in line.trim_end_matches('.').split(',').enumerate() {
         let mut words = entry.split_whitespace().rev();
         let amounts = tuple(words.next()?)?;
         let id = words.next()?;
-        let prefix = words.collect::<Vec<_>>();
+        let prefix = words.rev().collect::<Vec<_>>().join(" ");
+        if !prefix.is_empty() {
+            heading = prefix.trim_end_matches(':').to_ascii_lowercase();
+            if i != 0 || !label(&heading) {
+                return None;
+            }
+        }
         if !id.starts_with(char::is_alphabetic)
             || !id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            || prefix.len() > 3
-            || prefix.iter().any(|w| {
-                i != 0
-                    || !w
-                        .trim_end_matches(':')
-                        .chars()
-                        .all(|c| c.is_alphabetic() || c == '-')
-            })
-            || has_word(
-                &prefix.join(" ").to_ascii_lowercase(),
-                "must require lock locked excluded fixed except only use choose keep extra",
-            )
             || group.insert(id.to_owned(), amounts).is_some()
         {
             return None;
         }
     }
-    (group.len() >= 2).then_some(MenuGroup(group))
+    (group.len() >= 2).then_some((heading, MenuGroup(group)))
 }
 
 // Require one occurrence of each one-off declaration. In particular a
@@ -115,9 +123,26 @@ fn ceilings(clause: &str) -> Option<(Vec<u64>, Vec<String>)> {
     labelled(&s[start..])
 }
 
+// Each fact must come from an affirmative statement about the entire
+// matrix. A partial subject ("some costs") cannot establish any of them.
+#[derive(Default)]
+struct Accounting {
+    exact: bool,
+    additive: bool,
+    complete: bool,
+}
+
+fn whole_table(subject: &str) -> bool {
+    let (scope, noun) = subject.rsplit_once(' ').unwrap_or(("", subject));
+    matches!(
+        scope,
+        "" | "the" | "all" | "these" | "all the" | "listed" | "the listed" | "all listed"
+    ) && matches!(noun, "costs" | "values" | "figures" | "tuples" | "prices")
+}
+
 // Named columns are matched in their original order including case. For
 // example "kg of freight" also permits "the freight ceiling" as a target.
-fn columns(header: &str, units: &[String], target: &str) -> Option<String> {
+fn columns(header: &str, units: &[String], target: &str, facts: &mut Accounting) -> Option<String> {
     let names = header
         .strip_suffix(" respectively")
         .or_else(|| header.strip_suffix(", in that order"))
@@ -125,32 +150,49 @@ fn columns(header: &str, units: &[String], target: &str) -> Option<String> {
     let (name, names) = names
         .split_once(" are ")
         .or_else(|| names.split_once(':'))?;
-    if let Some(width) = name
-        .strip_prefix("The ")
-        .and_then(|s| s.split_once(" numbers"))
-        .and_then(|(n, _)| count(n))
-        && width != units.len()
-    {
+    let name = name.to_ascii_lowercase();
+    let counted = name
+        .strip_prefix("the ")
+        .and_then(|n| n.strip_suffix(" numbers in each entry"))
+        .and_then(count)
+        == Some(units.len());
+    let names = names.trim();
+    let names = if whole_table(&name) || counted {
+        if let Some(rest) = names.strip_prefix("exact ") {
+            facts.exact = true;
+            rest
+        } else {
+            names
+        }
+    } else if matches!(
+        name.as_str(),
+        "units" | "columns" | "the units" | "the columns"
+    ) {
+        names
+    } else {
         return None;
-    }
+    };
     let fields = names
         .split(',')
         .flat_map(|s| s.split(" and "))
         .map(str::trim)
         .collect::<Vec<_>>();
-    if fields.len() != units.len()
-        || names.chars().any(char::is_numeric)
-        || has_word(
-            &header.to_ascii_lowercase(),
-            "except only require lock extra if or without",
-        )
-    {
+    if fields.len() != units.len() {
         return None;
     }
     let mut result = None;
     for (field, unit) in fields.into_iter().zip(units) {
         let matches = |u: &str| field.split_whitespace().any(|word| word == u);
-        if !matches(unit) || units.iter().filter(|u| matches(u)).count() != 1 {
+        let plain = field == unit
+            || field.strip_prefix(unit.as_str()).is_some_and(|s| {
+                s.strip_prefix(" of ")
+                    .or_else(|| s.strip_prefix(" per "))
+                    .is_some_and(|name| label(&name.to_ascii_lowercase()))
+            })
+            || field.rsplit_once(' ').is_some_and(|(name, u)| {
+                u == unit && !name.contains(' ') && label(&name.to_ascii_lowercase())
+            });
+        if !plain || units.iter().filter(|u| matches(u)).count() != 1 {
             return None;
         }
         if (unit == target
@@ -206,54 +248,125 @@ fn count(s: &str) -> Option<usize> {
         .or_else(|| s.parse().ok())
 }
 
-fn cardinality(line: &str, groups: usize) -> bool {
-    let words = line.split_whitespace().collect::<Vec<_>>();
-    if any(
-        line,
-        &[
-            "one choice per ",
-            "one per ",
-            "one option per ",
-            "one from each ",
-        ],
-    ) {
-        return matches!(
-            words.last().copied(),
-            Some("row" | "line" | "group" | "stage")
-        ) && !words.windows(2).any(|w| {
-            matches!(
-                w[1].trim_end_matches(','),
-                "stages" | "groups" | "rows" | "lines"
-            ) && count(w[0]).is_some_and(|n| n != groups)
-        });
+// Consume the complete instruction. Searching for "one option per row"
+// also matches "at most one option per row", a different search space.
+fn cardinality(line: &str, headings: &[String]) -> bool {
+    let command = ["pick ", "select ", "choose ", "take "]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(*prefix));
+    let instruction = if let Some((subject, rest)) = line.split_once(" must fill each of ") {
+        let Some((quantity, instruction)) = rest.split_once(", ") else {
+            return false;
+        };
+        let Some((n, rows)) = quantity.split_once(' ') else {
+            return false;
+        };
+        if !subject.strip_prefix("the ").is_some_and(label)
+            || count(n) != Some(headings.len())
+            || !matches!(rows, "rows" | "groups" | "lines" | "stages")
+        {
+            return false;
+        }
+        instruction
+    } else {
+        command.unwrap_or(line)
+    };
+    let instruction = instruction.strip_prefix("exactly ").unwrap_or(instruction);
+    if let Some((what, group)) = instruction
+        .split_once(" per ")
+        .or_else(|| instruction.split_once(" from each "))
+    {
+        return matches!(what, "one" | "one option" | "one choice")
+            && matches!(group, "row" | "line" | "group" | "stage");
     }
-    (line.starts_with("pick ") || line.starts_with("select ") || line.contains(" with one "))
-        && words.iter().filter(|w| **w == "one").count() == groups
+
+    // An enumerated request must name each row once. Permit a singular
+    // noun, a hyphenated heading and a short descriptor after the name.
+    let list = if let Some(list) = command {
+        list
+    } else if let Some((task, list)) = line
+        .strip_prefix("i have to ")
+        .or_else(|| line.strip_prefix("we have to "))
+        .and_then(|s| s.split_once(" with "))
+    {
+        let Some((verb, object)) = task.split_once(' ') else {
+            return false;
+        };
+        if !matches!(
+            verb,
+            "assemble"
+                | "build"
+                | "configure"
+                | "create"
+                | "design"
+                | "equip"
+                | "make"
+                | "organize"
+                | "plan"
+                | "prepare"
+                | "provide"
+                | "run"
+                | "staff"
+        ) || !label(object)
+        {
+            return false;
+        }
+        list
+    } else {
+        return false;
+    };
+    let mut names = list
+        .split(',')
+        .flat_map(|s| s.split(" and "))
+        .map(str::trim);
+    for heading in headings {
+        let Some(name) = names.next().and_then(|s| s.strip_prefix("one ")) else {
+            return false;
+        };
+        let stem = heading.strip_suffix('s').unwrap_or(heading);
+        let name = name.replace('-', " ");
+        if !label(&name)
+            || heading.is_empty()
+            || !(name == *heading
+                || name == stem
+                || name
+                    .strip_prefix(stem)
+                    .is_some_and(|rest| rest.starts_with(' ')))
+        {
+            return false;
+        }
+    }
+    names.next().is_none()
 }
 
-fn fixed(s: &str, spec: &MenuSpec) -> Option<Vec<u64>> {
+fn fixed(s: &str, spec: &MenuSpec, facts: &mut Accounting) -> Option<Vec<u64>> {
     let start = s.find(|c: char| c.is_ascii_digit())?;
     let (prefix, data) = s.split_at(start);
-    let meaning = prefix.to_ascii_lowercase();
-    // Finding the first digit must not discard a sign, a currency prefix
-    // or a qualifier such as "around". Consume the introductory words too.
-    if !matches!(
-        meaning.split_whitespace().next_back(),
-        Some("of" | "at" | "is" | "are")
-    ) && !meaning.trim_end().ends_with(':')
-    {
-        return None;
-    }
-    if !any(
-        &meaning,
-        &["fixed", "setup", "overhead", "single", "one-time"],
-    ) || has_word(
-        &meaning,
-        "per each except unless only instead variable another extra or if",
-    ) || !(meaning.contains("fixed")
-        || has_word(&meaning, "once single")
-        || meaning.contains("one-time"))
-    {
+    // Only a standalone setup term gets added once. Prefixes describing
+    // amounts already included in another row are not such a term.
+    let meaning = prefix.trim_end().to_ascii_lowercase();
+    if let Some(fee) = meaning.strip_prefix("add the entries, plus a single ") {
+        if fee != "fee of"
+            && !fee
+                .strip_suffix(" fee of")
+                .is_some_and(|kind| !kind.contains(' ') && label(kind))
+        {
+            return None;
+        }
+        facts.additive = true;
+    } else if !matches!(
+        meaning.as_str(),
+        "fixed costs:"
+            | "fixed costs are"
+            | "fixed overhead:"
+            | "fixed setup:"
+            | "one-time setup:"
+            | "one-time overhead:"
+            | "start with a one-time overhead of"
+            | "add the common setup once at"
+            | "add the setup once at"
+            | "add fixed costs of"
+    ) {
         return None;
     }
     if data.contains('/') {
@@ -265,6 +378,7 @@ fn fixed(s: &str, spec: &MenuSpec) -> Option<Vec<u64>> {
                 if count(n)? != spec.groups.len() {
                     return None;
                 }
+                facts.additive = true;
             }
         }
         return tuple(costs);
@@ -332,7 +446,12 @@ fn exclusions(s: &str) -> Option<Vec<[String; 2]>> {
     Some(pairs)
 }
 
-fn condition(s: &str, ids: &[&str], spec: &MenuSpec) -> Option<MenuCondition> {
+fn condition(
+    s: &str,
+    ids: &[&str],
+    spec: &MenuSpec,
+    facts: &mut Accounting,
+) -> Option<MenuCondition> {
     if let [id] = ids
         && s.contains(&format!("whether to require {id} "))
         && s.contains(" or allow any ")
@@ -343,15 +462,35 @@ fn condition(s: &str, ids: &[&str], spec: &MenuSpec) -> Option<MenuCondition> {
         });
     }
     let (prefix, charge) = s.split_once("nonnegative ")?;
-    let (base, trigger) = prefix.split_once(" except ")?;
+    let (base, trigger) = prefix.split_once(" are exact except ")?;
+    let trigger = trigger.strip_prefix("that ").unwrap_or(trigger);
     let (subject, verb) = trigger.split_once(ids.join(" and ").as_str())?;
-    if !base.ends_with(" are exact")
+    let subject = subject.trim();
+    let applies = matches!(subject, "" | "the" | "any")
+        || subject
+            .strip_prefix("any ")
+            .is_some_and(|name| label(name.strip_suffix(" with").unwrap_or(name)));
+    let extra = verb
+        .trim()
+        .strip_prefix("combination ")
+        .unwrap_or(verb.trim());
+    let unknown = ["has an extra", "requires an extra", "adds an extra"]
+        .iter()
+        .find_map(|p| extra.strip_prefix(*p))
+        .is_some_and(|rest| {
+            matches!(
+                rest.trim_start_matches([',', ' ']),
+                "unknown" | "unmeasured" | "still unmeasured" | "as yet unknown"
+            )
+        });
+    if !whole_table(&base.to_ascii_lowercase())
         || ids.is_empty()
-        || !any(verb, &["unknown", "unmeasured", " adds "])
-        || has_word(subject, "and or not excluding without per except")
-        || has_word(verb, "and or not per if unless each")
-        || !any(verb, &[" extra", " adds "])
-        || has_word(charge, "or and per each twice at least most except if")
+        || !applies
+        || !(unknown || matches!(extra, "adds a" | "adds an unknown"))
+        || has_word(
+            charge,
+            "or and per each twice at least most except if only excluding included without plus",
+        )
     {
         return None;
     }
@@ -360,61 +499,88 @@ fn condition(s: &str, ids: &[&str], spec: &MenuSpec) -> Option<MenuCondition> {
         .iter()
         .filter(|u| charge.split_whitespace().any(|w| w == *u));
     let unit = units.next()?.clone();
-    if units.next().is_some() {
+    let (description, suffix) = charge.split_once(&format!(" {unit}"))?;
+    if units.next().is_some()
+        || !label(&description.to_ascii_lowercase())
+        || (!suffix.is_empty() && !suffix.strip_prefix(" for a ").is_some_and(label))
+    {
         return None;
     }
+    facts.exact = true;
+    facts.complete = true;
     Some(MenuCondition::Extra {
         unit,
         when: ids.iter().map(|s| (*s).to_owned()).collect(),
     })
 }
 
-fn declaration(s: &str) -> bool {
+fn declaration(s: &str, facts: &mut Accounting) -> bool {
     if let Some((subject, claim)) = s.split_once(" are ")
-        && matches!(
-            subject.split_whitespace().last(),
-            Some("costs" | "values" | "figures" | "tuples" | "prices")
-        )
+        && whole_table(subject)
     {
-        return matches!(
-            claim,
-            "exact"
-                | "additive"
-                | "exact and complete"
-                | "exact with no further interactions"
-                | "exact and additive"
-                | "exact, additive and complete"
-                | "exact additive costs"
-        );
+        match claim {
+            "exact" => facts.exact = true,
+            "additive" => facts.additive = true,
+            "exact and complete" | "exact with no further interactions" => {
+                facts.exact = true;
+                facts.complete = true;
+            }
+            "exact and additive" | "exact additive costs" | "exact, additive and complete" => {
+                facts.exact = true;
+                facts.additive = true;
+                facts.complete |= claim.ends_with("and complete");
+            }
+            _ => return false,
+        }
+        return true;
     }
     let line = s.strip_prefix("there are ").unwrap_or(s);
     if let Some(items) = line.strip_prefix("no other ") {
-        return matches!(
-            items,
-            "interactions" | "costs" | "pairs are prohibited" | "costs or conflicts" | "conflicts"
-        );
+        match items {
+            "interactions" | "costs" | "costs or conflicts" => facts.complete = true,
+            "pairs are prohibited" | "conflicts" => (),
+            _ => return false,
+        }
+        return true;
     }
-    if s.ends_with("add across selections") || s == "costs add" {
+    if s == "costs add"
+        || s == "they add across selections"
+        || s.strip_suffix(" add across selections")
+            .is_some_and(whole_table)
+    {
+        facts.additive = true;
         return true;
     }
     // Limited contextual framing and the request itself. Anything
     // carrying a number, unit, option or extra restriction is rejected.
     if has_word(
         s,
-        "except without must require instead plus or extra per lock unless forbid budget fixed excluding incompatible cannot cap change tax delay charge additional should shall always obligatory mandatory",
+        "except without must require instead plus or extra per lock unless forbid budget fixed excluding incompatible cannot cap change tax delay charge additional should shall always obligatory mandatory exact additive complete cost costs options values exclude omit skip optional choose select row rows fees",
     ) || any(s, &["at most", "need to", "never use"])
     {
         return false;
     }
-    s.starts_with("i'm ")
-        || s.starts_with("this is ")
-        || s.ends_with("been specified")
+    s.strip_prefix("i'm ")
+        .and_then(|s| s.split_once(" a "))
+        .is_some_and(|(action, what)| {
+            action.ends_with("ing") && !action.contains(' ') && label(what)
+        })
+        || s.strip_prefix("this is ")
+            .and_then(|s| s.strip_suffix(" problem"))
+            .is_some_and(|s| label(s.strip_prefix("just ").unwrap_or(s)))
+        || s.strip_suffix(" have already been specified")
+            .is_some_and(label)
         || s.starts_with("what ")
         || s.starts_with("give ")
         || s.starts_with("find ")
 }
 
-fn rules(clauses: Vec<&str>, spec: &mut MenuSpec) -> Option<()> {
+fn rules(
+    clauses: Vec<&str>,
+    spec: &mut MenuSpec,
+    headings: &[String],
+    facts: &mut Accounting,
+) -> Option<()> {
     let mut per_group = false;
     let mut empty_pairs = false;
     for s in clauses {
@@ -427,7 +593,7 @@ fn rules(clauses: Vec<&str>, spec: &mut MenuSpec) -> Option<()> {
             empty_pairs = true;
             continue;
         }
-        if cardinality(l, spec.groups.len()) {
+        if cardinality(l, headings) {
             if per_group
                 || has_word(
                     l,
@@ -447,7 +613,7 @@ fn rules(clauses: Vec<&str>, spec: &mut MenuSpec) -> Option<()> {
         let ids = rule_ids(s, spec)?;
         if !ids.is_empty() {
             if l.contains("whether") || l.contains("nonnegative") {
-                let value = condition(s, &ids, spec)?;
+                let value = condition(s, &ids, spec, facts)?;
                 if spec.condition.replace(value).is_some() {
                     return None;
                 }
@@ -479,27 +645,29 @@ fn rules(clauses: Vec<&str>, spec: &mut MenuSpec) -> Option<()> {
             !spec.locked.is_empty() && !matches!(spec.condition, Some(MenuCondition::Choice { .. }))
         } else if l.starts_with("there is no agreed ") || l.ends_with("can decide") {
             matches!(spec.condition, Some(MenuCondition::Choice { .. }))
-        } else if l.ends_with("been timed") {
+        } else if l == "that number has never been timed" {
             matches!(spec.condition, Some(MenuCondition::Extra { .. }))
         } else {
-            declaration(l)
+            declaration(l, facts)
         };
         if !consistent {
             return None;
         }
     }
-    (per_group && (empty_pairs == spec.banned.is_empty())).then_some(())
+    (per_group
+        && (empty_pairs == spec.banned.is_empty())
+        && facts.exact
+        && facts.additive
+        && facts.complete)
+        .then_some(())
 }
 
-pub(super) fn extract(text: &str) -> Option<MenuSpec> {
-    if text.len() > 16 * 1024 || !text.contains('/') {
-        return None;
-    }
+pub(super) fn excludes_exact_addition(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    if lower.contains(['<', '>', '~', '%', '±'])
+    lower.contains(['<', '>', '~', '%', '±'])
         || has_word(
             &lower,
-            "uncertain sampled inexact not nonadditive instead exclusive strictly incomplete discount twice weighted unless",
+            "uncertain sampled inexact not nonadditive instead exclusive strictly incomplete discount discounted twice weighted unless optional optionally omit skip maybe includes included absorbed prepaid waived rebate average partial sometimes",
         )
         || any(
             &lower,
@@ -513,9 +681,14 @@ pub(super) fn extract(text: &str) -> Option<MenuSpec> {
                 "maximum of",
                 "subject to",
                 "no longer",
+                "at most",
+                "up to",
             ],
         )
-    {
+}
+
+pub(super) fn extract(text: &str) -> Option<MenuSpec> {
+    if text.len() > 16 * 1024 || !text.contains('/') || excludes_exact_addition(text) {
         return None;
     }
     let lines = text
@@ -527,41 +700,26 @@ pub(super) fn extract(text: &str) -> Option<MenuSpec> {
         return None;
     }
     let mut groups = Vec::new();
+    let mut headings = Vec::new();
     let mut clauses = Vec::new();
     for &line in &lines {
         if line.split_whitespace().filter(|w| w.contains('/')).count() >= 2 {
-            groups.push(row(line)?)
+            let (heading, group) = row(line)?;
+            headings.push(heading);
+            groups.push(group);
         } else {
-            clauses.extend(
-                line.split(['.', '?', '!', ';'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            );
+            for raw in line.split_inclusive(['.', '?', '!', ';']) {
+                let s = raw.trim_end_matches(['.', '?', '!', ';']).trim();
+                if raw.ends_with('?') && !s.to_ascii_lowercase().starts_with("what ") {
+                    return None;
+                }
+                if !s.is_empty() {
+                    clauses.push(s);
+                }
+            }
         }
     }
-    if groups.len() < 2
-        || !any(&lower, &["exact ", "exact.", "exact,"])
-        || !any(
-            &lower,
-            &[
-                "add across",
-                "add all ",
-                "add the entries",
-                "additive",
-                "costs add",
-            ],
-        )
-        || !any(
-            &lower,
-            &[
-                "complete",
-                "no further interactions",
-                "no other interactions",
-                "no other costs",
-                "exact except",
-            ],
-        )
-    {
+    if groups.len() < 2 {
         return None;
     }
 
@@ -573,8 +731,12 @@ pub(super) fn extract(text: &str) -> Option<MenuSpec> {
         has_word(s, "figures tuples numbers columns units")
             && (s.contains(" are ") || s.contains(':'))
             && !s.contains("except")
+            && units
+                .iter()
+                .all(|unit| has_word(s, &unit.to_ascii_lowercase()))
     })?;
-    let target = columns(header, &units, target)?;
+    let mut facts = Accounting::default();
+    let target = columns(header, &units, target, &mut facts)?;
     let mut spec = MenuSpec {
         status: MenuStatus::Model,
         evidence: MenuEvidence::ExactAdditive,
@@ -593,8 +755,9 @@ pub(super) fn extract(text: &str) -> Option<MenuSpec> {
             any(s, &["overhead", "setup", "fixed", "fee of"])
         })?,
         &spec,
+        &mut facts,
     )?;
-    rules(clauses, &mut spec)?;
+    rules(clauses, &mut spec, &headings, &mut facts)?;
     menu::compare(&spec).ok()?;
     Some(spec)
 }
@@ -671,6 +834,101 @@ CB conflicts with MY.";
         assert_eq!(spec.target, "kg");
         assert_eq!(spec.units, ["days", "USD", "kg"]);
         assert!(spec.banned.is_empty());
+    }
+
+    #[test]
+    fn requires_an_affirmative_selection_setup_and_full_table_evidence() {
+        let explicit = EXAMPLE
+            .replace("Choose one", "Select exactly one")
+            .replace("Costs are", "All listed costs are")
+            .replace("Fixed costs:", "Add fixed costs of");
+        let spec = extract(&explicit).unwrap();
+        assert_eq!(spec.fixed, [1, 2, 0]);
+        assert_eq!(menu::compare(&spec).unwrap().examined, 4);
+        let with_fee = explicit.replace(
+            "All listed costs are exact, additive and complete.",
+            "Costs are additive. All costs are exact except any model with MY has an extra unknown nonnegative fee in USD.",
+        );
+        let spec = extract(&with_fee).unwrap();
+        assert_eq!(
+            serde_json::to_value(spec.condition).unwrap(),
+            json!({"type":"extra","unit":"USD","when":["MY"]})
+        );
+        for (from, to) in [
+            ("Choose one", "Choose at most one"),
+            ("Choose one", "Choose no more than one"),
+            ("Choose one", "Choose zero or one"),
+            ("Choose one", "You may choose one"),
+            ("Choose one", "If possible choose one"),
+            ("per row.", "per row?"),
+            ("per row.", "per row except Motors."),
+            ("Motors MX", "Optional Motors MX"),
+            ("Fixed costs:", "Fixed costs already included in Motors:"),
+            ("Fixed costs:", "Fixed costs absorbed by Chassis:"),
+            ("Fixed costs:", "Fixed costs per row:"),
+            ("Fixed costs:", "Fixed costs waived if possible:"),
+            ("Fixed costs:", "Fixed costs after rebates are"),
+            (
+                "Fixed costs:",
+                "Add the entries, plus a single waived fee of",
+            ),
+            ("Costs are", "Some costs are"),
+            ("Costs are", "Only the first row costs are"),
+            ("Costs are", "All but the last costs are"),
+            ("Costs are", "Variable costs are"),
+            ("complete.", "complete?"),
+            (
+                "exact, additive and complete",
+                "additive. This is exact and complete",
+            ),
+            (
+                "exact, additive and complete",
+                "exact and complete. Some costs add across selections",
+            ),
+            (
+                "exact, additive and complete",
+                "exact and additive. No other conflicts",
+            ),
+            ("Units:", "Some units:"),
+            ("Units: kg", "Units: kg minus handling"),
+        ] {
+            let altered = EXAMPLE.replace(from, to);
+            assert_ne!(altered, EXAMPLE);
+            assert!(extract(&altered).is_none(), "accepted {altered}");
+        }
+    }
+
+    #[test]
+    fn rejects_qualified_scopes_even_when_they_contain_expected_words() {
+        let prompts: Value = serde_json::from_str(OPENINGS).unwrap();
+        for (case, from, to) in [
+            ("dome-certain", "must fill each", "may fill each"),
+            ("dome-certain", "all five tuples", "only four tuples"),
+            ("dome-open", "All figures are", "Some figures are"),
+            ("dome-open", "G4 has", "G4 sometimes has"),
+            ("ring-open", "The tuples are", "Some tuples are"),
+            ("ring-open", "They add", "Some add"),
+            ("ring-open", "one control", "one preparation"),
+            (
+                "ring-open",
+                "Add the common setup",
+                "Subtract the common setup",
+            ),
+            ("tent-certain", "I have to", "I could"),
+            ("tent-certain", "one map", "up to one map"),
+            ("tent-open", "Add the entries", "Average the entries"),
+            ("tent-open", "combination adds", "combination subtracts"),
+            ("tent-open", "These costs are", "Most costs are"),
+            ("tent-irrelevant", "any booth", "only a particular booth"),
+        ] {
+            let brief = prompts[case].as_str().unwrap();
+            let altered = brief.replace(from, to);
+            assert_ne!(altered, brief);
+            assert!(
+                extract(&altered).is_none(),
+                "accepted {case} {from} => {to}"
+            );
+        }
     }
 
     #[test]

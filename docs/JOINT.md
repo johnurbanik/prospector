@@ -40,6 +40,14 @@ Compact fits at the lower endpoints under the original ceiling. With Compact loc
 
 Price each option on every border explicitly, including zeroes. Supply units consistently. Keep exclusions, prior locks and justified decisions in the graph. Additional request locks can restrict the assignment. They cannot undo an existing commitment. Incomplete coverage, an exhausted search, a grid too fine to represent or an unresolved contingent schedule can prevent a verified result. For a finite additive table with conditional charges, use [menu comparison](MENU.md).
 
+## Schedules and precision
+
+Every requirement link stays active when you lock a choice. For a contingent lead tied to one option, use the complete identifier `<option>_lead`, for example `full_rollout_lead` for “Full rollout”. The option name is lowercased, with separators replaced by underscores. The existing duration suffix such as `__weeks` is optional. A lead drops out only when its identifier names one unique option and that option has been eliminated. Ambiguous names stay active. Words in event names, such as `start`, never select an option.
+
+For each resource the preview reads the shortest decimal representation of each parsed number. It converts the limit, step and all draws into a common integer unit before searching. For example, 10,000,000.3 ms plus 10,000,000.4 ms fits an inclusive 20,000,000.7 ms deadline exactly. The same input expressed in whole microseconds gives the same decision. This conversion applies to resource totals and leaves the schedule's own units unchanged.
+
+The preview returns `unsupported` if a limit, grid point or conservative sum of upper draws (including alternatives) needs more than 9,007,199,254,740,991 of those integer units, or if an exact witness or boundary cannot be represented in the original units. Keep only the precision your inputs support. Digits lost while parsing a number cannot be recovered.
+
 ## Larger regression case
 
 The [planetarium](../benchmarks/grill_me_eval/v3/pipeline.toml) has four stages and five excluded pairs. With ceilings of 220 KiB, 200 µs and 240 mW, the independent RAM minimum is 223 KiB. Holding the last two limits fixed requires 274 KiB. A1, B1, C1 and D1 consume 274 KiB, 197 µs and 232 mW together. No assignment works at 273 KiB. The Rust census checks all 432 profiles and 987 interventions against a separate enumeration.

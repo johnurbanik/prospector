@@ -397,23 +397,23 @@ function answer(snapshot) {
   const impact = latest?.revision > 1 && latest.affected.includes(d.id) && (latest.facts?.length || latest.affected.length > 1);
   const attention = d.stale || d.status === 'needs_review';
   const failed = (d.results || []).filter(r => r.status !== 'met');
-  const applicable = !d.stale && d.active_condition != null && d.recommendation;
+  const comparison = !d.stale && (d.comparison?.summary || (d.witness && jointSummary(d.witness)));
+  const applicable = !comparison && !d.stale && d.active_condition != null && d.recommendation;
   const failure = failed.find(r => r.status === 'failed') || failed[0];
   const leading = d.results?.find(r => r.id === snapshot.leading_check);
   const highlight = ((applicable || leading?.status !== 'met') && leading) || failure;
   const blocked = failure?.status === 'failed';
-  const lead = applicable || (failure ? blocked ? 'The current plan misses a requirement.' :
+  const lead = comparison || applicable || (failure ? blocked ? 'The current plan misses a requirement.' :
     'One requirement still needs evidence.'
     : attention ? d.results?.[0]?.summary || 'Review this decision before relying on it.'
-    : d.comparison?.summary || (d.witness && jointSummary(d.witness)) ||
-      d.recommendation || d.commitment || snapshot.answer || d.objective);
+    : d.recommendation || d.commitment || snapshot.answer || d.objective);
   return html`<h1 id="recommendation" tabindex="-1" class="${lead.length > 155 ? 'long' : ''}">${lead}</h1>
     ${attention ? html`<p class="warning">The decision changed. Review the current checks and any earlier commitments before relying on the advice.</p>` : ''}
     ${highlight && highlight.summary !== lead ? html`<p class="${highlight.status === 'met' ? 'ok' : 'flag'}"><b>${highlight.label} · ${pretty(highlight.status)}</b> ${highlight.summary}</p>` : ''}
     ${snapshot.verification_note ? html`<p class="muted">${snapshot.verification_note}</p>` : ''}
     ${impact ? html`<p class="muted">${latest.facts.length ? brief(latest.summary, 170) : ''} <button class="link" data-inspect="history">Review ${latest.affected.length} affected decision${latest.affected.length === 1 ? '' : 's'}</button></p>` : ''}
-    ${!attention && !failed.length && d.rationale ? html`<p id="rationale">${d.rationale}</p>` : ''}
-    ${!applicable && (attention || failure) && (d.recommendation || d.rationale) ?
+    ${!comparison && !attention && !failed.length && d.rationale ? html`<p id="rationale">${d.rationale}</p>` : ''}
+    ${!comparison && !applicable && (attention || failure) && (d.recommendation || d.rationale) ?
       d.stale ? html`<details><summary>Review earlier advice</summary><p>${d.recommendation}</p><p>${d.rationale}</p></details>` :
         html`<p><b>Proposal for review</b> · ${d.recommendation || d.rationale}</p>` : ''}
     ${d.commitment ? html`<p><b>${d.status === 'needs_review' ? 'Earlier commitment' : 'Your commitment'}</b> · ${d.commitment}</p>` : ''}
@@ -669,6 +669,23 @@ function drawMap() {
 }
 const boardObserver = new ResizeObserver(drawMap);
 
+// A number field is still text. Compare decimal spellings before conversion
+// so JSON cannot silently round an owner's limit or underflow it to zero.
+function exactField(raw) {
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return false;
+  function decimal(text) {
+    const [mantissa, exponent = '0'] = text.toLowerCase().split('e');
+    const [whole, fraction = ''] = mantissa.replace(/^[+-]/, '').split('.');
+    const digits = (whole + fraction).replace(/^0+/, '');
+    if (!digits) return '0';
+    const core = digits.replace(/0+$/, '');
+    const scale = Number(exponent) - fraction.length + digits.length - core.length;
+    return (mantissa.startsWith('-') ? '-' : '') + core + 'e' + scale;
+  }
+  return decimal(raw) === decimal(String(value));
+}
+
 // Forms in the editor always operate on the snapshot that was opened.
 function form(title, fields, caption, submit, extra = '') {
   modal(title, html`<form id="editForm" autocomplete="off">${fields}
@@ -676,7 +693,14 @@ function form(title, fields, caption, submit, extra = '') {
     </form>`);
   $('editForm').onsubmit = event => {
     event.preventDefault();
-    if (!busy) submit(new FormData(event.currentTarget), event.submitter?.value);
+    if (busy) return;
+    for (const field of event.currentTarget.querySelectorAll('input[type="number"]:enabled')) {
+      if (field.value && !exactField(field.value)) {
+        field.focus();
+        return issue('This number would lose precision. Try a different unit or fewer significant digits.');
+      }
+    }
+    submit(new FormData(event.currentTarget), event.submitter?.value);
   };
 }
 const previewButton = html`<button value="preview" type="submit">Preview</button>`;
@@ -687,13 +711,18 @@ function applyPatch(action, patch, intent) {
 function ownerEdit(key) {
   const d = state.decision;
   const commit = key === 'commitment';
+  const choices = commit && state.commit_options;
   const label = commit ? 'Commit decision' : 'Save priority';
   form(commit ? 'Your commitment' : 'Your priority', html`
     <p>${d.objective}</p>
     ${commit && d.results?.some(r => r.status !== 'met') ? html`<p class="warning">Some checks have not passed. Committing does not change their results.</p>` : ''}
     <label>${commit ? 'What are you committing to?' : 'What must be protected if a trade-off is necessary?'}
-      <textarea required autofocus name="value" rows="4">${d[key] || ''}</textarea>
-    </label>`, label, (data, intent) => {
+      ${choices ? html`<select required autofocus name="value">
+        <option value="">Choose an option</option>
+        ${options(choices.map(id => [id, id]), d.commitment)}
+      </select>` : html`<textarea required autofocus name="value" rows="4">${d[key] || ''}</textarea>`}
+    </label>
+    ${choices ? html`<p class="muted">This choice will constrain future comparisons. Undo a new selection to reopen its alternatives.</p>` : ''}`, label, (data, intent) => {
       const value = data.get('value').trim();
       if (!value) return issue('Give the decision a short, specific statement.');
       applyPatch(commit ? 'commit' : 'prioritize', {[key]: value}, intent);
@@ -917,7 +946,8 @@ function compareAlternatives() {
   $('varyChanges').onclick = compareEditor;
 }
 function compareEditor() {
-  const numerical = state.facts.filter(f => !f.withdrawn && f.value != null && f.upper == null &&
+  const numerical = state.facts.filter(f => state.decision.sources.includes(f.id) &&
+    !f.withdrawn && f.value != null && f.upper == null &&
     ['supplied', 'observed'].includes(f.kind) && !['above_through', 'first_crossing'].includes(f.quality));
   const targets = [...numerical.map(f => [f.id, `${f.id} · ${quantity(f)}`]), ['', 'Owner priority']];
   form('Compare changes', html`<p>Try one or two alternatives against revision ${state.revision}. Only the change you adopt will be saved.</p>
@@ -962,11 +992,13 @@ function projection(snapshot, index, changed, before) {
   const change = snapshot.changes?.at(-1);
   const impacted = change?.affected || [];
   const patch = snapshot.preview?.patch;
-  const advice = !d.stale && d.recommendation && (d.active_condition != null || !d.results?.length);
+  const advice = !d.stale && !d.comparison && !d.witness && d.recommendation &&
+    (d.active_condition != null || !d.results?.length);
   const impactedOthers = impacted.filter(id => id !== d.id);
   return html`<section class="trial"><h3>${patch ? 'Option ' + (index === 0 ? 'A' : 'B') : 'Current decision'}</h3>
     <small>${pretty(d.status)}${d.stale && d.status !== 'needs_review' ? ' · review needed' : ''}</small>
     ${advice ? html`<p class="verdict">${d.recommendation}</p>` : ''}
+    ${d.witness && !before ? html`<p class="verdict">${jointSummary(d.witness)}</p>` : ''}
     ${changed.length ? html`<dl>${changed.map(id => {
       const f = snapshot.facts.find(item => item.id === id);
       const value = !f ? 'absent' : f.withdrawn ? 'withdrawn' : quantity(f) || f.text;

@@ -756,3 +756,247 @@ fn pending_jobs_follow_linked_prerequisites_and_ignore_unrelated_decisions() {
     );
     assert_eq!(revised["experiments"]["jobs"][0]["status"], "stale");
 }
+
+#[test]
+fn source_ids_retain_case_and_punctuation_in_conversation() {
+    let ws = Local::new();
+    let inputs = ["CAP", "cap", "cap.", "limit."].map(|id| fact(id, 20.0, "MiB", "hard_bound"));
+    let first = ws.call(
+        "decide",
+        json!({"operation_id":"case","patch":{"objective":"Review quotas","facts":inputs}}),
+    );
+    let send = |state: &Value, msg: &str| {
+        ws.edit(state, "decide", json!({"provider":"disabled","text":msg}))
+    };
+    for ambiguous in ["Withdraw cap.", "Withdraw Cap", "Cap is 3 MiB."] {
+        let reply = send(&first, ambiguous);
+        assert!(reply["clarification"].is_string(), "{reply}");
+        assert_eq!(reply["revision"], 1);
+    }
+    let second = send(&first, "CAP is 21 MiB.");
+    assert_eq!(second["evidence"]["CAP"][1]["value"], 21.0);
+    let third = send(&second, "Withdraw CAP");
+    assert_eq!(third["evidence"]["CAP"][2]["withdrawn"], true);
+    assert_eq!(third["evidence"]["cap"].as_array().unwrap().len(), 1);
+    let fourth = send(&third, "Withdraw limit.");
+    assert_eq!(fourth["evidence"]["limit."][1]["withdrawn"], true);
+}
+
+#[test]
+fn a_new_scope_reopens_an_existing_commitment_and_cannot_reuse_the_old_advice() {
+    let ws = Local::new();
+    let start = ws.start(AUDIO);
+    let committed = ws.edit(
+        &start,
+        "commit",
+        json!({"patch":{"commitment":"Always preserve both masters"}}),
+    );
+    let scope = "Four disjoint captures plus one rolling window. Include page rounding.";
+    for include_fact in [false, true] {
+        let mut patch = json!({"scope":scope});
+        if include_fact {
+            patch["facts"] = json!([fact("cap", 32.0, "MiB", "hard_bound")]);
+        }
+        let view=ws.call("preview",json!({"workspace_id":committed["workspace_id"],"revision":committed["revision"],"patch":patch}));
+        assert_eq!(view["decision"]["status"], "needs_review");
+        assert_eq!(view["decision"]["stale"], true);
+        assert!(view["decision"]["active_condition"].is_null());
+        assert_eq!(view["decision"]["recommendation"], "");
+    }
+    let revised = ws.edit(&committed, "decide", json!({"patch":{"scope":scope}}));
+    assert_eq!(revised["decision"]["status"], "needs_review");
+    assert_eq!(revised["decision"]["stale"], true);
+}
+
+#[test]
+fn linked_handoff_includes_only_the_inputs_used_by_its_reader() {
+    let ws = Local::new();
+    let inputs = |rev: f64| {
+        json!([fact("quota",rev,"MiB","hard_bound"),
+        {"id":"secretNote","source":"Private file","quote":"INTERNALONLY","text":format!("INTERNALONLY {rev}")}])
+    };
+    let start=ws.call("decide",json!({"operation_id":"start","patch":{"objective":"Manage the archive","facts":inputs(20.)}}));
+    let linked = ws.edit(
+        &start,
+        "decide",
+        json!({"decision_id":"report","patch":{"objective":"Confirm quota","sources":["quota"]}}),
+    );
+    let changed = ws.edit(
+        &linked,
+        "correct",
+        json!({"decision_id":"main","patch":{"facts":inputs(25.)}}),
+    );
+    for target in ["short", "explanation", "agent"] {
+        let doc = ws.call(
+            "compile",
+            json!({"workspace_id":changed["workspace_id"],"decision_id":"report","target":target}),
+        );
+        let text = doc.to_string();
+        assert!(
+            !text.contains("INTERNALONLY") && !text.contains("secretNote"),
+            "{text}"
+        );
+        assert!(text.contains("quota") && text.contains("25"), "{text}");
+    }
+}
+
+#[test]
+fn undo_restores_the_original_adoption_and_the_reader_can_trace_it() {
+    let ws = Local::new();
+    let start = ws.start(CITY);
+    let id = &start["workspace_id"];
+    let preview=ws.call("preview",json!({"workspace_id":id,"revision":1,"patch":{"facts":[fact("latency",29.,"ms","hard_bound")]}}));
+    let chosen = ws.edit(&start, "adopt", json!({"preview":preview["preview"]}));
+    let correction = ws.edit(
+        &chosen,
+        "correct",
+        json!({"patch":{"facts":[fact("latency",30.,"ms","hard_bound")]}}),
+    );
+    let inputs = || {
+        ws.call("compile",json!({"workspace_id":id,"target":"agent"}))["document"]["adopted_inputs"].clone()
+    };
+    assert_eq!(inputs(), json!([]));
+    let back = ws.edit(&correction, "undo", json!({}));
+    assert_eq!(inputs(), json!(["latency"]));
+    ws.edit(&back, "undo", json!({}));
+    assert_eq!(inputs(), json!([]));
+}
+
+#[test]
+fn concise_answers_never_promote_advice_that_contradicts_a_deterministic_verdict() {
+    let ws = Local::new();
+    let source: Value = serde_json::from_str(include_str!("../../../examples/joint.json")).unwrap();
+    let mut graph = source["graph"].clone();
+    graph["morphology_commitments"]["locked"] = json!({"Codec":"Compact"});
+    let menu = json!({"evidence":"exact_additive","units":["hours","people"],"caps":[8,1],"fixed":[1,0],"target":"hours",
+        "groups":[{"A":[6,2],"B":[7,2]}],"locked":[],"banned":[]});
+    for (key, model, claim) in [
+        ("joint", source["joint"].clone(), "cannot work"),
+        ("menu", menu, "fixed rules"),
+    ] {
+        let output=ws.call("decide",json!({"operation_id":format!("check-{key}"),"max_words":14,"graph":graph,
+            "patch":{"objective":"Choose the best option","recommendation":"Ship Compact immediately.","rationale":"It all fits.",
+            "priority":"Ensure we retain every event and lose no prior information about the original plan.",(key):model}}));
+        let answer = output["answer"].as_str().unwrap();
+        assert!(
+            answer.contains(claim)
+                && !answer.contains("Ship Compact")
+                && !answer.contains("It all fits"),
+            "{answer}"
+        );
+        assert!(answer.split_whitespace().count() <= 14);
+    }
+}
+
+#[test]
+fn joint_handoff_keeps_constraints_without_copying_surrounding_board_notes() {
+    let ws = Local::new();
+    let source: Value = serde_json::from_str(include_str!("../../../examples/joint.json")).unwrap();
+    let mut graph = source["graph"].clone();
+    graph["board_nodes"] = json!([
+        {"id":"a","text":"INTERNALONLY","kind":"idea","state":"lead"},
+        {"id":"b","text":"INTERNALONLY","kind":"idea","state":"park","detail":"INTERNALONLY"},
+        {"id":"c","text":"INTERNALONLY","kind":"idea","state":"open"}]);
+    graph["board_edges"] = json!([{"a":"a","b":"b","kind":"clash"}]);
+    graph["board_synced_sources"] = json!(["INTERNALONLY"]);
+    let start=ws.call("decide",json!({"operation_id":"start","graph":graph,"patch":{"objective":"Choose a codec","joint":source["joint"]}}));
+    let id = &start["workspace_id"];
+    let doc = ws.call("compile", json!({"workspace_id":id,"target":"agent"}));
+    assert!(!doc.to_string().contains("INTERNALONLY"));
+    let replay = &doc["document"]["replay"][0]["request"];
+    assert_eq!(replay["graph"]["board_nodes"].as_array().unwrap().len(), 2);
+    let checked = ws.call("compare", replay.clone());
+    assert_eq!(checked["result"], start["decision"]["witness"]);
+}
+
+#[test]
+fn one_edit_updates_the_evidence_and_advice_without_replacing_an_owner_choice() {
+    let ws = Local::new();
+    let start = ws.call(
+        "decide",
+        json!({"operation_id":"one-step",
+        "patch":{"objective":"Pick a version that fits","recommendation":"Use the full edition.",
+            "facts":[fact("cap",144.0,"MiB","hard_bound"),fact("size",140.0,"MiB","exact")],
+            "checks":[{"id":"fits","label":"Full edition","rule":{"kind":"compare",
+            "left":{"fact":"size"},"op":"le","right":{"fact":"cap"}}}]}}),
+    );
+    let committed = ws.edit(
+        &start,
+        "commit",
+        json!({"patch":{"commitment":"Use the full edition."}}),
+    );
+    let revised = ws.edit(
+        &committed,
+        "decide",
+        json!({"patch":{
+        "facts":[fact("cap",132.0,"MiB","hard_bound")],
+        "recommendation":"Test the smaller edition instead.","next_test":"Measure its peak."}}),
+    );
+    assert_eq!(revised["revision"], 3);
+    assert_eq!(revised["decision"]["status"], "needs_review");
+    assert_eq!(revised["decision"]["commitment"], "Use the full edition.");
+    assert_eq!(revised["decision"]["results"][0]["status"], "failed");
+    assert!(
+        revised["answer"]
+            .as_str()
+            .unwrap()
+            .contains("Test the smaller edition")
+    );
+    let preview = ws.call(
+        "preview",
+        json!({"workspace_id":start["workspace_id"],"revision":3,
+        "patch":{"facts":[{"id":"size","text":"Hypothetical edition","kind":"supplied",
+            "source":"Owner proposal","quote":"What if the edition took 131 MiB?",
+            "unit":"MiB","value":131,"quality":"exact"}]}}),
+    );
+    assert_eq!(preview["decision"]["results"][0]["status"], "met");
+    assert_eq!(
+        ws.call("get", json!({"workspace_id":start["workspace_id"]}))["decision"],
+        revised["decision"]
+    );
+    let restored = ws.edit(&revised, "undo", json!({}));
+    assert_eq!(
+        restored["decision"]["recommendation"],
+        "Use the full edition."
+    );
+    assert_eq!(restored["decision"]["results"][0]["status"], "met");
+    assert_eq!(restored["decision"]["status"], "committed");
+}
+
+#[test]
+fn a_named_root_and_archived_child_keep_their_titles_and_retry_receipts() {
+    let ws = Local::new();
+    let first = ws.call(
+        "decide",
+        json!({"operation_id":"new","decision_id":"queue","patch":{"objective":"Version one"}}),
+    );
+    let renamed = ws.edit(
+        &first,
+        "decide",
+        json!({"patch":{"objective":"Version two"}}),
+    );
+    let child = ws.edit(
+        &renamed,
+        "decide",
+        json!({"decision_id":"sizing","patch":{"objective":"Size the queue"}}),
+    );
+    let body = json!({"operation_id":"undo-child","workspace_id":first["workspace_id"],
+        "revision":child["revision"],"decision_id":"sizing"});
+    let original = ws.call("undo", body.clone());
+    let snapshot = ws.disk(&first["workspace_id"]);
+    let retry = ws.call("undo", body);
+    assert_eq!(retry["focus"], "queue");
+    assert_eq!(retry["decision"], original["decision"]);
+    assert_eq!(retry["revision"], 4);
+    assert_eq!(retry["replayed"], true);
+    assert_eq!(ws.disk(&first["workspace_id"]), snapshot);
+    assert_eq!(
+        ws.call("list", json!({}))["workspaces"][0]["goal"],
+        "Version two"
+    );
+    ws.edit(&retry, "undo", json!({}));
+    assert_eq!(
+        ws.call("list", json!({}))["workspaces"][0]["goal"],
+        "Version one"
+    );
+}

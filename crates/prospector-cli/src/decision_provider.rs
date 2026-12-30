@@ -698,7 +698,7 @@ fn mentions(text: &str, id: &str) -> bool {
 }
 
 fn validate_menu(spec: &MenuSpec, text: &str) -> Result<(), &'static str> {
-    const INCOMPLETE: &str = "Omit menu unless the new text supplies complete, exact additive integer costs, including every cap and fixed amount, in the same units and order. Quote that support verbatim.";
+    const INCOMPLETE: &str = "Omit menu unless the new text supplies complete, exact additive integer costs, including every cap and fixed amount, in the same units and order. Quote the entire input in order, including every alternative and constraint.";
     if spec.status != MenuStatus::Model
         || spec.evidence != MenuEvidence::ExactAdditive
         || spec.condition.is_some()
@@ -709,24 +709,32 @@ fn validate_menu(spec: &MenuSpec, text: &str) -> Result<(), &'static str> {
     }
     menu::compare(spec).map_err(|_| INCOMPLETE)?;
     let support = spec.support.join("\n");
+    // An excerpt cannot justify the completeness of a finite comparison.
+    // Require the entire input, in order, including any cheaper final row,
+    // exceptions and accounting instructions, before weighing a proposal.
+    if !text.split_whitespace().eq(support.split_whitespace())
+        || table::excludes_exact_addition(text)
+    {
+        return Err(INCOMPLETE);
+    }
     let positive = support.to_lowercase();
-    let input = text.to_lowercase();
-    if !positive.contains("exact")
-        || !positive.contains("additive")
+    if !mentions(&positive, "exact")
+        || !mentions(&positive, "additive")
         || [
-            "not exact",
-            "not additive",
-            "inexact",
-            "nonadditive",
-            "non-additive",
-            "p99",
-            "percentile",
-            "incomplete",
-            "estimated",
-            "approximate",
+            "some costs",
+            "some prices",
+            "some figures",
+            "only some",
+            "at most",
+            "except",
+            "without",
+            "extra cost",
+            "free option",
+            "each estimate",
+            "some options",
         ]
         .iter()
-        .any(|word| input.contains(*word))
+        .any(|word| positive.contains(*word))
         || spec.units.iter().any(|u| !support.contains(u))
     {
         return Err(INCOMPLETE);
@@ -769,18 +777,8 @@ fn validate_menu(spec: &MenuSpec, text: &str) -> Result<(), &'static str> {
     {
         return Err(INCOMPLETE);
     }
-    // Map back to original offsets so overlapping quotes cannot invent
-    // extra occurrences or cut digits out of larger amounts.
     let numbers = literals(text, true);
-    let mut available = BTreeSet::new();
-    for q in &spec.support {
-        let start = text.find(q).ok_or(INCOMPLETE)?;
-        for (i, n) in numbers.iter().enumerate() {
-            if n.start >= start && n.end <= start + q.len() {
-                available.insert(i);
-            }
-        }
-    }
+    let mut available = (0..numbers.len()).collect::<BTreeSet<_>>();
     // Every vector must have its own quoted amounts. Match option costs
     // next to the actual option name before checking the ceiling and setup.
     #[derive(Clone, Copy)]
@@ -934,7 +932,7 @@ fn validate_facts(
                 && !percentile_literal(text, fact, value)
             {
                 return Err(
-                    "Quote the complete original number (both endpoints for a range) with its own unit, including the scale. Keep spelled-out quantities qualitative. For pNN use value NN, unit %, quote pNN and quality exact for a fixed rank. Omit unsupported quantities.",
+                    "Quote the complete original number (both endpoints for a range) with its own unit, including the scale and any rate denominator. Keep spelled-out quantities qualitative. For pNN use value NN, unit %, quote pNN and quality exact for a fixed rank. Omit unsupported quantities.",
                 );
             }
             // A reported observation is evidence from the owner. Do not
@@ -1014,6 +1012,21 @@ pub(super) fn exact_scalar(raw: &str, n: f64) -> bool {
     decimal(raw).is_some_and(|original| Some(original) == decimal(&n.to_string()))
 }
 
+/// Convert a small rational only if it has a finite decimal expansion.
+/// Never round an approximate quotient or count either token separately.
+fn fraction_literal(numerator: &str, denominator: &str) -> Option<Decimal> {
+    let a = numerator.replace('−', "-").parse::<i128>().ok()?;
+    let b = denominator.parse::<i128>().ok().filter(|b| *b > 0)?;
+    let mut scaled = a;
+    for places in 0..=38 {
+        if scaled % b == 0 {
+            return decimal(&format!("{}e-{places}", scaled / b));
+        }
+        scaled = scaled.checked_mul(10)?;
+    }
+    None
+}
+
 struct Literal {
     start: usize,
     end: usize,
@@ -1086,6 +1099,32 @@ fn literals(text: &str, tuples: bool) -> Vec<Literal> {
                 i = j;
             }
         }
+        // Consume a contiguous fraction as one literal. A quantity after
+        // a symbolic slash (π/8) is not an independent observation.
+        if !tuples && b.get(i) == Some(&b'/') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            let slash = i;
+            i += 1;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if !before.is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'/'))
+                && !b
+                    .get(i)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'/'))
+                && !(b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit))
+                && let Some(value) = fraction_literal(&text[start..slash], &text[slash + 1..i])
+            {
+                result.push(Literal {
+                    start,
+                    end: i,
+                    value,
+                });
+            }
+            continue;
+        }
+        if !tuples && before == Some(b'/') && !text[..start].ends_with("+/-") {
+            continue;
+        }
         // Ignore numeric suffixes in IDs and percentiles such as A1 or p99.
         if !before.is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
             && let Some(value) = decimal(&text[start..i])
@@ -1127,11 +1166,122 @@ fn after_unit<'a>(suffix: &'a str, units: &[&str]) -> Option<&'a str> {
         .trim_start()
         .trim_start_matches([']', ')', '-', '‑'])
         .trim_start();
+    // A clock qualifier does not change the scale. Keep the original
+    // qualifier in the quote so a reader can distinguish the clocks.
+    let suffix = [
+        "in-game ",
+        "in‑game ",
+        "simulated ",
+        "wall-clock ",
+        "wall‑clock ",
+        "real-time ",
+    ]
+    .iter()
+    .find_map(|prefix| suffix.strip_prefix(prefix))
+    .unwrap_or(suffix);
     units.iter().find_map(|unit| {
         suffix
             .strip_prefix(unit)
             .filter(|tail| !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
     })
+}
+
+fn after_atom<'a>(suffix: &'a str, atom: &str) -> Option<&'a str> {
+    let units = unit_spellings(atom);
+    if units.is_empty() {
+        let single = atom
+            .strip_suffix('s')
+            .filter(|s| s.len() > 1)
+            .unwrap_or(atom);
+        after_unit(suffix, &[atom, single])
+    } else {
+        after_unit(suffix, units)
+    }
+}
+
+fn per(rest: &str) -> Option<&str> {
+    let rest = rest.trim_start();
+    rest.strip_prefix('/').or_else(|| rest.strip_prefix("per "))
+}
+
+/// A rate can count any kind of event. Consume only a short noun phrase
+/// immediately before the denominator. Never skip a number, punctuation or
+/// a measured unit to turn (for example) a byte rate into a count rate.
+fn count_label<'a>(suffix: &'a str, top: &str) -> Option<&'a str> {
+    let mut rest = suffix.trim_start();
+    let mut last = None;
+    for _ in 0..=4 {
+        if per(rest).is_some() {
+            return (top == "1"
+                || last == Some(top)
+                || last.is_some_and(|s| top.strip_suffix('s') == Some(s)))
+            .then_some(rest);
+        }
+        let end = rest.find(|c: char| !c.is_alphabetic() && !matches!(c, '-' | '‑'))?;
+        let word = &rest[..end];
+        if word.is_empty()
+            || !unit_spellings(word).is_empty()
+            || matches!(
+                word,
+                "MB" | "GB"
+                    | "KB"
+                    | "TB"
+                    | "Kibit"
+                    | "kbit"
+                    | "bit"
+                    | "bits"
+                    | "and"
+                    | "or"
+                    | "to"
+                    | "through"
+            )
+        {
+            return None;
+        }
+        last = Some(word);
+        rest = rest[end..].trim_start();
+    }
+    None
+}
+
+/// Match the whole rate against the original message. The quote must span
+/// through the denominator, even when the provider ended it after "bytes".
+fn reported_unit<'a>(suffix: &'a str, unit: &str) -> Option<&'a str> {
+    if let Some((top, bottom)) = unit.split_once('/') {
+        if bottom.is_empty() || bottom.contains('/') {
+            return None;
+        }
+        let rest = if top == "1" || unit_spellings(top).is_empty() {
+            count_label(suffix, top)?
+        } else {
+            after_atom(suffix, top)?
+        };
+        let tail = if let Some(denominator) = per(rest) {
+            after_atom(denominator, bottom)?
+        } else if unit_spellings(bottom).is_empty() {
+            after_unit(rest, &["each"])?
+        } else {
+            return None;
+        };
+        return per(tail).is_none().then_some(tail);
+    }
+    let units = unit_spellings(unit);
+    if units.is_empty() {
+        return Some(suffix);
+    }
+    let tail = after_unit(suffix, units)?;
+    if let Some(denominator) = per(tail) {
+        // A record size may be written "48 bytes per event", but a
+        // throughput is not a record size, even if the quote was cropped.
+        if tail.trim_start().starts_with('/')
+            || ["s", "ms", "us", "ns", "min", "h", "d"]
+                .iter()
+                .any(|u| after_atom(denominator, u).is_some())
+        {
+            return None;
+        }
+    }
+    Some(tail)
 }
 
 fn reported_numbers(
@@ -1142,7 +1292,6 @@ fn reported_numbers(
     high: Option<f64>,
     unit: &str,
 ) -> bool {
-    let units = unit_spellings(unit);
     let Some(lo) = decimal(&low.to_string()) else {
         return false;
     };
@@ -1152,17 +1301,13 @@ fn reported_numbers(
         let end = numbers.partition_point(|n| n.end <= start + quote.len());
         let span = numbers.get(first..end).unwrap_or_default();
         let matches_unit = |n: &Literal| {
-            units.is_empty()
-                || after_unit(&text[n.end..start + quote.len()], units).is_some_and(|rest| {
-                    !rest.is_empty()
-                        || !text[start + quote.len()..]
-                            .starts_with(|c: char| c.is_alphanumeric() || c == '_')
-                })
+            reported_unit(&text[n.end..], unit)
+                .is_some_and(|rest| text.len() - rest.len() <= start + quote.len())
         };
         if let Some(upper) = &hi {
             return span.windows(2).any(|pair| {
                 let separator = &text[pair[0].end..pair[1].start];
-                let separator = after_unit(separator, units).unwrap_or(separator).trim();
+                let separator = reported_unit(separator, unit).unwrap_or(separator).trim();
                 pair[0].value == lo
                     && pair[1].value == *upper
                     && matches_unit(&pair[1])
@@ -1186,7 +1331,7 @@ fn reported_numbers(
             let pos = first + offset;
             let range = |a: &Literal, b: &Literal| {
                 let middle = &text[a.end..b.start];
-                match after_unit(middle, units).unwrap_or(middle).trim() {
+                match reported_unit(middle, unit).unwrap_or(middle).trim() {
                     "-" | "−" | "–" | "—" | ".." | "..." | "…" | "±" | "+/-" => true,
                     "," => {
                         text[..a.start].trim_end().ends_with('[')

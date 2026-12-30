@@ -3,6 +3,64 @@
 use super::{Fact, Intent, Patch, Request, Session};
 use prospector_core::decisions::Kind;
 
+fn direct_comparison(line: &str) -> bool {
+    let Some((left, right)) = line.split_once(" matters more than ") else {
+        return false;
+    };
+    let left = left
+        .strip_prefix("for me, ")
+        .or_else(|| left.strip_prefix("to me, "))
+        .unwrap_or(left);
+    // Keep only a short, unattributed comparison on the local fast path.
+    !left.is_empty()
+        && !right.is_empty()
+        && !right.contains(" matters more than ")
+        && !left.contains([',', '—', '–', '('])
+        && !right.contains([',', '—', '–', '('])
+        && ![
+            "my ",
+            "our ",
+            "according ",
+            "he ",
+            "she ",
+            "they ",
+            "your ",
+            "the team ",
+            "the board ",
+        ]
+        .iter()
+        .any(|prefix| left.starts_with(prefix))
+        && left.split_whitespace().count() <= 6
+        && right.split_whitespace().count() <= 6
+        && !line.split_whitespace().any(|w| {
+            matches!(
+                w,
+                "says"
+                    | "think"
+                    | "thinks"
+                    | "thought"
+                    | "claims"
+                    | "believes"
+                    | "believed"
+                    | "suggests"
+                    | "suggested"
+                    | "felt"
+                    | "feels"
+                    | "told"
+                    | "argues"
+                    | "wrote"
+                    | "insists"
+                    | "wants"
+                    | "agrees"
+                    | "wonders"
+                    | "that"
+                    | "whether"
+                    | "their"
+                    | "according"
+            )
+        })
+}
+
 pub(super) fn route(req: &mut Request, state: &Session, id: &str) -> Option<String> {
     if req.action != "decide" || req.patch.is_some() {
         return None;
@@ -50,7 +108,12 @@ pub(super) fn route(req: &mut Request, state: &Session, id: &str) -> Option<Stri
     .find(|prefix| line.starts_with(prefix));
     let priority = line.starts_with("prioritize ") || line.contains(" matters more than ");
     if !what_if && (commitment.is_some() || priority) {
-        let ambiguous = line.contains(['?', '\n', ';', '“', '”', '"'])
+        // A bare comparison can state the owner's priority. Quoted,
+        // attributed or conditional preferences need the owner's own answer.
+        let indirect = priority && !line.starts_with("prioritize ") && !direct_comparison(line);
+        let ambiguous = indirect
+            || line.contains(['?', '\n', '\r', ';', '“', '”', '"', ':', '‘', '’', '`'])
+            || line.strip_prefix("let's ").unwrap_or(line).contains('\'')
             || [
                 ". ",
                 "n't ",
@@ -85,6 +148,27 @@ pub(super) fn route(req: &mut Request, state: &Session, id: &str) -> Option<Stri
                         | "never"
                         | "not"
                         | "unsure"
+                        | "once"
+                        | "after"
+                        | "before"
+                        | "until"
+                        | "when"
+                        | "pending"
+                        | "subject"
+                        | "awaiting"
+                        | "providing"
+                        | "depending"
+                        | "contingent"
+                        | "conditional"
+                        | "requires"
+                        | "approval"
+                        | "approves"
+                        | "approved"
+                        | "without"
+                        | "hypothetically"
+                        | "imagine"
+                        | "except"
+                        | "otherwise"
                 )
             });
         if ambiguous {
@@ -121,15 +205,28 @@ pub(super) fn route(req: &mut Request, state: &Session, id: &str) -> Option<Stri
         .facts()
         .filter(|f| !f.withdrawn && current.sources.contains(&f.id))
         .collect::<Vec<_>>();
-    if let Some(key) = line.strip_prefix("withdraw ")
-        && let Some(f) = active.iter().find(|f| f.id == key)
-    {
-        req.action = "withdraw".into();
-        req.patch = Some(Patch {
-            withdraw: vec![f.id.clone()],
-            ..Default::default()
-        });
-        return None;
+    if lower.starts_with("withdraw ") {
+        let key = text["withdraw ".len()..].trim();
+        if !key.contains(char::is_whitespace) {
+            // IDs are case sensitive and a final dot may be part of one.
+            let unpunctuated = key.strip_suffix(['.', '!']).unwrap_or(key);
+            let matching = active
+                .iter()
+                .filter(|f| f.id == key || f.id == unpunctuated)
+                .collect::<Vec<_>>();
+            let [f] = matching.as_slice() else {
+                return Some(
+                    "Which source should I withdraw? Use its exact ID or select it under Sources."
+                        .into(),
+                );
+            };
+            req.action = "withdraw".into();
+            req.patch = Some(Patch {
+                withdraw: vec![f.id.clone()],
+                ..Default::default()
+            });
+            return None;
+        }
     }
     if matches!(
         line,
@@ -168,17 +265,25 @@ pub(super) fn route(req: &mut Request, state: &Session, id: &str) -> Option<Stri
     let raw = words.pop()?;
     let value = raw.parse::<f64>().ok().filter(|n| n.is_finite())?;
     let prefix = words.join(" ");
+    let raw_words: Vec<_> = text.split_whitespace().collect();
+    let named_key = match words.as_slice() {
+        [_, verb] if matches!(*verb, "is" | "=") => Some(raw_words[0]),
+        ["the", _, verb] if matches!(*verb, "is" | "=") => Some(raw_words[1]),
+        ["what", "if", _, verb] if matches!(*verb, "is" | "=") => Some(raw_words[2]),
+        _ => None,
+    };
     let named = active
         .iter()
-        .filter(|f| {
-            [" is", " ="].iter().any(|verb| {
-                prefix == format!("{}{verb}", f.id.to_lowercase())
-                    || prefix == format!("the {}{verb}", f.id.to_lowercase())
-                    || prefix == format!("what if {}{verb}", f.id.to_lowercase())
-            })
-        })
+        .filter(|f| Some(f.id.as_str()) == named_key)
         .copied()
         .collect::<Vec<_>>();
+    if named.is_empty()
+        && named_key.is_some_and(|key| active.iter().any(|f| f.id.eq_ignore_ascii_case(key)))
+    {
+        return Some(
+            "Which source should I update? Use its exact ID or select it under Sources.".into(),
+        );
+    }
     let candidate = if let [f] = named.as_slice() {
         *f
     } else if matches!(

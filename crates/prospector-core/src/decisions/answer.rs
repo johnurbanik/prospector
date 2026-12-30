@@ -73,10 +73,23 @@ impl Decision {
         self.results
             .iter()
             .any(|r| r.evaluation.status != Verdict::Met)
+            || self
+                .witness
+                .as_ref()
+                .is_some_and(|r| r.status != JointStatus::AlreadyFeasible)
+            || self.comparison.as_ref().is_some_and(|r| {
+                !matches!(r.outcome, crate::menu::MenuOutcome::Exact { best: Some(_) })
+            })
     }
 
     fn guidance(&self) -> Option<String> {
-        if self.stale || self.recommendation.trim().is_empty() {
+        // A finite comparison or joint proof supplies its own verdict. Never
+        // let an unverified suggestion contradict it or consume its word budget.
+        if self.stale
+            || self.comparison.is_some()
+            || self.witness.is_some()
+            || self.recommendation.trim().is_empty()
+        {
             return None;
         }
         if self.active_condition.is_some() || !self.has_open_checks() {
@@ -104,12 +117,16 @@ impl Decision {
             JointClaim::Optimistic => "Using optimistic lower bounds only",
         };
         let Some(w) = &r.witness else {
+            let assumptions = match r.claim {
+                JointClaim::Robust => "using the modeled upper bounds",
+                JointClaim::Optimistic => "even using optimistic lower bounds",
+            };
             return Some(format!(
-                "{qualifier}, {}. {}",
+                "{} {assumptions}. {}",
                 if r.status == JointStatus::Impossible {
-                    "a change to this limit alone cannot work"
+                    "Changing this limit alone cannot work"
                 } else {
-                    "this check is unsupported"
+                    "This check is unsupported"
                 },
                 r.reasons.join(" ")
             ));
@@ -148,15 +165,17 @@ impl Decision {
                     })
                     .unwrap_or_default();
                 format!(
-                    " The first sufficient {} limit is {a} {unit}. {b} {unit} fails.{alone}",
+                    "{} needs {a} {unit} on this grid. {b} {unit} fails.{alone} ",
                     r.border_id
                 )
             }
             _ => String::new(),
         };
-        Some(format!(
-            "{qualifier}, {assignment} fits the checked limits. {totals}.{boundary}"
-        ))
+        Some(if boundary.is_empty() {
+            format!("{qualifier}, {assignment} fits the checked limits. {totals}.")
+        } else {
+            format!("{qualifier}, {boundary}{assignment} meets the revised limits. {totals}.")
+        })
     }
 }
 
@@ -275,7 +294,8 @@ impl History {
         }
         if let Some(change) = changed {
             for id in change {
-                if let Some(f) = current.fact(id)
+                if proposed.sources.contains(id)
+                    && let Some(f) = current.fact(id)
                     && !f.withdrawn
                 {
                     let value = if let Some(n) = f.value {
@@ -324,7 +344,12 @@ impl History {
             parts.push(format!("Next check — {}", proposed.next_test))
         }
         parts.extend(remaining);
-        if !proposed.stale && !proposed.has_open_checks() && !proposed.rationale.is_empty() {
+        if !proposed.stale
+            && proposed.witness.is_none()
+            && proposed.comparison.is_none()
+            && !proposed.has_open_checks()
+            && !proposed.rationale.is_empty()
+        {
             parts.push(proposed.rationale.clone());
         }
         Ok(fit(parts, None, limit))
@@ -349,6 +374,9 @@ impl History {
         let mut diffs = Vec::new();
         if let Some(change) = latest.filter(|c| c.revision > 1) {
             for key in &change.facts {
+                if !d.sources.contains(key) {
+                    continue;
+                }
                 let Some(v) = self.evidence.get(key) else {
                     continue;
                 };
@@ -372,14 +400,14 @@ impl History {
                 }
             }
         }
-        if !d.priority.trim().is_empty() {
-            parts.push(format!("Priority — {}", d.priority))
-        }
         if let Some(r) = &d.comparison {
-            parts.push(r.summary.clone())
+            parts.insert(0, r.summary.clone())
         }
         if let Some(summary) = d.joint_summary() {
-            parts.push(summary)
+            parts.insert(0, summary)
+        }
+        if !d.priority.trim().is_empty() {
+            parts.push(format!("Priority — {}", d.priority))
         }
         let unproven = d.has_open_checks();
         if let Some(guidance) = d.guidance() {
@@ -429,14 +457,17 @@ impl History {
                         parts.push(format!("{} — {effect}", o.label))
                     }
                 }
-            } else if !d.stale && (a.kind != ActionKind::Recommend || !unproven) {
+            } else if !d.stale
+                && (a.kind != ActionKind::Recommend
+                    || (!unproven && d.witness.is_none() && d.comparison.is_none()))
+            {
                 parts.push(a.text.clone());
             }
             if d.selection.assessment.is_some() {
                 parts.push(d.selection.reason.clone())
             }
         }
-        if !unproven && !d.stale {
+        if !unproven && !d.stale && d.witness.is_none() && d.comparison.is_none() {
             parts.push(d.rationale.clone());
         }
         if !d.scope.is_empty() {
