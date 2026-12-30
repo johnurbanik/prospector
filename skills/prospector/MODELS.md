@@ -35,3 +35,11 @@ Only submit an experiment within current permissions. The queue starts empty. Ea
 Include a claim only for a prediction worth revisiting. For example, use `"claims":[{"id":"launch","text":"The simulation will start.","checks":["fits"],"reverse_if":"scratch allocation fails"}]` in a patch. Link at least one check, fact (`facts`) or prerequisite claim (`depends_on`) by ID. Inspect the current decision first and preserve other claims when replacing this list.
 
 When the owner reports a result, use a separate `decide` with only `{"outcome":{"claim_id":"launch","verdict":"contradicted","text":"Scratch allocation failed."}}` in the patch. Use confirmed, contradicted or inconclusive. Never infer an observation from a prediction. Explain which conclusions still hold and what needs another test.
+
+## Make a branch actionable
+
+For an owner fork, supply `patch.owners` and `patch.reasoning.candidates` together. The candidate must refer to the matching open owner ID. Keep an action that works in both branches separate from the choice.
+
+```json
+{"owners":[{"id":"publish","status":"open","consequential":true,"question":"Who can release the draft?"}],"reasoning":{"candidates":[{"id":"release","kind":"ask","owner":"publish","text":"Who can release the draft?","reason":"The answer changes publication rights.","outcomes":[{"label":"editor","consequence":"Hold the draft for editor review."},{"label":"author","consequence":"Let the author release the draft."}]}]}}
+```

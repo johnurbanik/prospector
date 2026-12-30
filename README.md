@@ -40,6 +40,8 @@ prospector decide --workspace ID "Undo that change."
 
 See the [decision guide](docs/DECISIONS.md) for an offline walkthrough, host installation, privacy controls and handoffs. The [shared skill](skills/prospector/SKILL.md) lets your current assistant conduct the conversation and call the same Rust checks. Active experiments are optional and off by default.
 
+In a dedicated Pi chat, [enable background conversation notes](integrations/pi/README.md) with `pi -e ./integrations/pi/index.ts`. Ordinary advice can appear before the local note is saved. Use `/prospector-status` to check the last confirmed revision. Explicit decisions, corrections and checks still wait for confirmation. See the [component study](benchmarks/grill_me_eval/v4/COMPONENTS.md) for measured costs and limitations.
+
 ## What gets checked
 
 - [Arithmetic and thresholds](docs/CALCULATIONS.md) keep source quantities, units and coverage visible.

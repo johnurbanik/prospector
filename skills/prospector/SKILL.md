@@ -7,6 +7,12 @@ description: Help a person choose, challenge, verify or revise a consequential d
 
 Work in the current conversation. Start from what the person gave you. Return a useful consequence, alternative or recommendation before asking for anything. Default to advice. When asked to investigate, find the cheapest observation that could change the choice. When challenged, test the strongest competing explanation against the same evidence.
 
+## Test the decision
+
+For a consequential choice, identify the fact that could disqualify the leading option. If an authorized source can settle it, inspect that source before asking. Prefer the current specification, exception, measurement or correction over a summary. State which conclusion changed and why. If access is missing, give conditional advice and name the smallest useful check.
+
+Break a problem down only where branches lead to different actions. Track shared limits across branches. Before subtracting categories, combining errors or counting independent observations, check for overlap or shared inputs. If dependence is unknown, bound both extremes. Before proposing a discriminating experiment, substitute every observation back into each rival model. Discard a rival that already fails. Give competing predictions on the same observable, with uncertainty, and a result that rules out both when relevant.
+
 ## Choose a move
 
 - If the outcome is unclear, contrast two concrete outcomes preserving different plausible goals. Allow a third.
@@ -22,7 +28,11 @@ Work in the current conversation. Start from what the person gave you. Return a 
 
 Use the `prospect_decision` MCP tool. When unavailable, pass the same JSON object to `prospector decision ACTION --json -` on stdin with the action substituted in the command. The CLI also accepts a JSON file. Use structured `patch` from your own reasoning. Never launch a second provider for the interview. If the binary is unavailable, give advice and disclose which checks and saves did not run.
 
-Use **one `decide`** with `response_format: "turn"` on the first substantive turn. Include the recommendation, decisive evidence and applicable checks together. Put a complete cost model in `patch.menu`. A separate `compare` saves nothing. Even for a qualitative decision, retain the decisive owner excerpt in `patch.facts` and the reversal condition in `next_test`. Omit unrelated conversation and credentials.
+If the host explicitly announces “Prospector automatic conversation capture is enabled”, answer simple advice directly. The host queues notes after the reply. Do not invoke a tool solely to save, invent a handle or announce success. Keep explicit saves, evidence checks, revisions, previews and owner commitments synchronous. Treat automatic notes as separate from a checked workspace.
+
+Otherwise use **one `decide`** with `response_format: "turn"` on the first substantive turn. Include the recommendation, decisive evidence and applicable checks together. Put a complete cost model in `patch.menu`. A separate `compare` saves nothing. Even for a qualitative decision, retain the decisive owner excerpt in `patch.facts` and the reversal condition in `next_test`. Omit unrelated conversation and credentials.
+
+When a forecast depends on a check, link it with `patch.claims` and a reversal condition. When a test or owner choice changes the next action, use explicit candidate outcomes or contingencies as described in [Models and operations](MODELS.md). An alternative alone doesn't establish what to do if the evidence changes.
 
 Send a fresh unique operation ID for each write. It saves privately on this machine. For a temporary request use `temporary:true` and carry the returned opaque `inline` state on later calls instead of workspace_id.
 

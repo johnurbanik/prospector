@@ -313,8 +313,51 @@ pub(crate) fn dispatch(mut body: Value) -> Result<Value> {
     }
 }
 
+#[test]
+fn malformed_models_get_specific_repairs_without_coercion() {
+    let fact = json!({"kind":"hard_bound","value":10});
+    for input in [
+        json!({"action":"compare","facts":[fact]}),
+        json!({"action":"decide","patch":{"facts":[fact]}}),
+    ] {
+        let e = dispatch(input).unwrap_err();
+        assert!(e.0["error"].as_str().unwrap().contains("in quality"));
+    }
+    let menu = json!({"banned":["raw32"]});
+    let e = dispatch(json!({"action":"decide","patch":{"menu":menu}})).unwrap_err();
+    assert!(
+        e.0["error"]
+            .as_str()
+            .unwrap()
+            .contains("/patch/menu/banned/0")
+    );
+}
+
 fn execute(body: Value) -> Result<Value> {
-    let mut req: Request = serde_json::from_value(body.clone())?;
+    let mut req: Request = serde_json::from_value(body.clone()).map_err(|err| {
+        // Give the caller a repair it can apply without dropping the checks.
+        // Never guess provenance or silently reinterpret an exclusion.
+        for prefix in ["", "/patch"] {
+            if let Some(facts) = body.pointer(&format!("{prefix}/facts")).and_then(Value::as_array) {
+                for (i, fact) in facts.iter().enumerate() {
+                    if matches!(fact["kind"].as_str(), Some("hard_bound" | "exact" | "estimate" | "point" | "sample")) {
+                        return Error::from(format!(
+                            "{prefix}/facts/{i}/kind describes provenance. Put {} in quality. Choose kind supplied, observed, assumption, unresolved or derived. Keep the original evidence and checks.",
+                            fact["kind"]
+                        ));
+                    }
+                }
+            }
+            if let Some(banned) = body.pointer(&format!("{prefix}/menu/banned")).and_then(Value::as_array)
+                && let Some(i) = banned.iter().position(Value::is_string)
+            {
+                return Error::from(format!(
+                    "{prefix}/menu/banned/{i} must be a pair of incompatible option IDs. For a single inadmissible option, omit it from its group and explain the exclusion. Preserve all independent checks."
+                ));
+            }
+        }
+        Error::from(err)
+    })?;
     if req.version.is_some_and(|v| v != 1) {
         return Err(StoreError::UnsupportedVersion.into());
     }
