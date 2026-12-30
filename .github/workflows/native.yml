@@ -1,0 +1,110 @@
+name: Native decision checks
+
+on:
+  push:
+    branches: [main, 'v4-*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: '1'
+  RUST_BACKTRACE: '1'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  native:
+    name: Verify ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-2025
+          - ubuntu-22.04
+          - ubuntu-22.04-arm
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-15
+          - macos-15-intel
+          - macos-26
+          - macos-26-intel
+        include:
+          - os: ubuntu-24.04
+            browsers: chromium firefox
+          - os: macos-15
+            browsers: webkit
+          - os: windows-2025
+            browsers: chromium
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Confirm native target
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc -vV
+          python scripts/ci/native.py target "${{ matrix.os }}"
+      - run: cargo test --locked --no-fail-fast
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked --release -p prospector-cli
+      - name: Exercise the release executable and schemas
+        run: |
+          python -m pip install jsonschema==4.25.1
+          python -m unittest discover -s benchmarks/grill_me_eval/v3
+          python benchmarks/grill_me_eval/v3/check_binary.py "$BINARY" --schemas
+          python scripts/ci/native.py export "${{ matrix.os }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: city-${{ matrix.os }}
+          path: transfer/*.prospect
+          if-no-files-found: error
+          retention-days: 7
+      - name: Studio in native browsers
+        if: matrix.browsers
+        env:
+          BROWSERS: ${{ matrix.browsers }}
+        run: |
+          python -m pip install playwright==1.58.0
+          python -m playwright install --with-deps $BROWSERS
+          python scripts/ci/studio.py $BROWSERS
+
+  transfer:
+    name: Import all platforms on ${{ matrix.os }}
+    needs: native
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: city-*
+          path: transfer
+          merge-multiple: true
+      # Only exchange data. Build the reader locally from the same commit.
+      - run: cargo +stable build --locked -p prospector-cli
+      - run: python scripts/ci/native.py import
