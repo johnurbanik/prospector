@@ -114,14 +114,36 @@ pub(crate) fn compact(reply: &mut Value) {
             }
         }
     }
-    if let Some(sources) = fields
+    let sources = fields
         .get("decision")
         .and_then(|d| d.get("sources"))
         .and_then(Value::as_array)
         .cloned()
-        && let Some(facts) = fields.get_mut("facts").and_then(Value::as_array_mut)
-    {
+        .unwrap_or_default();
+    if let Some(facts) = fields.get_mut("facts").and_then(Value::as_array_mut) {
         facts.retain(|f| sources.contains(&f["id"]));
+    }
+    // The previous edit and the next undo can describe other decisions or
+    // several unrelated facts in the same revision. Keep only operation
+    // metadata. The compact answer already explains the focused changes.
+    let trim_change = |change: &mut Value| {
+        if let Some(c) = change.as_object_mut() {
+            c.retain(|name, _| {
+                matches!(
+                    name.as_str(),
+                    "revision" | "kind" | "reverses" | "decision_id" | "affected" | "facts"
+                )
+            });
+            if let Some(facts) = c.get_mut("facts").and_then(Value::as_array_mut) {
+                facts.retain(|key| sources.contains(key));
+            }
+        }
+    };
+    if let Some(changes) = fields.get_mut("changes").and_then(Value::as_array_mut) {
+        changes.iter_mut().for_each(trim_change);
+    }
+    if let Some(change) = fields.get_mut("undo") {
+        trim_change(change);
     }
     let focus = fields
         .get("focus")
@@ -168,7 +190,7 @@ pub(crate) fn tool() -> Value {
                 "intent":{"type":"string","enum":["advise","challenge","investigate"]},
                 "temporary":{"type":"boolean"},
                 "inline":{"type":"object","description":"Unmodified inline state of a temporary workspace."},
-                "patch":{"type":"object","description":"Optional fields objective, priority (owner words), recommendation, rationale, scope, next_test, depends_on, sources, facts [{id,text,kind,quote,source,scope,value,upper,unit,quality}], withdraw [ids], owners, reasoning, checks [{id,label,rule}], primary_check (ID to show first), contingencies, menu or joint. Each expression has just one key, e.g. {add:[{fact:'a'},{fact:'b'}]}. Put units on facts. For commit use commitment alone. Reuse each fact ID on correction."},
+                "patch":{"type":"object","description":"Optional fields objective, priority (owner words), recommendation, rationale, scope, next_test, depends_on, sources, facts [{id,text,kind,quote,source,scope,value,upper,unit,quality}], withdraw [ids], owners, reasoning, checks [{id,label,rule}], primary_check (ID to show first), contingencies, menu or joint. Each expression has just one key, e.g. {add:[{fact:'a'},{fact:'b'}]}. Supplied and observed facts require id, text, quote and source. Include unit with value. In preview use supplied for an explicitly proposed value. Reuse the fact ID on correction. Use decide to update facts and advice together. For correct use facts alone. For commit use commitment alone."},
                 "text":{"type":"string","description":"Brief objective if not in patch. Omit transcripts."},
                 "preview":{"type":"object","description":"The returned preview including its base revision. Adopt it unchanged."},
                 "board":{"type":"object","description":"Complete nodes and edges from canvas. Only positions, manual cards and the focused objective are editable."},
@@ -206,7 +228,8 @@ fn host_get_only_returns_relevant_current_evidence_and_omits_execution_logs() {
         "decisions":[{"id":"a","objective":"Goal","rationale":"prior proposal"}],
         "facts":[{"id":"ignored"},{"id":"wanted"}],
         "versions":[{"old":"proposal"}],"evidence":{"versions":[1]},
-        "changes":[{"revision":1},{"revision":2}],
+        "changes":[{"revision":1},{"revision":2,"summary":"private choice"}],
+        "undo":{"revision":2,"summary":"private choice","facts":["ignored","wanted"]},
         "experiments":{"settings":{"root":"private","enabled":true,"require_approval":false},
             "jobs":[{"status":"succeeded","settings":{"root":"private"},"result":log,
                        "late_result":log,"assumptions":"sensitive","attempt":"token","review_id":"key"},
@@ -229,6 +252,7 @@ fn host_get_only_returns_relevant_current_evidence_and_omits_execution_logs() {
     assert!(full["experiments"]["jobs"][0].get("late_result").is_none());
     assert_eq!(full["experiments"]["jobs"][1], json!({"status":"stale"}));
     assert_eq!(full["changes"], json!([{"revision":2}]));
+    assert_eq!(full["undo"], json!({"revision":2,"facts":["wanted"]}));
     for k in ["versions", "evidence"] {
         assert!(full.get(k).is_none());
     }

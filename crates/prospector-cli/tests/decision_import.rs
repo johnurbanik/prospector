@@ -79,6 +79,16 @@ impl Local {
             .take()
     }
 
+    fn rejects(&self, document: &Value) {
+        let reply = self.run(
+            "import",
+            json!({"operation_id":"invalid","legacy":document}),
+            false,
+        );
+        assert_eq!(reply["code"], "invalid");
+        assert_eq!(self.call("list", json!({}))["workspaces"], json!([]));
+    }
+
     fn stored(&self, state: &Value) -> Value {
         let path = self
             .0
@@ -122,6 +132,169 @@ fn selected<'a>(state: &'a Value, id: &str) -> &'a Value {
         .iter()
         .find(|d| d["id"] == id)
         .unwrap()
+}
+
+fn audio(local: &Local) -> Value {
+    let body =
+        serde_json::from_str(include_str!("../../../examples/decisions/audio.json")).unwrap();
+    local.call("decide", body)
+}
+
+#[test]
+fn undo_must_restore_the_original_decision_even_when_the_change_label_is_forged() {
+    let source = Local::new();
+    let target = Local::new();
+    let first = audio(&source);
+    let changed = source.edit(
+        &first,
+        "prioritize",
+        json!({"patch":{"priority":"Lower latency"}}),
+    );
+    let restored = source.edit(&changed, "undo", json!({}));
+    let mut doc = source.document(&restored);
+    let mut forged = doc.clone();
+    forged["history"]["decisions"]["main"][2]["commitment"] = json!("Ship immediately");
+    forged["history"]["decisions"]["main"][2]["status"] = json!("committed");
+    target.rejects(&forged);
+    // A real commit changes only the owner's commitment. A relabeled undo
+    // also rolls back the priority, even if its summary matches a commit.
+    let change = &mut forged["history"]["changes"][2];
+    change["kind"] = json!("commit");
+    change["summary"] = json!("Owner committed to Ship immediately.");
+    change.as_object_mut().unwrap().remove("reverses");
+    target.rejects(&forged);
+    let mut forged = doc.clone();
+    forged["history"]["decisions"]["main"][2]["next_test"] = json!("Skip checking");
+    target.rejects(&forged);
+    // Cached evaluations and selections have no authority either way.
+    doc["history"]["decisions"]["main"][2]["results"] = json!([{"status":"failed"}]);
+    doc["history"]["decisions"]["main"][2]["active_condition"] = json!(999);
+    let received = target.call("import", json!({"operation_id":"undo-copy","legacy":doc}));
+    assert_eq!(received["decision"], restored["decision"]);
+}
+
+#[test]
+fn undo_replays_restored_facts_new_fact_withdrawals_and_archived_decisions() {
+    let source = Local::new();
+    let target = Local::new();
+    let first = audio(&source);
+    let changed = source.edit(
+        &first,
+        "correct",
+        json!({"patch":{"facts":[
+        {"id":"cap","text":"New cap","value":32,"unit":"MiB","quality":"hard_bound",
+         "source":"Revised spec","quote":"32 MiB"}]}}),
+    );
+    let restored = source.edit(&changed, "undo", json!({}));
+    let child = source.edit(
+        &restored,
+        "decide",
+        json!({"decision_id":"team","patch":{
+            "objective":"Choose a review team","depends_on":["main"],
+            "facts":[{"id":"staff","kind":"assumption","text":"A reviewer is available"}]
+        }}),
+    );
+    let archived = source.edit(&child, "undo", json!({}));
+    let doc = source.document(&archived);
+    for (path, value) in [
+        ("/history/evidence/cap/2/value", json!(99)),
+        ("/history/evidence/cap/2/source", json!("Other source")),
+        ("/history/evidence/staff/1/withdrawn", json!(false)),
+        ("/history/decisions/team/1/archived", json!(false)),
+    ] {
+        let mut forged = doc.clone();
+        *forged.pointer_mut(path).unwrap() = value;
+        target.rejects(&forged);
+    }
+    let received = target.call(
+        "import",
+        json!({"operation_id":"archive-copy","legacy":doc}),
+    );
+    assert_eq!(received["revision"], 5);
+    assert_eq!(target.document(&received), doc);
+}
+
+#[test]
+fn legacy_authority_comes_from_the_graph_and_explicit_commits_match_their_transition() {
+    let source = Local::new();
+    let target = Local::new();
+    let baseline = source.call("import", json!({"operation_id":"old","legacy":graph()}));
+    let doc = source.document(&baseline);
+    for (id, choice) in [
+        ("main", "Ship now"),
+        ("cache", "remote"),
+        ("format", "zip"),
+        ("theme", "green"),
+    ] {
+        let mut forged = doc.clone();
+        let decision = &mut forged["history"]["decisions"][id][0];
+        decision["status"] = json!("committed");
+        decision["commitment"] = json!(choice);
+        target.rejects(&forged);
+    }
+    let mut relabeled = doc.clone();
+    relabeled["history"]["changes"][0]["kind"] = json!("decide");
+    target.rejects(&relabeled);
+
+    // An explicit choice can bind a tentative option but cannot replace a
+    // preexisting lock, introduce a new option or alter the imported baseline.
+    let before = source.stored(&baseline);
+    for (id, bad) in [("theme", "mauve"), ("cache", "remote"), ("format", "zip")] {
+        let rejected = source.run(
+            "commit",
+            json!({
+                "workspace_id":baseline["workspace_id"],"revision":baseline["revision"],
+                "operation_id":format!("block-{id}"),"decision_id":id,"patch":{"commitment":bad}
+            }),
+            false,
+        );
+        assert_eq!(rejected["code"], "invalid");
+        assert_eq!(source.stored(&baseline), before);
+    }
+    let chosen = source.edit(
+        &baseline,
+        "commit",
+        json!({
+            "decision_id":"theme","patch":{"commitment":"green"}
+        }),
+    );
+    let doc = source.document(&chosen);
+    assert_eq!(
+        doc["graph"]["modules"][0]["decisions"][1]["selected"],
+        "green"
+    );
+    assert_eq!(
+        doc["graph"]["modules"][0]["decisions"][1]["status"],
+        "locked"
+    );
+    assert_eq!(chosen["decision"]["recommendation"], "");
+    let mut without_history = doc.clone();
+    without_history["history"]["changes"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("choice");
+    target.rejects(&without_history);
+    let mut forged = doc.clone();
+    forged["history"]["changes"][1]["kind"] = json!("import");
+    target.rejects(&forged);
+    let mut forged = doc.clone();
+    forged["history"]["decisions"]["theme"][1]["commitment"] = json!("blue");
+    target.rejects(&forged);
+    let received = target.call("import", json!({"operation_id":"legacy-copy","legacy":doc}));
+    assert_eq!(received["decision"]["commitment"], "green");
+    let undone = target.edit(&received, "undo", json!({}));
+    let back = source.call(
+        "import",
+        json!({"operation_id":"undo-legacy","legacy":target.document(&undone)}),
+    );
+    assert_eq!(selected(&back, "main")["status"], "open");
+    assert_eq!(selected(&back, "theme")["status"], "open");
+    assert_eq!(selected(&back, "theme")["recommendation"], "blue");
+    assert_eq!(
+        source.stored(&back)["graph"]["modules"][0]["decisions"][1]["status"],
+        "tentative"
+    );
+    assert_eq!(selected(&back, "cache")["commitment"], "local");
 }
 
 #[test]
@@ -369,4 +542,161 @@ fn invalid_imports_never_create_a_workspace() {
         assert_eq!(reply["code"], "invalid", "{path}");
     }
     assert_eq!(receiver.call("list", json!({}))["workspaces"], json!([]));
+}
+
+#[test]
+fn native_commit_cannot_disagree_with_the_model_and_imported_limits_follow_adoption() {
+    let ws = Local::new();
+    let source: Value = serde_json::from_str(include_str!("../../../examples/joint.json")).unwrap();
+    for locked in [false, true] {
+        let mut graph = source["graph"].clone();
+        if locked {
+            graph["morphology_commitments"]["locked"] = json!({"Codec":"Compact"});
+        }
+        let start = ws.call(
+            "import",
+            json!({"operation_id":format!("in-{locked}"),"legacy":graph}),
+        );
+        let saved = ws.stored(&start);
+        if locked {
+            for (action, mut req) in [
+                ("commit", json!({"patch":{"commitment":"Fast"}})),
+                (
+                    "decide",
+                    json!({"text":"Go with Fast.","provider":"disabled"}),
+                ),
+            ] {
+                req["workspace_id"] = start["workspace_id"].clone();
+                req["revision"] = start["revision"].clone();
+                req["decision_id"] = json!("Codec");
+                req["operation_id"] = json!(format!("blocked-{locked}-{action}"));
+                let error = ws.run(action, req, false);
+                assert!(error.to_string().contains("graph lock"), "{error}");
+                assert_eq!(ws.stored(&start), saved);
+            }
+            continue;
+        }
+        let preview = ws.call(
+            "preview",
+            json!({"workspace_id":start["workspace_id"],"revision":1,
+            "patch":{"joint":source["joint"]}}),
+        );
+        assert_eq!(ws.stored(&start), saved);
+        let adopted = ws.edit(&start, "adopt", json!({"preview":preview["preview"]}));
+        let scope = adopted["decision"]["scope"].as_str().unwrap();
+        assert!(
+            scope.contains("24 MiB") && !scope.contains("20 MiB"),
+            "{scope}"
+        );
+        assert_eq!(
+            adopted["versions"]["main"][0]["scope"],
+            start["decision"]["scope"]
+        );
+        let copy = ws.call(
+            "import",
+            json!({"operation_id":"reopen","legacy":ws.document(&adopted)}),
+        );
+        assert_eq!(copy["decision"]["scope"], scope);
+        let undo = ws.edit(&copy, "undo", json!({}));
+        assert_eq!(undo["decision"]["scope"], start["decision"]["scope"]);
+        assert_eq!(
+            ws.document(&undo)["graph"]["resource_borders"][0]["ceiling"],
+            20.0
+        );
+    }
+}
+
+#[test]
+fn a_committed_option_constrains_every_repair_until_undone_even_after_transfer() {
+    let ws = Local::new();
+    let other = Local::new();
+    let input: Value = serde_json::from_str(include_str!("../../../examples/joint.json")).unwrap();
+    let root = ws.call(
+        "import",
+        json!({"operation_id":"original","legacy":input["graph"]}),
+    );
+    let check = ws.edit(&root, "decide", json!({"patch":{"joint":input["joint"]}}));
+    assert_eq!(check["decision"]["witness"]["passing_ceiling"], 24.0);
+    let bound = ws.edit(
+        &check,
+        "decide",
+        json!({"decision_id":"Codec","provider":"disabled","text":"Go with Compact."}),
+    );
+    assert_eq!(bound["decision"]["commitment"], "Compact");
+    assert_eq!(bound["commit_options"], json!(["Compact"]));
+    let main = selected(&bound, "main");
+    assert_eq!(main["witness"]["status"], "impossible");
+    let doc = ws.document(&bound);
+    assert_eq!(
+        doc["graph"]["morphology_commitments"]["locked"]["Codec"],
+        "Compact"
+    );
+    let mut bad = doc.clone();
+    bad["graph"]["morphology_commitments"]["locked"]["Codec"] = json!("Fast");
+    other.rejects(&bad);
+    let received = other.call("import", json!({"operation_id":"copy","legacy":doc}));
+    let stored = other.stored(&received);
+    let id = &received["workspace_id"];
+    let trial=other.run("preview",json!({"workspace_id":id,"decision_id":"main","revision":3,"patch":{"joint":input["joint"]}}),false);
+    assert_eq!(trial["code"], "invalid");
+    assert_eq!(other.stored(&received), stored);
+    let packet = other.call(
+        "compile",
+        json!({"workspace_id":id,"decision_id":"main","target":"agent"}),
+    );
+    let replay = packet["document"]["replay"][0]["request"].clone();
+    assert_eq!(
+        other.call("compare", replay)["result"]["status"],
+        "impossible"
+    );
+    let restored = other.edit(&received, "undo", json!({}));
+    assert_eq!(
+        selected(&restored, "main")["witness"]["passing_ceiling"],
+        24.
+    );
+    assert!(selected(&restored, "Codec")["commitment"].is_null());
+    assert_eq!(
+        other.call("get", json!({"workspace_id":id,"decision_id":"Codec"}))["commit_options"],
+        json!(["Compact", "Fast"])
+    );
+    let fast = other.edit(
+        &restored,
+        "commit",
+        json!({"decision_id":"Codec","patch":{"commitment":"Fast"}}),
+    );
+    let preview=other.call("preview",json!({"workspace_id":id,"decision_id":"main","revision":5,"patch":{"joint":input["joint"]}}));
+    let adopted = other.edit(
+        &fast,
+        "adopt",
+        json!({"decision_id":"main","preview":preview["preview"]}),
+    );
+    assert_eq!(adopted["decision"]["witness"]["status"], "already_feasible");
+    assert_eq!(
+        adopted["decision"]["witness"]["witness"]["assignment"]["Codec"],
+        "Fast"
+    );
+    let final_state = ws.call(
+        "import",
+        json!({"operation_id":"selected","legacy":other.document(&adopted)}),
+    );
+    assert_eq!(selected(&final_state, "Codec")["commitment"], "Fast");
+    assert_eq!(
+        final_state["decision"]["witness"],
+        adopted["decision"]["witness"]
+    );
+}
+
+#[test]
+fn a_graph_that_cannot_round_trip_is_rejected_before_creation() {
+    let ws = Local::new();
+    let mut legacy = graph();
+    let duplicate = json!({"id":"same","name":"Item","purpose":"Check module identifiers"});
+    legacy["modules"] = json!([duplicate, duplicate]);
+    let rejected = ws.run(
+        "create",
+        json!({"operation_id":"duplicate","graph":legacy,"patch":{"objective":"Test"}}),
+        false,
+    );
+    assert!(rejected.to_string().contains("Duplicate ID"), "{rejected}");
+    assert_eq!(ws.call("list", json!({}))["workspaces"], json!([]));
 }

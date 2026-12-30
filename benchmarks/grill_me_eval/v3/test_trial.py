@@ -106,6 +106,7 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(stats["graded_handoff"], 1)
         self.assertEqual(stats["marks"]["complete_rubric"], 0)
         self.assertEqual(stats["marks"]["critical"], 1)
+        self.assertTrue(all(type(value) is int for value in stats["marks"].values()))
         self.assertEqual(stats["median"], dict(wall_s=70, model_s=28, read_s=14, reply_s=7,
                                                owner_s=21, first_useful_s=20))
         del marks["critical"]

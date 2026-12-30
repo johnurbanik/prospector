@@ -3,7 +3,7 @@
 //! fact attribution. A portable history must reproduce each dated check.
 use super::Session;
 use prospector_core::{
-    decisions::{Change, Decision, History, Status, apply_limit, validate_id},
+    decisions::{Change, Decision, History, Patch, Status, apply_limit, validate_id},
     models::{DecisionStatus, ProspectGraph, ResourceBorder},
 };
 use serde::de::DeserializeOwned;
@@ -153,25 +153,7 @@ fn upgrade(graph: &ProspectGraph, goal: &str, revision: u64) -> Result<History, 
         revision,
         ..Default::default()
     };
-    let mut constraints = graph
-        .non_goals
-        .iter()
-        .map(|s| format!("Exclude {s}."))
-        .collect::<Vec<_>>();
-    for b in &graph.resource_borders {
-        let kind = if b.provisional {
-            "Provisional"
-        } else if b.hard_limit {
-            "Hard"
-        } else {
-            "Elastic"
-        };
-        constraints.push(format!(
-            "{kind} limit on {} is {} {}.",
-            b.label, b.ceiling, b.unit
-        ));
-    }
-    main.scope = constraints.join(" ");
+    main.scope = Decision::graph_scope(graph);
     main.next_test = graph
         .scenarios
         .iter()
@@ -286,7 +268,7 @@ fn distinct<'a>(ids: impl Iterator<Item = &'a String>) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_graph(graph: &ProspectGraph) -> Result<(), String> {
+pub(super) fn validate_graph(graph: &ProspectGraph) -> Result<(), String> {
     validate_id(&graph.id)?;
     distinct(graph.modules.iter().map(|m| &m.id))?;
     distinct(
@@ -367,29 +349,116 @@ fn validate_version(id: &str, d: &Decision, change: &Change, h: &History) -> Res
             "Invalid decision version or missing check source for '{id}'."
         ));
     }
-    if d.archived && change.kind != "undo" {
+    if d.archived || (h.decisions.contains_key(id) && h.decision(id).is_none()) {
         return Err("A decision can be archived only by undo.".into());
     }
-    if matches!(change.kind.as_str(), "import" | "undo") {
-        return Ok(());
-    }
     let prior = h.decision(id);
-    if change.kind == "commit" && change.decision_id == id {
-        if prior.is_none() || d.status != Status::Committed {
-            return Err(format!("Invalid owner commitment for '{id}'."));
-        }
-    } else if d.commitment.as_ref() != prior.and_then(|p| p.commitment.as_ref()) {
+    if d.commitment.as_ref() != prior.and_then(|p| p.commitment.as_ref()) {
         return Err(format!("Missing commitment change for '{id}'."));
     } else if d.status == Status::Committed
         && prior.is_some_and(|p| {
             p.status == Status::NeedsReview
                 || change.decision_id != id
                 || p.priority != d.priority
+                || p.objective != d.objective
+                || p.scope != d.scope
+                || p.checks != d.checks
+                || p.sources != d.sources
+                || p.owners != d.owners
+                || p.joint != d.joint
+                || p.menu != d.menu
+                || change.border.is_some()
                 || p.depends_on != d.depends_on
                 || p.sources.iter().any(|s| change.facts.contains(s))
         })
     {
         return Err(format!("Commitment '{id}' requires owner review."));
+    }
+    Ok(())
+}
+
+fn without_cache(mut d: Decision) -> Decision {
+    d.results.clear();
+    d.comparison = None;
+    d.witness = None;
+    d.selection = Default::default();
+    d.active_condition = None;
+    d
+}
+
+/// Only these transitions can introduce, replace or restore a commitment.
+/// Derive each one from the graph or the preceding history, then check the
+/// entire proposed change, including its facts and dependent decisions.
+fn replay_transition(
+    state: &mut Session,
+    input: &mut History,
+    change: &Change,
+) -> Result<bool, String> {
+    let id = &change.decision_id;
+    let proposed = || {
+        input
+            .decisions
+            .get(id)
+            .and_then(|v| v.last())
+            .ok_or("Missing decision version.")
+    };
+    match change.kind.as_str() {
+        "import" => {
+            if !state.decisions.changes.is_empty() {
+                return Err("The legacy baseline must be the first change.".into());
+            }
+            state.decisions = upgrade(&state.graph, &proposed()?.objective, change.revision)?;
+            evaluate_affected(&mut state.decisions, &state.graph, change)?;
+        }
+        "commit" | "undo" => {
+            let mut patch = Patch::default();
+            let mut intent = Default::default();
+            if change.kind == "commit" {
+                let d = proposed()?;
+                patch.commitment.clone_from(&d.commitment);
+                intent = d.intent;
+            }
+            // Local settings and jobs may have consumed intervening revisions.
+            state.revision = change.revision - 1;
+            *state = state.project(id, &change.kind, &patch, intent)?;
+        }
+        _ => return Ok(false),
+    }
+    let history = &state.decisions;
+    if history.changes.last() != Some(change) {
+        return Err(format!("Inconsistent {} record.", change.kind));
+    }
+    for key in &change.facts {
+        let supplied = next_version(&mut input.evidence, key)?;
+        if history.evidence.get(key).and_then(|v| v.last()) != Some(&supplied) {
+            return Err(format!("Invalid restored evidence for '{key}'."));
+        }
+    }
+    for key in &change.affected {
+        let supplied = next_version(&mut input.decisions, key)?;
+        let expected = history
+            .decisions
+            .get(key)
+            .and_then(|v| v.last())
+            .ok_or("Missing replayed version.")?;
+        if without_cache(supplied) != without_cache(expected.clone()) {
+            return Err(format!("Invalid {} version for '{key}'.", change.kind));
+        }
+    }
+    Ok(true)
+}
+
+fn evaluate_affected(
+    h: &mut History,
+    model: &ProspectGraph,
+    change: &Change,
+) -> Result<(), String> {
+    // Evaluate only after inserting all versions so same-revision links resolve.
+    for id in &change.affected {
+        let mut d = h.decision(id).ok_or("Missing affected decision.")?.clone();
+        d.validate_links(h)?;
+        d.evaluate(h, model)?;
+        *h.decisions.get_mut(id).unwrap().last_mut().unwrap() = d;
     }
     Ok(())
 }
@@ -413,9 +482,18 @@ fn rebuild(graph: ProspectGraph, mut input: History, revision: u64) -> Result<Se
         )
     });
     let mut model = graph.clone();
-    for old in input.changes.iter().rev().filter_map(|c| c.border.as_ref()) {
-        restore_border(&mut model, old)?;
+    for change in input.changes.iter().rev() {
+        if let Some(old) = &change.border {
+            restore_border(&mut model, old)?;
+        }
+        if let Some(choice) = &change.choice {
+            if change.kind != "commit" {
+                return Err("Only a commitment may change a graph lock.".into());
+            }
+            choice.restore(&mut model, &change.decision_id)?;
+        }
     }
+    validate_graph(&model)?;
     for versions in input.decisions.values_mut() {
         if versions.is_empty() {
             return Err("Empty decision history.".into());
@@ -428,15 +506,9 @@ fn rebuild(graph: ProspectGraph, mut input: History, revision: u64) -> Result<Se
         }
         versions.reverse();
     }
-    let mut h = History::default();
-    for (id, layout) in input.layouts {
-        if !input.decisions.contains_key(&id) {
-            return Err("Unknown decision for canvas.".into());
-        }
-        super::canvas::validate(&layout).map_err(|_| "Invalid canvas layout.")?;
-        h.layouts.insert(id, layout);
-    }
-    for change in input.changes {
+    let mut state = Session::new(model, "");
+    for change in std::mem::take(&mut input.changes) {
+        let h = &state.decisions;
         let rev = change.revision;
         if rev == 0
             || rev > revision
@@ -447,6 +519,18 @@ fn rebuild(graph: ProspectGraph, mut input: History, revision: u64) -> Result<Se
         }
         distinct(change.affected.iter())?;
         distinct(change.facts.iter())?;
+        if h.changes.is_empty()
+            && change.kind != "import"
+            && (rev != 1
+                || !matches!(change.kind.as_str(), "create" | "decide")
+                || change.affected != std::slice::from_ref(&change.decision_id))
+        {
+            return Err("Invalid initial decision change.".into());
+        }
+        if replay_transition(&mut state, &mut input, &change)? {
+            continue;
+        }
+        let h = &mut state.decisions;
         for id in &change.facts {
             let mut fact = next_version(&mut input.evidence, id)?;
             if fact.id != *id
@@ -465,24 +549,25 @@ fn rebuild(graph: ProspectGraph, mut input: History, revision: u64) -> Result<Se
         }
         for id in &change.affected {
             let d = next_version(&mut input.decisions, id)?;
-            validate_version(id, &d, &change, &h)?;
+            validate_version(id, &d, &change, h)?;
             h.decisions.entry(id.clone()).or_default().push(d);
         }
-        apply_change(&mut model, &h, &change)?;
-        // Insert all versions before checking links so peers in a legacy
-        // baseline resolve. Recompute with evidence current at this revision.
-        for id in &change.affected {
-            let mut d = h.decisions[id].last().unwrap().clone();
-            d.validate_links(&h)?;
-            d.evaluate(&h, &model)?;
-            *h.decisions.get_mut(id).unwrap().last_mut().unwrap() = d;
-        }
+        apply_change(&mut state.graph, h, &change)?;
+        evaluate_affected(h, &state.graph, &change)?;
         h.focus.clone_from(&change.decision_id);
         h.changes.push(change);
     }
+    let h = &mut state.decisions;
+    for (id, layout) in input.layouts {
+        if !input.decisions.contains_key(&id) {
+            return Err("Unknown decision for canvas.".into());
+        }
+        super::canvas::validate(&layout).map_err(|_| "Invalid canvas layout.")?;
+        h.layouts.insert(id, layout);
+    }
     if input.focus != h.focus
         || h.decision(&h.focus).is_none()
-        || graph != model
+        || graph != state.graph
         || input.decisions.values().any(|v| !v.is_empty())
         || input.evidence.values().any(|v| !v.is_empty())
     {
@@ -497,13 +582,17 @@ fn rebuild(graph: ProspectGraph, mut input: History, revision: u64) -> Result<Se
     if h.evidence.keys().any(|id| !referenced.contains(id)) {
         return Err("Evidence is not linked to any decision version.".into());
     }
-    let last_limit = h.changes.iter().rev().find(|c| c.border.is_some());
+    let last_model_change = h
+        .changes
+        .iter()
+        .rev()
+        .find(|c| c.border.is_some() || c.choice.is_some());
     for d in h.current() {
         if d.sources
             .iter()
             .any(|id| h.evidence[id].last().unwrap().revision > d.revision)
             || d.depends_on.iter().any(|id| h.decision(id).is_none())
-            || (d.joint.is_some() && last_limit.is_some_and(|c| c.revision > d.revision))
+            || (d.joint.is_some() && last_model_change.is_some_and(|c| c.revision > d.revision))
         {
             return Err(format!("Missing dependent revision for '{}'.", d.id));
         }
@@ -515,41 +604,26 @@ fn rebuild(graph: ProspectGraph, mut input: History, revision: u64) -> Result<Se
         .ok_or("Missing original decision.")?
         .objective
         .clone();
-    let mut session = Session::new(graph, goal);
-    session.revision = revision;
-    session.decisions = h;
-    Ok(session)
+    state.goal = goal;
+    state.revision = revision;
+    Ok(state)
 }
 
 fn apply_change(model: &mut ProspectGraph, h: &History, change: &Change) -> Result<(), String> {
     let d = h
         .decision(&change.decision_id)
         .ok_or("Missing focused decision.")?;
-    if (matches!(change.kind.as_str(), "create" | "import") && !h.changes.is_empty())
+    if (change.kind == "create" && !h.changes.is_empty())
         || (matches!(change.kind.as_str(), "focus" | "layout")
             && (!change.affected.is_empty() || !change.facts.is_empty()))
-        || (!matches!(change.kind.as_str(), "focus" | "undo" | "layout")
-            && !change.affected.contains(&d.id))
+        || (!matches!(change.kind.as_str(), "focus" | "layout") && !change.affected.contains(&d.id))
     {
         return Err("Invalid affected decisions.".into());
     }
-    if change.kind == "undo" {
-        let target = h.undo_target().ok_or("No matching change to undo.")?;
-        if change.reverses != Some(target.revision)
-            || target.affected != change.affected
-            || target.facts != change.facts
-            || change.border.is_some()
-        {
-            return Err("Invalid undo record.".into());
-        }
-        if let Some(old) = &target.border {
-            restore_border(model, old)?;
-        }
-    } else if change.reverses.is_some()
+    if change.reverses.is_some()
         || !matches!(
             change.kind.as_str(),
             "create"
-                | "import"
                 | "focus"
                 | "layout"
                 | "decide"
@@ -557,7 +631,6 @@ fn apply_change(model: &mut ProspectGraph, h: &History, change: &Change) -> Resu
                 | "correct"
                 | "withdraw"
                 | "prioritize"
-                | "commit"
         )
     {
         return Err("Invalid decision change.".into());

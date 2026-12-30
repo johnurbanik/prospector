@@ -326,7 +326,9 @@ def report(folder, schedule):
                 states["graded"] += 1
                 if "handoff_success" in graded:
                     states["graded_handoff"] += 1
-                marks.update(graded)
+                # Counter copies the first mapping verbatim. Keep one-run
+                # counts numeric even when every field is a boolean flag.
+                marks.update({key: int(value) for key, value in graded.items()})
                 mark = packet["grade"]["first_useful_turn"]
                 if mark:
                     times["first_useful_s"].append(sum(t["wall_s"] for t in turns[:mark]))

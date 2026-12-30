@@ -4,6 +4,67 @@ use super::{Request, Result, Session};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+use prospector_core::decisions::{Fact, History};
+use prospector_core::models::{BoardEdgeKind, ProspectGraph};
+
+/// A restored input has a new revision but its original authority. Follow
+/// each undo to the exact version that was in force before its target.
+fn adopted_input(h: &History, fact: &Fact) -> bool {
+    if fact.withdrawn {
+        return false;
+    }
+    let Some(versions) = h.evidence.get(&fact.id) else {
+        return false;
+    };
+    let mut revision = fact.revision;
+    while let Ok(index) = h.changes.binary_search_by_key(&revision, |c| c.revision) {
+        let c = &h.changes[index];
+        if !c.facts.contains(&fact.id) {
+            return false;
+        }
+        if c.kind != "undo" {
+            return c.kind == "adopt";
+        }
+        let Some(target) = c.reverses.filter(|r| *r < revision) else {
+            return false;
+        };
+        let count = versions.partition_point(|v| v.revision < target);
+        let Some(prior) = versions[..count].last() else {
+            return false;
+        };
+        revision = prior.revision;
+    }
+    false
+}
+
+/// Retain only solver-relevant board relationships in a replay request.
+/// Scratch notes and the verbatim board conversation stay on this machine.
+fn replay_graph(original: &ProspectGraph) -> ProspectGraph {
+    let mut graph = original.clone();
+    graph.board_messages.clear();
+    graph.probe_history.clear();
+    graph.board_initialized = false;
+    graph.board_synced_sources.clear();
+    graph.board_synced_states.clear();
+    graph
+        .board_edges
+        .retain(|e| matches!(e.kind, BoardEdgeKind::Clash | BoardEdgeKind::Need));
+    let required = graph
+        .board_edges
+        .iter()
+        .flat_map(|e| [&e.a, &e.b])
+        .collect::<BTreeSet<_>>();
+    graph.board_nodes.retain(|n| required.contains(&n.id));
+    for n in &mut graph.board_nodes {
+        n.text.clear();
+        n.detail.clear();
+        n.source_ref = None;
+        n.x = 0.0;
+        n.y = 0.0;
+    }
+    graph
+}
+
 pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
     let h = &s.decisions;
     let id = req.decision_id.as_deref().unwrap_or(&h.focus);
@@ -30,6 +91,29 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
         .changes
         .iter()
         .filter(|c| c.affected.iter().any(|k| seen.contains(k.as_str())))
+        .cloned()
+        .map(|mut c| {
+            // A correction can touch several unrelated inputs at once.
+            let unrelated = !seen.contains(c.decision_id.as_str())
+                || c.facts.iter().any(|k| !sources.contains(k.as_str()))
+                || c.reverses
+                    .and_then(|r| h.changes.iter().find(|old| old.revision == r))
+                    .is_some_and(|old| !seen.contains(old.decision_id.as_str()));
+            c.facts.retain(|k| sources.contains(k.as_str()));
+            c.affected.retain(|k| seen.contains(k.as_str()));
+            c.previous_focus.clear();
+            c.border = None;
+            c.choice = None;
+            if unrelated {
+                c.decision_id.clear();
+                c.summary = if c.facts.is_empty() {
+                    "A related decision changed.".into()
+                } else {
+                    format!("Changed inputs — {}.", c.facts.join(", "))
+                };
+            }
+            c
+        })
         .collect::<Vec<_>>();
     let mut history = Vec::new();
     for k in &sources {
@@ -42,12 +126,7 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
     let last = changes.last();
     let adopted: Vec<_> = facts
         .iter()
-        .filter(|f| {
-            !f.withdrawn
-                && changes.iter().any(|c| {
-                    c.kind == "adopt" && c.revision == f.revision && c.facts.contains(&f.id)
-                })
-        })
+        .filter(|f| adopted_input(h, f))
         .map(|f| f.id.as_str())
         .collect();
     let answer = h.answer(
@@ -229,10 +308,12 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
                 if !d.stale
                     && let Some(joint) = &d.joint
                 {
-                    // A reproducible cost model does not need Canvas chat or display state.
-                    let mut graph = s.graph.clone();
-                    graph.board_messages.clear();
-                    graph.probe_history.clear();
+                    let graph = replay_graph(&s.graph);
+                    // Older graphs can infer schedule units from free text.
+                    // Never give a reader a materially different problem.
+                    if d.witness.as_ref() != Some(&super::joint::preview_joint(&graph, joint)) {
+                        return Err("This check depends on board text. Make the schedule units explicit before exporting a focused replay.".into());
+                    }
                     replay.push(json!({"decision_id":d.id,"request":{"action":"compare","joint":joint,"graph":graph}}))
                 }
                 if d.reasoning.table.is_some() {
@@ -271,7 +352,26 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
             // Preserve the public fields expected by existing agent-bundle
             // readers. Imported graph tasks remain conditional on the live
             // check results and owner reviews in the decision extension.
-            let graph = prospector_core::compilers::compile_agent_bundle(&s.graph);
+            let includes_root = h
+                .changes
+                .first()
+                .is_some_and(|c| seen.contains(c.decision_id.as_str()));
+            let mut model = if includes_root {
+                s.graph.clone()
+            } else {
+                let mut subset = super::seed_session_graph(None, "general", "");
+                subset.morphology_commitments.locked.extend(
+                    s.graph
+                        .morphology_commitments
+                        .locked
+                        .iter()
+                        .filter(|(k, _)| seen.contains(k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone())),
+                );
+                subset
+            };
+            model.probe_history.clear();
+            let graph = prospector_core::compilers::compile_agent_bundle(&model);
             json!({"format":"prospector.decision.v1","workspace_id":h.workspace_id,"revision":s.revision,
                 "title":focus.objective,"domain_id":graph.domain_id,"vision_statement":focus.objective,
                 "non_goals":graph.non_goals,"module_tasks":graph.module_tasks,

@@ -421,7 +421,20 @@ impl Book {
         revision: u64,
     ) -> Result<Self, String> {
         for report in &archived {
-            if history.decision(&report.decision_id).is_none()
+            // A report's last revision can be the undo that archived its
+            // decision. Require a live version by that date, even if the
+            // latest version is archived. Reports never become local jobs.
+            let known = history
+                .decisions
+                .get(&report.decision_id)
+                .is_some_and(|versions| {
+                    versions.iter().any(|d| {
+                        d.id == report.decision_id
+                            && !d.archived
+                            && (1..=report.revision).contains(&d.revision)
+                    })
+                });
+            if !known
                 || !(1..=revision).contains(&report.revision)
                 || !text(&report.id, 128)
                 || !text(&report.purpose, 2048)

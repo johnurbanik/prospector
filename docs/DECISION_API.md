@@ -42,6 +42,10 @@ Read `workspace_id`, `revision`, `focus`, `answer` and `decision` from the respo
 
 The preview contains a hypothetical view and a `preview` object. Keep the saved revision. To adopt, send that object unchanged with `action: "adopt"`, the original workspace, current revision and a new operation ID. A changed base requires a new preview. Discard locally or request `discard` to reread the saved view.
 
+Use `decide` for a single edit that revises both the evidence and the advice. Reuse the fact ID and send the new source, quote, text, value, unit and quality. Leave the commitment untouched. Use `correct` for a change to facts alone. In a preview, label a number supplied explicitly for that scenario as `supplied` and give its proposed quality. An unsupported `assumption` cannot certify a check.
+
+In an imported graph, send the decision ID and the exact option name in `patch.commitment`. Choosing an available option records a graph lock, updates dependent comparisons and preserves the previous selection for undo. Unknown options and changes to a locked choice are rejected. A tentative selection returns to its earlier state on undo, even after portable transfer.
+
 For temporary work pass `temporary: true` on creation, then round-trip `inline` in place of a workspace ID. Keep the original inline state through previews. Temporary sessions cannot enable or run experiments. The MCP client can use a temporary session, but repeating the state may cost substantial context.
 
 ## Operation directory

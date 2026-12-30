@@ -1,7 +1,7 @@
 //! Only the saved workspace supplies execution permissions. An inline state
 //! or generated patch can never enable a backend or claim a running job.
 use super::{Request, Result, Session, Store, StoreError, save, view};
-use crate::experiments::{Book, Claim, Facts, Output, Status};
+use crate::experiments::{Book, Claim, Facts, Job, Output, Status};
 use prospector_core::decisions::Change;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -65,6 +65,7 @@ fn facts(state: &Session) -> Facts {
         // the experiment. Unrelated notes and unrelated decisions do not.
         let context = json!([
             d.objective,
+            d.scope,
             d.priority,
             d.commitment,
             d.depends_on
@@ -75,7 +76,8 @@ fn facts(state: &Session) -> Facts {
             d.results.iter().map(|r| &r.inputs).collect::<Vec<_>>(),
             d.checks,
             d.menu,
-            d.joint
+            d.joint,
+            d.witness
         ]);
         out.insert(format!("@decision/{}", d.id), context.to_string());
     }
@@ -130,6 +132,50 @@ fn stamp(state: &mut Session, book: &Book, id: &str, kind: &str, summary: String
     Ok(())
 }
 
+/// A job's saved owner is authoritative. An explicit decision is an
+/// additional check, even when another decision has the workspace focus.
+fn requested_job<'a>(book: &'a Book, req: &Request) -> Result<&'a Job> {
+    let id = req
+        .job_id
+        .as_deref()
+        .ok_or("Supply the experiment job_id.")?;
+    let job = book
+        .jobs
+        .iter()
+        .find(|j| j.id == id)
+        .ok_or("Unknown experiment.")?;
+    if req
+        .decision_id
+        .as_deref()
+        .is_some_and(|id| id != job.decision_id)
+    {
+        return Err("This experiment belongs to a different decision.".into());
+    }
+    Ok(job)
+}
+
+/// Always select the job's decision, including on an operation receipt
+/// replay. Leave the saved workspace focus unchanged.
+pub(super) fn job_view(state: &Session, req: &Request, replayed: bool) -> Result<Value> {
+    let expected = Book::decode(&state.decisions.experiments)?;
+    let job = requested_job(&expected, req)?;
+    projection(state, req, &job.decision_id, replayed)
+}
+
+fn projection(state: &Session, req: &Request, id: &str, replayed: bool) -> Result<Value> {
+    let mut reply = view(state, Some(id), false, replayed, req.max_words)?;
+    // A concurrent edit may have invalidated this job. Never present an
+    // unrelated decision's latest change as this experiment's outcome.
+    if !replayed
+        && let Some(change) = state.decisions.changes.last()
+        && change.decision_id == id
+        && (change.kind == req.action || change.kind == "result")
+    {
+        reply["answer"] = json!(change.summary);
+    }
+    Ok(reply)
+}
+
 pub(super) fn execute(
     store: &Store,
     req: &mut Request,
@@ -137,10 +183,16 @@ pub(super) fn execute(
     mut state: Session,
     id: &str,
 ) -> Result<Value> {
+    let mut book = Book::decode(&state.decisions.experiments)?;
+    let owner = if matches!(req.action.as_str(), "approve" | "cancel" | "import_result") {
+        Some(requested_job(&book, req)?.decision_id.clone())
+    } else {
+        None
+    };
+    let id = owner.as_deref().unwrap_or(id);
     if state.decisions.decision(id).is_none() {
         return Err("Select an existing decision.".into());
     }
-    let mut book = Book::decode(&state.decisions.experiments)?;
     let revision = state.revision.checked_add(1).ok_or("Revision overflow.")?;
     let mut claim = None;
     let job = req.job_id.as_deref().unwrap_or_default();
@@ -242,10 +294,10 @@ pub(super) fn execute(
     } else {
         saved.state
     };
-    let selected = finished.decisions.decision(id).map(|d| d.id.as_str());
-    let mut result = view(&finished, selected, false, saved.replayed, req.max_words)?;
-    result["answer"] = json!(finished.decisions.changes.last().map(|c| &c.summary));
-    Ok(result)
+    if owner.is_some() {
+        return job_view(&finished, req, saved.replayed);
+    }
+    projection(&finished, req, id, saved.replayed)
 }
 
 pub(super) fn publish(store: &Store, workspace: &str, claim: Claim) -> Result<Session> {

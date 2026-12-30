@@ -5,6 +5,8 @@ use crate::reasoning::{Intent, OwnerChoice, ReasoningInput, Selection, select_ac
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod choice;
+pub use choice::ChoiceChange;
 mod revise;
 pub use revise::{Patch, apply_limit, validate_contingencies, validate_id};
 mod answer;
@@ -169,6 +171,8 @@ pub struct Change {
     pub previous_focus: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<crate::models::ResourceBorder>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<ChoiceChange>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reverses: Option<u64>,
 }

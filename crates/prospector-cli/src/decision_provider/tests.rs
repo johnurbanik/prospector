@@ -803,3 +803,145 @@ fn invalid_identifiers_and_certification_errors_preserve_the_preview_boundary() 
         assert_eq!(final_fact.source, "Owner proposal");
     }
 }
+
+#[test]
+fn measured_rates_include_their_actual_denominator_and_scope() {
+    for (text, quote, value, unit, ok) in [
+        (
+            "3 consequential rejections/s at 32 bytes",
+            "3 consequential rejections/s",
+            3.,
+            "1/s",
+            true,
+        ),
+        (
+            "3 consequential rejections/s",
+            "3 consequential rejections/s",
+            3.,
+            "rejections/s",
+            true,
+        ),
+        (
+            "3 consequential rejections/s",
+            "3 consequential rejections/s",
+            3.,
+            "allocations/s",
+            false,
+        ),
+        (
+            "3 consequential rejections/ms",
+            "3 consequential rejections/ms",
+            3.,
+            "1/s",
+            false,
+        ),
+        ("3 bytes/s", "3 bytes/s", 3., "1/s", false),
+        ("3 MiB per second", "3 MiB per second", 3., "1/s", false),
+        (
+            "3 leading, 8 events/s",
+            "3 leading, 8 events/s",
+            3.,
+            "1/s",
+            false,
+        ),
+        (
+            "3 operations in 8 events/s",
+            "3 operations in 8 events/s",
+            3.,
+            "1/s",
+            false,
+        ),
+        (
+            "3 transfers/s and 4 bytes",
+            "3 transfers/s",
+            3.,
+            "1/s",
+            true,
+        ),
+        (
+            "12,000 events per simulated second",
+            "12,000 events per simulated second",
+            12000.,
+            "events/s",
+            true,
+        ),
+        ("30 in-game days", "30 in-game days", 30., "d", true),
+        ("30 in-game minutes", "30 in-game minutes", 30., "d", false),
+        ("9 samples/s", "9 samples/s", 9., "1/s", true),
+        ("9 samples/ms", "9 samples/ms", 9., "1/s", false),
+        ("4 bytes/ms", "4 bytes/ms", 4., "bytes/s", false),
+        ("4 bytes/ms", "4 bytes", 4., "bytes/s", false),
+        ("4 bytes/ms", "4 bytes", 4., "bytes", false),
+        ("4 bytes/ms", "4 bytes/ms", 4., "bytes/ms", true),
+        (
+            "4 bytes per second",
+            "4 bytes per second",
+            4.,
+            "bytes/s",
+            true,
+        ),
+        (
+            "4 bytes per second",
+            "4 bytes per second",
+            4.,
+            "bytes/events",
+            false,
+        ),
+        (
+            "48 bytes per event",
+            "48 bytes per event",
+            48.,
+            "bytes/events",
+            true,
+        ),
+        ("48 bytes each", "48 bytes each", 48., "bytes/events", true),
+        (
+            "48 bytes per event",
+            "48 bytes per event",
+            48.,
+            "bytes/s",
+            false,
+        ),
+        ("4 bytes/s per frame", "4 bytes/s", 4., "bytes/s", false),
+        ("3.5 events/second", "3.5 events/s", 3.5, "events/s", false),
+        ("reaches 1/2.", "1/2", 0.5, "1", true),
+        ("reaches 6/8", "6/8", 0.75, "1", true),
+        ("reaches −1/8", "−1/8", -0.125, "1", true),
+        ("reaches 1/2.", "1", 1., "1", false),
+        ("reaches 1/2.", "2", 2., "1", false),
+        ("reaches 1/3.", "1/3", 1. / 3., "1", false),
+        ("reaches 1/0.", "1/0", 1., "1", false),
+        ("q = π/8", "8", 8., "1", false),
+    ] {
+        let reply = json!({"patch":{"facts":[{"id":"reading","text":"Input","quote":quote,"value":value,"unit":unit,"quality":"exact"}]}});
+        assert_eq!(
+            parse(&reply.to_string(), text, &Value::Null).is_ok(),
+            ok,
+            "{text} as {unit}"
+        );
+    }
+}
+
+#[test]
+fn a_selected_excerpt_cannot_hide_an_option_or_change_the_accounting_rule() {
+    let quoted =
+        "Exact additive costs in hours. Cap 8, fixed 1. A costs 6, B costs 7. No locks or bans.";
+    let mut proposal = json!({"patch":{"menu":{"evidence":"exact_additive","units":["hours"],"caps":[8],"fixed":[1],
+        "target":"hours","groups":[{"A":[6],"B":[7]}],"locked":[],"banned":[],"support":[quoted]}}});
+    for suffix in [
+        "C costs 3.",
+        "A and B are optional.",
+        "Fixed overhead already included.",
+        "Only some costs are exact and additive.",
+        "A requires an extra cost.",
+    ] {
+        let text = format!("{quoted} {suffix}");
+        for support in [quoted, text.as_str()] {
+            proposal["patch"]["menu"]["support"] = json!([support]);
+            assert!(
+                parse(&proposal.to_string(), &text, &Value::Null).is_err(),
+                "{text}"
+            );
+        }
+    }
+}

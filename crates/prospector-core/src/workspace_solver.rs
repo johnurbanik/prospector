@@ -1101,34 +1101,27 @@ fn eliminated_options(graph: &ProspectGraph) -> BTreeSet<(String, String)> {
     out
 }
 
-fn link_mentions_option(link: &crate::solvers::stnu::TemporalLink, option: &str) -> bool {
-    let hay = format!("{} {} {}", link.id, link.source_event, link.target_event);
-    let hay_slug = slug_text_generic(&hay);
-    let opt_slug = slug_text_generic(option);
-    if !opt_slug.is_empty() && hay_slug.contains(&opt_slug) { return true; }
-    let hay_tokens: BTreeSet<String> = hay_slug.split('_').filter(|t| t.len() >= 3).map(str::to_string).collect();
-    let opt_tokens: Vec<String> = opt_slug.split('_').filter(|t| t.len() >= 3).map(str::to_string).collect();
-    if opt_tokens.is_empty() { return false; }
-    let covered = opt_tokens.iter().filter(|t| hay_tokens.contains(*t)).count();
-    covered == opt_tokens.len() || (covered >= 2 && covered as f64 / opt_tokens.len() as f64 >= 0.6)
-}
-
-/// P1-3: a temporal link associated with a specific morphological
-/// option (its id/event text names that option) is INACTIVE once every
-/// option it names is eliminated — e.g. the Full-rollout 11-week lead
-/// must not squeeze the deadline after the user locks Staged pilot.
+/// Requirement links are unconditional. The existing `<option>_lead`
+/// convention scopes a contingent lead only if its complete identifier
+/// names one option unambiguously. Event names such as "start" never
+/// authorize dropping a link when an option such as "S" is eliminated.
 fn temporal_link_active(graph: &ProspectGraph, link: &crate::solvers::stnu::TemporalLink, eliminated: &BTreeSet<(String, String)>) -> bool {
+    if link.kind == LinkKind::Requirement || eliminated.is_empty() { return true; }
     let Some(field) = &graph.morphology else { return true };
-    let mut associated: Vec<(String, String)> = Vec::new();
+    let id = link.id.rsplit_once("__")
+        .filter(|(_, unit)| DURATION_UNIT_WORDS.contains(unit))
+        .map_or(link.id.as_str(), |(id, _)| id);
+    let Some(name) = id.strip_suffix("_lead").filter(|name| !name.is_empty()) else { return true };
+    let mut associated = None;
     for dim in &field.dimensions {
         for opt in &dim.options {
-            if link_mentions_option(link, opt) {
-                associated.push((dim.id.clone(), opt.clone()));
+            if slug_text_generic(opt) == name {
+                if associated.is_some() { return true; }
+                associated = Some((dim.id.clone(), opt.clone()));
             }
         }
     }
-    if associated.is_empty() { return true; }
-    associated.iter().any(|pair| !eliminated.contains(pair))
+    associated.is_none_or(|pair| !eliminated.contains(&pair))
 }
 
 pub fn effective_temporal_links(graph: &ProspectGraph) -> Vec<crate::solvers::stnu::TemporalLink> {

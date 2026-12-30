@@ -498,3 +498,67 @@ fn two_hosts_reopen_a_cli_decision_and_share_only_an_approved_run() {
     fresh.shutdown();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn focused_mcp_read_hides_other_inputs_and_undo_descriptions_on_both_channels() {
+    use serde_json::{Value, json};
+    let root = std::env::temp_dir().join(format!(
+        "prospector-focused-{}-{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let mut client = McpClient::in_workspace(Some(&root));
+    let mut send = |i: u64, body: Value| {
+        let response = client.tool_call(i, "prospect_decision", body);
+        let result = &response["result"];
+        assert_eq!(result["isError"], false, "{response}");
+        let parsed: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed, result["structuredContent"]);
+        parsed
+    };
+    let inputs = |value: &str| {
+        json!([
+            {"id":"public","text":value,"quote":value,"source":"Notice"},
+            {"id":"private","text":format!("INTERNALONLY {value}"),"quote":"INTERNALONLY","source":"Notes"}
+        ])
+    };
+    let start = send(
+        1,
+        json!({"action":"decide","operation_id":"init","patch":{"objective":"Review both inputs","facts":inputs("Old")}}),
+    );
+    let id = &start["workspace_id"];
+    send(
+        2,
+        json!({"action":"decide","workspace_id":id,"revision":1,"operation_id":"next",
+        "decision_id":"notice","patch":{"objective":"Revise the notice","sources":["public"]}}),
+    );
+    send(
+        3,
+        json!({"action":"correct","workspace_id":id,"revision":2,"operation_id":"change",
+        "decision_id":"main","patch":{"facts":inputs("Updated")}}),
+    );
+    for step in [4, 6] {
+        let view = send(
+            step,
+            json!({"action":"get","workspace_id":id,"decision_id":"notice"}),
+        );
+        let encoded = view.to_string();
+        assert!(
+            !encoded.contains("INTERNALONLY") && !encoded.contains("\"private\""),
+            "{encoded}"
+        );
+        assert_eq!(view["facts"].as_array().unwrap().len(), 1);
+        assert_eq!(view["facts"][0]["text"], "Updated");
+        if step == 4 {
+            send(
+                5,
+                json!({"action":"commit","workspace_id":id,"revision":3,"operation_id":"choose",
+                "decision_id":"main","patch":{"commitment":"INTERNALONLY"}}),
+            );
+        }
+    }
+    client.shutdown();
+    std::fs::remove_dir_all(root).unwrap();
+}
