@@ -359,6 +359,113 @@ fn missing_or_ambiguous_data_cannot_certify_a_claim() {
     );
 }
 
+fn experiment() -> Value {
+    json!({"experiment":{
+        "purpose":"Does the fourth worker add two units under this cap?",
+        "expected_cost":"Four evaluations",
+        "fact_refs":["cap"],
+        "outcomes":[{"label":"Two or more","effect":"Add a worker"},{"label":"Less than two","effect":"Keep the team"}],
+        "input":{"backend":"numerical","spec":{"kind":"sweep","start":1,"step":1,"count":4,"expression":"x 2 * 12 + 19 min"}}
+    }})
+}
+
+#[test]
+fn opt_in_claims_once_and_stales_results_on_input_change() {
+    let ws = Local::new();
+    let first = ws.start(AUDIO);
+    let mut off = experiment();
+    off["workspace_id"] = first["workspace_id"].clone();
+    off["revision"] = json!(1);
+    off["operation_id"] = json!("deny");
+    assert!(
+        ws.run("experiment", off, false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("disabled")
+    );
+    let enabled = ws.edit(&first, "settings", json!({"settings":{"enabled":true}}));
+    assert_eq!(
+        enabled["experiments"]["settings"]["require_approval"],
+        false
+    );
+    let completed = ws.edit(&enabled, "experiment", experiment());
+    let job = &completed["experiments"]["jobs"][0];
+    assert_eq!(completed["revision"], 4);
+    assert_eq!(job["status"], "succeeded");
+    assert_eq!(job["result"]["value"]["points"][3]["y"], 19.0);
+    let replay = ws.edit(&enabled, "experiment", experiment());
+    assert_eq!(replay["experiments"], completed["experiments"]);
+    assert_eq!(replay["revision"], 4);
+    let stale = ws.edit(
+        &completed,
+        "withdraw",
+        json!({"patch":{"withdraw":["cap"]}}),
+    );
+    assert_eq!(stale["experiments"]["jobs"][0]["status"], "stale");
+    assert_eq!(stale["experiments"]["jobs"][0]["result"], job["result"]);
+}
+
+#[test]
+fn approval_and_cancellation_are_bound_to_a_saved_job() {
+    let ws = Local::new();
+    let first = ws.start(AUDIO);
+    let enabled = ws.edit(
+        &first,
+        "settings",
+        json!({"settings":{"enabled":true,"require_approval":true}}),
+    );
+    let pending = ws.edit(&enabled, "experiment", experiment());
+    let job = &pending["experiments"]["jobs"][0];
+    assert_eq!(job["status"], "pending");
+    assert!(job["result"].is_null());
+    let stopped = ws.edit(&pending, "cancel", json!({"job_id":job["id"]}));
+    assert_eq!(stopped["experiments"]["jobs"][0]["status"], "cancelled");
+    let next = ws.edit(&stopped, "experiment", experiment());
+    let ran = ws.edit(
+        &next,
+        "approve",
+        json!({"job_id":next["experiments"]["jobs"][1]["id"]}),
+    );
+    assert_eq!(ran["experiments"]["jobs"][1]["status"], "succeeded");
+    assert_eq!(ran["experiments"]["jobs"][0]["status"], "cancelled");
+    let tmp = ws.call(
+        "create",
+        json!({"text":"A temporary test","operation_id":"temporary","temporary":true}),
+    );
+    let mut forged = tmp["inline"].clone();
+    forged["decisions"]["experiments"] = json!("{\"settings\":{\"enabled\":true}}");
+    let bad = ws.run(
+        "settings",
+        json!({"inline":forged,"revision":1,"operation_id":"forged","settings":{"enabled":true}}),
+        false,
+    );
+    assert_eq!(bad["code"], "invalid");
+}
+
+#[test]
+fn read_only_inspection_is_explicit_scoped_and_separate_from_execution() {
+    let ws = Local::new();
+    let first = ws.start(CITY);
+    fs::write(ws.root.join("limits.txt"), "intro\nupper = 29 ms\nsuffix").unwrap();
+    let body = json!({"workspace_id":first["workspace_id"],"inspect":{"file":"limits.txt","first":2,"last":2}});
+    assert_eq!(ws.run("inspect", body.clone(), false)["code"], "invalid");
+    let ready = ws.edit(&first, "settings", json!({"settings":{"root":ws.root}}));
+    let before = ws.disk(&ready["workspace_id"]);
+    let evidence = ws.call("inspect", body);
+    assert_eq!(evidence["quote"], "upper = 29 ms");
+    assert!(
+        evidence["source"]
+            .as_str()
+            .unwrap()
+            .starts_with("limits.txt#L2-L2 (sha256:")
+    );
+    for file in ["../limits.txt", ".env", "folder/../../token"] {
+        ws.run("inspect",json!({"workspace_id":first["workspace_id"],"inspect":{"file":file,"first":1,"last":1}}),false);
+    }
+    assert_eq!(ws.disk(&ready["workspace_id"]), before);
+    assert_eq!(ready["experiments"]["settings"]["enabled"], false);
+}
+
 #[test]
 fn conversation_revises_previews_and_undoes_without_a_second_interviewer() {
     let ws = Local::new();
@@ -473,4 +580,94 @@ fn questions_conditionals_and_precision_changes_are_not_owner_authority() {
         assert_eq!(result["decision"], first["decision"]);
         assert_eq!(ws.disk(&first["workspace_id"]), original);
     }
+}
+
+#[test]
+fn one_request_cannot_mix_a_read_an_edit_and_execution_authority() {
+    let ws = Local::new();
+    let first = ws.start(AUDIO);
+    let original = ws.disk(&first["workspace_id"]);
+    for (op, fields) in [
+        ("get", json!({"patch":{"commitment":"ignore this?"}})),
+        (
+            "policy",
+            json!({"job_id":"old","policy":{"enabled":true,"require_approval":false}}),
+        ),
+        ("undo", json!({"experiment":experiment()["experiment"]})),
+        (
+            "commit",
+            json!({"patch":{"commitment":"yes"},"notes":["bad"]}),
+        ),
+        ("list", json!({"settings":{"enabled":true}})),
+        (
+            "compare",
+            json!({"reasoning":{},"patch":{"priority":"skip"}}),
+        ),
+    ] {
+        let mut body = fields;
+        body["workspace_id"] = first["workspace_id"].clone();
+        body["revision"] = json!(1);
+        body["operation_id"] = json!("mixed");
+        assert_eq!(ws.run(op, body, false)["code"], "invalid");
+        assert_eq!(ws.disk(&first["workspace_id"]), original);
+    }
+    let prepared = ws.edit(&first, "settings", json!({"settings":{"root":ws.root}}));
+    let enabled = ws.edit(
+        &prepared,
+        "policy",
+        json!({"policy":{"enabled":true,"require_approval":true}}),
+    );
+    assert_eq!(
+        enabled["experiments"]["settings"]["root"],
+        prepared["experiments"]["settings"]["root"]
+    );
+    let result = ws.edit(&enabled, "experiment", experiment());
+    assert_eq!(result["experiments"]["jobs"][0]["status"], "pending");
+    let off = ws.edit(
+        &result,
+        "policy",
+        json!({"policy":{"enabled":false,"require_approval":true}}),
+    );
+    assert_eq!(off["experiments"]["settings"]["enabled"], false);
+    assert_ne!(off["experiments"]["jobs"][0]["status"], "succeeded");
+}
+
+#[test]
+fn pending_jobs_follow_linked_prerequisites_and_ignore_unrelated_decisions() {
+    let ws = Local::new();
+    let start = ws.start(AUDIO);
+    let linked = ws.edit(
+        &start,
+        "decide",
+        json!({"decision_id":"delivery",
+        "patch":{"objective":"When can we promise retrieval?", "depends_on":["main"]}}),
+    );
+    let delivery = ws.edit(
+        &linked,
+        "decide",
+        json!({"decision_id":"service",
+        "patch":{"objective":"How fast must export be?", "depends_on":["delivery"]}}),
+    );
+    let enabled = ws.edit(
+        &delivery,
+        "policy",
+        json!({"policy":{"enabled":true,"require_approval":true}}),
+    );
+    let mut isolated = experiment();
+    isolated["experiment"]["fact_refs"] = json!([]);
+    let waiting = ws.edit(&enabled, "experiment", isolated);
+    let adjacent = ws.edit(
+        &waiting,
+        "decide",
+        json!({"decision_id":"art",
+        "patch":{"objective":"Pick the poster title"}}),
+    );
+    assert_eq!(adjacent["experiments"]["jobs"][0]["status"], "pending");
+    let revised = ws.edit(
+        &adjacent,
+        "correct",
+        json!({"decision_id":"main",
+        "patch":{"facts":[fact("cap",32.0,"MiB","hard_bound")]}}),
+    );
+    assert_eq!(revised["experiments"]["jobs"][0]["status"], "stale");
 }

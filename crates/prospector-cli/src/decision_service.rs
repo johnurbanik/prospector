@@ -1,10 +1,11 @@
-//! Transport-neutral decision operations. Model calls happen
+//! Transport-neutral decision operations. Model calls and experiments happen
 //! outside the file lock. Save always rechecks the revision under that lock.
 use crate::decision_store::{Saved, Store, StoreError};
 use prospector_core::decisions::{Check, Decision, Fact, Patch, validate_id};
 mod handoff;
 mod protocol;
 pub(crate) use protocol::parse;
+mod research;
 mod turn;
 use prospector_core::elicitation::{ElicitationSessionState as Session, seed_session_graph};
 use prospector_core::models::ProspectGraph;
@@ -85,13 +86,19 @@ struct Request {
     target: Option<String>,
     patch: Option<Patch>,
     preview: Option<Preview>,
+    settings: Option<crate::experiments::Settings>,
+    policy: Option<research::Policy>,
+    experiment: Option<crate::experiments::Proposal>,
+    job_id: Option<String>,
+    inspect: Option<research::Inspect>,
+    observation: Option<crate::experiments::Observation>,
     notes: Vec<String>,
 }
 
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <decide|get|list|create|bulk|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <decide|get|list|create|bulk|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
         );
         return ExitCode::SUCCESS;
     }
@@ -162,6 +169,7 @@ fn view(
         "decisions":history.current().collect::<Vec<_>>(),
         "facts":history.facts().collect::<Vec<_>>(),
         "changes":history.changes,"replayed":replayed,"undo":history.undo_target(),
+        "experiments":research::book(state)?
     });
     if temporary {
         out["inline"] = json!(state);
@@ -251,7 +259,13 @@ struct Preview {
 // scheduling work. A read returning success must not silently drop an edit.
 fn validate_action(req: &Request) -> Result<()> {
     let op = req.action.as_str();
-    if (!req.notes.is_empty() && op != "bulk")
+    if (req.settings.is_some() && op != "settings")
+        || (req.policy.is_some() && op != "policy")
+        || (req.experiment.is_some() && op != "experiment")
+        || (req.observation.is_some() && op != "import_result")
+        || (req.inspect.is_some() && op != "inspect")
+        || (req.job_id.is_some() && !matches!(op, "approve" | "cancel" | "import_result"))
+        || (!req.notes.is_empty() && op != "bulk")
         || (req.preview.is_some() && !matches!(op, "adopt" | "discard"))
         || (req.graph.is_some() && !matches!(op, "create" | "decide" | "compare"))
         || (req.target.is_some() && op != "compile")
@@ -302,10 +316,16 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
         return Err("Private workspaces cannot be submitted as temporary.".into());
     }
     let limit = req.max_words;
-    if matches!(req.action.as_str(), "get" | "discard" | "compile") {
+    if matches!(
+        req.action.as_str(),
+        "get" | "discard" | "compile" | "inspect"
+    ) {
         let state = open(&mut req, &store)?;
         if req.revision.is_some() {
             check_revision(&req, &state)?;
+        }
+        if req.action == "inspect" {
+            return research::inspect(&state, req.inspect.ok_or("Supply inspect details.")?);
         }
         if req.action == "compile" {
             return handoff::compile(&state, &req);
@@ -353,6 +373,15 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
         reply["clarification"] = json!(question);
         return Ok(reply);
     }
+    if matches!(
+        req.action.as_str(),
+        "settings" | "policy" | "experiment" | "approve" | "cancel" | "import_result"
+    ) {
+        if temporary {
+            return Err("Only private, saved workspaces can run experiments.".into());
+        }
+        return research::execute(&store, &mut req, &body, state, &id);
+    }
     if req.action == "bulk" {
         if req.notes.is_empty()
             || req.notes.len() > 128
@@ -391,6 +420,7 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
     } else if !req.notes.is_empty() {
         return Err("Import notes explicitly with bulk.".into());
     }
+    let mut experiment = None;
     let mut patch = match req.action.as_str() {
         "adopt" => {
             let preview = req.preview.take().ok_or("Supply the original preview.")?;
@@ -424,7 +454,8 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
                 .facts()
                 .filter(|f| provider == "mock" || d.is_some_and(|v| v.sources.contains(&f.id)))
                 .collect::<Vec<_>>();
-            let context = json!({"decision":d,"facts":facts,"temporary":temporary});
+            let enabled = !temporary && !fresh && research::book(&state)?.settings.enabled;
+            let context = json!({"decision":d,"facts":facts,"temporary":temporary,"experiments_enabled":enabled});
             let proposed = crate::decision_provider::propose(
                 provider,
                 req.model.as_deref(),
@@ -450,6 +481,8 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
                 } else {
                     req.action = "preview".into()
                 }
+            } else if enabled {
+                experiment = proposed.experiment
             }
             // Keep checks and settled owner policies across partial provider replies.
             if let Some(current) = d {
@@ -531,7 +564,19 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
         }
         return Ok(out);
     }
+    research::invalidate(&mut next)?;
+    let claim = if let Some(spec) = experiment {
+        research::schedule(&mut next, &id, spec, &req.operation_id)?
+    } else {
+        None
+    };
     let saved = save(&store, &req, &body, next, temporary, fresh)?;
+    if !saved.replayed
+        && let Some(claim) = claim
+    {
+        let finished = research::publish(&store, &saved.state.decisions.workspace_id, claim)?;
+        return view(&finished, Some(&id), false, false, limit);
+    }
     view(&saved.state, None, temporary, saved.replayed, limit)
 }
 

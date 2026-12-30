@@ -161,6 +161,112 @@ fn rebinding_an_existing_check_requires_preview_but_an_updated_fact_does_not() {
     assert!(parse(&reply.to_string(), text, &context).unwrap().preview);
 }
 
+fn numerical_test() -> Value {
+    json!({
+        "patch":{"reasoning":{
+            "explanations":["A transient burst clears by the second tick.","Recurring bursts may accumulate."],
+            "candidates":[{"id":"queue","kind":"experiment","text":"Model repeated bursts.",
+                 "reason":"A growing backlog rules out the smaller buffer."}]}},
+        "experiment":{"purpose":"Check whether bursts overflow the buffer.","expected_cost":"Six ticks.",
+            "fact_refs":["burst"],"outcomes":[
+                {"label":"overflow","effect":"Use more capacity."},
+                {"label":"no overflow","effect":"Keep the proposed capacity."}],
+            "input":{"backend":"numerical","spec":{"kind":"queue","arrivals":[3,0],
+                "service_per_tick":2,"capacity":1,"repeats":3}}}
+    })
+}
+
+#[test]
+fn eligible_numerical_test_shares_predictions_without_executing() {
+    let context = json!({"facts":[{"id":"burst"}],"experiments_enabled":true});
+    let proposal = translate(
+        "Investigate the burst pattern.",
+        Intent::Investigate,
+        &context,
+        100,
+        |prompt| {
+            assert!(prompt.contains("Optional numerical experiment"));
+            Ok(numerical_test().to_string())
+        },
+    )
+    .unwrap();
+    assert!(!proposal.preview);
+    let experiment = proposal.experiment.unwrap();
+    assert!(matches!(experiment.input, Input::Numerical(_)));
+    let reasoning = proposal.patch.unwrap().reasoning.unwrap();
+    assert_eq!(reasoning.explanations.len(), 2);
+    assert_eq!(
+        reasoning.candidates[0].outcomes[0].consequence.as_deref(),
+        Some("Use more capacity.")
+    );
+    let mut advised = numerical_test();
+    advised.as_object_mut().unwrap().remove("experiment");
+    let advice = translate(
+        "Check the queue.",
+        Intent::Advise,
+        &Value::Null,
+        100,
+        |prompt| {
+            assert!(!prompt.contains("Optional numerical experiment"));
+            Ok(advised.to_string())
+        },
+    )
+    .unwrap();
+    assert!(advice.experiment.is_none());
+}
+
+#[test]
+fn active_tests_require_permission_live_inputs_a_decision_fork_and_no_other_authority() {
+    let text = "Investigate the burst pattern.";
+    let context = json!({"facts":[{"id":"burst"}],"experiments_enabled":true});
+    let reply = numerical_test().to_string();
+    for invalid in [
+        json!({"facts":[{"id":"burst"}]}),
+        json!({"facts":[{"id":"burst"}],"experiments_enabled":"yes"}),
+        json!({"facts":[{"id":"burst","withdrawn":true}],"experiments_enabled":true}),
+        json!({"facts":[{"id":"burst"}],"experiments_enabled":true,"decision":{"owners":[
+            {"id":"policy","question":"Which guarantee matters?","status":"open","consequential":true}]}}),
+    ] {
+        assert!(parse(&reply, text, &invalid).is_err());
+    }
+    assert!(parse(&reply, "What if we doubled the burst?", &context).is_err());
+    for (field, bad) in [
+        ("follow_up", Value::Null),
+        ("approve", json!(true)),
+        ("require_approval", json!(false)),
+        (
+            "input",
+            json!({"backend":"container","spec":{"image":"local","argv":["noop"],"files":[]}}),
+        ),
+        (
+            "input",
+            json!({"backend":"numerical","spec":{"kind":"sweep","expression":"x","start":0,"step":1,"count":1025}}),
+        ),
+        ("fact_refs", json!(["unrelated"])),
+        (
+            "outcomes",
+            json!([{"label":"x","effect":"Wait."},{"label":"y","effect":"Wait."}]),
+        ),
+    ] {
+        let mut invalid = numerical_test();
+        invalid["experiment"][field] = bad;
+        assert!(
+            parse(&invalid.to_string(), text, &context).is_err(),
+            "accepted {field}"
+        );
+    }
+    for field in ["preview", "approve", "settings", "follow_up"] {
+        let mut invalid = numerical_test();
+        invalid[field] = json!(false);
+        assert!(parse(&invalid.to_string(), text, &context).is_err());
+    }
+    let mut cheaper = numerical_test();
+    cheaper["patch"]["reasoning"]["candidates"].as_array_mut().unwrap().push(json!({
+        "id":"inspect","kind":"inspect","text":"Read the trace.","reason":"An existing trace settles this.",
+        "outcomes":[{"label":"lost","consequence":"Add capacity."},{"label":"ok","consequence":"Keep the buffer."}]}));
+    assert!(parse(&cheaper.to_string(), text, &context).is_err());
+}
+
 #[test]
 fn correction_reuses_the_existing_fact_and_carries_a_typed_rule() {
     let context = json!({

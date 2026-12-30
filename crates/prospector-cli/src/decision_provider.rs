@@ -1,10 +1,13 @@
 //! Translate a single message and a snapshot into a proposal. The host owns
 //! the history, applies checks, and is the only component that can commit.
 
+use crate::experiments::{Input, Proposal as Experiment};
 use prospector_core::calculation::{self, Expr, Rule};
 use prospector_core::decisions::{Check, Fact, Kind, Patch};
 use prospector_core::menu::{self, MenuEvidence, MenuSpec, MenuStatus};
-use prospector_core::reasoning::{Intent, OwnerChoice, OwnerStatus, select_action_for};
+use prospector_core::reasoning::{
+    ActionKind, Intent, Outcome, OwnerChoice, OwnerStatus, select_action_for,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -28,6 +31,7 @@ pub struct Proposal {
     pub clarification: Option<String>,
     #[serde(default)]
     pub preview: bool,
+    pub experiment: Option<Experiment>,
 }
 
 pub fn propose(
@@ -61,6 +65,7 @@ pub fn propose(
             }),
             clarification:None,
             preview:hypothetical(text),
+            experiment:None,
         });
     }
     let cli = subscription::Cli::new(provider, model)?;
@@ -101,9 +106,15 @@ fn translate(
         "text":text, "intent":intent, "max_words":max_words,
         "decision":context.get("decision"), "facts":context.get("facts"),
         "temporary":context["temporary"] == true,
-        "experiments_enabled":false
+        "experiments_enabled":context["experiments_enabled"] == true && !hypothetical(text)
     });
-    let instructions = INSTRUCTIONS;
+    let instructions = if input["experiments_enabled"] == true {
+        INSTRUCTIONS
+    } else {
+        INSTRUCTIONS
+            .split_once("Optional numerical experiment")
+            .map_or(INSTRUCTIONS, |(main, _)| main)
+    };
     let prompt = format!("{instructions}\nInput JSON\n{input}");
     // Reserve space for the one possible, fixed-size repair instruction.
     if prompt.len() > MAX_PROMPT - 512 {
@@ -133,6 +144,7 @@ fn translate(
             .map_err(|reason| format!("Provider proposal rejected after one repair. {reason}"))?;
         if asked_for_preview && proposal.patch.is_some() {
             proposal.preview = true;
+            proposal.experiment = None;
         }
         label_scenario(&mut proposal);
         Ok(proposal)
@@ -144,10 +156,13 @@ fn translate(
         // or silently adopt a branch that the first attempt isolated.
         (Ok(mut repaired), Some(original)) => {
             repaired.preview |= original.preview && repaired.patch.is_some();
+            if repaired.preview || original.experiment.is_none() {
+                repaired.experiment = None;
+            }
             label_scenario(&mut repaired);
             Ok(repaired)
         }
-        (Err(_), Some(original)) => Ok(original),
+        (Err(_), Some(original)) if original.experiment.is_none() => Ok(original),
         (result, _) => result,
     }
 }
@@ -253,7 +268,7 @@ fn complete_owner_links(wire: &mut Value) {
 }
 
 fn parse(raw: &str, text: &str, context: &Value) -> Result<Proposal, &'static str> {
-    const SHAPE: &str = "Return only a clarification, or a patch with at most one optional sibling, preview. Use the specified JSON field names and types.";
+    const SHAPE: &str = "Return only a clarification, or a patch with at most one optional sibling, preview or experiment. Use the specified JSON field names and types.";
     if raw.len() > MAX_REPLY {
         return Err("Use less than 64 KiB of JSON.");
     }
@@ -282,7 +297,10 @@ fn parse(raw: &str, text: &str, context: &Value) -> Result<Proposal, &'static st
             _ => Err("Give a short, nonempty clarification or a patch."),
         };
     };
-    if envelope.contains_key("clarification") || envelope.len() > 2 {
+    if envelope.contains_key("clarification")
+        || envelope.len() > 2
+        || (envelope.contains_key("experiment") && !wire["experiment"].is_object())
+    {
         return Err(SHAPE);
     }
     let object = wire["patch"].as_object().ok_or(SHAPE)?;
@@ -358,7 +376,18 @@ fn parse(raw: &str, text: &str, context: &Value) -> Result<Proposal, &'static st
     if let Some(menu) = &patch.menu {
         validate_menu(menu, text)?;
     }
-    validate_reasoning(patch, context)?;
+    if let Some(experiment) = &proposal.experiment {
+        if context["experiments_enabled"] != true || proposal.preview {
+            return Err(
+                "Omit experiment. Experiments must be enabled and cannot accompany previews.",
+            );
+        }
+        if wire["experiment"].get("follow_up").is_some() || experiment.follow_up.is_some() {
+            return Err("Omit follow_up. Propose at most one numerical test.");
+        }
+        validate_experiment(experiment, patch, context)?;
+    }
+    validate_reasoning(patch, context, proposal.experiment.is_some())?;
     label_scenario(&mut proposal);
     Ok(proposal)
 }
@@ -532,7 +561,11 @@ fn calculation_feedback(patch: &Patch, context: &Value) -> Option<&'static str> 
     None
 }
 
-fn validate_reasoning(patch: &Patch, context: &Value) -> Result<(), &'static str> {
+fn validate_reasoning(
+    patch: &Patch,
+    context: &Value,
+    active_test: bool,
+) -> Result<(), &'static str> {
     let Some(reasoning) = &patch.reasoning else {
         return Ok(());
     };
@@ -556,8 +589,104 @@ fn validate_reasoning(patch: &Patch, context: &Value) -> Result<(), &'static str
         }
     }
     let intent = serde_json::from_value(context["intent"].clone()).unwrap_or_default();
-    select_action_for(reasoning, &owners, intent)
+    let selection = select_action_for(reasoning, &owners, intent)
         .map_err(|_| "Use unique candidate IDs, valid owner links, and distinct outcome labels.")?;
+    if active_test
+        && selection
+            .action
+            .is_none_or(|a| a.kind != ActionKind::Experiment)
+    {
+        return Err(
+            "Omit the active experiment. An owner choice or a more useful action takes precedence.",
+        );
+    }
+    Ok(())
+}
+
+fn validate_experiment(
+    test: &Experiment,
+    patch: &mut Patch,
+    context: &Value,
+) -> Result<(), &'static str> {
+    let Input::Numerical(spec) = &test.input else {
+        return Err("Only built-in numerical tests may be proposed.");
+    };
+    // Check syntax and resource bounds only. Execution and approvals are
+    // exclusively a host operation against the current saved settings.
+    spec.validate()
+        .map_err(|_| "Use a valid bounded numerical spec or omit experiment.")?;
+    let valid = |s: &str, limit| {
+        !s.trim().is_empty() && s.len() <= limit && !s.chars().any(char::is_control)
+    };
+    if !valid(&test.purpose, 2048)
+        || !valid(&test.expected_cost, 512)
+        || !(2..=16).contains(&test.outcomes.len())
+    {
+        return Err(
+            "Give the test a purpose, expected cost and two to sixteen predicted outcomes.",
+        );
+    }
+    let mut labels = BTreeSet::new();
+    let mut effects = BTreeSet::new();
+    for o in &test.outcomes {
+        if !valid(&o.label, 128)
+            || !valid(&o.effect, 2048)
+            || !labels.insert(o.label.trim().to_lowercase())
+        {
+            return Err("Give each prediction a distinct short label and a concrete effect.");
+        }
+        effects.insert(
+            o.effect
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim_end_matches(['.', '!', '?'])
+                .to_lowercase(),
+        );
+    }
+    if effects.len() < 2 {
+        return Err("Omit experiments whose outcomes lead to the same action.");
+    }
+    let mut seen = BTreeSet::new();
+    if !(1..=64).contains(&test.fact_refs.len())
+        || test.fact_refs.iter().any(|id| {
+            !seen.insert(id)
+                || patch.withdraw.contains(id)
+                || !(patch.facts.iter().any(|f| f.id == *id)
+                    || context["facts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|f| f["id"] == *id && f["withdrawn"] != true))
+        })
+    {
+        return Err("Link the test to distinct, active or newly supplied input fact IDs.");
+    }
+    let mut tests = patch
+        .reasoning
+        .iter_mut()
+        .flat_map(|r| &mut r.candidates)
+        .filter(|c| c.kind == ActionKind::Experiment);
+    let Some(candidate) = tests.next() else {
+        return Err(
+            "Include an experiment candidate explaining why this numerical check is valuable.",
+        );
+    };
+    let outcomes: Vec<Outcome> = test
+        .outcomes
+        .iter()
+        .map(|o| Outcome {
+            label: o.label.clone(),
+            consequence: Some(o.effect.clone()),
+        })
+        .collect();
+    if tests.next().is_some() || (!candidate.outcomes.is_empty() && candidate.outcomes != outcomes)
+    {
+        return Err(
+            "Use one experiment candidate. Its predictions must agree with the proposed test.",
+        );
+    }
+    candidate.outcomes = outcomes;
     Ok(())
 }
 
@@ -1094,6 +1223,7 @@ fn capture(text: &str, context: &Value) -> Proposal {
         }),
         clarification: None,
         preview: hypothetical(text),
+        experiment: None,
     }
 }
 

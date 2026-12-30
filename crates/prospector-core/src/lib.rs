@@ -10,6 +10,7 @@ pub mod epistemic;
 pub mod joint;
 pub mod models;
 pub mod morphology;
+pub mod numerical;
 pub mod reasoning;
 pub mod solvers;
 pub mod workspace_solver;

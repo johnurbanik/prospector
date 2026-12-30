@@ -50,6 +50,12 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
             }),
     )?;
     let target = req.target.as_deref().unwrap_or("short");
+    let experiments = super::research::book(s)?;
+    let jobs = experiments
+        .jobs
+        .iter()
+        .filter(|j| seen.contains(j.decision_id.as_str()))
+        .collect::<Vec<_>>();
     let document = match target {
         "short" => json!(answer),
         "explanation" => {
@@ -118,6 +124,26 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
                     f.id, f.revision, f.kind, f.quality, value, f.text, f.source, f.quote, f.scope
                 ));
             }
+            for job in &jobs {
+                paragraphs.push(format!(
+                    "Experiment at revision {} ({:?}) — {}",
+                    job.revision, job.status, job.proposal.purpose
+                ));
+                if job.status == crate::experiments::Status::Succeeded
+                    && let Some(crate::experiments::Output::Numerical(r)) = &job.result
+                {
+                    paragraphs.push(format!(
+                        "{} model, {} steps. {}",
+                        r.kind,
+                        r.steps,
+                        r.metrics
+                            .iter()
+                            .map(|(k, v)| format!("{k} = {v}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
             for change in changes.iter().rev().take(5) {
                 paragraphs.push(format!("Revision {} — {}", change.revision, change.summary))
             }
@@ -171,8 +197,19 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
             let earlier=decisions.iter().flat_map(|d|h.decisions[&d.id].iter().rev().skip(1).filter(|v|v.commitment.is_some()||!v.results.is_empty()).map(|v|json!({
                 "decision_id":v.id,"revision":v.revision,"commitment":v.commitment,"priority":v.priority,"results":v.results
             }))).collect::<Vec<_>>();
+            // Keep private paths, arbitrary container argv and stdout local.
+            let experiments=jobs.iter().map(|j|{
+                let mut record=json!({"id":j.id,"revision":j.revision,"status":j.status,"decision_id":j.decision_id,
+                    "purpose":j.proposal.purpose,"outcomes":j.proposal.outcomes,"snapshot":j.snapshot_id,"fact_refs":j.proposal.fact_refs});
+                if matches!(j.proposal.input,crate::experiments::Input::Numerical(_)){
+                    record["input"]=json!(j.proposal.input);
+                    if j.status==crate::experiments::Status::Succeeded {record["result"]=json!(j.result)}
+                }
+                record
+            }).collect::<Vec<_>>();
             json!({"format":"prospector.decision.v1","workspace_id":h.workspace_id,"revision":s.revision,
                 "focus":id,"answer":answer,"decisions":decisions,
+                "experiments":experiments,
                 "facts":facts.iter().filter(|f|!f.withdrawn).collect::<Vec<_>>(),
                 "withdrawn":facts.iter().filter(|f|f.withdrawn).map(|f|&f.id).collect::<Vec<_>>(),
                 "history":{"changes":changes,"superseded_facts":history,"prior_decisions":earlier},
