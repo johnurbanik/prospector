@@ -93,6 +93,33 @@ fn label_scenario(proposal: &mut Proposal) {
     }
 }
 
+fn instructions_for(input: &Value) -> String {
+    let text = input["text"].as_str().unwrap_or_default().to_lowercase();
+    let quantitative = input["experiments_enabled"] == true
+        || text.contains(|c: char| c.is_ascii_digit())
+        || input["facts"].as_array().is_some_and(|facts| facts.iter().any(|f| f["value"].is_number()))
+        || ["checks", "menu", "contingencies"].iter().any(|key| {
+            let item = &input["decision"][*key];
+            !item.is_null() && item.as_array().is_none_or(|a| !a.is_empty())
+        })
+        || ["budget", "threshold", "limit", "cost", "recurring", "percentile"].iter().any(|word| text.contains(word));
+    INSTRUCTIONS.split("\n\n")
+        .take_while(|part| input["experiments_enabled"] == true || !part.starts_with("Optional numerical experiment"))
+        .filter(|part| quantitative || !["Every feasibility calculation", "For a nearest-rank", "For recurring decisions", "Optional patch.menu"].iter().any(|prefix| part.starts_with(prefix)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[test]
+fn match_instructions_to_the_active_decision() {
+    let simple = instructions_for(&json!({"text":"Choose a narrative voice"}));
+    let numeric = instructions_for(&json!({"text":"Fit 32 samples"}));
+    assert!(!simple.contains("Every feasibility calculation"));
+    assert!(numeric.contains("Every feasibility calculation"));
+    assert!(!numeric.contains("Optional numerical experiment"));
+    assert!(instructions_for(&json!({"experiments_enabled":true})).contains("Optional numerical experiment"));
+}
+
 fn translate(
     text: &str,
     intent: Intent,
@@ -108,13 +135,7 @@ fn translate(
         "temporary":context["temporary"] == true,
         "experiments_enabled":context["experiments_enabled"] == true && !hypothetical(text)
     });
-    let instructions = if input["experiments_enabled"] == true {
-        INSTRUCTIONS
-    } else {
-        INSTRUCTIONS
-            .split_once("Optional numerical experiment")
-            .map_or(INSTRUCTIONS, |(main, _)| main)
-    };
+    let instructions = instructions_for(&input);
     let prompt = format!("{instructions}\nInput JSON\n{input}");
     // Reserve space for the one possible, fixed-size repair instruction.
     if prompt.len() > MAX_PROMPT - 512 {

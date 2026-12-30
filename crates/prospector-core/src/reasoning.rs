@@ -110,6 +110,10 @@ pub struct ReasoningInput {
 pub struct Selection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<Candidate>,
+    /// Independent evidence work can proceed while the owner considers an
+    /// open policy. A suggestion here never authorizes an experiment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immediate: Option<Candidate>,
     pub reason: String,
     /// True only when no further probe is warranted under the supplied model.
     pub stop: bool,
@@ -565,6 +569,24 @@ fn check(input: &ReasoningInput, changing: bool) -> Option<&Candidate> {
     })
 }
 
+fn independent_step(
+    input: &ReasoningInput,
+    assessment: Option<&TableAssessment>,
+) -> Option<Candidate> {
+    // In a loss model, follow only the selected policy. In a qualitative
+    // model, require a demonstrated difference between possible outcomes.
+    for kind in [ActionKind::Inspect, ActionKind::Calculate] {
+        if let Some(c) = input.candidates.iter().find(|c| {
+            c.kind == kind
+                && c.owner.is_none()
+                && assessment.map_or_else(|| c.changes_choice(), |a| a.policy.next == c.id)
+        }) {
+            return Some(c.clone());
+        }
+    }
+    None
+}
+
 fn owner_question(input: &ReasoningInput, owner: &OwnerChoice) -> Candidate {
     let linked = input
         .candidates
@@ -656,6 +678,7 @@ pub fn select_action_for(
     // A shared reversible step never authorizes a final promise. Even a
     // unanimous table can only describe the scope its author modeled.
     if let Some(owner) = owners.iter().find(|o| o.needs_answer()) {
+        result.immediate = independent_step(input, result.assessment.as_ref());
         let question = owner_question(input, owner);
         if question.outcomes.is_empty() && !result.unknown_consequences.contains(&question.id) {
             result.unknown_consequences.push(question.id.clone());
@@ -771,6 +794,120 @@ mod tests {
             ],
             ..candidate("ask-policy", ActionKind::Ask)
         }
+    }
+
+    #[test]
+    fn open_policy_allows_only_independent_informative_inspection() {
+        let mut step = candidate("verify", ActionKind::Inspect);
+        step.outcomes = vec![
+            outcome("pass", Some("Proceed")),
+            outcome("fail", Some("Revise")),
+        ];
+        let mut input = ReasoningInput {
+            candidates: vec![step.clone(), question()],
+            ..Default::default()
+        };
+        let owners = [owner(OwnerStatus::Open)];
+        let choice = select_action(&input, &owners).unwrap();
+        assert_eq!(choice.action.unwrap().kind, ActionKind::Ask);
+        assert_eq!(choice.immediate, Some(step));
+        assert!(!choice.stop);
+        input.candidates[0].owner = Some(owners[0].id.clone());
+        assert!(select_action(&input, &owners).unwrap().immediate.is_none());
+        input.candidates[0].owner = None;
+        input.candidates[0].kind = ActionKind::Experiment;
+        assert!(select_action(&input, &owners).unwrap().immediate.is_none());
+        input.candidates[0].kind = ActionKind::Calculate;
+        input.candidates[0].outcomes[1].consequence = Some("Proceed".into());
+        assert!(select_action(&input, &owners).unwrap().immediate.is_none());
+    }
+
+    #[test]
+    fn ordinary_advice_builds_fresh_candidates_without_overwriting_host_proposals() {
+        use crate::decisions::Decision;
+        let mut d = Decision {
+            recommendation: "Keep both drafts".into(),
+            next_test: "Check the publication agreement".into(),
+            ..Default::default()
+        };
+        d.reasoning
+            .counterexamples
+            .push("A merge could hide one ending.".into());
+        d.select().unwrap();
+        assert_eq!(
+            d.selection.action.as_ref().unwrap().kind,
+            ActionKind::Recommend
+        );
+        assert_eq!(d.selection.unknown_consequences, ["next-check"]);
+        assert!(!d.selection.stop);
+        d.intent = Intent::Investigate;
+        d.select().unwrap();
+        assert_eq!(
+            d.selection.action.as_ref().unwrap().kind,
+            ActionKind::Inspect
+        );
+        d.intent = Intent::Challenge;
+        d.select().unwrap();
+        assert_eq!(
+            d.selection.action.as_ref().unwrap().kind,
+            ActionKind::Challenge
+        );
+        assert!(d.reasoning.candidates.is_empty());
+        d.stale = true;
+        d.select().unwrap();
+        assert!(d.selection.action.is_none());
+        d.stale = false;
+        d.reasoning
+            .candidates
+            .push(candidate("custom", ActionKind::Explore));
+        d.select().unwrap();
+        assert_eq!(d.selection.action.unwrap().id, "custom");
+    }
+
+    #[test]
+    fn inferred_consequences_hold_the_remaining_checks_fixed() {
+        use crate::calculation::{Evaluation, Status::*};
+        use crate::decisions::{Checked, Contingency, Decision};
+        let result = |id: &str, status| Checked {
+            id: id.into(),
+            label: id.into(),
+            inputs: Default::default(),
+            evaluation: Evaluation {
+                status,
+                summary: String::new(),
+                detail: Default::default(),
+                coverage: Default::default(),
+                assumptions: vec![],
+                limitations: vec![],
+            },
+        };
+        let branch = |a, b, action: &str| Contingency {
+            when: [("storage".into(), a), ("time".into(), b)].into(),
+            recommendation: action.into(),
+            next_test: "Inspect inputs".into(),
+        };
+        let mut d = Decision {
+            results: vec![result("storage", Unresolved), result("time", Met)],
+            contingencies: vec![
+                branch(Met, Met, "Keep raw"),
+                branch(Failed, Failed, "Discard"),
+            ],
+            recommendation: "Unsafe default".into(),
+            ..Default::default()
+        };
+        d.select().unwrap();
+        assert_eq!(d.selection.unknown_consequences, ["resolve-0"]);
+        assert_eq!(
+            d.selection.action.as_ref().unwrap().outcomes[1].consequence,
+            None
+        );
+        d.contingencies.push(branch(Failed, Met, "Compress"));
+        d.owners.push(owner(OwnerStatus::Open));
+        d.select().unwrap();
+        let step = d.selection.immediate.unwrap();
+        assert_eq!(step.kind, ActionKind::Inspect);
+        assert_eq!(step.outcomes[1].consequence.as_deref(), Some("Compress"));
+        assert_eq!(d.selection.action.unwrap().kind, ActionKind::Ask);
     }
 
     #[test]

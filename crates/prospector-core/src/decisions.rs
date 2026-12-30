@@ -147,7 +147,12 @@ impl Decision {
     /// Keep the prescribed owner fork distinct from the model's preferred
     /// technical action. A shared first step cannot close a policy decision.
     pub fn select(&mut self) -> Result<(), String> {
-        self.selection = select_action_for(&self.reasoning, &self.owners, self.intent)?;
+        let inferred = self.inferred_actions();
+        self.selection = select_action_for(
+            inferred.as_ref().unwrap_or(&self.reasoning),
+            &self.owners,
+            self.intent,
+        )?;
         if let Some(report) = &self.comparison
             && self.reasoning.candidates.is_empty()
             && self.reasoning.table.is_none()
@@ -156,6 +161,149 @@ impl Decision {
             self.selection = menu_action::select(report);
         }
         Ok(())
+    }
+
+    /// Construct a disposable model. Rebuild it after every edit, so no
+    /// inferred recommendation can survive a correction as a host proposal.
+    fn inferred_actions(&self) -> Option<ReasoningInput> {
+        use crate::calculation::Status as Verdict;
+        use crate::reasoning::{ActionKind, Candidate, Outcome};
+        if self.stale
+            || self.archived
+            || self.menu.is_some()
+            || self.joint.is_some()
+            || self.reasoning.table.is_some()
+            || !self.reasoning.candidates.is_empty()
+        {
+            return None;
+        }
+        let mut input = self.reasoning.clone();
+        let mut add = |id: &str, kind, text: &str, reason: &str, outcomes| {
+            // The surrounding decision accepts longer prose than a candidate.
+            // Never truncate a qualification or reject an older workspace.
+            if input.candidates.len() < 64 && !text.trim().is_empty() && text.len() <= 2048 {
+                input.candidates.push(Candidate {
+                    id: id.into(),
+                    kind,
+                    text: text.into(),
+                    reason: reason.into(),
+                    owner: None,
+                    outcomes,
+                });
+            }
+        };
+        let advisory = !self.stale
+            && (self.active_condition.is_some()
+                || self
+                    .results
+                    .iter()
+                    .all(|c| c.evaluation.status == Verdict::Met));
+        // Only compare branches differing in one unresolved requirement.
+        // A consequence from another configuration is not a valid prediction.
+        for (i, check) in self
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.evaluation.status == Verdict::Unresolved)
+        {
+            let outcomes: Vec<_> = [Verdict::Met, Verdict::Failed]
+                .into_iter()
+                .map(|status| {
+                    let branch = self.contingencies.iter().find(|b| {
+                        self.results.iter().all(|other| {
+                            let expected = if other.id == check.id {
+                                status
+                            } else {
+                                other.evaluation.status
+                            };
+                            b.when.get(&other.id) == Some(&expected)
+                        })
+                    });
+                    Outcome {
+                        label: status.as_str().into(),
+                        consequence: branch
+                            .map(|b| &b.recommendation)
+                            .filter(|s| !s.trim().is_empty() && s.len() <= 2048)
+                            .cloned(),
+                    }
+                })
+                .collect();
+            if outcomes.iter().any(|o| o.consequence.is_some()) || self.next_test.trim().is_empty()
+            {
+                add(
+                    &format!("resolve-{i}"),
+                    ActionKind::Inspect,
+                    &format!("Resolve the evidence for ‘{}’.", check.label),
+                    "Compare the supported outcomes with the other requirements held fixed.",
+                    outcomes,
+                );
+            }
+        }
+        if advisory {
+            add(
+                "advice",
+                ActionKind::Recommend,
+                &self.recommendation,
+                "Use the current proposal within its stated scope.",
+                vec![],
+            );
+        }
+        if let Some(case) = self.reasoning.counterexamples.first() {
+            add(
+                "challenge",
+                ActionKind::Challenge,
+                &format!("Could overturn this — {case}"),
+                "The proposed counterexample tests the recommendation.",
+                vec![],
+            );
+        }
+        if let Some(alternative) = self.reasoning.alternatives.first() {
+            add(
+                "alternative",
+                ActionKind::Explore,
+                &format!("Alternative — {alternative}"),
+                "Compare this alternative against the same constraints.",
+                vec![],
+            );
+        }
+        if !self.next_test.trim().is_empty() {
+            add(
+                "next-check",
+                ActionKind::Inspect,
+                &format!("Next check — {}", self.next_test),
+                "The proposed check has no explicit outcome mapping.",
+                vec![],
+            );
+        } else if !advisory
+            && let Some(result) = self
+                .results
+                .iter()
+                .find(|r| matches!(r.evaluation.status, Verdict::Failed | Verdict::Unsupported))
+        {
+            let failed = result.evaluation.status == Verdict::Failed;
+            let (kind, text) = if failed {
+                (
+                    ActionKind::Explore,
+                    format!("Find a design that also satisfies ‘{}’.", result.label),
+                )
+            } else {
+                (
+                    ActionKind::Inspect,
+                    format!(
+                        "Check the assumptions behind ‘{}’ before relying on it.",
+                        result.label
+                    ),
+                )
+            };
+            add(
+                "review",
+                kind,
+                &text,
+                "The current evidence cannot justify the proposed guarantee.",
+                vec![],
+            );
+        }
+        Some(input)
     }
 }
 

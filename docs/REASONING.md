@@ -50,6 +50,29 @@ When the host changes the status to `settled`, the same proposals select
 Every open consequential choice appears in `open_owners`. The first takes
 precedence, using the host's question even if the agent omits it.
 
+## Ordinary conversation
+
+The workspace builds a temporary set of action candidates during
+`Decision::select` when a turn supplies no candidates, table, menu or joint
+model. A recommendation can become the next step when the current checks
+pass or a matching contingency covers the result. An alternative can
+prompt exploration and a counterexample can guide a challenge. A next
+test with no consequence mapping stays explicitly uncertain.
+
+For example, suppose storage is unresolved and timing passes. The solver
+compares the recorded advice for storage passing and failing **while timing
+still passes**. If those branches say “keep raw” and “compress”, inspecting
+storage could change the decision. A branch where timing also fails cannot
+fill a missing answer. These candidates are rebuilt after edits and never
+replace author-supplied proposals or owner commitments.
+
+An open consequential owner choice still yields an `ask` in
+`selection.action`. When a separate inspection or calculation has
+decision-changing outcomes, `selection.immediate` can describe that work
+alongside the question. With a loss table only the selected policy's next
+step qualifies. An owner-linked check or active experiment cannot be proposed
+as an independent step. Neither field grants permission to run anything.
+
 ## Qualitative decisions
 
 Use `explanations`, `alternatives` and `counterexamples` to preserve competing

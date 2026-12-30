@@ -458,6 +458,11 @@ impl History {
         if let Some(a) = &d.selection.action {
             if a.kind == ActionKind::Ask {
                 ask = Some(a.text.clone());
+                if !d.stale
+                    && let Some(step) = &d.selection.immediate
+                {
+                    parts.push(step.text.clone());
+                }
                 for o in a.outcomes.iter().filter(|_| d.comparison.is_none()) {
                     if let Some(effect) = &o.consequence {
                         parts.push(format!("{} — {effect}", o.label))
