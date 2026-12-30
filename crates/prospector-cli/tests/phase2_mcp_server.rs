@@ -15,7 +15,15 @@ struct McpClient {
 
 impl McpClient {
     fn spawn() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_prospector"))
+        Self::in_workspace(None)
+    }
+
+    fn in_workspace(root: Option<&std::path::Path>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_prospector"));
+        if let Some(root) = root {
+            command.env("PROSPECTOR_WORKSPACES", root);
+        }
+        let mut child = command
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -125,6 +133,7 @@ fn mcp_lifecycle_tools_list_and_ping() {
     let tools = list["result"]["tools"].as_array().expect("tools array");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
+        "prospect_decision",
         "prospect_domains",
         "prospect_check",
         "prospect_compile",
@@ -379,4 +388,113 @@ fn mcp_negotiates_supported_protocol_and_requires_explicit_brain_dir() {
     let text = resp["result"]["content"][0]["text"].as_str().expect("content text");
     assert!(text.contains("brain_dir"), "error must name brain_dir: {text}");
     c.shutdown();
+}
+
+#[test]
+fn two_hosts_reopen_a_cli_decision_and_share_only_an_approved_run() {
+    use serde_json::{Value, json};
+    const TOOL: &str = "prospect_decision";
+    fn send(client: &mut McpClient, id: u64, request: Value) -> Value {
+        let reply = client.tool_call(id, TOOL, request);
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        let text: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, result["structuredContent"]);
+        text
+    }
+    let root = std::env::temp_dir().join(format!(
+        "prospector-mcp-{}-{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let binary = env!("CARGO_BIN_EXE_prospector");
+    let seed = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/decisions/audio.json"
+    );
+    let output = Command::new(binary)
+        .args(["decision", "decide", "--json", seed])
+        .env("PROSPECTOR_WORKSPACES", &root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = &first["workspace_id"];
+    let mut a = McpClient::in_workspace(Some(&root));
+    let mut b = McpClient::in_workspace(Some(&root));
+    let get = json!({"workspace_id":id,"action":"get"});
+    let read = send(&mut a, 1, get.clone());
+    assert_eq!(read["revision"], 1);
+    assert_eq!(read["decision"], first["decision"]);
+    assert_eq!(
+        read["experiments"]["settings"],
+        json!({"enabled":false,"require_approval":false})
+    );
+    assert!(read.get("versions").is_none());
+    for request in [
+        json!({"action":"decide","text":"Ask another provider","provider":"mock","operation_id":"nested"}),
+        json!({"action":"settings","workspace_id":id,"settings":{"root":root},"revision":1,"operation_id":"grant"}),
+    ] {
+        assert_eq!(a.tool_call(2, TOOL, request)["result"]["isError"], true);
+    }
+    let policy = json!({"action":"policy","workspace_id":id,"operation_id":"enable","revision":1,
+        "policy":{"enabled":true,"require_approval":true}});
+    assert_eq!(send(&mut a, 3, policy.clone())["revision"], 2);
+    assert_eq!(send(&mut b, 4, policy)["replayed"], true);
+    let stale = b.tool_call(
+        5,
+        TOOL,
+        json!({"action":"commit","workspace_id":id,"operation_id":"old",
+        "revision":1,"patch":{"commitment":"Pause admission"}}),
+    );
+    assert_eq!(stale["result"]["structuredContent"]["code"], "stale");
+    let pending = send(
+        &mut b,
+        6,
+        json!({"action":"experiment","workspace_id":id,"operation_id":"queue",
+        "revision":2,"experiment":{
+            "purpose":"Can the queue drain during a repeated burst?","expected_cost":"Eight ticks",
+            "fact_refs":["cap"],"outcomes":[
+                {"label":"Drops","effect":"Pause new work"},{"label":"Fits","effect":"Measure on hardware"}],
+            "input":{"backend":"numerical","spec":{"kind":"queue","arrivals":[8,8,1,1],
+                "service_per_tick":4,"capacity":8,"repeats":2}}
+        }}),
+    );
+    let job = &pending["experiments"]["jobs"][0];
+    assert_eq!(job["status"], "pending");
+    let preview = send(
+        &mut a,
+        7,
+        json!({"action":"preview","workspace_id":id,"revision":3,
+        "patch":{"facts":[{"id":"cap","text":"What if the limit were 32 MiB?","kind":"supplied",
+            "quote":"32 MiB","source":"Owner proposal","quality":"hard_bound","value":32,"unit":"MiB"}]}}),
+    );
+    assert_eq!(
+        preview["decision"]["results"][0]["detail"]["gap"],
+        3148800.0
+    );
+    let active = send(&mut b, 8, get.clone());
+    assert_eq!(active["experiments"], pending["experiments"]);
+    assert_eq!(active["decision"], first["decision"]);
+    let approval = json!({"action":"approve","workspace_id":id,"revision":3,"operation_id":"run",
+        "job_id":job["id"]});
+    let completed = send(&mut a, 9, approval.clone());
+    let saved = &completed["experiments"]["jobs"][0];
+    assert_eq!(saved["status"], "succeeded");
+    assert_eq!(saved["result"]["value"]["metrics"]["dropped"], 2.0);
+    assert_eq!(saved["result"]["value"]["metrics"]["served"], 32.0);
+    let retry = send(&mut b, 10, approval);
+    assert_eq!(retry["replayed"], true);
+    assert_eq!(retry["revision"], completed["revision"]);
+    assert_eq!(retry["experiments"], completed["experiments"]);
+    a.shutdown();
+    b.shutdown();
+    let mut fresh = McpClient::in_workspace(Some(&root));
+    let reopened = send(&mut fresh, 1, get);
+    assert_eq!(reopened["experiments"], completed["experiments"]);
+    assert_eq!(reopened["decision"], first["decision"]);
+    fresh.shutdown();
+    std::fs::remove_dir_all(root).unwrap();
 }

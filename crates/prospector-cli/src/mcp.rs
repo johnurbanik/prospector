@@ -7,6 +7,7 @@
 //! elicitation session machinery, so MCP, CLI, and Studio share one solver.
 //!
 //! Tools exposed:
+//! * `prospect_decision` — resumable cross-client decisions and evidence.
 //! * `prospect_domains` — starter domain packs.
 //! * `prospect_check` — ProspectGraph JSON → WorkspaceDiagnostics JSON.
 //! * `prospect_compile` — ProspectGraph JSON (+ optional format/target) →
@@ -79,7 +80,7 @@ pub(crate) fn run_mcp() -> std::process::ExitCode {
 
 impl McpServer {
     fn handle_line(&mut self, line: &str) -> Vec<String> {
-        let value: Value = match serde_json::from_str(line) {
+        let value: Value = match crate::decision_service::parse(line.as_bytes()) {
             Ok(v) => v,
             Err(_) => return vec![error_response(Value::Null, -32700, "parse error")],
         };
@@ -161,6 +162,24 @@ impl McpServer {
         }
         let args = if args.is_null() { json!({}) } else { args };
         match name {
+            "prospect_decision" => {
+                if args["action"]=="settings" {
+                    return Self::tool_error("Set local workspace permissions directly in Studio or the CLI.");
+                }
+                if args["action"]=="decide" && !args["patch"].is_object() {
+                    return Self::tool_error("Use this conversation to supply patch. No nested provider is required.");
+                }
+                match crate::decision_service::dispatch(args) {
+                    Ok(mut v)=>{
+                        crate::decision_service::compact(&mut v);
+                        // Returning both representations lets hosts choose their
+                        // normal MCP path. Both include revision and identity.
+                        let text=v.to_string();
+                        Self::tool_ok_with_text(v,text)
+                    }
+                    Err(e)=>Ok(tool_result(e.0,true))
+                }
+            }
             "prospect_domains" => self.tool_domains(&args),
             "prospect_check" => self.tool_check(&args),
             "prospect_compile" => self.tool_compile(&args),
@@ -653,6 +672,7 @@ fn tool_definitions() -> Vec<Value> {
         "description": "ProspectGraph JSON (id/title/modules/seams/resource_borders/morphology/...).",
     });
     vec![
+        crate::decision_service::tool(),
         json!({
             "name": "prospect_domains",
             "description": "List the starter Prospector domain packs (hardware-design, research, presentation-decks, personal-introspection).",

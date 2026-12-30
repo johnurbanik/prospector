@@ -87,6 +87,15 @@ dialog label{font-size:14px;margin:13px 0 6px;display:block;font-weight:600}dial
 #start{padding:7vh 6vw}.prompt{padding:15px}.prompt textarea{font-size:17px;min-height:145px}.prompt button.primary{padding:10px 12px;font-size:14px}.prompt small{font-size:12px}
 #space{display:flex}#canvas,aside{width:100%}#space:not(.wide) #canvas{display:none}#selection{right:10px;bottom:10px;max-width:calc(100% - 20px)}#scale{left:10px;bottom:10px}.tools{flex-wrap:nowrap;overflow-x:auto}.tools button{white-space:nowrap}.asidehead{padding:11px 15px}
 #thread{padding:15px}#talk textarea{min-height:55px}#heading h1{font-size:17px}#guestBanner{padding:8px 14px}}
+body.decision-map #status{display:block;font-size:13px;overflow-wrap:anywhere}
+body.decision-map .sticky{gap:6px;padding:14px}
+body.decision-map .sticky .copy{flex-shrink:0;font-size:16px;line-height:1.3}
+body.decision-map .sticky .meta{overflow-wrap:anywhere;font-size:12px;line-height:1.3}
+body.decision-map .sticky.focused{border:2px solid var(--green);background:#e2f2ea}
+body.decision-map #freshBanner{background:#fff3dc;max-height:40%;overflow:auto;overflow-wrap:anywhere}
+body.decision-map #freshBanner .actions{margin-top:8px}
+body.decision-map #freshBanner button{float:none}
+@media(max-width:760px){body.decision-map #status{max-height:46px;overflow:auto}body.decision-map #finish{white-space:nowrap}}
 </style></head>
 <body>
 <header><button id="home" aria-label="My boards"><svg width="31" height="31" viewBox="0 0 44 40"><path fill="#006b56" d="M0 20 11 1H33L44 20 33 39H11Z"/><path d="M12 28 22 15 32 28 M22 15V8" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/></svg>Prospector</button>
@@ -168,7 +177,7 @@ function scrubInternalTerms(s){
   }
   return out
 }
-function cleanText(s){let out=stripInternalMarkers(String(s??''));out=out.replace(/([A-Za-z][A-Za-z0-9_-]*)=([A-Za-z0-9][A-Za-z0-9_-]*)/g,(m,d,o)=>prettyPhrase(d)+' = '+prettyPhrase(o));out=out.replace(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g,m=>prettyPhrase(m));return scrubInternalTerms(out)}
+function cleanText(s){if(decisionMap)return String(s??'');let out=stripInternalMarkers(String(s??''));out=out.replace(/([A-Za-z][A-Za-z0-9_-]*)=([A-Za-z0-9][A-Za-z0-9_-]*)/g,(m,d,o)=>prettyPhrase(d)+' = '+prettyPhrase(o));out=out.replace(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g,m=>prettyPhrase(m));return scrubInternalTerms(out)}
 // Task 6 #6: known generated option labels read as internal terms to a
 // first-time user. Translate them at the display boundary only (exact
 // generated labels, including in old session files); user-authored
@@ -197,6 +206,16 @@ function translateGeneratedOptions(s){
 const pathToken=(location.pathname.match(/^\/s\/([^/]+)/)||[])[1]||''
 const shareToken=()=>window.PROSPECTOR_SHARE_TOKEN||pathToken||new URLSearchParams(location.search).get('token')||''
 let mode=window.PROSPECTOR_SHARE_MODE||'local'
+// This private route must never read a classic board, even during startup
+// or when the requested workspace has been removed.
+const decisionMap=mode==='local'&&location.pathname==='/classic'&&new URLSearchParams(location.search).has('workspace')
+let mapView=null
+if(decisionMap){
+  document.body.classList.add('decision-map')
+  for(const id of ['start','open','help'])$(id).hidden=true
+  $('home').setAttribute('aria-label','Back to decisions')
+  $('status').setAttribute('role','status')
+}
 let graph=null,messages=[],sel=[],undoStack=[],camera={x:32,y:35,z:1},gesture=null
 let revision=0,hasUserSession=false,hasSession=false,bootDomain='general',bootReady=false
 let diagnostics=null,guestProposals=[],pendingDraft=null
@@ -216,7 +235,7 @@ const isPreview=()=>mode==='grill-us'||mode==='soka'
 const isSoka=()=>mode==='soka'
 // Guest views (scoped share modes served via /s/<token>) never read or
 // write browser storage: blinded guesses and guest previews stay in-tab.
-const storageOff=()=>mode==='grill-us'||mode==='soka'||mode==='canvas'
+const storageOff=()=>decisionMap||mode==='grill-us'||mode==='soka'||mode==='canvas'
 let localRecents=[]
 if(!storageOff()){try{localRecents=JSON.parse(localStorage.getItem('prospector-studio-v3')||'[]')}catch{localRecents=[]}}
 // Server board archive metadata (`GET /api/boards`): recents key on the
@@ -232,7 +251,9 @@ async function refreshServerBoards(){
 }
 function setStatus(t){$('status').textContent=t}
 async function api(path,method='GET',body=null){
+  if(decisionMap && (path!=='/api/decision'||method!=='POST'||shareToken()))throw new Error('Use private Studio for this decision.')
   const opts={method,headers:{}}
+  if(decisionMap&&globalThis.AbortSignal?.timeout)opts.signal=AbortSignal.timeout(20000)
   if(body!=null){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body)}
   const tok=shareToken();if(tok)opts.headers['X-Prospector-Token']=tok
   const res=await fetch(path,opts)
@@ -909,6 +930,7 @@ function adoptPayload(payload,opts={}){
 }
 function showFreshBanner(text){$('freshText').textContent=text;$('freshBanner').hidden=false}
 function queueSave(){
+  if(decisionMap)return mapView.save()
   rememberLocal()
   if(!graph)return
   if(isPreview()){setStatus('Guest preview · changes stay in this tab');return}
@@ -1121,6 +1143,7 @@ function openBoard(){
 }
 function render(){
   if(!graph)return
+  if(decisionMap)return mapView.render()
   rememberLocal()
   $('goal').textContent=cleanText(boardTitle())
   const ideaCount=graph.board_nodes.filter(n=>n.kind==='idea').length
@@ -1137,23 +1160,25 @@ function render(){
 }
 function btn(name,text,style=''){return '<button type="button" class="'+style+'" data-act="'+name+'">'+esc(text)+'</button>'}
 function drawBoard(){
-  const alertIds=new Set(allConflicts().flatMap(c=>c.nodeIds))
+  const alertIds=new Set(decisionMap?[]:allConflicts().flatMap(c=>c.nodeIds))
   $('paper').innerHTML='<svg id="lines" width="1" height="1"></svg>'+graph.board_nodes.map(n=>{
     const rawDetail=String(n.detail||'');const detail=(isSoka()||rawDetail===n.text||rawDetail==='To verify: '+n.text)?'':cleanText(rawDetail)
-    return '<div tabindex="0" role="group" aria-label="'+esc(cleanText(n.text))+'" class="sticky '+n.kind+' '+n.state+(sel.includes(n.id)?' selected':'')+(alertIds.has(n.id)?' alert':'')+'" style="left:'+n.x+'px;top:'+n.y+'px" data-id="'+esc(n.id)+'"><div class="row"><span class="type grow">'+esc(statusLabel(n))+'</span><span class="grip">⠿</span></div><div class="copy">'+esc(cleanText(n.text))+'</div><div class="row" style="margin-top:auto"><div class="grow meta">'+esc(detail)+'</div><button data-edit="'+esc(n.id)+'">Edit</button></div></div>'
+    const card=decisionMap?mapView.card(n):null
+    return '<div tabindex="0" role="group" aria-label="'+esc(cleanText(n.text))+'" class="sticky '+n.kind+' '+n.state+(card?.focus?' focused':'')+(sel.includes(n.id)?' selected':'')+(alertIds.has(n.id)?' alert':'')+'" style="left:'+n.x+'px;top:'+n.y+'px" data-id="'+esc(n.id)+'"><div class="row"><span class="type grow">'+esc(card?.label||statusLabel(n))+'</span><span class="grip">⠿</span></div><div class="copy" title="'+esc(cleanText(n.text))+'">'+esc(cleanText(n.text))+'</div><div class="row" style="margin-top:auto"><div class="grow meta">'+esc(detail)+'</div><button data-edit="'+esc(n.id)+'">'+esc(card?.action||'Edit')+'</button></div></div>'
   }).join('')
   sel=sel.filter(get)
   $('selection').hidden=!sel.length
   if(sel.length){
     const n=selected()[0]
-    $('selection').innerHTML=(sel.length===2?btn('connect','Connect'):'')+(sel.length>1?btn('merge','Combine','primary'):btn('edit','Edit'))+(n.state!=='lead'?btn('pick','Choose','primary'):'')+(n.state!=='open'?btn('restore','Reopen'):'')+btn('park','Set aside')+(n.state!=='drop'?btn('drop','Rule out'):'')+btn('focus','Ask about this')+btn('clear','×','clear')
+    $('selection').innerHTML=decisionMap?mapView.actions(selected()):(sel.length===2?btn('connect','Connect'):'')+(sel.length>1?btn('merge','Combine','primary'):btn('edit','Edit'))+(n.state!=='lead'?btn('pick','Choose','primary'):'')+(n.state!=='open'?btn('restore','Reopen'):'')+btn('park','Set aside')+(n.state!=='drop'?btn('drop','Rule out'):'')+btn('focus','Ask about this')+btn('clear','×','clear')
   }
   wires();transform()
 }
 function wires(){
   const lines=$('lines');if(!lines)return
+  const positions=decisionMap?new Map(graph.board_nodes.map(n=>[n.id,n])):null
   lines.innerHTML='<defs><marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#577970"/></marker></defs>'+graph.board_edges.map(e=>{
-    const a=get(e.a),b=get(e.b);if(!a||!b)return ''
+    const a=positions?positions.get(e.a):get(e.a),b=positions?positions.get(e.b):get(e.b);if(!a||!b)return ''
     const dx=b.x-a.x,dy=b.y-a.y
     const r=Math.min(.49,1/Math.max(Math.abs(dx)/126,Math.abs(dy)/85))
     const x=a.x+124+dx*r,y=a.y+83+dy*r,X=b.x+124-dx*r,Y=b.y+83-dy*r
@@ -1197,6 +1222,7 @@ function dialog(title,body){
 function closeBox(){$('dialog').close()}
 function opts(dict,val){return Object.entries(dict).map(([k,v])=>'<option value="'+k+'" '+(k===val?'selected':'')+'>'+esc(v)+'</option>').join('')}
 function editNode(n=null,type='idea',pos=null,merge=false){
+  if(decisionMap&&n?.source_ref)return mapView.edit(n)
   const parents=selected()
   dialog(merge?'Combine ideas':n?'Edit note':'Add to the board',
     (merge?'<p>'+parents.map(x=>esc(cleanText(x.text))).join(' + ')+'</p>':'')+
@@ -1214,6 +1240,7 @@ function editNode(n=null,type='idea',pos=null,merge=false){
 }
 function connectDialog(){
   const [a,b]=selected();if(!a||!b)return
+  if(decisionMap&&a.source_ref&&b.source_ref)return
   dialog('How do these fit together?','<p>'+esc(cleanText(a.text))+'</p><select id="relation">'+opts({need:rel.need,clash:rel.clash,link:rel.link},'need')+'</select><p>'+esc(cleanText(b.text))+'</p>'+btn('tie','Connect','primary')+' '+btn('reverse','Swap order')+' '+btn('unlink','Disconnect'))
   const find=e=>(e.a===a.id&&e.b===b.id)||(e.a===b.id&&e.b===a.id)
   const revBtn=$('dialogbody').querySelector('[data-act=reverse]')
@@ -1229,6 +1256,7 @@ function connectDialog(){
   }
 }
 function setState(ids,value){
+  if(decisionMap&&ids.some(id=>get(id)?.source_ref))return
   remember();for(const id of ids){const n=get(id);if(n){n.state=value;say(states[value]+' · '+cleanText(n.text),'event')}}
   sel=[];commit()
 }
@@ -1879,7 +1907,7 @@ async function pollGuestProposals(){
   if(isPreview())return
   try{const r=await api('/api/guest-proposals');if(r.ok&&r.data&&Array.isArray(r.data.guest_proposals)){guestProposals=r.data.guest_proposals;renderProposalBar()}}catch{}
 }
-setInterval(pollGuestProposals,3000)
+if(!decisionMap)setInterval(pollGuestProposals,3000)
 async function conversationSubmit(e){
   e.preventDefault()
   const v=$('reply').value.trim();if(!v)return
@@ -2234,6 +2262,7 @@ async function openRecent(i){
 }
 function selectToggle(id){sel=sel.includes(id)?sel.filter(i=>i!==id):[...sel,id];drawBoard()}
 $('plane').onpointerdown=e=>{
+  if(decisionMap&&gesture)return
   if(e.target.closest('button,#selection,#hint,#scale')||e.button!==0)return
   const card=e.target.closest('.sticky'),n=card&&get(card.dataset.id)
   gesture={id:e.pointerId,x:e.clientX,y:e.clientY,n,card,base:{x:(n||camera).x,y:(n||camera).y},moved:false}
@@ -2249,11 +2278,16 @@ $('plane').onpointermove=e=>{
   else{camera.x=g.base.x+x;camera.y=g.base.y+y;transform()}
 }
 $('plane').onpointerup=e=>{
+  if(decisionMap&&gesture?.id!==e.pointerId)return
   const g=gesture;gesture=null;if(!g)return
   if(g.moved){if(g.n)queueSave();return}
   if(g.n)selectToggle(g.n.id);else{sel=[];drawBoard()}
 }
-$('plane').onpointercancel=()=>{gesture=null}
+$('plane').onpointercancel=e=>{
+  if(decisionMap&&gesture?.id!==e.pointerId)return
+  if(decisionMap&&gesture?.moved&&gesture.n)queueSave()
+  gesture=null
+}
 $('plane').ondblclick=e=>{
   if(e.target.closest('button,#selection,#hint,#scale,.sticky'))return
   const box=$('plane').getBoundingClientRect()
@@ -2352,7 +2386,7 @@ for(const id of ['seed','reply']){
 $('help').onclick=()=>helpDialog()
 $('open').onclick=()=>$('file').click()
 $('file').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)importFile(f)}
-if(media.addEventListener)media.addEventListener('change',()=>{if(!$('space').hidden)chat(!$('space').classList.contains('wide'))})
+if(!decisionMap&&media.addEventListener)media.addEventListener('change',()=>{if(!$('space').hidden)chat(!$('space').classList.contains('wide'))})
 async function init(){
   workspace(false);renderRecents()
   try{
@@ -2388,5 +2422,12 @@ async function init(){
     $('seed').disabled=false;$('blank').disabled=false;$('launchBtn').disabled=false
   }
 }
-init()
+if(decisionMap){
+  $('home').onclick=()=>location.assign('/')
+  const adapter=document.createElement('script')
+  adapter.src='/decision-canvas.js'
+  adapter.onload=()=>mapView?mapView.open():adapter.onerror()
+  adapter.onerror=()=>setStatus('Could not open the map. Return to decisions or reload.')
+  document.head.append(adapter)
+}else init()
 </script></body></html>

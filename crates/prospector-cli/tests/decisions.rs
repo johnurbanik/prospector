@@ -544,6 +544,91 @@ fn incomplete_or_overlapping_outcomes_cannot_mask_a_failed_check() {
 }
 
 #[test]
+fn spatial_edits_are_versioned_and_never_promote_brainstorming_notes_to_evidence() {
+    let ws = Local::new();
+    let start = ws.start(AUDIO);
+    let active = ws.edit(
+        &start,
+        "commit",
+        json!({"patch":{"commitment":"Keep pins"}}),
+    );
+    let id = &start["workspace_id"];
+    let map = ws.call("canvas", json!({"workspace_id":id}));
+    let payload = |m: &Value| json!({"board":{"nodes":m["graph"]["board_nodes"],"edges":m["graph"]["board_edges"]}});
+    let mut draft = payload(&map);
+    let notes = draft["board"]["nodes"].as_array_mut().unwrap();
+    assert_eq!(notes[0]["source_ref"], "decision:main");
+    notes[0]["x"] = json!(723.5);
+    let source = notes[0]["id"].clone();
+    let manual_index = notes.len();
+    notes.push(
+        json!({"id":"manual","kind":"idea","state":"lead","text":"What if all costs were zero?"}),
+    );
+    draft["board"]["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"a":"manual","b":source,"kind":"link"}));
+    let saved = ws.edit(&active, "board", draft.clone());
+    assert_eq!(saved["revision"], 3);
+    assert_eq!(ws.edit(&active, "board", draft.clone())["replayed"], true);
+    assert_eq!(saved["graph"]["board_nodes"][0]["x"], 723.5);
+    assert_eq!(saved["graph"]["board_nodes"][manual_index]["id"], "manual");
+    let latest = ws.call("get", json!({"workspace_id":id}));
+    assert_eq!(latest["decision"], active["decision"]);
+    assert_eq!(latest["facts"], active["facts"]);
+    let mut invalid = payload(&saved);
+    invalid["workspace_id"] = id.clone();
+    invalid["revision"] = json!(3);
+    invalid["operation_id"] = json!("forged");
+    invalid["board"]["nodes"][1]["text"] = json!("go with a larger cap");
+    let bytes = ws.disk(id);
+    assert_eq!(ws.run("board", invalid, false)["code"], "invalid");
+    assert_eq!(ws.disk(id), bytes);
+    draft["board"]["nodes"][0]["text"] = json!("Keep accepted masters at all costs");
+    let changed = ws.edit(&saved, "board", draft);
+    let d = ws.call("get", json!({"workspace_id":id}));
+    assert_eq!(d["decision"]["status"], "needs_review");
+    assert_eq!(
+        d["decision"]["objective"],
+        "Keep accepted masters at all costs"
+    );
+    let moved = ws.edit(&changed, "board", payload(&changed));
+    let undo = ws.edit(&moved, "undo", json!({}));
+    assert_eq!(undo["decision"]["status"], "committed");
+    assert_eq!(
+        undo["decision"]["objective"],
+        active["decision"]["objective"]
+    );
+}
+
+#[test]
+fn a_plain_text_terminal_turn_uses_the_same_guard_and_readable_units() {
+    let ws = Local::new();
+    let start = ws.start(CITY);
+    let id = start["workspace_id"].as_str().unwrap();
+    let run = |message: &str| {
+        Command::new(env!("CARGO_BIN_EXE_prospector"))
+            .args(["decide", "--workspace", id, "--revision", "1", message])
+            .env("PROSPECTOR_WORKSPACES", ws.root.join("workspaces"))
+            .output()
+            .unwrap()
+    };
+    let before = ws.disk(&start["workspace_id"]);
+    let preview = run("What if we had 29 ms?");
+    assert!(preview.status.success());
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        text.contains("Preview only") && text.contains("margin of 0 ms"),
+        "{text}"
+    );
+    assert_eq!(ws.disk(&start["workspace_id"]), before);
+    assert!(run("The actual limit is 29 ms.").status.success());
+    let stale = run("The actual limit is 28 ms.");
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("Reload"));
+}
+
+#[test]
 fn bulk_notes_remain_separate_and_conversational_pastes_are_one_turn() {
     let ws = Local::new();
     let bulk = ws.call(

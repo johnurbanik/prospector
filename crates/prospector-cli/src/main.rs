@@ -32,6 +32,7 @@ mod experiments;
 mod decision_provider;
 mod decision_store;
 mod decision_service;
+mod decision_skill;
 mod llm_bridge;
 mod mcp;
 mod server;
@@ -284,6 +285,10 @@ fn print_usage() {
     println!(
         "prospector 0.2.0 — Small, portable neuro-symbolic sensemaking & spec compiler\n\n\
          USAGE:\n\
+           prospector studio [--port N]                Open the private decision workspace\n\
+           prospector decide <brief> [--workspace ID] Ask or revise in ordinary language\n\
+           prospector decision <action> --json -      Shared chat, evidence and revision API\n\
+           prospector skill [install HOST PROJECT]     Print or install the chat skill\n\
            prospector domains [dir]                   List starter domain packs\n\
            prospector demo [--target human|agent]     Compile built-in hardware demo graph\n\
            prospector demo --check [--json]           Run all solver kernels on the built-in demo\n\
@@ -390,7 +395,10 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "decide" => decision_service::chat::command(&args[1..]),
         "decision" => decision_service::command(&args[1..]),
+        "skill" => decision_skill::command(&args[1..]),
+        "studio" => server::studio_command(&args[1..]),
         "session" => session_command(&args[1..]),
         "brain" => brain_command(&args[1..]),
         "mcp" => mcp::run_mcp(),
@@ -508,12 +516,6 @@ fn save_state(path: &str, state: &ElicitationSessionState, expected: Option<u64>
         if disk.revision != revision {
             return Err(format!("Stale session. Reload revision {} and retry.", disk.revision));
         }
-    } else if dest.is_file()
-        && let Ok(bytes) = fs::read(dest)
-        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && value.get("decisions").is_some()
-    {
-        return Err("Managed workspace. Use decision commands to update it.".into());
     }
     server::write_session_file(dest, state)
 }

@@ -51,6 +51,10 @@ const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const STUDIO_HTML: &str = include_str!("../../../apps/studio/index.html");
+const DECISION_HTML: &[u8] = include_bytes!("../../../apps/studio/decision.html");
+const DECISION_CSS: &[u8] = include_bytes!("../../../apps/studio/decision.css");
+const DECISION_JS: &[u8] = include_bytes!("../../../apps/studio/decision.js");
+const DECISION_CANVAS: &[u8] = include_bytes!("../../../apps/studio/decision-canvas.js");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShareMode {
@@ -95,6 +99,7 @@ impl ShareMode {
 }
 
 struct Shared {
+    decision_host: bool,
     graph: Mutex<ProspectGraph>,
     mode: ShareMode,
     token: Option<String>,
@@ -166,6 +171,7 @@ pub(crate) const PROPOSAL_RATE_LIMIT: usize = 15;
 pub(crate) const PROPOSAL_RATE_WINDOW: Duration = Duration::from_secs(60);
 
 struct ServerConfig {
+    decision_host: bool,
     host: String,
     port: u16,
     mode: ShareMode,
@@ -277,7 +283,24 @@ impl StateFileLock {
     }
 }
 
+/// A different input file with a managed workspace as --out must also
+/// respect the revision and operation receipts of that destination.
+fn classic_destination(path: &std::path::Path) -> Result<(), String> {
+    let bytes = match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Cannot verify output '{}': {e}", path.display())),
+        Ok(bytes) => bytes,
+    };
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && (v.get("operation_receipts").is_some() || v.pointer("/decisions/workspace_id").is_some())
+    {
+        return Err("Managed decision workspaces can only be updated through decision operations.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn write_session_file(path: &std::path::Path, session: &ElicitationSessionState) -> Result<(), String> {
+    classic_destination(path)?;
     let json = serde_json::to_string_pretty(session).map_err(|e| format!("serializing session: {e}"))?;
     write_atomic_text(path, &format!("{json}\n"))
 }
@@ -286,6 +309,7 @@ pub(crate) fn write_session_file(path: &std::path::Path, session: &ElicitationSe
 /// targets and raw-graph-backed servers): same temp+rename dance
 /// as the session envelope writer.
 pub(crate) fn write_graph_file(path: &std::path::Path, graph: &ProspectGraph) -> Result<(), String> {
+    classic_destination(path)?;
     let json = serde_json::to_string_pretty(graph).map_err(|e| format!("serializing graph: {e}"))?;
     write_atomic_text(path, &format!("{json}\n"))
 }
@@ -430,7 +454,8 @@ fn parse_server_args(
     // target — even when <path> already existed as a raw graph (the
     // loader returns no state_path for bare graphs, which previously
     // silently dropped every later persist).
-    if out_path.is_some() {
+    if let Some(dest) = &out_path {
+        classic_destination(dest)?;
         state_path = out_path.clone();
     }
     // Task 3: the hosted workspace always carries a populated board.
@@ -470,6 +495,7 @@ fn parse_server_args(
     Ok((
         workspace,
         ServerConfig {
+            decision_host: false,
             host, port, mode, token, graph, tunnel, session, state_path,
             has_user_session,
             default_provider,
@@ -480,6 +506,29 @@ fn parse_server_args(
             default_format,
         },
     ))
+}
+
+/// Private decisions are available only on a dedicated loopback listener.
+/// The share and file-backed classic servers never expose this API.
+pub(crate) fn studio_command(args:&[String])->ExitCode {
+    if matches!(args, [arg] if matches!(arg.as_str(),"--help"|"-h")){
+        println!("prospector studio [--port NUMBER]\nStart private Studio on this machine. The default port is 7432.");
+        return ExitCode::SUCCESS
+    }
+    if !(args.is_empty() || matches!(args,[a] if a.starts_with("--port=")) || matches!(args,[a,_] if a=="--port")){
+        eprintln!("Usage: prospector studio [--port NUMBER]");
+        return ExitCode::FAILURE
+    }
+    let mut flags=args.to_vec();
+    flags.push("--empty".into());
+    let result=parse_server_args(&flags,false).and_then(|(_,mut config)|{
+        config.decision_host=true;
+        run_server(&config)
+    });
+    match result {
+        Ok(())=>ExitCode::SUCCESS,
+        Err(e)=>{eprintln!("error: {e}");ExitCode::FAILURE}
+    }
 }
 
 pub(crate) fn serve_command(args: &[String], share: bool) -> ExitCode {
@@ -651,6 +700,7 @@ fn run_server(config: &ServerConfig) -> Result<(), String> {
     let initial_revision = config.session.as_ref().map_or(0, |s| s.revision);
     let initial_proposals = config.session.as_ref().map_or_else(Vec::new, |s| s.guest_proposals.clone());
     let shared = Arc::new(Shared {
+        decision_host: config.decision_host && bound.ip().is_loopback() && config.mode==ShareMode::Local && config.token.is_none() && config.tunnel.is_none(),
         graph: Mutex::new(config.graph.clone()),
         mode: config.mode,
         token: config.token.clone(),
@@ -1008,7 +1058,7 @@ fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, HttpE
 
 fn write_response(writer: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\r\n",
         status_text(status),
         body.len()
     );
@@ -1636,6 +1686,42 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
         }
         if path == "/" && !token_valid(req, shared) {
             return error_json(403, "this share link requires a valid capability token (open /s/<token>)");
+        }
+    }
+
+    if path=="/api/decision" {
+        if !shared.decision_host || shared.mode!=ShareMode::Local {
+            return error_json(403,"Use private local Studio for decision operations.");
+        }
+        if method!="POST" {return error_json(405,"method not allowed")}
+        if let Err(response)=session_host_guard(req,shared){return response}
+        if req.headers.get("sec-fetch-site").is_some_and(|v| v!="same-origin" && v!="none") {
+            return error_json(403,"Only same-origin requests are allowed.");
+        }
+        let request=match crate::decision_service::parse(&req.body) {
+            Ok(value)=>value,
+            Err(e)=>return error_json(400,&e),
+        };
+        let (code,mut value)=match crate::decision_service::dispatch(request){
+            Ok(result)=>(200,result),
+            Err(e)=>match e.0["code"].as_str(){
+                Some("stale"|"token_conflict"|"busy")=>(409,e.0),
+                Some("not_found")=>(404,e.0),
+                Some("io"|"corrupt")=>(500,e.0),
+                _=>(400,e.0)
+            }
+        };
+        crate::decision_service::trim_logs(&mut value);
+        return (code,"application/json; charset=utf-8",value.to_string().into_bytes())
+    }
+    if shared.decision_host && is_get {
+        match path {
+            "/" | "/decisions"=>return (200,"text/html; charset=utf-8",DECISION_HTML.to_vec()),
+            "/decision.js"=>return (200,"text/javascript; charset=utf-8",DECISION_JS.to_vec()),
+            "/decision-canvas.js"=>return (200,"text/javascript; charset=utf-8",DECISION_CANVAS.to_vec()),
+            "/decision.css"=>return (200,"text/css; charset=utf-8",DECISION_CSS.to_vec()),
+            "/classic"=>return (200,"text/html; charset=utf-8",studio_html(ShareMode::Local,None,None)),
+            _=>{}
         }
     }
 
@@ -3835,6 +3921,7 @@ mod tests {
             diff_summary: vec![], diagnostics_summary: vec![], recommended_probe_id: None,
         });
         let mut shared = Shared {
+            decision_host: false,
             graph: Mutex::new(graph.clone()), mode: ShareMode::GrillUs, token: None, bound_port: 7432,
             session: Mutex::new(Some(sess)), state_path: None, revision: AtomicU64::new(7),
             tunnel: None, proposal_counter: AtomicU64::new(0), guest_proposals: Mutex::new(vec![]), mutation_lock: Mutex::new(()), proposal_rate: Mutex::new(BTreeMap::new()), memory_boards: Mutex::new(BTreeMap::new()), guest_board_id: None, guest_board_identity: None, board_identity: Mutex::new(None),
@@ -3893,6 +3980,7 @@ mod tests {
         let unique = format!("reload-{}-{}", std::process::id(), &mint_capability_token()[..8]);
         let path = std::env::temp_dir().join(format!("prospector-{unique}-state.json"));
         let mk_shared = |sess: ElicitationSessionState, rev: u64| Shared {
+            decision_host: false,
             graph: Mutex::new(sess.graph.clone()), mode: ShareMode::Local, token: None, bound_port: 7432,
             session: Mutex::new(Some(sess.clone())), state_path: Some(path.clone()), revision: AtomicU64::new(rev),
             tunnel: None, proposal_counter: AtomicU64::new(0), guest_proposals: Mutex::new(sess.guest_proposals.clone()), mutation_lock: Mutex::new(()), proposal_rate: Mutex::new(BTreeMap::new()), memory_boards: Mutex::new(BTreeMap::new()), guest_board_id: None, guest_board_identity: None, board_identity: Mutex::new(None),

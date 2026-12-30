@@ -4,7 +4,7 @@ use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, SeqAccess, Visitor},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fmt;
 
 struct Unique(Value);
@@ -62,6 +62,131 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
+pub(crate) fn trim_logs(reply: &mut Value) {
+    if let Some(jobs) = reply
+        .pointer_mut("/experiments/jobs")
+        .and_then(Value::as_array_mut)
+    {
+        for job in jobs {
+            if let Some(fields) = job.as_object_mut() {
+                fields.remove("settings");
+                fields.remove("attempt");
+                fields.remove("assumptions");
+                fields.remove("review_id");
+                fields.remove("follow_up_review");
+            }
+            for field in ["result", "late_result"] {
+                if let Some(result) = job.get_mut(field)
+                    && result["backend"] == "container"
+                    && let Some(fields) = result.get_mut("value").and_then(Value::as_object_mut)
+                {
+                    fields.remove("stdout");
+                    fields.remove("stderr");
+                }
+            }
+        }
+    }
+}
+
+/// The full version history is for the local Changes view. Returning every
+/// version on each tool call would repeat earlier conclusions and unrelated
+/// evidence in the host conversation. Use compile for a complete handoff.
+pub(crate) fn compact(reply: &mut Value) {
+    trim_logs(reply);
+    let Some(fields) = reply.as_object_mut() else {
+        return;
+    };
+    fields.remove("versions");
+    fields.remove("evidence");
+    fields.remove("resource_borders");
+    if let Some(changes) = fields.get_mut("changes").and_then(Value::as_array_mut) {
+        changes.drain(..changes.len().saturating_sub(1));
+    }
+    if let Some(decisions) = fields.get_mut("decisions").and_then(Value::as_array_mut) {
+        for item in decisions {
+            if let Some(d) = item.as_object_mut() {
+                d.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "id" | "objective" | "depends_on" | "status" | "revision"
+                    )
+                });
+            }
+        }
+    }
+    if let Some(sources) = fields
+        .get("decision")
+        .and_then(|d| d.get("sources"))
+        .and_then(Value::as_array)
+        .cloned()
+        && let Some(facts) = fields.get_mut("facts").and_then(Value::as_array_mut)
+    {
+        facts.retain(|f| sources.contains(&f["id"]));
+    }
+    let focus = fields
+        .get("focus")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(book) = fields.get_mut("experiments") {
+        if let Some(focus) = focus {
+            for name in ["jobs", "archived"] {
+                if let Some(entries) = book.get_mut(name).and_then(Value::as_array_mut) {
+                    entries.retain(|job| job["decision_id"] == focus);
+                }
+            }
+        }
+        if let Some(settings) = book.get_mut("settings").and_then(Value::as_object_mut) {
+            settings.retain(|k, _| matches!(k.as_str(), "enabled" | "require_approval"));
+        }
+        if let Some(jobs) = book.get_mut("jobs").and_then(Value::as_array_mut) {
+            for job in jobs {
+                if let Some(entry) = job.as_object_mut() {
+                    entry.remove("late_result");
+                    if entry.get("status").is_some_and(|s| s != "succeeded") {
+                        entry.remove("result");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn tool() -> Value {
+    json!({
+        "name":"prospect_decision",
+        "description":"Start or revise a private decision. Give advice from this chat in patch. First decide saves locally and returns workspace_id and revision. For edits also send the latest revision and a unique operation_id, unchanged on retry. Use compare or preview for hypotheticals. Only commit for the owner's explicit choice. A submitted experiment may run under prior local permissions.",
+        "inputSchema":{
+            "type":"object","required":["action"],"additionalProperties":false,
+            "properties":{
+                "version":{"type":"integer","enum":[1]},
+                "action":{"type":"string","enum":["decide","create","canvas","board","bulk","import_result","get","list","focus","compare","correct","withdraw","prioritize","commit","preview","adopt","discard","undo","compile","inspect","policy","experiment","approve","cancel"]},
+                "policy":{"type":"object","description":"Only on the owner's explicit request. Controls numerical experiments and never grants local file or container access.","additionalProperties":false,"required":["enabled","require_approval"],"properties":{"enabled":{"type":"boolean"},"require_approval":{"type":"boolean"}}},
+                "operation_id":{"type":"string","description":"Unique per logical write, such as a UUID."},
+                "revision":{"type":"integer","minimum":0},
+                "workspace_id":{"type":"string"},
+                "decision_id":{"type":"string","description":"A short stable name. Omit to use current focus."},
+                "intent":{"type":"string","enum":["advise","challenge","investigate"]},
+                "temporary":{"type":"boolean"},
+                "inline":{"type":"object","description":"Unmodified inline state of a temporary workspace."},
+                "patch":{"type":"object","description":"Optional fields objective, priority (owner words), recommendation, rationale, scope, next_test, depends_on, sources, facts [{id,text,kind,quote,source,scope,value,upper,unit,quality}], withdraw [ids], owners, reasoning, checks [{id,label,rule}], primary_check (ID to show first), contingencies, menu or joint. Each expression has just one key, e.g. {add:[{fact:'a'},{fact:'b'}]}. Put units on facts. For commit use commitment alone. Reuse each fact ID on correction."},
+                "text":{"type":"string","description":"Brief objective if not in patch. Omit transcripts."},
+                "preview":{"type":"object","description":"The returned preview including its base revision. Adopt it unchanged."},
+                "board":{"type":"object","description":"Complete nodes and edges from canvas. Only positions, manual cards and the focused objective are editable."},
+                "notes":{"type":"array","items":{"type":"string"},"description":"Individual notes, only for bulk. A multiline brief is a single decision."},
+                "observation":{"type":"object","description":"External result to attach for review to an unavailable experiment."},
+                "target":{"type":"string","enum":["short","explanation","agent"]},
+                "max_words":{"type":"integer","minimum":1},
+                "menu":{"type":"object"},"rule":{"type":"object"},"facts":{"type":"array","items":{"type":"object"}},
+                "reasoning":{"type":"object"},"owners":{"type":"array","items":{"type":"object"}},
+                "joint":{"type":"object"},"graph":{"type":"object"},
+                "inspect":{"type":"object","description":"file relative to the chosen workspace root and inclusive first and last line numbers."},
+                "experiment":{"type":"object","description":"purpose, expected_cost, outcomes [{label,effect}], fact_refs [ids], input {backend,spec}. Review the permission and inputs first."},
+                "job_id":{"type":"string"}
+            }
+        }
+    })
+}
+
 #[test]
 fn reject_duplicate_ids_before_decoding_the_model() {
     assert!(parse(br#"{"menu":{"groups":[{"a":[1],"\u0061":[7]}]}}"#).is_err());
@@ -70,4 +195,40 @@ fn reject_duplicate_ids_before_decoding_the_model() {
         parse(bytes).unwrap(),
         serde_json::from_slice::<Value>(bytes).unwrap()
     );
+}
+
+#[test]
+fn host_get_only_returns_relevant_current_evidence_and_omits_execution_logs() {
+    let log = json!({"backend":"container","value":{"stdout":"secret","stderr":"hidden","exit":0}});
+    let mut full = json!({
+        "decision":{"sources":["wanted"]},
+        "decisions":[{"id":"a","objective":"Goal","rationale":"prior proposal"}],
+        "facts":[{"id":"ignored"},{"id":"wanted"}],
+        "versions":[{"old":"proposal"}],"evidence":{"versions":[1]},
+        "changes":[{"revision":1},{"revision":2}],
+        "experiments":{"settings":{"root":"private","enabled":true,"require_approval":false},
+            "jobs":[{"status":"succeeded","settings":{"root":"private"},"result":log,
+                       "late_result":log,"assumptions":"sensitive","attempt":"token","review_id":"key"},
+                    {"status":"stale","result":log,"late_result":log}]}
+    });
+    trim_logs(&mut full);
+    let jobs = &full["experiments"]["jobs"];
+    assert_eq!(
+        jobs[0],
+        json!({"status":"succeeded","result":{"backend":"container","value":{"exit":0}},
+                              "late_result":{"backend":"container","value":{"exit":0}}})
+    );
+    compact(&mut full);
+    assert_eq!(full["facts"], json!([{"id":"wanted"}]));
+    assert_eq!(full["decisions"], json!([{"id":"a","objective":"Goal"}]));
+    assert_eq!(
+        full["experiments"]["settings"],
+        json!({"enabled":true,"require_approval":false})
+    );
+    assert!(full["experiments"]["jobs"][0].get("late_result").is_none());
+    assert_eq!(full["experiments"]["jobs"][1], json!({"status":"stale"}));
+    assert_eq!(full["changes"], json!([{"revision":2}]));
+    for k in ["versions", "evidence"] {
+        assert!(full.get(k).is_none());
+    }
 }

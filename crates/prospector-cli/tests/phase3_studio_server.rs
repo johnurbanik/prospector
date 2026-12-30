@@ -2087,3 +2087,76 @@ fn guest_link_suspended_after_host_switch_task6_n4() {
     let _ = std::fs::remove_file(&state_path);
     let _ = std::fs::remove_dir_all(&boards_dir);
 }
+
+#[test]
+fn private_decision_follows_studio_mcp_and_cli_with_one_revision_guard() {
+    use serde_json::json;
+    let root = task2_unique_state_path("decisions").with_extension("workspaces");
+    let env = [("PROSPECTOR_WORKSPACES", root.to_str().unwrap())];
+    let mut server = Server::spawn(&["studio", "--port", "0"], &env);
+    let port = server.port;
+    for (path, needle) in [("/", "What are you trying to figure out?"), ("/decision.js", "/api/decision"),
+        ("/decision.css", "#board"), ("/decision-canvas.js", "/api/decision"), ("/classic", "What are you figuring out?")] {
+        let (status,_,body) = http(port, "GET",path,&[],None);
+        assert_eq!(status, 200);
+        assert!(body.contains(needle), "Missing {needle} at {path}");
+    }
+    for (key, value, status) in [("Origin", "https://example.org", 403),
+        ("Sec-Fetch-Site","cross-site",403), ("Content-Type","text/plain",415)] {
+        assert_eq!(http(port,"POST","/api/decision",&[(key,value)],Some(br#"{"action":"list"}"#)).0,status);
+    }
+    let mut first = task2_json(include_str!("../../../examples/decisions/audio.json"));
+    first["operation_id"] = json!("studio-start");
+    first["action"] = json!("decide");
+    let (code,_,raw) = http(port, "POST", "/api/decision", &[], Some(first.to_string().as_bytes()));
+    assert_eq!(code,200,"{raw}");
+    let view = task2_json(&raw);
+    let id = &view["workspace_id"];
+    assert_eq!(view["revision"], 1);
+
+    let client = |args:&[&str], body:serde_json::Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_prospector"))
+            .args(args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{body}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{:?}", output.stdout);
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let correction = json!({"action":"correct","workspace_id":id,"revision":1,
+        "operation_id":"mcp-correction","patch":{"facts":[{"id":"cap","text":"32 MiB cap",
+        "quote":"32 MiB","source":"Owner","value":32,"unit":"MiB","quality":"hard_bound"}]}});
+    let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"prospect_decision","arguments":correction}});
+    let updated = client(&["mcp"],rpc.clone());
+    let checked = &updated["result"]["structuredContent"];
+    assert_eq!(checked["decision"]["results"][0]["detail"]["gap"],3148800.0,"{updated}");
+    assert_eq!(client(&["mcp"],rpc)["result"]["structuredContent"]["replayed"],true);
+    let stale = json!({"action":"commit","workspace_id":id,"operation_id":"old-tab",
+        "revision":1,"patch":{"commitment":"Obsolete"}});
+    let (code,_,raw) = http(port,"POST","/api/decision",&[],Some(stale.to_string().as_bytes()));
+    assert_eq!(code,409,"{raw}");
+    assert_eq!(task2_json(&raw)["current_revision"],2);
+    server.shutdown();
+
+    let reopened = client(&["decision","get","--json","-"],json!({"workspace_id":id}));
+    for field in ["decision","facts","answer","revision","focus"] {
+        assert_eq!(checked[field],reopened[field],"{field}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shares_and_classic_servers_cannot_read_or_enable_private_decisions() {
+    for mode in ["canvas","grill-us","soka","classic"] {
+        let mut server=if mode=="classic" {Server::spawn(&["serve","--port","0"],&[])}
+            else{Server::spawn(&["share","--mode",mode,"--port","0"],&[])};
+        let token=if mode=="classic" {String::new()} else {server.token()};
+        for action in ["list","get","inspect","settings","experiment","approve","compile"] {
+            let request=serde_json::json!({"action":action}).to_string();
+            let (status,_,_)=http(server.port,"POST","/api/decision",
+                &[("X-Prospector-Token",&token)],Some(request.as_bytes()));
+            assert_eq!(status,403,"{mode} {action}");
+        }
+        server.shutdown();
+    }
+}

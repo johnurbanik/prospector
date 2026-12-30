@@ -2,9 +2,11 @@
 //! outside the file lock. Save always rechecks the revision under that lock.
 use crate::decision_store::{Saved, Store, StoreError};
 use prospector_core::decisions::{Check, Decision, Fact, Patch, validate_id};
+mod canvas;
+pub(crate) mod chat;
 mod handoff;
 mod protocol;
-pub(crate) use protocol::parse;
+pub(crate) use protocol::{compact, parse, tool, trim_logs};
 mod research;
 mod turn;
 use prospector_core::elicitation::{ElicitationSessionState as Session, seed_session_graph};
@@ -93,12 +95,13 @@ struct Request {
     inspect: Option<research::Inspect>,
     observation: Option<crate::experiments::Observation>,
     notes: Vec<String>,
+    board: Option<canvas::Board>,
 }
 
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <decide|get|list|create|bulk|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <decide|get|list|create|canvas|board|bulk|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
         );
         return ExitCode::SUCCESS;
     }
@@ -259,7 +262,8 @@ struct Preview {
 // scheduling work. A read returning success must not silently drop an edit.
 fn validate_action(req: &Request) -> Result<()> {
     let op = req.action.as_str();
-    if (req.settings.is_some() && op != "settings")
+    if (op == "board") != req.board.is_some()
+        || (req.settings.is_some() && op != "settings")
         || (req.policy.is_some() && op != "policy")
         || (req.experiment.is_some() && op != "experiment")
         || (req.observation.is_some() && op != "import_result")
@@ -318,7 +322,7 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
     let limit = req.max_words;
     if matches!(
         req.action.as_str(),
-        "get" | "discard" | "compile" | "inspect"
+        "get" | "discard" | "compile" | "inspect" | "canvas"
     ) {
         let state = open(&mut req, &store)?;
         if req.revision.is_some() {
@@ -326,6 +330,12 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
         }
         if req.action == "inspect" {
             return research::inspect(&state, req.inspect.ok_or("Supply inspect details.")?);
+        }
+        if req.action == "canvas" {
+            if temporary {
+                return Err("Save the decision before expanding the canvas.".into());
+            }
+            return canvas::view(&state, req.decision_id.as_deref(), false);
         }
         if req.action == "compile" {
             return handoff::compile(&state, &req);
@@ -335,6 +345,9 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
     if req.action != "preview" {
         Store::id_for(&req.operation_id)?;
         if !temporary && let Some(state) = replay(&store, &req, &body, fresh)? {
+            if req.action == "board" {
+                return canvas::view(&state, req.decision_id.as_deref(), true);
+            }
             return view(&state, req.decision_id.as_deref(), false, true, limit);
         }
     }
@@ -381,6 +394,15 @@ pub(crate) fn dispatch(body: Value) -> Result<Value> {
             return Err("Only private, saved workspaces can run experiments.".into());
         }
         return research::execute(&store, &mut req, &body, state, &id);
+    }
+    if let Some(board) = req.board.take() {
+        if temporary || req.patch.is_some() || !req.text.is_empty() || !req.notes.is_empty() {
+            return Err("Submit one saved canvas at a time.".into());
+        }
+        let mut next = canvas::apply(&state, &id, board)?;
+        research::invalidate(&mut next)?;
+        let saved = save(&store, &req, &body, next, false, false)?;
+        return canvas::view(&saved.state, Some(&id), saved.replayed);
     }
     if req.action == "bulk" {
         if req.notes.is_empty()
