@@ -581,6 +581,72 @@ impl History {
         Ok(())
     }
 
+    /// A graph-backed default scope follows its source limits. A custom
+    /// scope continues to be managed by its owner.
+    pub fn imported_scope(&self, graph: &ProspectGraph) -> Option<String> {
+        let import = self.changes.first().filter(|c| c.kind == "import")?;
+        let root = self.decision(&import.decision_id)?;
+        (root.scope == Decision::graph_scope(graph)).then(|| import.decision_id.clone())
+    }
+
+    /// Apply the same dependency closure on a live edit and a portable
+    /// replay. The caller supplies one evaluated focus and the changed
+    /// sources. All other versions are derived from the preceding state.
+    pub fn propagate_revision(
+        &mut self,
+        graph: &ProspectGraph,
+        decision: Decision,
+        changed: &[String],
+        graph_change: bool,
+        automatic_scope: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let id = decision.id.clone();
+        let revision = decision.revision;
+        // Changing only the leading check does not invalidate later work.
+        let unchanged = !graph_change
+            && changed.is_empty()
+            && self.decision(&id).is_some_and(|d| {
+                let mut prior = d.clone();
+                prior.primary_check.clone_from(&decision.primary_check);
+                prior.revision = revision;
+                prior == decision
+            });
+        let impacted = if unchanged {
+            BTreeSet::from([id.clone()])
+        } else {
+            self.impacted(&id, changed, graph_change)
+        };
+        self.decisions.entry(id.clone()).or_default().push(decision);
+        for key in &impacted {
+            if key == &id {
+                continue;
+            }
+            let mut d = self
+                .decision(key)
+                .ok_or("Missing affected decision.")?
+                .clone();
+            d.revision = revision;
+            // A lock or limit changes the feasible set. Check dependent
+            // joint comparisons again and retire the old explanation.
+            let joint = if graph_change && changed.is_empty() {
+                d.joint.take()
+            } else {
+                None
+            };
+            d.outdated();
+            if joint.is_some() {
+                d.joint = joint;
+                d.stale = false;
+            }
+            if automatic_scope == Some(key.as_str()) {
+                d.scope = Decision::graph_scope(graph);
+            }
+            d.evaluate(self, graph)?;
+            self.decisions.entry(key.clone()).or_default().push(d);
+        }
+        Ok(impacted.into_iter().collect())
+    }
+
     /// Apply changes to a scratch copy. Keep unaffected versions byte-for-byte.
     fn apply(
         &mut self,
@@ -607,7 +673,7 @@ impl History {
             return Ok(());
         }
         patch.validate(action)?;
-        let mut old = self.decision(id).cloned();
+        let old = self.decision(id).cloned();
         if old.is_none()
             && (!matches!(action, "create" | "decide" | "preview" | "adopt")
                 || self.decisions.contains_key(id))
@@ -619,17 +685,11 @@ impl History {
             ..Default::default()
         });
         let changed = self.update_facts(patch, revision)?;
-        let automatic_scope = self
-            .changes
-            .first()
-            .filter(|c| {
-                c.kind == "import" && patch.joint.is_some() && matches!(action, "adopt" | "preview")
-            })
-            .filter(|c| {
-                self.decision(&c.decision_id)
-                    .is_some_and(|d| d.scope == Decision::graph_scope(graph))
-            })
-            .map(|c| c.decision_id.clone());
+        let automatic_scope = if patch.joint.is_some() && matches!(action, "adopt" | "preview") {
+            self.imported_scope(graph)
+        } else {
+            None
+        };
         let border = if matches!(action, "adopt" | "preview") {
             patch
                 .joint
@@ -720,17 +780,6 @@ impl History {
         }
         decision.intent = intent;
         decision.evaluate(self, graph)?;
-        // Changing only which result leads a reply cannot invalidate other
-        // decisions. The historical version in the workspace stays intact.
-        if let Some(prior) = &mut old {
-            prior.primary_check.clone_from(&decision.primary_check);
-        }
-        let graph_change = border.is_some() || choice.is_some();
-        let impacted = if old.as_ref() == Some(&decision) && changed.is_empty() && !graph_change {
-            BTreeSet::from([id.to_owned()])
-        } else {
-            self.impacted(id, &changed, graph_change)
-        };
         decision.revision = revision;
         let summary = if let Some(limit) = &border {
             format!("Adopted the verified change to {}.", limit.label)
@@ -764,40 +813,18 @@ impl History {
         } else {
             summary
         };
-        self.decisions.entry(id.into()).or_default().push(decision);
-        for key in &impacted {
-            if key == id {
-                continue;
-            }
-            let mut d = self
-                .decision(key)
-                .ok_or("Missing affected decision.")?
-                .clone();
-            d.revision = revision;
-            // A lock or a limit changes the feasible set. Re-evaluate a
-            // dependent joint comparison on the new graph. Old prose is
-            // invalid, even if the same assignment happens to win.
-            let joint = if graph_change && changed.is_empty() {
-                d.joint.take()
-            } else {
-                None
-            };
-            d.outdated();
-            if joint.is_some() {
-                d.joint = joint;
-                d.stale = false;
-            }
-            if automatic_scope.as_ref() == Some(key) {
-                d.scope = Decision::graph_scope(graph);
-            }
-            d.evaluate(self, graph)?;
-            self.decisions.entry(key.clone()).or_default().push(d);
-        }
+        let affected = self.propagate_revision(
+            graph,
+            decision,
+            &changed,
+            border.is_some() || choice.is_some(),
+            automatic_scope.as_deref(),
+        )?;
         self.record(Change {
             revision,
             kind: action.into(),
             decision_id: id.into(),
-            affected: impacted.into_iter().collect(),
+            affected,
             facts: changed,
             summary,
             border,

@@ -233,3 +233,20 @@ fn job_edits_and_retries_use_the_owner_even_when_another_decision_has_focus() {
         }
     }
 }
+
+#[test]
+fn a_lost_approval_receipt_replays_after_archiving_the_job_owner() {
+    let local = Local::new();
+    let pending = local.pending();
+    let request = json!({"job_id":pending["experiments"]["jobs"][0]["id"],"decision_id":"child"});
+    let approved = local.edit(&pending, "approve", request.clone());
+    assert_eq!(approved["experiments"]["jobs"][0]["status"], "succeeded");
+    let latest = local.edit(&approved, "undo", json!({}));
+    assert_eq!(latest["focus"], "main");
+    let ack = local.edit(&pending, "approve", request);
+    assert_eq!(ack["replayed"], true);
+    assert_eq!(ack["focus"], "main");
+    assert_eq!(ack["experiments"], latest["experiments"]);
+    assert_eq!(ack["revision"], latest["revision"]);
+    assert_eq!(local.get(&latest)["revision"], latest["revision"]);
+}

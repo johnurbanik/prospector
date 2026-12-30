@@ -199,14 +199,20 @@ impl History {
         let Some(d) = self.decision(id) else {
             return Vec::new();
         };
-        let previous = self
-            .decisions
-            .get(id)
-            .and_then(|all| all.iter().rev().nth(1));
-        let latest = self
-            .changes
-            .last()
-            .filter(|c| c.affected.iter().any(|i| i == id));
+        // Committing or navigating away from an applicable alternative
+        // doesn't change the check that selected it. Follow the last
+        // effective evidence change through those later operations.
+        let latest = self.changes.iter().rev().find(|c| {
+            c.affected.iter().any(|i| i == id)
+                && (d.active_condition.is_none() || !c.facts.is_empty())
+        });
+        let previous = latest.and_then(|c| {
+            self.decisions
+                .get(id)?
+                .iter()
+                .rev()
+                .find(|v| v.revision < c.revision)
+        });
         let mut checks: Vec<_> = d.results.iter().collect();
         checks.sort_by_key(|r| {
             let changed = latest.is_some_and(|c| r.inputs.keys().any(|key| c.facts.contains(key)));
