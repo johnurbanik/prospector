@@ -168,7 +168,8 @@ export const optionsTool = {
     // Keep the number of extra Rust calls bounded and disclose partial coverage.
     const changes = winner?.options.filter(id => !menu.locked.includes(id) &&
       menu.groups.some(group => Object.hasOwn(group, id) && Object.keys(group).length > 1)) || [];
-    for (const id of changes.slice(0, 4)) {
+    const exclusionBudget = 8;
+    for (const id of changes.slice(0, exclusionBudget)) {
       if (signal?.aborted) throw Error("Cancelled");
       const reduced = { ...menu, groups: menu.groups.map(g =>
         Object.fromEntries(Object.entries(g).filter(([name]) => name !== id))),
@@ -180,9 +181,14 @@ export const optionsTool = {
         rivals.push({ excluded: id, unchecked: true });
       }
     }
-    const details = { ...result, rivals, omittedExclusions: Math.max(0, changes.length - 4),
+    // Give the reader a short bound they can check even without the solver.
+    const index = menu.units.indexOf(menu.target);
+    const extreme = menu.maximize_within_limit ? Math.max : Math.min;
+    const independent = menu.groups.map(group => extreme(...Object.values(group).map(v => v[index])));
+    const objectiveBound = { base: menu.fixed[index], independent, direction: menu.maximize_within_limit ? "upper" : "lower" };
+    const details = { ...result, rivals, objectiveBound, omittedExclusions: Math.max(0, changes.length - exclusionBudget),
       sensitivity: await sensitivity(menu, winner, signal) };
-    const scope = "Only listed inputs. Check each cap and any required increase. Exclusions can overlap. Each sensitivity flip relaxes only its named cap. A null firstBetter means that cap alone cannot admit a strictly better plan. Resolve ties against the stated secondary objective separately.";
+    const scope = "Only listed inputs. Check each cap and any required increase. The objective bound uses the best individual contribution of every group, ignoring all constraints. If no exclusions are omitted or unchecked, every alternative misses at least one winning option, so the best feasible exclusion is the fallback. Give the exclusion bounds by name. Each sensitivity flip relaxes only its named cap. A null firstBetter means that cap alone cannot admit a strictly better plan. Resolve ties against the stated secondary objective separately.";
     return { content: [{ type: "text", text: JSON.stringify({scope,...details}) }], details };
   }
 };

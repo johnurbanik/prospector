@@ -25,7 +25,7 @@ export function guidance(plan, paused, canRead, check = false, options = false) 
     rules.push("Use synchronous Prospector tools for requested workspace actions. Clarify an ambiguous change before writing.");
   }
   if (plan.careful) {
-    if (options) rules.push("For additive combinations use prospect_options over all groups first. Re-run on the revised constraints. Show winner and legal fallback totals. Name the specific better-looking rival and its first violated limit from sensitivity.flips. Explain why the cap increase is minimal, holding other limits fixed. Skip redundant arithmetic calls for these totals.");
+    if (options) rules.push("For additive combinations use prospect_options over all groups first. Re-run on the revised constraints. Show winner and legal fallback totals. Give a concise proof: any rival omits a winner, so cite best feasible values by excluded ID, and where possible a simple group bound. Verify row count, locks, base and exclusions against the source before relying on a result. Name the specific better-looking rival and its first violated limit from sensitivity.flips. Explain why the cap increase is minimal, holding other limits fixed. Skip redundant arithmetic calls for these totals.");
     if (check) rules.push(
       "For a material calculation use prospect_check before replying unless already checked. Supply lines like '8*12+4 <= 110; 9*12+4 <= 110'. Include the closest rival or counterexample and changed values. Recalculate after updates.",
       "Use numbers in common units. Cite the source, show decisive margins and flag anything unchecked. On a syntax error fix just the failed line once. Avoid repeating checks already covered by enumeration.",

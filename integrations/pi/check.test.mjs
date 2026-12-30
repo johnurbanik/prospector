@@ -42,6 +42,7 @@ test("option translation preserves grouping and rejects invalid input", () => {
 test("verified exclusions retain locks, bans and fixed costs", { skip: !process.env.PROSPECTOR_BIN }, async () => {
   const {details} = await optionsTool.execute("grid", grid);
   assert.equal(details.verification.examined, 4);
+  assert.deepEqual(details.objectiveBound, {base:0, independent:[4,2], direction:"lower"});
   assert.deepEqual(details.outcome.best.options, ["A","Y"]);
   assert.deepEqual(details.rivals[0].outcome.best.options, ["B","Y"]);
   assert.equal(details.rivals[1].outcome.best, null);
