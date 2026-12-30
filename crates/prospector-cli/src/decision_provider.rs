@@ -103,7 +103,7 @@ fn instructions_for(input: &Value) -> String {
             !item.is_null() && item.as_array().is_none_or(|a| !a.is_empty())
         })
         || ["budget", "threshold", "limit", "cost", "recurring", "percentile"].iter().any(|word| text.contains(word));
-    INSTRUCTIONS.split("\n\n")
+    INSTRUCTIONS.replace("\r\n", "\n").split("\n\n")
         .take_while(|part| input["experiments_enabled"] == true || !part.starts_with("Optional numerical experiment"))
         .filter(|part| quantitative || !["Every feasibility calculation", "For a nearest-rank", "For recurring decisions", "Optional patch.menu"].iter().any(|prefix| part.starts_with(prefix)))
         .collect::<Vec<_>>()
