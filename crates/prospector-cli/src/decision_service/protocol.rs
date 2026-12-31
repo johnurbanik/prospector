@@ -326,7 +326,7 @@ pub(crate) fn tool() -> Value {
             "properties":{
                 "version":{"type":"integer","enum":[1]},
                 "response_format":{"type":"string","enum":["turn","full"],"description":"Use turn for concise decision updates. Omit on get for evidence, models or proposal review."},
-                "action":{"type":"string","enum":["decide","model","investigate","audit","create","canvas","board","bulk","import","import_result","get","list","focus","compare","correct","withdraw","prioritize","commit","preview","adopt","discard","undo","compile","inspect","policy","experiment","approve","cancel"]},
+                "action":{"type":"string","enum":["batch","decide","diagnose","model","investigate","audit","create","canvas","board","bulk","import","import_result","get","list","focus","compare","correct","withdraw","prioritize","commit","preview","adopt","discard","undo","compile","inspect","policy","experiment","approve","cancel"]},
                 "policy":{"type":"object","description":"Only on the owner's explicit request. Controls numerical experiments and never grants local file or container access.","additionalProperties":false,"required":["enabled","require_approval"],"properties":{"enabled":{"type":"boolean"},"require_approval":{"type":"boolean"}}},
                 "operation_id":{"type":"string","description":"Unique per logical write, such as a UUID."},
                 "revision":{"type":"integer","minimum":0},
@@ -342,7 +342,7 @@ pub(crate) fn tool() -> Value {
                 "legacy":{"type":"object","description":"Graph, legacy session or portable decision document to import as a new workspace."},
                 "notes":{"type":"array","items":{"type":"string"},"description":"Individual notes, only for bulk. A multiline brief is a single decision."},
                 "observation":{"type":"object","description":"External result to attach for review to an unavailable experiment."},
-                "target":{"type":"string","enum":["short","explanation","agent","portable"]},
+                "target":{"type":"string","enum":["short","explanation","agent","portable","spec","slides","checklist","decision-note","outline","shortlist","recipe","gdd","graph"]},
                 "max_words":{"type":"integer","minimum":1},
                 "menu":{"type":"object","description":"banned is a list of incompatible pairs of option IDs."},"rule":{"type":"object"},"facts":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["supplied","observed","assumption","derived","unresolved"]},"quality":{"type":"string","description":"Use hard_bound for a hard limit or exact for an exact value."}}}},
                 "reasoning":{"type":"object"},"owners":{"type":"array","items":{"type":"object"}},
@@ -354,6 +354,8 @@ pub(crate) fn tool() -> Value {
         }
     });
     schema["inputSchema"]["properties"]["files"] = json!({"type":"array","uniqueItems":true,"items":{"type":"string"},"description":"Only for investigate. Explicitly authorized project-relative filenames."});
+    schema["inputSchema"]["properties"]["operations"] = json!({"type":"array","items":{"type":"object"},"description":"For action='batch': ordered list of decision operations ({action, decision_id?, commitment?, patch?}) executed atomically in one Rust transaction, returning per-step results and final audit."});
+    schema["inputSchema"]["properties"]["commitment"] = json!({"type":"string","description":"Optional explicit owner commitment text (may be supplied inline on decide or inside batch steps)."});
     schema
 }
 

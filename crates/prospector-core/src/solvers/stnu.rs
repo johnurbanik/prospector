@@ -159,6 +159,24 @@ pub struct SqueezedContingency {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeadlineSlack {
+    pub link_id: String,
+    pub source_event: String,
+    pub target_event: String,
+    pub deadline: f64,
+    pub min_duration: f64,
+    pub max_duration: f64,
+    /// `[worst_case_slack, best_case_slack]` (`[deadline - max_duration, deadline - min_duration]`).
+    pub slack_interval: [f64; 2],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StnuCandidate {
+    pub id: String,
+    pub links: Vec<TemporalLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StnuDcResult {
     pub dynamically_controllable: bool,
     /// Events on a negative cycle of the (AllMax) labelled distance graph, if any.
@@ -168,6 +186,8 @@ pub struct StnuDcResult {
     /// Derived requirement bounds `(from, to, lower, upper)` on `to - from` between controllable
     /// events that tighten the user's original links.
     pub tightened_bounds: Vec<(String, String, f64, f64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deadline_slacks: Vec<DeadlineSlack>,
     pub propagation_rounds: usize,
     pub violation_reason: Option<String>,
 }
@@ -273,6 +293,43 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
         return Err("Contingent links may not form a 2-cycle.".into());
     }
 
+    let round6 = |x: f64| (x * 1e6).round() / 1e6;
+    let mut deadline_slacks = Vec::new();
+    for (skip_idx, dl) in links.iter().enumerate() {
+        if dl.kind != LinkKind::Requirement || dl.lower > DC_EPS || !dl.upper.is_finite() {
+            continue;
+        }
+        let mut d_other = vec![vec![inf; n]; n];
+        for (i, row) in d_other.iter_mut().enumerate() {
+            row[i] = 0.0;
+        }
+        for (k_idx, other) in links.iter().enumerate() {
+            if k_idx == skip_idx {
+                continue;
+            }
+            let (oa, ob) = (idx[other.source_event.as_str()], idx[other.target_event.as_str()]);
+            d_other[oa][ob] = d_other[oa][ob].min(other.upper);
+            d_other[ob][oa] = d_other[ob][oa].min(-other.lower);
+        }
+        let (closed_other, cyc_other) = shortest_paths(&d_other);
+        if cyc_other.is_none() {
+            let (da, db) = (idx[dl.source_event.as_str()], idx[dl.target_event.as_str()]);
+            let max_dur = closed_other[da][db];
+            let min_dur = -closed_other[db][da];
+            if max_dur.is_finite() && min_dur.is_finite() && max_dur >= min_dur - DC_EPS {
+                deadline_slacks.push(DeadlineSlack {
+                    link_id: dl.id.clone(),
+                    source_event: dl.source_event.clone(),
+                    target_event: dl.target_event.clone(),
+                    deadline: round6(dl.upper),
+                    min_duration: round6(min_dur),
+                    max_duration: round6(max_dur),
+                    slack_interval: [round6(dl.upper - max_dur), round6(dl.upper - min_dur)],
+                });
+            }
+        }
+    }
+
     // Squeeze detection on the plain STN closure.
     let (closure, stn_cycle) = shortest_paths(&d);
     if let Some(cyc) = stn_cycle {
@@ -282,6 +339,7 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
             squeezed_contingencies: Vec::new(),
             wait_rules: Vec::new(),
             tightened_bounds: Vec::new(),
+            deadline_slacks,
             propagation_rounds: 0,
             violation_reason: Some("Requirement network is inconsistent (negative cycle) even before contingencies.".into()),
         });
@@ -331,6 +389,7 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
                 squeezed_contingencies: squeezed,
                 wait_rules: Vec::new(),
                 tightened_bounds: Vec::new(),
+                deadline_slacks,
                 propagation_rounds: rounds,
                 violation_reason: Some(
                     "Negative cycle in the AllMax projection: Nature can force a constraint violation.".into(),
@@ -344,6 +403,7 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
                 squeezed_contingencies: squeezed,
                 wait_rules: Vec::new(),
                 tightened_bounds: Vec::new(),
+                deadline_slacks,
                 propagation_rounds: rounds,
                 violation_reason: Some("Propagation did not reach quiescence within the cutoff bound.".into()),
             });
@@ -452,9 +512,27 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
         squeezed_contingencies: squeezed,
         wait_rules,
         tightened_bounds: tightened,
+        deadline_slacks,
         propagation_rounds: rounds,
         violation_reason: None,
     })
+}
+
+/// Evaluate multiple candidate STNU schedules in one pass.
+pub fn check_schedule_candidates(
+    candidates: &[StnuCandidate],
+) -> Result<BTreeMap<String, StnuDcResult>, String> {
+    if candidates.is_empty() {
+        return Err("Supply at least one schedule candidate.".into());
+    }
+    let mut out = BTreeMap::new();
+    for cand in candidates {
+        if cand.id.trim().is_empty() {
+            return Err("Schedule candidate ID must be non-empty.".into());
+        }
+        out.insert(cand.id.clone(), check_dynamic_controllability(&cand.links)?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

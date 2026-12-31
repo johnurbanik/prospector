@@ -119,6 +119,9 @@ struct Request {
     models_disc: Option<prospector_core::models_disc::ModelDiscriminationRequest>,
     tail_bounds: Option<prospector_core::tail_bounds::TailBoundRequest>,
     schedule: Option<Vec<prospector_core::solvers::stnu::TemporalLink>>,
+    schedules: Option<Vec<prospector_core::solvers::stnu::StnuCandidate>>,
+    scout: Option<Value>,
+    soka_align: Option<Value>,
 }
 
 pub(crate) fn command(args: &[String]) -> ExitCode {
@@ -796,7 +799,10 @@ fn validate_action(req: &Request) -> Result<()> {
             || req.table.is_some()
             || req.models_disc.is_some()
             || req.tail_bounds.is_some()
-            || req.schedule.is_some())
+            || req.schedule.is_some()
+            || req.schedules.is_some()
+            || req.scout.is_some()
+            || req.soka_align.is_some())
             && op != "compare")
         || (req.graph.is_some() && !matches!(op, "create" | "decide" | "compare"))
         || (req.target.is_some() && op != "compile")
@@ -898,6 +904,9 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
         || req.models_disc.is_some()
         || req.tail_bounds.is_some()
         || req.schedule.is_some()
+        || req.schedules.is_some()
+        || req.scout.is_some()
+        || req.soka_align.is_some()
         || req.joint.is_some()
         || req.rule.is_some()
         || !req.owners.is_empty()
@@ -1660,6 +1669,27 @@ fn compare(mut req: Request) -> Result<Value> {
     }
     if let Some(links) = req.schedule.take() {
         let out = prospector_core::solvers::stnu::check_dynamic_controllability(&links)?;
+        return Ok(json!({ "result": out }));
+    }
+    if let Some(cands) = req.schedules.take() {
+        let out = prospector_core::solvers::stnu::check_schedule_candidates(&cands)?;
+        return Ok(json!({ "result": { "candidates": out } }));
+    }
+    if let Some(scout_args) = req.scout.take() {
+        let out = crate::mcp::run_scout_search(&scout_args)?;
+        return Ok(json!({ "result": out }));
+    }
+    if let Some(soka_args) = req.soka_align.take() {
+        #[derive(Deserialize)]
+        struct SokaInput {
+            self_ranking: Vec<String>,
+            peer_rankings: Vec<Vec<String>>,
+        }
+        let parsed: SokaInput = serde_json::from_value(soka_args)?;
+        let out = prospector_core::team_diff::soka_alignment(
+            &parsed.self_ranking,
+            &parsed.peer_rankings,
+        )?;
         return Ok(json!({ "result": out }));
     }
     if !req.batch.is_empty() {

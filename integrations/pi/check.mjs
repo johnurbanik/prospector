@@ -270,14 +270,14 @@ export const optionsTool = {
 export const modelsTool = {
   name: "prospect_models",
   label: "Discriminate rival models",
-  description: "Strong-Inference rival scientific/engineering model discriminator & experiment VoI selector in one verified Rust pass. Flags dated observation conflicts, falsifies inconsistent models, ranks in-budget experiments by pairwise separation & EIG bits, finds all-models-falsified anomaly windows, and emits an explicit stopping_rule certificate.",
+  description: "Strong-Inference rival scientific/engineering model discriminator & Howard VoI selector in one verified Rust pass. Flags dated observation conflicts, falsifies inconsistent models, supports model.action for Decision-Equivalence VoI=0 stopping (settles when all surviving models prescribe the same action!), ranks single experiments AND optimal in-budget 2-experiment portfolios (recommended_pair), finds all-models-falsified anomaly windows, and emits an explicit stopping_rule certificate.",
   parameters: {
     type: "object",
     additionalProperties: false,
     required: ["models"],
     properties: {
       observations: { type: "array", items: { type: "object", additionalProperties: true }, description: "[{id, observable, lower, upper, as_of?, supersedes?, source?}]" },
-      models: { type: "array", items: { type: "object", additionalProperties: true }, description: "[{id, name?, predictions: {observable: [low, high]}}]" },
+      models: { type: "array", items: { type: "object", additionalProperties: true }, description: "[{id, name?, action?, predictions: {observable: [low, high]}}]" },
       experiments: { type: "array", items: { type: "object", additionalProperties: true }, description: "[{id, observable, cost, label?}]" },
       budget: { type: "number", description: "Optional maximum experiment cost." },
     },
@@ -291,17 +291,43 @@ export const modelsTool = {
 export const scheduleTool = {
   name: "prospect_schedule",
   label: "Verify STNU schedule",
-  description: "Verify Simple Temporal Network with Uncertainty (STNU) Dynamic Controllability in pure Rust. Distinguishes agent-controlled 'requirement' links from Nature/vendor 'contingent' [lower, upper] links, returning dynamically_controllable, conditional WAIT rules, and squeezed contingencies.",
+  description: "Verify Simple Temporal Network with Uncertainty (STNU) Dynamic Controllability in pure Rust (single links array OR multiple candidates:[{id,links}] in one call). Distinguishes agent-controlled 'requirement' links from Nature/vendor 'contingent' [lower, upper] links, returning dynamically_controllable, conditional WAIT rules, squeezed contingencies, and exact deadline_slacks ([worst_case_slack, best_case_slack]).",
   parameters: {
     type: "object",
     additionalProperties: false,
-    required: ["links"],
     properties: {
       links: { type: "array", items: { type: "object", additionalProperties: true }, description: "[{id, source_event, target_event, lower, upper, kind: 'requirement'|'contingent'}]" },
+      candidates: { type: "array", items: { type: "object", additionalProperties: true }, description: "Optional batch [{id, links:[...]}] to verify multiple candidate schedules in one call." },
     },
   },
-  async execute(_id, { links }, signal) {
-    const { result } = await local("compare", { schedule: links }, signal);
+  async execute(_id, fields, signal) {
+    const { links, candidates } = fields || {};
+    if (Array.isArray(candidates) && candidates.length) {
+      const { result } = await local("compare", { schedules: candidates }, signal);
+      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+    }
+    const { result } = await local("compare", { schedule: links || [] }, signal);
+    return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+  },
+};
+
+export const scoutTool = {
+  name: "prospect_scout",
+  label: "Search project docs & dated conflicts",
+  description: "Pure-Rust BM25 passage ranker + automatic YYYY-MM-DD dated numeric contradiction finder across local workspace files.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["query"],
+    properties: {
+      query: { type: "string", description: "Keywords or constraint terms to locate." },
+      dir: { type: "string", description: "Directory root to scan (default '.')." },
+      top_k: { type: "integer", description: "Max passages to return (default 8)." },
+      files: { type: "array", items: { type: "string" }, description: "Optional relative file allowlist." },
+    },
+  },
+  async execute(_id, fields, signal) {
+    const { result } = await local("compare", { scout: { dir: ".", ...fields } }, signal);
     return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
   },
 };
@@ -830,18 +856,27 @@ export const checkTool = {
       tail_bounds: {
         type: "object",
         additionalProperties: true,
-        description: "Non-additive stage quantile & Fréchet joint event bound analyzer: {stages?: [{id, min, p99, max?}], target_quantile?: 0.99, sla_limit?: number, unit?: string, events?: [{id, prob}]}",
+        description: "Non-additive stage quantile & Fréchet joint event bound analyzer: {stages?: [{id, min, p50?, p90?, p95?, p99, p995?, p999?, max?}], candidates?: [{id, stages, events?}], target_quantile?: 0.99, sla_limit?: number, unit?: string, events?: [{id, prob}]}",
       },
       tailBounds: {
         type: "object",
         additionalProperties: true,
         description: "Alias of tail_bounds.",
       },
+      soka_align: {
+        type: "object",
+        additionalProperties: true,
+        description: "Exact tie-averaged Spearman rank correlation & blind-spot audit: {self_ranking: [string], peer_rankings: [[string]]}",
+      },
     },
   },
   async execute(_id, fields, signal) {
-    const { lines, tail_bounds, tailBounds } = fields || {};
+    const { lines, tail_bounds, tailBounds, soka_align } = fields || {};
     const tb = tail_bounds || tailBounds;
+    if (soka_align && typeof soka_align === "object" && typeof lines !== "string" && !tb) {
+      const { result } = await local("compare", { soka_align }, signal);
+      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+    }
     if (typeof lines !== "string" && (!tb || typeof tb !== "object")) {
       throw Error(syntax);
     }

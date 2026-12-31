@@ -426,7 +426,7 @@ fn lower_sym(
                 unit,
                 quality: "exact".into(),
                 value: Some(*val),
-                auxiliary: true,
+                auxiliary: false,
                 ..Default::default()
             });
             Expr::Fact(fid)

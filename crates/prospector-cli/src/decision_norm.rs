@@ -191,7 +191,15 @@ fn normalize_fact(raw: &mut Value) {
     let Some(f) = raw.as_object_mut() else {
         return;
     };
-    if let Some(k) = f.get("kind").and_then(Value::as_str).map(str::to_string)
+    if f.get("kind").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+        let src = f.get("source").and_then(Value::as_str).unwrap_or("");
+        let inferred_kind = if looks_like_file_source(src) {
+            "observed"
+        } else {
+            "supplied"
+        };
+        f.insert("kind".into(), Value::String(inferred_kind.into()));
+    } else if let Some(k) = f.get("kind").and_then(Value::as_str).map(str::to_string)
         && QUALITY_NAMES.contains(&k.as_str())
     {
         if !f.contains_key("quality") {
@@ -437,10 +445,49 @@ fn normalize_single_body(action: &str, obj: &mut Map<String, Value>) -> String {
         }
     }
     if let Some(Value::Object(patch)) = obj.get_mut("patch") {
+        let invalid_menu_spec = patch.get("menu").is_some_and(|m| {
+            m.is_string()
+                || m.as_object().is_some_and(|map| {
+                    !map.contains_key("evidence") || !map.contains_key("groups")
+                })
+        });
+        if invalid_menu_spec {
+            let note = match patch.remove("menu") {
+                Some(Value::String(s)) => (!s.trim().is_empty()).then(|| s.trim().to_string()),
+                Some(other) => Some(serde_json::to_string(&other).unwrap_or_default()),
+                None => None,
+            };
+            if let Some(note) = note.filter(|s| !s.is_empty()) {
+                let facts_entry = patch
+                    .entry("facts".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Value::Array(arr) = facts_entry {
+                    arr.push(json!({
+                        "id": "menu_summary_note",
+                        "text": note,
+                        "quote": note,
+                        "source": "Owner update",
+                        "kind": "supplied",
+                        "quality": "exact",
+                        "auxiliary": true,
+                    }));
+                }
+            }
+        }
+        let mut local_fids = BTreeSet::new();
         if let Some(Value::Array(facts)) = patch.get_mut("facts") {
             for f in facts {
                 normalize_fact(f);
+                if let Some(fid) = f.get("id").and_then(Value::as_str) {
+                    local_fids.insert(fid.to_string());
+                }
             }
+        }
+        if let Some(Value::Array(srcs)) = patch.get_mut("sources") {
+            srcs.retain(|v| {
+                v.as_str()
+                    .is_some_and(|s| local_fids.contains(s) || !looks_like_file_source(s))
+            });
         }
         if let Some(Value::Array(checks)) = patch.get_mut("checks") {
             normalize_checks(checks);

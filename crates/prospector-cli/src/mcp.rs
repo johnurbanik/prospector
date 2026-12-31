@@ -160,7 +160,8 @@ impl McpServer {
         if !args.is_object() && !args.is_null() {
             return Err((-32602, "tools/call arguments must be a JSON object".to_string()));
         }
-        let args = if args.is_null() { json!({}) } else { args };
+        let mut args = if args.is_null() { json!({}) } else { args };
+        unstringify_json_fields(&mut args);
         match name {
             "prospect_decision" => {
                 if args["action"] == "settings" {
@@ -270,11 +271,20 @@ impl McpServer {
     }
 
     fn tool_schedule(&self, args: &Value) -> Result<Value, (i64, String)> {
+        if let Some(cands_val) = args.get("candidates") {
+            let cands: Vec<prospector_core::solvers::stnu::StnuCandidate> =
+                serde_json::from_value(cands_val.clone())
+                    .map_err(|e| (-32602, format!("invalid STNU candidates: {e}")))?;
+            return match prospector_core::solvers::stnu::check_schedule_candidates(&cands) {
+                Ok(out) => Self::tool_ok(json!({ "candidates": out })),
+                Err(msg) => Self::tool_error(&msg),
+            };
+        }
         let links_val = args
             .get("links")
             .or_else(|| args.get("temporal_links"))
             .cloned()
-            .ok_or_else(|| (-32602, "prospect_schedule requires 'links' array of TemporalLink objects".to_string()))?;
+            .ok_or_else(|| (-32602, "prospect_schedule requires 'links' or 'candidates'".to_string()))?;
         let links: Vec<prospector_core::solvers::stnu::TemporalLink> =
             serde_json::from_value(links_val).map_err(|e| (-32602, format!("invalid STNU links: {e}")))?;
         match prospector_core::solvers::stnu::check_dynamic_controllability(&links) {
@@ -284,106 +294,10 @@ impl McpServer {
     }
 
     fn tool_scout(&self, args: &Value) -> Result<Value, (i64, String)> {
-        let query = str_arg(args, &["query", "q"])
-            .ok_or_else(|| (-32602, "prospect_scout requires 'query'".to_string()))?;
-        let dir_raw = str_arg(args, &["dir", "root", "directory"])
-            .ok_or_else(|| (-32602, "prospect_scout requires an explicit 'dir' root".to_string()))?;
-        let root = PathBuf::from(&dir_raw)
-            .canonicalize()
-            .map_err(|e| (-32602, format!("invalid scout 'dir': {e}")))?;
-        if !root.is_dir() {
-            return Err((-32602, "prospect_scout 'dir' must be a directory".to_string()));
+        match run_scout_search(args) {
+            Ok(out) => Self::tool_ok(out),
+            Err(msg) => Err((-32602, msg)),
         }
-        let top_k = args
-            .get("top_k")
-            .and_then(Value::as_u64)
-            .map(|n| (n as usize).clamp(1, 25))
-            .unwrap_or(6);
-        let max_files = args
-            .get("max_files")
-            .and_then(Value::as_u64)
-            .map(|n| (n as usize).clamp(1, 500))
-            .unwrap_or(200);
-        let explicit_files: Option<Vec<String>> = args
-            .get("files")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect());
-
-        let mut docs: Vec<(String, String)> = Vec::new();
-        const EXTS: &[&str] = &["md", "txt", "log", "toml", "csv", "json", "yaml", "yml"];
-        const MAX_DOC_BYTES: u64 = 1024 * 1024;
-
-        if let Some(files) = explicit_files {
-            for rel in files.into_iter().take(max_files) {
-                if rel.contains("..") {
-                    return Err((-32602, format!("path traversal rejected: '{rel}'")));
-                }
-                let candidate = root.join(&rel);
-                if let Ok(canon) = candidate.canonicalize()
-                    && canon.starts_with(&root)
-                    && canon.is_file()
-                    && canon.metadata().is_ok_and(|m| m.len() <= MAX_DOC_BYTES)
-                    && let Ok(txt) = std::fs::read_to_string(&canon)
-                {
-                    let rel_norm = canon
-                        .strip_prefix(&root)
-                        .unwrap_or(&canon)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    docs.push((rel_norm, txt));
-                }
-            }
-        } else {
-            let mut stack = vec![root.clone()];
-            while let Some(cur) = stack.pop() {
-                if docs.len() >= max_files {
-                    break;
-                }
-                let Ok(entries) = std::fs::read_dir(&cur) else {
-                    continue;
-                };
-                let mut sorted_entries: Vec<_> = entries.flatten().collect();
-                sorted_entries.sort_by_key(|e| e.file_name());
-                for entry in sorted_entries {
-                    if docs.len() >= max_files {
-                        break;
-                    }
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if ft.is_symlink() {
-                        continue;
-                    }
-                    let p = entry.path();
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "pdfs") {
-                        continue;
-                    }
-                    if ft.is_dir() {
-                        stack.push(p);
-                    } else if ft.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| EXTS.contains(&ext.to_ascii_lowercase().as_str()))
-                        && entry.metadata().is_ok_and(|m| m.len() <= MAX_DOC_BYTES)
-                        && let Ok(canon) = p.canonicalize()
-                        && canon.starts_with(&root)
-                        && let Ok(txt) = std::fs::read_to_string(&canon)
-                    {
-                        let rel_norm = canon
-                            .strip_prefix(&root)
-                            .unwrap_or(&canon)
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        docs.push((rel_norm, txt));
-                    }
-                }
-            }
-        }
-
-        let index = prospector_core::scout::ScoutIndex::from_documents(&docs, 10);
-        let report = index.search(&query, top_k);
-        Self::tool_ok(serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))?)
     }
 
     fn tool_check(&self, args: &Value) -> Result<Value, (i64, String)> {
@@ -401,6 +315,12 @@ impl McpServer {
                 Err(msg) => return Self::tool_error(&msg),
             }
         }
+        if let Some(soka) = args.get("soka_align") {
+            match crate::decision_service::dispatch(json!({"action": "compare", "soka_align": soka})) {
+                Ok(out) => return Self::tool_ok(out.get("result").cloned().unwrap_or(out)),
+                Err(e) => return Ok(tool_result(e.0, true)),
+            }
+        }
         let graph = match graph_arg(args) {
             Ok(g) => g,
             Err(e) => return Err((-32602, e)),
@@ -414,6 +334,12 @@ impl McpServer {
     }
 
     fn tool_compile(&self, args: &Value) -> Result<Value, (i64, String)> {
+        if let Some(soka) = args.get("soka_align") {
+            match crate::decision_service::dispatch(json!({"action": "compare", "soka_align": soka})) {
+                Ok(out) => return Self::tool_ok(out.get("result").cloned().unwrap_or(out)),
+                Err(e) => return Ok(tool_result(e.0, true)),
+            }
+        }
         let graph = match graph_arg(args) {
             Ok(g) => g,
             Err(e) => return Err((-32602, e)),
@@ -806,6 +732,113 @@ fn session_payload(session_id: String, state: &ElicitationSessionState) -> Value
 }
 
 // ---------------------------------------------------------------------------
+// Shared Scout helper (used by MCP `prospect_scout` & CLI `compare { scout }`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn run_scout_search(args: &Value) -> Result<Value, String> {
+    let query = str_arg(args, &["query", "q"])
+        .ok_or_else(|| "prospect_scout requires 'query'".to_string())?;
+    let dir_raw = str_arg(args, &["dir", "root", "directory"])
+        .ok_or_else(|| "prospect_scout requires an explicit 'dir' root".to_string())?;
+    let root = PathBuf::from(&dir_raw)
+        .canonicalize()
+        .map_err(|e| format!("invalid scout 'dir': {e}"))?;
+    if !root.is_dir() {
+        return Err("prospect_scout 'dir' must be a directory".to_string());
+    }
+    let top_k = args
+        .get("top_k")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 25))
+        .unwrap_or(8);
+    let max_files = args
+        .get("max_files")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 500))
+        .unwrap_or(200);
+    let explicit_files: Option<Vec<String>> = args
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect());
+
+    let mut docs: Vec<(String, String)> = Vec::new();
+    const EXTS: &[&str] = &["md", "txt", "log", "toml", "csv", "json", "yaml", "yml"];
+    const MAX_DOC_BYTES: u64 = 1024 * 1024;
+
+    if let Some(files) = explicit_files {
+        for rel in files.into_iter().take(max_files) {
+            if rel.contains("..") {
+                return Err(format!("path traversal rejected: '{rel}'"));
+            }
+            let candidate = root.join(&rel);
+            if let Ok(canon) = candidate.canonicalize()
+                && canon.starts_with(&root)
+                && canon.is_file()
+                && canon.metadata().is_ok_and(|m| m.len() <= MAX_DOC_BYTES)
+                && let Ok(txt) = std::fs::read_to_string(&canon)
+            {
+                let rel_norm = canon
+                    .strip_prefix(&root)
+                    .unwrap_or(&canon)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                docs.push((rel_norm, txt));
+            }
+        }
+    } else {
+        let mut stack = vec![root.clone()];
+        while let Some(cur) = stack.pop() {
+            if docs.len() >= max_files {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            let mut sorted_entries: Vec<_> = entries.flatten().collect();
+            sorted_entries.sort_by_key(|e| e.file_name());
+            for entry in sorted_entries {
+                if docs.len() >= max_files {
+                    break;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "pdfs") {
+                    continue;
+                }
+                if ft.is_dir() {
+                    stack.push(p);
+                } else if ft.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+                    && entry.metadata().is_ok_and(|m| m.len() <= MAX_DOC_BYTES)
+                    && let Ok(canon) = p.canonicalize()
+                    && canon.starts_with(&root)
+                    && let Ok(txt) = std::fs::read_to_string(&canon)
+                {
+                    let rel_norm = canon
+                        .strip_prefix(&root)
+                        .unwrap_or(&canon)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    docs.push((rel_norm, txt));
+                }
+            }
+        }
+    }
+
+    let index = prospector_core::scout::ScoutIndex::from_documents(&docs, 10);
+    let report = index.search(&query, top_k);
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // JSON-RPC / MCP envelopes
 // ---------------------------------------------------------------------------
 
@@ -820,6 +853,56 @@ fn error_response(id: Value, code: i64, message: &str) -> String {
         "error": {"code": code, "message": message},
     })
     .to_string()
+}
+
+fn unstringify_json_fields(val: &mut Value) {
+    const JSON_CONTAINER_KEYS: &[&str] = &[
+        "operations",
+        "patch",
+        "candidates",
+        "links",
+        "temporal_links",
+        "models",
+        "observations",
+        "experiments",
+        "tail_bounds",
+        "soka_align",
+        "facts",
+        "checks",
+        "rows",
+        "banned",
+        "locked",
+        "inspectSets",
+        "depends_on",
+        "sources",
+        "claims",
+        "contingencies",
+        "graph",
+    ];
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if JSON_CONTAINER_KEYS.contains(&k.as_str())
+                    && let Value::String(s) = v
+                {
+                    let t = s.trim();
+                    if ((t.starts_with('[') && t.ends_with(']'))
+                        || (t.starts_with('{') && t.ends_with('}')))
+                        && let Ok(parsed) = serde_json::from_str::<Value>(t)
+                    {
+                        *v = parsed;
+                    }
+                }
+                unstringify_json_fields(v);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                unstringify_json_fields(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn tool_result(structured: Value, is_error: bool) -> Value {
@@ -877,12 +960,12 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_schedule",
-            "description": "Verify Morris/Cairo Simple Temporal Network with Uncertainty (STNU) Dynamic Controllability. Distinguishes agent-controlled Requirement links from Nature/vendor Contingent intervals [lower, upper], returning dynamically_controllable, conditional WAIT gates, and squeezed contingencies.",
+            "description": "Verify Morris/Cairo Simple Temporal Network with Uncertainty (STNU) Dynamic Controllability (single 'links' array OR batch 'candidates':[{id,links}]). Distinguishes agent-controlled Requirement links from Nature/vendor Contingent intervals [lower, upper], returning dynamically_controllable, conditional WAIT gates, squeezed contingencies, and deadline_slacks [worst_case_slack, best_case_slack].",
             "inputSchema": {
                 "type": "object",
-                "required": ["links"],
                 "properties": {
                     "links": {"type": "array", "items": {"type": "object"}, "description": "[{id, source_event, target_event, lower, upper, kind: 'requirement'|'contingent'}]"},
+                    "candidates": {"type": "array", "items": {"type": "object"}, "description": "Optional batch [{id, links: [...]}] to verify multiple candidate schedules in one call."},
                 },
                 "additionalProperties": true,
             },
@@ -915,13 +998,14 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_check",
-            "description": "Dual-mode local verifier: (1) pass lines='margin: (90-4)*220 >= 9600+78*120; ...' for batched exact arithmetic comparisons; (2) pass tail_bounds={stages:[{id,min,p99,max?}], target_quantile:0.99, sla_limit:180, unit:'ms'} for non-additive p99/Frechet bounds; or (3) pass graph={...} to run WorkspaceSolver across Morphology, Arguments, Borders, DSM cycles, and STNU schedules.",
+            "description": "Multi-mode local verifier: (1) pass lines='margin: (90-4)*220 >= 9600+78*120; ...' for batched exact arithmetic comparisons; (2) pass tail_bounds={stages:[{id,min,p95?,p99,p995?,max?}], candidates?:[...], target_quantile:0.99, sla_limit:180, events?:[{id,prob}]} for non-additive p99/p99.5 & Frechet bounds; (3) pass soka_align={self_ranking:[...], peer_rankings:[[...]]} for tie-averaged Spearman rho & blind spots; or (4) pass graph={...} to run WorkspaceSolver.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "graph": graph_schema,
                     "lines": {"type": "string", "description": "Semicolon- or newline-separated numeric comparisons with optional 'label:' prefix."},
                     "tail_bounds": {"type": "object", "description": "Non-additive stage quantile or joint event Frechet bound check."},
+                    "soka_align": {"type": "object", "description": "Tie-averaged Spearman rank correlation & blind-spot audit {self_ranking, peer_rankings}."},
                 },
                 "additionalProperties": true,
             },

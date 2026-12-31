@@ -10,8 +10,9 @@
 //! exact distribution-free Fréchet/union bounds without assuming independence.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StageTail {
     pub id: String,
     #[serde(default)]
@@ -19,10 +20,28 @@ pub struct StageTail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p50: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p95: Option<f64>,
     pub p99: f64,
+    #[serde(default, alias = "p99_5", skip_serializing_if = "Option::is_none")]
+    pub p995: Option<f64>,
+    #[serde(default, alias = "p99_9", skip_serializing_if = "Option::is_none")]
+    pub p999: Option<f64>,
+    /// Additional `(quantile_level_in_0_1, value)` anchors, e.g. `[0.998, 41.0]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_quantiles: Vec<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TailCandidate {
+    pub id: String,
+    #[serde(default)]
+    pub stages: Vec<StageTail>,
+    #[serde(default)]
+    pub events: Vec<EventProbability>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,7 +51,7 @@ pub struct EventProbability {
     pub probability: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TailBoundRequest {
     #[serde(default)]
     pub stages: Vec<StageTail>,
@@ -45,6 +64,8 @@ pub struct TailBoundRequest {
     pub unit: String,
     #[serde(default)]
     pub events: Vec<EventProbability>,
+    #[serde(default)]
+    pub candidates: Vec<TailCandidate>,
 }
 
 fn default_p99() -> f64 {
@@ -101,6 +122,8 @@ pub struct TailBoundReport {
     pub explanation: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_bounds: Option<FrechetEventBounds>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub candidate_reports: BTreeMap<String, TailBoundReport>,
 }
 
 fn round6(x: f64) -> f64 {
@@ -108,8 +131,38 @@ fn round6(x: f64) -> f64 {
 }
 
 pub fn analyze_tail_bounds(req: &TailBoundRequest) -> Result<TailBoundReport, String> {
+    if !req.candidates.is_empty() && req.stages.is_empty() && req.events.is_empty() {
+        let mut candidate_reports = BTreeMap::new();
+        for cand in &req.candidates {
+            let sub = TailBoundRequest {
+                stages: cand.stages.clone(),
+                target_quantile: req.target_quantile,
+                sla_limit: req.sla_limit,
+                unit: req.unit.clone(),
+                events: cand.events.clone(),
+                candidates: Vec::new(),
+            };
+            candidate_reports.insert(cand.id.clone(), analyze_tail_bounds(&sub)?);
+        }
+        return Ok(TailBoundReport {
+            stage_count: 0,
+            target_quantile: req.target_quantile,
+            unit: req.unit.clone(),
+            naive_p99_sum: 0.0,
+            naive_sum_guaranteed_quantile: 1.0,
+            required_per_stage_union_quantile: req.target_quantile,
+            guaranteed_lower_bound: 0.0,
+            guaranteed_upper_bound: None,
+            worst_case_max_sum: None,
+            sla_limit: req.sla_limit,
+            verdict: None,
+            explanation: format!("Analyzed {} candidate architectures under distribution-free tail & Fréchet bounds.", candidate_reports.len()),
+            event_bounds: None,
+            candidate_reports,
+        });
+    }
     if req.stages.is_empty() && req.events.is_empty() {
-        return Err("Supply at least one latency/cost stage or event probability.".into());
+        return Err("Supply at least one latency/cost stage, event probability, or candidate.".into());
     }
     if !req.target_quantile.is_finite() || req.target_quantile <= 0.0 || req.target_quantile >= 1.0 {
         return Err("target_quantile must lie strictly between 0 and 1.".into());
@@ -161,6 +214,7 @@ pub fn analyze_tail_bounds(req: &TailBoundRequest) -> Result<TailBoundReport, St
             verdict: None,
             explanation: "Computed exact Fréchet–Hoeffding joint event probability bounds.".into(),
             event_bounds,
+            candidate_reports: BTreeMap::new(),
         });
     }
 
@@ -173,15 +227,30 @@ pub fn analyze_tail_bounds(req: &TailBoundRequest) -> Result<TailBoundReport, St
         {
             return Err(format!("Stage '{}' p50 must lie in [min, p99].", s.id));
         }
+        if let Some(p90) = s.p90
+            && (!p90.is_finite() || p90 < s.min || p90 > s.p99)
+        {
+            return Err(format!("Stage '{}' p90 must lie in [min, p99].", s.id));
+        }
         if let Some(p95) = s.p95
             && (!p95.is_finite() || p95 < s.min || p95 > s.p99)
         {
             return Err(format!("Stage '{}' p95 must lie in [min, p99].", s.id));
         }
-        if let Some(mx) = s.max
-            && (!mx.is_finite() || mx < s.p99)
+        if let Some(p995) = s.p995
+            && (!p995.is_finite() || p995 < s.p99)
         {
-            return Err(format!("Stage '{}' max must be >= p99.", s.id));
+            return Err(format!("Stage '{}' p995 must be >= p99.", s.id));
+        }
+        if let Some(p999) = s.p999
+            && (!p999.is_finite() || p999 < s.p995.unwrap_or(s.p99))
+        {
+            return Err(format!("Stage '{}' p999 must be >= p995/p99.", s.id));
+        }
+        if let Some(mx) = s.max
+            && (!mx.is_finite() || mx < s.p999.or(s.p995).unwrap_or(s.p99))
+        {
+            return Err(format!("Stage '{}' max must be >= highest quantile.", s.id));
         }
     }
 
@@ -218,54 +287,78 @@ pub fn analyze_tail_bounds(req: &TailBoundRequest) -> Result<TailBoundReport, St
     //    Boole's union bound guarantees Q_{target}(sum X_i) <= sum(p99_i)!
     // 3. Otherwise, disjoint 1% spikes across k stages can occur in up to k% of requests,
     //    so without stage maxima or higher quantiles (e.g. p99.7), joint p99 is only bounded by sum(max_i).
-    // Sharp distribution-free upper bound on Q_{target}(sum X_i):
-    // 1. All-requests maximum `worst_case_max_sum = sum(max_i)` when all stages have hard maxima.
-    // 2. Single-anchor + sibling-maxima theorem: for any stage i with anchor q_i at quantile
-    //    level >= target_quantile, P(X_i <= q_i) >= target_quantile; if all other stages j != i
-    //    have finite maxima max_j, then sum_k X_k <= q_i + sum_{j != i} max_j on that >= target_quantile
-    //    event regardless of dependence! (Even holds when stage i itself has no finite max!)
-    // 3. When Boole's union bound holds (naive_guaranteed_q >= target_quantile), sum(p99_i) also bounds Q_{target}.
+    // Generalized subset-anchor + sibling-maxima sharp upper bound on Q_{target}(sum X_i):
+    // By Boole's union bound over ANY subset S of stages using quantile anchors (level alpha_i, val v_i)
+    // and remaining stages j not in S using hard maxima max_j (tail error 0):
+    // if sum_{i in S} (1 - alpha_i) <= 1 - target_quantile, then P(forall i in S, X_i <= v_i) >= target_quantile,
+    // so Q_{target}(sum_k X_k) <= sum_{i in S} v_i + sum_{j not in S} max_j!
+    // Exact Pareto-pruned DP over `(tail_eps_used, bound_sum)` across all k stages:
     let worst_case_max_sum: Option<f64> = req
         .stages
         .iter()
         .try_fold(0.0_f64, |acc, s| s.max.map(|m| acc + m))
         .map(round6);
-    let mut best_ub: Option<f64> = worst_case_max_sum;
-    let mut consider_ub = |cand: f64| {
-        let c = round6(cand);
-        best_ub = Some(match best_ub {
-            Some(cur) => cur.min(c),
-            None => c,
-        });
-    };
-    for (idx, s) in req.stages.iter().enumerate() {
-        let upper_anchor = if req.target_quantile <= 0.50 + 1e-12 {
-            s.p50.or(s.p95).or(Some(s.p99))
-        } else if req.target_quantile <= 0.95 + 1e-12 {
-            s.p95.or(Some(s.p99))
-        } else if req.target_quantile <= 0.99 + 1e-12 {
-            Some(s.p99)
-        } else {
-            None
-        };
-        if let Some(q_i) = upper_anchor {
-            let other_max: Option<f64> = req
-                .stages
-                .iter()
-                .enumerate()
-                .filter(|&(j, _)| j != idx)
-                .try_fold(0.0_f64, |acc, (_, sj)| sj.max.map(|m| acc + m));
-            if let Some(om) = other_max {
-                consider_ub(q_i + om);
+    let eps_budget = 1.0 - req.target_quantile;
+    let mut pareto: Vec<(f64, f64)> = vec![(0.0, 0.0)];
+    for s in &req.stages {
+        let mut choices: Vec<(f64, f64)> = Vec::new();
+        if let Some(mx) = s.max {
+            choices.push((0.0, mx));
+        }
+        if let Some(v) = s.p999 {
+            choices.push((0.001, v));
+        }
+        if let Some(v) = s.p995 {
+            choices.push((0.005, v));
+        }
+        choices.push((0.01, s.p99));
+        if let Some(v) = s.p95 {
+            choices.push((0.05, v));
+        }
+        if let Some(v) = s.p90 {
+            choices.push((0.10, v));
+        }
+        if let Some(v) = s.p50 {
+            choices.push((0.50, v));
+        }
+        for &[lvl, val] in &s.extra_quantiles {
+            if lvl > 0.0 && lvl <= 1.0 && val.is_finite() && val >= s.min {
+                choices.push((1.0 - lvl, val));
             }
         }
+        let mut next_states: Vec<(f64, f64)> = Vec::new();
+        for &(e_acc, v_acc) in &pareto {
+            for &(de, dv) in &choices {
+                let ne = e_acc + de;
+                if ne <= eps_budget + 1e-12 {
+                    next_states.push((ne, v_acc + dv));
+                }
+            }
+        }
+        next_states.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let mut pruned: Vec<(f64, f64)> = Vec::new();
+        for (e, v) in next_states {
+            if pruned
+                .last()
+                .is_some_and(|&(_, best_v)| best_v <= v + 1e-12)
+            {
+                continue;
+            }
+            pruned.push((e, v));
+        }
+        pareto = pruned;
+        if pareto.is_empty() {
+            break;
+        }
     }
-    let union_p99_valid = k == 1 && req.target_quantile <= 0.99 + 1e-12
-        || naive_guaranteed_q >= req.target_quantile - 1e-12;
-    if union_p99_valid {
-        consider_ub(naive_p99_sum);
-    }
-    let guaranteed_upper_bound = best_ub;
+    let guaranteed_upper_bound = pareto
+        .into_iter()
+        .map(|(_, v)| round6(v))
+        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |c| c.min(v))));
 
     let verdict = req.sla_limit.map(|sla| {
         if guaranteed_lower_bound > sla + 1e-12 {
@@ -308,6 +401,7 @@ pub fn analyze_tail_bounds(req: &TailBoundRequest) -> Result<TailBoundReport, St
         verdict,
         explanation,
         event_bounds,
+        candidate_reports: BTreeMap::new(),
     })
 }
 
@@ -315,19 +409,31 @@ pub fn analyze_tail_bounds(req: &TailBoundRequest) -> Result<TailBoundReport, St
 mod tests {
     use super::*;
 
+    fn st(id: &str, min: f64, p50: Option<f64>, p95: Option<f64>, p99: f64, max: Option<f64>) -> StageTail {
+        StageTail {
+            id: id.into(),
+            min,
+            p50,
+            p95,
+            p99,
+            max,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn sharp_single_anchor_plus_sibling_maxima_certifies_tight_p99_sla() {
         let four_stage = TailBoundRequest {
             stages: vec![
-                StageTail { id: "auth_gw".into(), min: 8.0, p50: Some(14.0), p95: None, p99: 42.0, max: Some(95.0) },
-                StageTail { id: "fraud_ml".into(), min: 6.0, p50: Some(12.0), p95: None, p99: 38.0, max: Some(80.0) },
-                StageTail { id: "ledger_tx".into(), min: 12.0, p50: Some(20.0), p95: None, p99: 55.0, max: Some(110.0) },
-                StageTail { id: "notify_q".into(), min: 9.0, p50: Some(15.0), p95: None, p99: 35.0, max: Some(75.0) },
+                st("auth_gw", 8.0, Some(14.0), None, 42.0, Some(95.0)),
+                st("fraud_ml", 6.0, Some(12.0), None, 38.0, Some(80.0)),
+                st("ledger_tx", 12.0, Some(20.0), None, 55.0, Some(110.0)),
+                st("notify_q", 9.0, Some(15.0), None, 35.0, Some(75.0)),
             ],
             target_quantile: 0.99,
             sla_limit: Some(180.0),
             unit: "ms".into(),
-            events: vec![],
+            ..Default::default()
         };
         let r1 = analyze_tail_bounds(&four_stage).unwrap();
         assert_eq!(r1.guaranteed_lower_bound, 78.0);
@@ -337,35 +443,51 @@ mod tests {
 
         let three_stage = TailBoundRequest {
             stages: vec![
-                StageTail { id: "auth_gw".into(), min: 8.0, p50: Some(14.0), p95: None, p99: 42.0, max: Some(95.0) },
-                StageTail { id: "fraud_ml".into(), min: 6.0, p50: Some(12.0), p95: None, p99: 24.0, max: Some(30.0) },
-                StageTail { id: "ledger_tx".into(), min: 12.0, p50: Some(20.0), p95: None, p99: 55.0, max: Some(110.0) },
+                st("auth_gw", 8.0, Some(14.0), None, 42.0, Some(95.0)),
+                st("fraud_ml", 6.0, Some(12.0), None, 24.0, Some(30.0)),
+                st("ledger_tx", 12.0, Some(20.0), None, 55.0, Some(110.0)),
             ],
             target_quantile: 0.99,
             sla_limit: Some(180.0),
             unit: "ms".into(),
-            events: vec![],
+            ..Default::default()
         };
         let r2 = analyze_tail_bounds(&three_stage).unwrap();
         assert_eq!(r2.worst_case_max_sum, Some(235.0));
         assert_eq!(r2.guaranteed_upper_bound, Some(180.0)); // 55 + 95 + 30 = 180!
         assert_eq!(r2.verdict, Some(TailSlaVerdict::GuaranteedMet));
+
+        // Dual unbounded-tail stages certified via p99.5 + p99.5 (0.005 + 0.005 = 0.01) + 2 finite maxima!
+        let dual_unbounded = TailBoundRequest {
+            stages: vec![
+                StageTail { id: "u1".into(), min: 5.0, p99: 24.0, p995: Some(31.0), max: None, ..Default::default() },
+                StageTail { id: "u2".into(), min: 6.0, p99: 22.0, p995: Some(28.0), max: None, ..Default::default() },
+                st("b3", 10.0, None, None, 35.0, Some(60.0)),
+                st("b4", 8.0, None, None, 30.0, Some(52.0)),
+            ],
+            target_quantile: 0.99,
+            sla_limit: Some(175.0),
+            unit: "ms".into(),
+            ..Default::default()
+        };
+        let r3 = analyze_tail_bounds(&dual_unbounded).unwrap();
+        assert_eq!(r3.worst_case_max_sum, None);
+        assert_eq!(r3.guaranteed_upper_bound, Some(171.0)); // 31 + 28 + 60 + 52 = 171 <= 175!
+        assert_eq!(r3.verdict, Some(TailSlaVerdict::GuaranteedMet));
     }
 
     #[test]
     fn catches_non_additive_p99_trap_both_above_and_below_sla() {
-        // 3 stages with p99s 85 + 45 + 60 = 190 ms vs 180 ms SLA (min = 10, 5, 10):
-        // Naive sum (190) > 180 does NOT prove violation, AND naive sum (114) < 120 does NOT prove compliance!
         let over_naive = TailBoundRequest {
             stages: vec![
-                StageTail { id: "ingest".into(), min: 10.0, p50: Some(25.0), p95: Some(55.0), p99: 85.0, max: None },
-                StageTail { id: "consensus".into(), min: 5.0, p50: Some(15.0), p95: Some(30.0), p99: 45.0, max: None },
-                StageTail { id: "settle".into(), min: 10.0, p50: Some(20.0), p95: Some(40.0), p99: 60.0, max: None },
+                st("ingest", 10.0, Some(25.0), Some(55.0), 85.0, None),
+                st("consensus", 5.0, Some(15.0), Some(30.0), 45.0, None),
+                st("settle", 10.0, Some(20.0), Some(40.0), 60.0, None),
             ],
             target_quantile: 0.99,
             sla_limit: Some(180.0),
             unit: "ms".into(),
-            events: vec![],
+            ..Default::default()
         };
         let r1 = analyze_tail_bounds(&over_naive).unwrap();
         assert_eq!(r1.naive_p99_sum, 190.0);
@@ -373,14 +495,11 @@ mod tests {
         assert_eq!(r1.guaranteed_lower_bound, 100.0); // 85 + 5 + 10
         assert_eq!(r1.verdict, Some(TailSlaVerdict::UnverifiedRequiresJointTrace));
 
-        // If a single stage p99 + other mins already exceeds SLA (e.g., SLA = 95 ms < 100 ms),
-        // violation IS mathematically guaranteed regardless of dependence!
         let mut guaranteed_bad = over_naive.clone();
         guaranteed_bad.sla_limit = Some(95.0);
         let r2 = analyze_tail_bounds(&guaranteed_bad).unwrap();
         assert_eq!(r2.verdict, Some(TailSlaVerdict::GuaranteedViolated));
 
-        // If target quantile is p97 (<= 1 - 0.03), Boole's union bound certifies <= 190 ms!
         let mut union_ok = over_naive;
         union_ok.target_quantile = 0.97;
         union_ok.sla_limit = Some(190.0);
@@ -391,14 +510,12 @@ mod tests {
     #[test]
     fn computes_exact_frechet_hoeffding_event_bounds() {
         let req = TailBoundRequest {
-            stages: vec![],
             target_quantile: 0.99,
-            sla_limit: None,
-            unit: String::new(),
             events: vec![
                 EventProbability { id: "az_a_up".into(), probability: 0.95 },
                 EventProbability { id: "az_b_up".into(), probability: 0.90 },
             ],
+            ..Default::default()
         };
         let r = analyze_tail_bounds(&req).unwrap();
         let eb = r.event_bounds.unwrap();

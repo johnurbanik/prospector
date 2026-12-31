@@ -29,11 +29,16 @@ pub struct ModelObservation {
     pub source: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RivalModel {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    /// Optional downstream engineering action prescribed if this model holds.
+    /// When all surviving models share the same non-empty `action`, VoI = 0 and
+    /// `stopping_rule.settled` becomes `true` (Howard Decision-Equivalence Stopping).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
     /// Map of `observable -> [lower, upper]` predicted interval.
     pub predictions: BTreeMap<String, [f64; 2]>,
 }
@@ -116,6 +121,10 @@ pub struct ExperimentScore {
     pub within_budget: bool,
     pub pairs_separated: usize,
     pub total_pairs: usize,
+    #[serde(default)]
+    pub action_pairs_separated: usize,
+    #[serde(default)]
+    pub total_action_pairs: usize,
     pub fully_discriminating: bool,
     /// Minimum positive clearance gap between disjoint surviving model pairs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,6 +140,17 @@ pub struct ExperimentScore {
     pub all_falsified_windows: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExperimentPortfolioScore {
+    pub experiments: [String; 2],
+    pub total_cost: f64,
+    pub pairs_separated: usize,
+    pub total_pairs: usize,
+    pub action_pairs_separated: usize,
+    pub total_action_pairs: usize,
+    pub fully_action_discriminating: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoppingCertificate {
     pub settled: bool,
@@ -140,6 +160,8 @@ pub struct StoppingCertificate {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelDiscriminationReport {
     pub surviving_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surviving_actions: Vec<String>,
     pub falsified_models: Vec<String>,
     pub superseded_observations: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -148,6 +170,8 @@ pub struct ModelDiscriminationReport {
     pub experiment_scores: Vec<ExperimentScore>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended_experiment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_pair: Option<ExperimentPortfolioScore>,
     pub stopping_rule: StoppingCertificate,
 }
 
@@ -369,6 +393,33 @@ pub fn discriminate_models(
         .filter(|m| surviving_models.contains(&m.id))
         .collect();
     let total_pairs = survivors.len().saturating_sub(1) * survivors.len() / 2;
+    let all_survivors_have_actions = !survivors.is_empty()
+        && survivors
+            .iter()
+            .all(|m| m.action.as_deref().is_some_and(|a| !a.trim().is_empty()));
+    let surviving_actions: Vec<String> = {
+        let mut acts = BTreeSet::new();
+        for sm in &survivors {
+            if let Some(a) = sm.action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                acts.insert(a.to_string());
+            }
+        }
+        acts.into_iter().collect()
+    };
+    let mut total_action_pairs = 0usize;
+    if all_survivors_have_actions && survivors.len() >= 2 {
+        for i in 0..survivors.len() {
+            for j in (i + 1)..survivors.len() {
+                if survivors[i].action.as_deref().map(str::trim)
+                    != survivors[j].action.as_deref().map(str::trim)
+                {
+                    total_action_pairs += 1;
+                }
+            }
+        }
+    }
+    let action_equivalent_settled =
+        survivors.len() > 1 && all_survivors_have_actions && surviving_actions.len() == 1;
 
     let mut experiment_scores = Vec::new();
     for exp in &req.experiments {
@@ -385,6 +436,7 @@ pub fn discriminate_models(
             }
         }
         let mut pairs_separated = 0usize;
+        let mut action_pairs_separated = 0usize;
         let mut min_gap: Option<f64> = None;
         let mut overlaps = Vec::new();
         if iv_list.len() == survivors.len() && survivors.len() >= 2 {
@@ -392,6 +444,9 @@ pub fn discriminate_models(
                 for j in (i + 1)..iv_list.len() {
                     let (id_a, iv_a) = iv_list[i];
                     let (id_b, iv_b) = iv_list[j];
+                    let diff_action = all_survivors_have_actions
+                        && survivors[i].action.as_deref().map(str::trim)
+                            != survivors[j].action.as_deref().map(str::trim);
                     if let Some(ov) = intervals_overlap(iv_a, iv_b) {
                         overlaps.push(ModelOverlap {
                             model_a: id_a.to_string(),
@@ -400,6 +455,9 @@ pub fn discriminate_models(
                         });
                     } else {
                         pairs_separated += 1;
+                        if diff_action {
+                            action_pairs_separated += 1;
+                        }
                         let gap = if iv_a[1] < iv_b[0] {
                             iv_b[0] - iv_a[1]
                         } else {
@@ -425,6 +483,8 @@ pub fn discriminate_models(
             within_budget,
             pairs_separated,
             total_pairs,
+            action_pairs_separated,
+            total_action_pairs,
             fully_discriminating,
             min_separation_gap: min_gap,
             eig_bits,
@@ -434,15 +494,33 @@ pub fn discriminate_models(
         });
     }
 
-    let best_exp = if survivors.len() <= 1 {
+    let best_exp = if survivors.len() <= 1 || action_equivalent_settled {
         None
     } else {
         experiment_scores
             .iter()
-            .filter(|e| e.within_budget && e.pairs_separated > 0)
+            .filter(|e| {
+                e.within_budget
+                    && if all_survivors_have_actions {
+                        e.action_pairs_separated > 0
+                    } else {
+                        e.pairs_separated > 0
+                    }
+            })
             .max_by(|a, b| {
-                a.pairs_separated
-                    .cmp(&b.pairs_separated)
+                let a_key = if all_survivors_have_actions {
+                    a.action_pairs_separated
+                } else {
+                    a.pairs_separated
+                };
+                let b_key = if all_survivors_have_actions {
+                    b.action_pairs_separated
+                } else {
+                    b.pairs_separated
+                };
+                a_key
+                    .cmp(&b_key)
+                    .then_with(|| a.pairs_separated.cmp(&b.pairs_separated))
                     .then_with(|| a.eig_bits.partial_cmp(&b.eig_bits).unwrap_or(std::cmp::Ordering::Equal))
                     .then_with(|| b.cost.partial_cmp(&a.cost).unwrap_or(std::cmp::Ordering::Equal))
                     .then_with(|| {
@@ -454,6 +532,90 @@ pub fn discriminate_models(
             })
             .map(|e| e.id.clone())
     };
+
+    // Evaluate 2-experiment portfolios `{E_a, E_b}` within budget when no single
+    // experiment separates every action-distinct (or surviving) model pair.
+    let single_full = best_exp
+        .as_ref()
+        .and_then(|id| experiment_scores.iter().find(|e| &e.id == id))
+        .is_some_and(|e| {
+            if all_survivors_have_actions {
+                total_action_pairs > 0 && e.action_pairs_separated == total_action_pairs
+            } else {
+                e.fully_discriminating
+            }
+        });
+    let mut recommended_pair: Option<ExperimentPortfolioScore> = None;
+    if survivors.len() >= 2 && !action_equivalent_settled && !single_full && req.experiments.len() >= 2 {
+        for ea_idx in 0..req.experiments.len() {
+            for eb_idx in (ea_idx + 1)..req.experiments.len() {
+                let ea = &req.experiments[ea_idx];
+                let eb = &req.experiments[eb_idx];
+                let total_cost = ((ea.cost + eb.cost) * 1e6).round() / 1e6;
+                if req.budget.is_some_and(|b| total_cost > b + 1e-9) {
+                    continue;
+                }
+                let mut p_sep = 0usize;
+                let mut act_sep = 0usize;
+                for i in 0..survivors.len() {
+                    for j in (i + 1)..survivors.len() {
+                        let sep_a = match (
+                            survivors[i].predictions.get(&ea.observable),
+                            survivors[j].predictions.get(&ea.observable),
+                        ) {
+                            (Some(&ia), Some(&ja)) => intervals_overlap(ia, ja).is_none(),
+                            _ => false,
+                        };
+                        let sep_b = match (
+                            survivors[i].predictions.get(&eb.observable),
+                            survivors[j].predictions.get(&eb.observable),
+                        ) {
+                            (Some(&ib), Some(&jb)) => intervals_overlap(ib, jb).is_none(),
+                            _ => false,
+                        };
+                        if sep_a || sep_b {
+                            p_sep += 1;
+                            if all_survivors_have_actions
+                                && survivors[i].action.as_deref().map(str::trim)
+                                    != survivors[j].action.as_deref().map(str::trim)
+                            {
+                                act_sep += 1;
+                            }
+                        }
+                    }
+                }
+                if (all_survivors_have_actions && act_sep == 0) || (!all_survivors_have_actions && p_sep == 0) {
+                    continue;
+                }
+                let cand = ExperimentPortfolioScore {
+                    experiments: [ea.id.clone(), eb.id.clone()],
+                    total_cost,
+                    pairs_separated: p_sep,
+                    total_pairs,
+                    action_pairs_separated: act_sep,
+                    total_action_pairs,
+                    fully_action_discriminating: if all_survivors_have_actions {
+                        total_action_pairs > 0 && act_sep == total_action_pairs
+                    } else {
+                        total_pairs > 0 && p_sep == total_pairs
+                    },
+                };
+                let better = match &recommended_pair {
+                    None => true,
+                    Some(cur) => {
+                        let c_key = if all_survivors_have_actions { cand.action_pairs_separated } else { cand.pairs_separated };
+                        let r_key = if all_survivors_have_actions { cur.action_pairs_separated } else { cur.pairs_separated };
+                        c_key > r_key
+                            || (c_key == r_key && cand.pairs_separated > cur.pairs_separated)
+                            || (c_key == r_key && cand.pairs_separated == cur.pairs_separated && cand.total_cost < cur.total_cost - 1e-9)
+                    }
+                };
+                if better {
+                    recommended_pair = Some(cand);
+                }
+            }
+        }
+    }
 
     let stopping_rule = if survivors.is_empty() {
         StoppingCertificate {
@@ -468,30 +630,56 @@ pub fn discriminate_models(
                 survivors[0].id
             ),
         }
+    } else if action_equivalent_settled {
+        StoppingCertificate {
+            settled: true,
+            reason: format!(
+                "Decision-equivalent survivors ({:?} all map to action '{}'); further discrimination experiments have zero decision Value of Information (VoI = 0) — stop and save experiment budget.",
+                surviving_models, surviving_actions[0]
+            ),
+        }
     } else if let Some(ref rec_id) = best_exp {
         let rec = experiment_scores.iter().find(|e| &e.id == rec_id).unwrap();
+        let pair_hint = recommended_pair
+            .as_ref()
+            .filter(|p| {
+                if all_survivors_have_actions {
+                    p.action_pairs_separated > rec.action_pairs_separated
+                } else {
+                    p.pairs_separated > rec.pairs_separated
+                }
+            })
+            .map(|p| {
+                format!(
+                    " Best in-budget 2-test portfolio: ['{}', '{}'] (cost {}, separates {}/{} model pairs, {}/{} action pairs).",
+                    p.experiments[0], p.experiments[1], p.total_cost, p.pairs_separated, p.total_pairs, p.action_pairs_separated, p.total_action_pairs
+                )
+            })
+            .unwrap_or_default();
         StoppingCertificate {
             settled: false,
             reason: format!(
-                "Run '{}' (cost {}, separates {}/{} surviving model pairs, EIG {:.2} bits).",
-                rec.id, rec.cost, rec.pairs_separated, rec.total_pairs, rec.eig_bits
+                "Run '{}' (cost {}, separates {}/{} surviving model pairs, EIG {:.2} bits).{}",
+                rec.id, rec.cost, rec.pairs_separated, rec.total_pairs, rec.eig_bits, pair_hint
             ),
         }
     } else {
         StoppingCertificate {
             settled: true,
-            reason: "No in-budget candidate experiment separates any remaining surviving models; stop or relax the experiment budget.".into(),
+            reason: "No in-budget candidate experiment separates any remaining action-distinct surviving models; stop or relax the experiment budget.".into(),
         }
     };
 
     Ok(ModelDiscriminationReport {
         surviving_models,
+        surviving_actions,
         falsified_models,
         superseded_observations,
         active_conflicts,
         model_verdicts,
         experiment_scores,
         recommended_experiment: best_exp,
+        recommended_pair,
         stopping_rule,
     })
 }
@@ -527,6 +715,7 @@ mod tests {
                 RivalModel {
                     id: "N1".into(),
                     name: "N1".into(),
+                    action: None,
                     predictions: BTreeMap::from([
                         ("cal".into(), [-2.5, -2.1]),
                         ("L3".into(), [5.0, 7.0]),
@@ -535,6 +724,7 @@ mod tests {
                 RivalModel {
                     id: "N2".into(),
                     name: "N2".into(),
+                    action: None,
                     predictions: BTreeMap::from([
                         ("cal".into(), [-4.5, -4.0]),
                         ("L1".into(), [50.0, 55.0]),
@@ -544,6 +734,7 @@ mod tests {
                 RivalModel {
                     id: "N3".into(),
                     name: "N3".into(),
+                    action: None,
                     predictions: BTreeMap::from([
                         ("cal".into(), [-4.4, -3.9]),
                         ("L1".into(), [53.0, 58.0]),
@@ -553,6 +744,7 @@ mod tests {
                 RivalModel {
                     id: "N4".into(),
                     name: "N4".into(),
+                    action: None,
                     predictions: BTreeMap::from([
                         ("cal".into(), [-4.5, -4.1]),
                         ("L1".into(), [54.0, 59.0]),
@@ -603,6 +795,60 @@ mod tests {
         });
         let r2 = discriminate_models(&req).unwrap();
         assert_eq!(r2.surviving_models, vec!["N3"]);
+        assert_eq!(r2.recommended_experiment, None);
+        assert!(r2.stopping_rule.settled);
+    }
+
+    #[test]
+    fn certifies_action_equivalence_voi_zero_stopping_and_two_experiment_portfolio() {
+        let mut req = ModelDiscriminationRequest {
+            observations: vec![],
+            models: vec![
+                RivalModel {
+                    id: "M1".into(),
+                    name: "M1".into(),
+                    action: Some("shield_18mm".into()),
+                    predictions: BTreeMap::from([("E1".into(), [1.0, 2.0]), ("E2".into(), [10.0, 12.0])]),
+                },
+                RivalModel {
+                    id: "M2".into(),
+                    name: "M2".into(),
+                    action: Some("shield_18mm".into()),
+                    predictions: BTreeMap::from([("E1".into(), [1.0, 2.0]), ("E2".into(), [20.0, 22.0])]),
+                },
+                RivalModel {
+                    id: "M3".into(),
+                    name: "M3".into(),
+                    action: Some("shield_32mm".into()),
+                    predictions: BTreeMap::from([("E1".into(), [5.0, 6.0]), ("E2".into(), [10.0, 12.0])]),
+                },
+            ],
+            experiments: vec![
+                CandidateExperiment { id: "E1".into(), observable: "E1".into(), cost: 60.0, label: String::new() },
+                CandidateExperiment { id: "E2".into(), observable: "E2".into(), cost: 50.0, label: String::new() },
+            ],
+            budget: Some(120.0),
+            prefer_latest_dated_on_conflict: true,
+        };
+        // Initially M1 & M2 -> shield_18mm, M3 -> shield_32mm. E1 separates ALL 2 action pairs alone!
+        let r1 = discriminate_models(&req).unwrap();
+        assert_eq!(r1.recommended_experiment.as_deref(), Some("E1"));
+        assert!(!r1.stopping_rule.settled);
+
+        // After E1 readout = [1.2, 1.8], M3 is falsified; M1 and M2 both survive AND E2 could separate them,
+        // BUT M1 and M2 share action `shield_18mm`, so VoI = 0 -> stopping_rule.settled MUST be true!
+        req.observations.push(ModelObservation {
+            id: "obs_e1".into(),
+            observable: "E1".into(),
+            lower: 1.2,
+            upper: 1.8,
+            as_of: None,
+            supersedes: None,
+            source: None,
+        });
+        let r2 = discriminate_models(&req).unwrap();
+        assert_eq!(r2.surviving_models, vec!["M1", "M2"]);
+        assert_eq!(r2.surviving_actions, vec!["shield_18mm"]);
         assert_eq!(r2.recommended_experiment, None);
         assert!(r2.stopping_rule.settled);
     }
