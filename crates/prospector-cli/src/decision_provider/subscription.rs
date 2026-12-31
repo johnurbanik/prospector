@@ -99,7 +99,17 @@ impl<'a> Cli<'a> {
                 }
                 ("codex", args)
             }
-            _ => return Err("Choose codex, claude, pi or mock for decisions.".into()),
+            "gemini" => (
+                "gemini",
+                vec![
+                    "--prompt",
+                    "",
+                    "--sandbox",
+                    "--output-format",
+                    "text",
+                ],
+            ),
+            _ => return Err("Choose codex, claude, pi, gemini or mock for decisions.".into()),
         };
         if let Some(model) = model.filter(|s| !s.is_empty()) {
             if model.len() > 160

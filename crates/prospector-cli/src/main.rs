@@ -30,6 +30,7 @@ mod brain_miner;
 mod container_runner;
 mod experiments;
 mod decision_provider;
+mod decision_norm;
 mod decision_store;
 mod decision_service;
 mod decision_skill;
@@ -1057,8 +1058,8 @@ fn brain_mine(args: &[String]) -> ExitCode {
     let transcript_dir = flag_value_any(args, "--transcript-dir").map(PathBuf::from);
     if transcript_dir.is_none() {
         for s in &sources {
-            if !matches!(s.as_str(), "claude" | "pi" | "codex") {
-                return fail(format!("unknown transcript source '{s}' (expected claude|pi|codex)"));
+            if !matches!(s.as_str(), "claude" | "pi" | "codex" | "gemini" | "agy") {
+                return fail(format!("unknown transcript source '{s}' (expected claude|pi|codex|gemini|agy)"));
             }
         }
     }

@@ -96,6 +96,11 @@ pub(crate) fn compact(reply: &mut Value) {
     let Some(fields) = reply.as_object_mut() else {
         return;
     };
+    // Only compact `view` envelopes (which carry top-level `decision`);
+    // preserve full `audit`, `batch`, `diagnose`, and `compile` structures.
+    if !fields.contains_key("decision") {
+        return;
+    }
     fields.remove("versions");
     fields.remove("evidence");
     fields.remove("resource_borders");

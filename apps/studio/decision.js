@@ -263,8 +263,8 @@ function updateAddress() {
   const separate = !state || state.inline;
   for (const anchor of document.querySelectorAll('a[href^="/classic"]')) {
     anchor.href = '/classic' + url.search;
-    anchor.title = separate ? 'Open a separate canvas' : 'Expand this decision on the spatial canvas';
-    anchor.firstChild.textContent = separate ? 'Classic canvas ' : 'Expand map ';
+    anchor.title = separate ? 'Open a spatial canvas' : 'Expand this decision on the spatial canvas';
+    anchor.firstChild.textContent = separate ? 'Spatial canvas ' : 'Expand map ';
   }
 }
 function show(result) {
@@ -1391,20 +1391,30 @@ function resumePreviews() {
 function compile() {
   modal('Export decision', html`<form id="exportForm">
     <div class="row fields">
-      <label>Format<select id="target" name="target">${options([['short','Short memo'], ['explanation','Full explanation'], ['agent','Agent bundle (JSON)'], ['portable','Portable workspace (JSON)']])}</select></label>
+      <label>Format<select id="target" name="target">${options([
+        ['short','Short memo'],
+        ['explanation','Full explanation'],
+        ['spec','System specification (Markdown)'],
+        ['slides','Slide storyboard (Markdown)'],
+        ['checklist','Execution checklist (Markdown)'],
+        ['decision-note','Decision note (Markdown)'],
+        ['agent','Agent bundle (JSON)'],
+        ['portable','Portable workspace (JSON)'],
+      ])}</select></label>
       <label id="wordLimit">Maximum words<input name="max_words" type="number" min="1" max="10000" step="1" value="220"></label>
       <button class="primary" id="generate">Generate</button>
     </div><p class="muted" id="portableHint" hidden>Includes every decision, previous revisions and quoted evidence. Review before sharing. Use Import workspace to open a private copy.</p></form><div id="document"></div>`);
-  const limits = {short: '220', explanation: '', agent: '', portable: ''};
+  const noWordLimit = new Set(['agent', 'portable', 'spec', 'slides', 'checklist', 'decision-note']);
+  const limits = {short: '220', explanation: ''};
   let format = $('target').value;
   const words = $('wordLimit').querySelector('input');
   words.placeholder = 'No limit';
   $('exportForm').oninput = $('exportForm').onchange = () => {
     limits[format] = words.value;
     format = $('target').value;
-    words.value = limits[format];
+    words.value = limits[format] || '';
     $('portableHint').hidden = format !== 'portable';
-    $('wordLimit').hidden = ['agent', 'portable'].includes(format);
+    $('wordLimit').hidden = noWordLimit.has(format);
     words.disabled = $('wordLimit').hidden;
     $('document').replaceChildren();
   };
@@ -1413,14 +1423,19 @@ function compile() {
     const data = new FormData(event.currentTarget);
     const target = data.get('target');
     const structured = ['agent', 'portable'].includes(target);
-    const fields = !structured && data.get('max_words') ? {max_words: Number(data.get('max_words'))} : {};
+    const markdownFmt = ['spec', 'slides', 'checklist', 'decision-note'].includes(target);
+    const fields = !noWordLimit.has(target) && data.get('max_words') ? {max_words: Number(data.get('max_words'))} : {};
     run('Preparing handoff…', async () => {
       const result = await post({action: 'compile', ...context(), decision_id: state.focus, revision: state.revision, target, ...fields});
       if (result.revision !== state.revision) return issue('The decision changed. Refresh before exporting.', !state.inline);
-      const text = typeof result.document === 'string' ? result.document : JSON.stringify(result.document, null, 2);
+      const text = typeof result.document === 'string'
+        ? result.document
+        : (typeof result.document?.markdown === 'string' ? result.document.markdown : JSON.stringify(result.document, null, 2));
       if (download) URL.revokeObjectURL(download);
-      download = URL.createObjectURL(new Blob([text], {type: structured ? 'application/json' : 'text/plain;charset=utf-8'}));
-      const file = `decision-${state.focus}-r${state.revision}-${target}.${structured ? 'json' : 'txt'}`;
+      const ext = structured ? 'json' : (markdownFmt ? 'md' : 'txt');
+      const mime = structured ? 'application/json' : 'text/plain;charset=utf-8';
+      download = URL.createObjectURL(new Blob([text], {type: mime}));
+      const file = `decision-${state.focus}-r${state.revision}-${target}.${ext}`;
       $('document').innerHTML = html`<pre id="output" tabindex="0">${text}</pre>
         <div class="row end"><small>Revision ${state.revision}</small>
           <button id="copy">Copy</button><a class="download" download="${file}" href="${download}">Download</a></div>`;
@@ -1490,6 +1505,27 @@ function openAudit() {
   });
 }
 $('audit').onclick = openAudit;
+function openDiagnose() {
+  run('Running cross-domain diagnostics…', async () => {
+    const res = await post({action: 'diagnose', ...context()});
+    const d = res.diagnostics || {};
+    const borders = d.resource_borders || [];
+    const relax = d.preferred_relaxation || [];
+    const cycles = (d.dsm?.clusters || []).filter(c => c.size > 1);
+    const waits = d.temporal?.wait_rules || [];
+    const bundle = res.agent_bundle_summary || {};
+    modal('Cross-domain workspace diagnostics', html`
+      <p class="${res.feasible ? 'ok' : 'flag'}"><b>${res.feasible ? 'Feasible across all active limits and dependencies' : 'Conflict detected across active limits or rules'}</b> · ${bundle.module_tasks || 0} module tasks · ${bundle.research_spikes || 0} open spikes</p>
+      ${borders.length ? html`<h3>Resource borders</h3><table><thead><tr><th scope="col">Limit</th><th scope="col">Booked / Ceiling</th><th scope="col">Slack</th><th scope="col">State</th></tr></thead><tbody>
+        ${borders.map(b => html`<tr><th scope="row">${b.label}</th><td>${b.total_draw} / ${b.ceiling} ${b.unit}</td><td>${b.slack >= 0 ? '+' + b.slack : b.slack} ${b.unit}</td><td>${pretty(b.state)}</td></tr>`)}
+      </tbody></table>` : html`<p class="muted">No numeric resource borders projected yet.</p>`}
+      ${relax.length ? html`<h3>Smallest conflict relaxation</h3>${relax.map(m => html`<section class="entry"><p class="flag"><b>${pretty(m.domain)}</b> · ${m.label}</p></section>`)}` : ''}
+      ${cycles.length ? html`<h3>Cyclic dependency clusters</h3>${cycles.map(c => html`<section class="entry"><p class="flag">Cycle across: ${c.members.join(' ↔ ')}</p></section>`)}` : ''}
+      ${waits.length ? html`<h3>Schedule wait gates</h3>${waits.map(w => html`<section class="entry"><p><b>${w.event}</b> · ${w.description}</p></section>`)}` : ''}
+      <div class="row end"><button data-discard>Close</button></div>`, true);
+  });
+}
+if ($('diagnose')) $('diagnose').onclick = openDiagnose;
 function searchSources() {
   form('Find project evidence', html`<p>${state.investigation.question}</p>
     <label>Project files, one relative path per line<textarea name="files" required rows="4" autofocus></textarea></label>

@@ -189,6 +189,16 @@ def audit_and_conflict_journey(browser, url, store):
     page.click("#refresh")
     page.click('[data-panel="decision"]')
     expect(page.locator("#panel")).to_contain_text("Research settled")
+    # Unified Tri-View: cross-domain Diagnose modal + Markdown System Spec export
+    page.click("#diagnose")
+    expect(page.locator("#editor")).to_contain_text("Cross-domain workspace diagnostics")
+    expect(page.locator("#editor")).to_contain_text("Feasible across all active limits")
+    page.click("#close")
+    page.click("#compile")
+    page.select_option("#target", "spec")
+    page.click("#generate")
+    expect(page.locator("#output")).to_contain_text("Governing decision rules")
+    page.click("#close")
     assert not errors, errors
     page.close()
 

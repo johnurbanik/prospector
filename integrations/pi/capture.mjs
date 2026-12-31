@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { autoModel, checkTool, decisionTool, optionsTool } from "./check.mjs";
+import { autoModel, checkTool, decisionTool, modelsTool, optionsTool, scheduleTool } from "./check.mjs";
 import { route, guidance, citeRead } from "./routing.mjs";
 
 const journal = "prospector.capture.v1";
@@ -144,6 +144,8 @@ function open(pi, ctx, save) {
 export function install(pi, save = decide) {
   pi.registerTool?.(checkTool);
   pi.registerTool?.(optionsTool);
+  pi.registerTool?.(modelsTool);
+  pi.registerTool?.(scheduleTool);
   pi.registerTool?.(decisionTool);
   let chat, active = false, previous = [], plan;
   pi.on("session_start", (_, ctx) => { chat = open(pi, ctx, save); });

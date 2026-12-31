@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { autoModel, translate, checkTool, decisionTool, menuInput, optionsTool } from "./check.mjs";
+import { autoModel, translate, checkTool, decisionTool, menuInput, modelsTool, optionsTool, scheduleTool } from "./check.mjs";
 
 test("rejects excess data and malformed inputs without executing expressions", () => {
   for (const s of ["2;3", "x + 4 = 5", "1==2==3", "1..1=2", "2e3=4", "3(1)=3",
@@ -255,6 +255,60 @@ test("prospect_decision manages linked workspaces, dated conflicts, impact and a
         decision_id: "root_a",
       });
       assert.equal(undone.details.audit ? undone.details.audit.counts.committed : undone.details.decision.status, "committed");
+      // Shorthand algebraic check string + cross-domain diagnose action + modelsTool + scheduleTool + inspectSets.
+      const shortRes = await decisionTool.execute("d12", {
+        action: "decide",
+        decision_id: "bus_alg",
+        patch: {
+          objective: "Algebraic check test",
+          recommendation: "Use 16 ms",
+          facts: [
+            { id: "a_ms", value: 6, unit: "ms", kind: "supplied", quality: "exact" },
+            { id: "b_ms", value: 10, unit: "ms", kind: "supplied", quality: "exact" },
+            { id: "cap_ms", value: 20, unit: "ms", kind: "supplied", quality: "hard_bound" },
+          ],
+          checks: ["alg_ok: a_ms + b_ms <= cap_ms"],
+        },
+      });
+      assert.equal(shortRes.details.decision.results[0].status, "met");
+      const diagRes = await decisionTool.execute("d13", { action: "diagnose" });
+      assert.equal(diagRes.details.feasible, true);
+
+      const mDisc = await modelsTool.execute("m1", {
+        observations: [{ id: "o1", observable: "cal", lower: -4.5, upper: -3.9, as_of: "2026-05-11" }],
+        models: [
+          { id: "M1", predictions: { cal: [-2.5, -2.1], T1: [5, 7] } },
+          { id: "M2", predictions: { cal: [-4.4, -4.0], T1: [10, 12] } },
+          { id: "M3", predictions: { cal: [-4.3, -3.9], T1: [20, 22] } },
+        ],
+        experiments: [{ id: "T1", observable: "T1", cost: 100 }],
+        budget: 150,
+      });
+      assert.deepEqual(mDisc.details.falsified_models, ["M1"]);
+      assert.equal(mDisc.details.recommended_experiment, "T1");
+
+      const sched = await scheduleTool.execute("s1", {
+        links: [
+          { id: "fab", source_event: "start", target_event: "pcb", lower: 10, upper: 24, kind: "contingent" },
+          { id: "deadline", source_event: "start", target_event: "pcb", lower: 0, upper: 30, kind: "requirement" },
+        ],
+      });
+      assert.equal(sched.details.dynamically_controllable, true);
+
+      const tbOut = await checkTool.execute("tb1", {
+        tail_bounds: {
+          stages: [
+            { id: "s1", min: 10, p99: 85 },
+            { id: "s2", min: 5, p99: 45 },
+            { id: "s3", min: 10, p99: 60 },
+          ],
+          target_quantile: 0.99,
+          sla_limit: 180,
+          events: [{ id: "e1", prob: 0.99 }, { id: "e2", prob: 0.985 }],
+        },
+      });
+      assert.equal(tbOut.details.verdict, "unverified_requires_joint_trace");
+      assert.equal(tbOut.details.event_bounds.intersection_bounds[0], 0.975);
     } finally {
       if (prev === undefined) delete process.env.PROSPECTOR_WORKSPACES;
       else process.env.PROSPECTOR_WORKSPACES = prev;

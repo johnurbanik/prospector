@@ -27,6 +27,8 @@ pub fn default_transcript_dirs(source: &str) -> Vec<PathBuf> {
         "claude" => vec![home.join(".claude").join("projects")],
         "pi" => vec![home.join(".pi").join("agent").join("sessions")],
         "codex" => vec![home.join(".codex").join("sessions")],
+        "gemini" => vec![home.join(".gemini").join("tmp")],
+        "agy" | "antigravity" => vec![home.join(".gemini").join("antigravity-cli").join("brain")],
         _ => vec![],
     }
 }

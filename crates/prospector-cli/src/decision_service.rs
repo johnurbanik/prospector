@@ -114,16 +114,33 @@ struct Request {
     legacy: Option<Value>,
     notes: Vec<String>,
     board: Option<canvas::Board>,
+    lines: Option<String>,
+    table: Option<menu::MenuTableInput>,
+    models_disc: Option<prospector_core::models_disc::ModelDiscriminationRequest>,
+    tail_bounds: Option<prospector_core::tail_bounds::TailBoundRequest>,
+    schedule: Option<Vec<prospector_core::solvers::stnu::TemporalLink>>,
 }
 
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <decide|batch|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <decide|batch|diagnose|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
         );
         return ExitCode::SUCCESS;
     }
-    match read_command(args).and_then(dispatch) {
+    let result = read_command(args).and_then(|body| {
+        let is_interactive = body
+            .get("interactive")
+            .or_else(|| body.get("normalize"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_interactive {
+            crate::decision_norm::dispatch_interactive(body)
+        } else {
+            dispatch(body)
+        }
+    });
+    match result {
         Ok(out) => {
             println!("{out}");
             ExitCode::SUCCESS
@@ -256,6 +273,8 @@ fn impact_summary(
     use prospector_core::decisions::Status;
     let mut reopened = Vec::new();
     let mut newly_reopened = Vec::new();
+    let mut reopened_commitments = Vec::new();
+    let mut affected_open_decisions = Vec::new();
     let mut affected_decisions = Vec::new();
     let mut needs_review = Vec::new();
     let mut refreshed_only = Vec::new();
@@ -268,6 +287,8 @@ fn impact_summary(
                 affected_decisions.push(cur.id.clone());
                 if cur.status == Status::Committed {
                     survived_commitments.push(cur.id.clone());
+                } else if cur.status == Status::Open {
+                    affected_open_decisions.push(cur.id.clone());
                 }
             }
             Some(prev) => {
@@ -276,6 +297,9 @@ fn impact_summary(
                 let changed = cur.revision != prev.revision;
                 if changed {
                     affected_decisions.push(cur.id.clone());
+                    if cur.status == Status::Open {
+                        affected_open_decisions.push(cur.id.clone());
+                    }
                 }
                 if changed && now_stale {
                     reopened.push(cur.id.clone());
@@ -290,9 +314,12 @@ fn impact_summary(
                 if prev.status == Status::Committed {
                     if cur.status == Status::NeedsReview {
                         needs_review.push(cur.id.clone());
+                        reopened_commitments.push(cur.id.clone());
                     } else if cur.status == Status::Committed {
                         survived_commitments.push(cur.id.clone());
                     }
+                } else if changed && cur.status == Status::NeedsReview {
+                    reopened_commitments.push(cur.id.clone());
                 }
             }
         }
@@ -307,6 +334,8 @@ fn impact_summary(
     json!({
         "reopened": reopened,
         "newly_reopened": newly_reopened,
+        "reopened_commitments": reopened_commitments,
+        "affected_open_decisions": affected_open_decisions,
         "affected_decisions": affected_decisions,
         "needs_review": needs_review,
         "refreshed_only": refreshed_only,
@@ -324,6 +353,8 @@ fn impact_at_revision(history: &prospector_core::decisions::History, revision: u
     use prospector_core::decisions::Status;
     let mut reopened = Vec::new();
     let mut newly_reopened = Vec::new();
+    let mut reopened_commitments = Vec::new();
+    let mut affected_open_decisions = Vec::new();
     let mut affected_decisions = Vec::new();
     let mut needs_review = Vec::new();
     let mut refreshed_only = Vec::new();
@@ -344,12 +375,17 @@ fn impact_at_revision(history: &prospector_core::decisions::History, revision: u
                     affected_decisions.push(cur.id.clone());
                     if cur.status == Status::Committed {
                         survived_commitments.push(cur.id.clone());
+                    } else if cur.status == Status::Open {
+                        affected_open_decisions.push(cur.id.clone());
                     }
                 }
                 Some(prev) => {
                     let was_stale = prev.stale || prev.status == Status::NeedsReview;
                     let now_stale = cur.stale || cur.status == Status::NeedsReview;
                     affected_decisions.push(cur.id.clone());
+                    if cur.status == Status::Open {
+                        affected_open_decisions.push(cur.id.clone());
+                    }
                     if now_stale {
                         reopened.push(cur.id.clone());
                         if !was_stale {
@@ -361,9 +397,12 @@ fn impact_at_revision(history: &prospector_core::decisions::History, revision: u
                     if prev.status == Status::Committed {
                         if cur.status == Status::NeedsReview {
                             needs_review.push(cur.id.clone());
+                            reopened_commitments.push(cur.id.clone());
                         } else if cur.status == Status::Committed {
                             survived_commitments.push(cur.id.clone());
                         }
+                    } else if cur.status == Status::NeedsReview {
+                        reopened_commitments.push(cur.id.clone());
                     }
                 }
             }
@@ -384,6 +423,8 @@ fn impact_at_revision(history: &prospector_core::decisions::History, revision: u
     json!({
         "reopened": reopened,
         "newly_reopened": newly_reopened,
+        "reopened_commitments": reopened_commitments,
+        "affected_open_decisions": affected_open_decisions,
         "affected_decisions": affected_decisions,
         "needs_review": needs_review,
         "refreshed_only": refreshed_only,
@@ -393,6 +434,27 @@ fn impact_at_revision(history: &prospector_core::decisions::History, revision: u
         "unaffected_count": unaffected_count,
         "active_contradictions": contradictions,
     })
+}
+
+fn diagnose(state: &Session) -> Result<Value> {
+    let projected = prospector_core::decisions::graph_bridge::project_history_to_graph(
+        &state.decisions,
+        &state.graph,
+    );
+    let diagnostics = prospector_core::workspace_solver::WorkspaceSolver::new().analyze(&projected);
+    let bundle = prospector_core::compilers::compile_agent_bundle(&projected);
+    Ok(json!({
+        "workspace_id": state.decisions.workspace_id,
+        "revision": state.revision,
+        "feasible": diagnostics.feasible,
+        "diagnostics": diagnostics,
+        "agent_bundle_summary": {
+            "module_tasks": bundle.module_tasks.len(),
+            "research_spikes": bundle.research_spikes.len(),
+            "border_warnings": bundle.border_warnings,
+        },
+        "projected_graph": projected,
+    }))
 }
 
 fn audit(state: &Session) -> Result<Value> {
@@ -564,6 +626,11 @@ fn audit(state: &Session) -> Result<Value> {
         })
         .collect();
 
+    let stale_open_ids: Vec<String> = decisions
+        .iter()
+        .filter(|d| d.status == Status::Open && d.stale)
+        .map(|d| d.id.clone())
+        .collect();
     Ok(json!({
         "version": h.version,
         "workspace_id": h.workspace_id,
@@ -575,6 +642,7 @@ fn audit(state: &Session) -> Result<Value> {
             "committed": committed,
             "needs_review": needs_review.len(),
             "stale": stale.len(),
+            "stale_open": stale_open_ids.len(),
             "open": open,
             "facts": total_facts,
             "withdrawn": withdrawn_facts,
@@ -586,6 +654,7 @@ fn audit(state: &Session) -> Result<Value> {
             "committed": committed_ids,
             "open": open_ids,
             "needs_review": needs_review_ids,
+            "stale_open": stale_open_ids,
         },
         "facts": active_facts,
         "needs_review": needs_review,
@@ -723,6 +792,12 @@ fn validate_action(req: &Request) -> Result<()> {
         || (req.legacy.is_some() && op != "import")
         || (!req.notes.is_empty() && op != "bulk")
         || (req.preview.is_some() && !matches!(op, "adopt" | "discard"))
+        || ((req.lines.is_some()
+            || req.table.is_some()
+            || req.models_disc.is_some()
+            || req.tail_bounds.is_some()
+            || req.schedule.is_some())
+            && op != "compare")
         || (req.graph.is_some() && !matches!(op, "create" | "decide" | "compare"))
         || (req.target.is_some() && op != "compile")
         || (req.patch.is_some()
@@ -739,6 +814,7 @@ fn validate_action(req: &Request) -> Result<()> {
 }
 
 pub(crate) fn dispatch(mut body: Value) -> Result<Value> {
+    crate::decision_norm::compile_shorthand_checks(&mut body)?;
     // Projection is a transport preference, never part of a mutation. A
     // caller can recover a lost response via another client or format.
     let format = body
@@ -817,6 +893,11 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
         || req.menu.is_some()
         || req.analyze
         || !req.batch.is_empty()
+        || req.lines.is_some()
+        || req.table.is_some()
+        || req.models_disc.is_some()
+        || req.tail_bounds.is_some()
+        || req.schedule.is_some()
         || req.joint.is_some()
         || req.rule.is_some()
         || !req.owners.is_empty()
@@ -842,7 +923,7 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
     let limit = req.max_words;
     if matches!(
         req.action.as_str(),
-        "get" | "discard" | "compile" | "inspect" | "investigate" | "audit" | "canvas"
+        "get" | "discard" | "compile" | "inspect" | "investigate" | "audit" | "diagnose" | "canvas"
     ) {
         let state = open(&mut req, &store)?;
         if req.revision.is_some() {
@@ -850,6 +931,9 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
         }
         if req.action == "audit" {
             return audit(&state);
+        }
+        if req.action == "diagnose" {
+            return diagnose(&state);
         }
         if req.action == "investigate" {
             let focus = req.decision_id.as_deref().unwrap_or(&state.decisions.focus);
@@ -1297,6 +1381,16 @@ fn execute_batch(
                     "counts": a["counts"],
                 }));
             }
+            "diagnose" => {
+                let d = diagnose(&working).map_err(&fail)?;
+                steps.push(json!({
+                    "step": idx,
+                    "action": "diagnose",
+                    "revision": working.revision,
+                    "feasible": d["feasible"],
+                    "diagnostics": d["diagnostics"],
+                }));
+            }
             "get" => {
                 let d = working
                     .decisions
@@ -1507,6 +1601,67 @@ fn execute_batch(
 }
 
 fn compare(mut req: Request) -> Result<Value> {
+    if let Some(lines) = req.lines.take() {
+        let parsed = prospector_core::expr_parse::parse_numeric_lines(&lines)?;
+        let mut results = Vec::with_capacity(parsed.len());
+        for (raw, res) in parsed {
+            match res {
+                Err(msg) => {
+                    results.push(json!({
+                        "line": raw,
+                        "status": "unchecked",
+                        "repair": msg,
+                    }));
+                }
+                Ok(item) => {
+                    let mut history = prospector_core::decisions::History::default();
+                    for mut fact in item.facts {
+                        fact.revision = 0;
+                        history.evidence.insert(fact.id.clone(), vec![fact]);
+                    }
+                    let eval = history.evaluate(&Check {
+                        id: "preview".into(),
+                        label: item.label.clone().unwrap_or_else(|| "Comparison".into()),
+                        rule: item.rule,
+                    });
+                    let mut entry = json!({
+                        "line": item.line,
+                        "status": eval.evaluation.status,
+                        "summary": eval.evaluation.summary,
+                    });
+                    if let Some(lbl) = item.label {
+                        entry["label"] = json!(lbl);
+                    }
+                    if let Some(obj) = entry.as_object_mut() {
+                        for (k, v) in eval.evaluation.detail {
+                            obj.insert(k, json!(v));
+                        }
+                    }
+                    results.push(entry);
+                }
+            }
+        }
+        return Ok(json!({
+            "scope": "Arithmetic for proposed numbers only. Verify units, sources, rounding and omitted cases separately. Repair unchecked lines once.",
+            "results": results,
+        }));
+    }
+    if let Some(table) = req.table.take() {
+        let out = menu::analyze_table(&table)?;
+        return Ok(json!({ "result": out }));
+    }
+    if let Some(md) = req.models_disc.take() {
+        let out = prospector_core::models_disc::discriminate_models(&md)?;
+        return Ok(json!({ "result": out }));
+    }
+    if let Some(tb) = req.tail_bounds.take() {
+        let out = prospector_core::tail_bounds::analyze_tail_bounds(&tb)?;
+        return Ok(json!({ "result": out }));
+    }
+    if let Some(links) = req.schedule.take() {
+        let out = prospector_core::solvers::stnu::check_dynamic_controllability(&links)?;
+        return Ok(json!({ "result": out }));
+    }
     if !req.batch.is_empty() {
         if req.joint.is_some()
             || req.reasoning.is_some()

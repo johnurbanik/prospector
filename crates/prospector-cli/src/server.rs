@@ -246,16 +246,49 @@ fn ct_token_eq(a: &str, b: &str) -> bool {
 /// Returns `(graph, session, state_path)`; session-backed loads keep
 /// the path for atomic write-back.
 fn load_workspace_file(path: &std::path::Path) -> Result<(ProspectGraph, Option<ElicitationSessionState>, Option<PathBuf>), String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("reading workspace '{}': {e}", path.display()))?;
-    if let Ok(session) = serde_json::from_str::<ElicitationSessionState>(&text) {
-        if !session.decisions.is_empty() {
-            return Err("Managed decision workspaces open through Studio or decision get.".into());
-        }
-        let mut session = session;
+    if !path.exists()
+        && let Some(ws_id) = path.to_str()
+        && let Ok(store) = crate::decision_store::Store::local()
+        && let Ok(mut session) = store.read(ws_id)
+    {
+        session.graph = prospector_core::decisions::graph_bridge::project_history_to_graph(
+            &session.decisions,
+            &session.graph,
+        );
         ensure_board_populated(&mut session.graph);
         let graph = session.graph.clone();
-        return Ok((graph, Some(session), Some(path.to_path_buf())));
+        return Ok((graph, Some(session), None));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading workspace '{}': {e}", path.display()))?;
+    // Support opening a managed decision store envelope in read/projected mode
+    // (state_path = None so operation_receipts are never clobbered directly).
+    if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(&text)
+        && raw_val.get("operation_receipts").is_some()
+        && let Some(state_val) = raw_val.get("state")
+        && let Ok(mut session) = serde_json::from_value::<ElicitationSessionState>(state_val.clone())
+    {
+        session.graph = prospector_core::decisions::graph_bridge::project_history_to_graph(
+            &session.decisions,
+            &session.graph,
+        );
+        ensure_board_populated(&mut session.graph);
+        let graph = session.graph.clone();
+        return Ok((graph, Some(session), None));
+    }
+    if let Ok(mut session) = serde_json::from_str::<ElicitationSessionState>(&text) {
+        let backed_path = if !session.decisions.is_empty() {
+            session.graph = prospector_core::decisions::graph_bridge::project_history_to_graph(
+                &session.decisions,
+                &session.graph,
+            );
+            None
+        } else {
+            Some(path.to_path_buf())
+        };
+        ensure_board_populated(&mut session.graph);
+        let graph = session.graph.clone();
+        return Ok((graph, Some(session), backed_path));
     }
     let mut graph = serde_json::from_str::<ProspectGraph>(&text)
         .map_err(|e| format!("parsing workspace '{}': {e}", path.display()))?;
@@ -1717,7 +1750,7 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
     // CSRF / media-type guards on every POST route: JSON Content-Type is
     // required in all modes; in Local mode a present Origin must also be
     // this server's own origin (cross-origin browser POSTs get 403).
-    if method == "POST" && (matches!(path, "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals" | "/api/boards/open") || path.starts_with("/api/guest-proposals/") || path.starts_with("/api/session/")) {
+    if method == "POST" && (matches!(path, "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals" | "/api/boards/open" | "/api/soka-align") || path.starts_with("/api/guest-proposals/") || path.starts_with("/api/session/")) {
         if shared.mode == ShareMode::Local && !origin_allowed(req, shared) {
             return error_json(403, "cross-origin POST rejected in local mode");
         }
@@ -1835,10 +1868,38 @@ fn route(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) {
             }
         }
         "/api/guest-proposals" if method == "POST" => post_guest_proposal(req, shared),
+        "/api/team-diff" if is_get => {
+            if !matches!(shared.mode, ShareMode::Local | ShareMode::Canvas) {
+                return error_json(403, "team alignment diff is host/canvas-only");
+            }
+            let _guard = match lock_workspace(shared) { Ok(g) => g, Err(e) => return error_json(500, &e) };
+            let graph = shared.graph.lock().unwrap().clone();
+            let proposals = proposals_snapshot(shared);
+            let report = prospector_core::team_diff::diff_perspectives(&graph, &proposals);
+            (200, "application/json", json_bytes(&serde_json::to_value(report).unwrap_or_default()))
+        }
+        "/api/soka-align" if method == "POST" => {
+            if shared.mode.is_share() {
+                return error_json(403, "soka alignment runs on the private local host only");
+            }
+            #[derive(serde::Deserialize)]
+            struct SokaReq {
+                self_ranking: Vec<String>,
+                peer_rankings: Vec<Vec<String>>,
+            }
+            let parsed: SokaReq = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return error_json(400, &format!("invalid soka-align body: {e}")),
+            };
+            match prospector_core::team_diff::soka_alignment(&parsed.self_ranking, &parsed.peer_rankings) {
+                Ok(rep) => (200, "application/json", json_bytes(&serde_json::to_value(rep).unwrap_or_default())),
+                Err(msg) => error_json(400, &msg),
+            }
+        }
         "/api/graph" if method == "POST" => post_graph(req, shared),
         "/api/analyze" if method == "POST" => post_analyze(req, shared),
         "/api/compile" if method == "POST" => post_compile(req, shared),
-        "/api/health" | "/api/domains" | "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals" | "/api/boards" | "/api/boards/open" => {
+        "/api/health" | "/api/domains" | "/api/graph" | "/api/analyze" | "/api/compile" | "/api/workspace" | "/api/guest-proposals" | "/api/team-diff" | "/api/soka-align" | "/api/boards" | "/api/boards/open" => {
             error_json(405, "method not allowed")
         }
         _ => error_json(404, "not found"),

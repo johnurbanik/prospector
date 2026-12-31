@@ -27,7 +27,12 @@ pub(crate) fn provider(name: &'static str) -> Option<Command> {
                     "node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
                 ],
                 "claude" => &["node_modules/@anthropic-ai/claude-code/cli.js"],
-                _ => return None,
+                "gemini" => &["node_modules/@google/gemini-cli/bundle/gemini.js"],
+                "agy" => &[
+                    "node_modules/@google/antigravity-cli/dist/index.js",
+                    "node_modules/@google/antigravity-cli/bin/agy.js",
+                ],
+                _ => continue,
             };
             if let Some(script) = scripts.iter().map(|s| dir.join(s)).find(|p| p.is_file())
                 && let Some(node) = native_binary("node")
@@ -211,12 +216,12 @@ pub(crate) fn doctor(args: &[String]) -> ExitCode {
         Err(_) => (None, "invalid"),
     };
     let ok = matches!(access, "readable" | "not_created");
-    let hosts = ["codex", "claude", "pi"].map(|name| {
+    let hosts = ["codex", "claude", "pi", "gemini", "agy"].map(|name| {
         let installed = provider(name).is_some();
-        let prefix = if name == "claude" {
-            ".claude"
-        } else {
-            ".agents"
+        let prefix = match name {
+            "claude" => ".claude",
+            "gemini" => ".gemini",
+            _ => ".agents",
         };
         let skill = Path::new(prefix).join("skills/prospector/SKILL.md");
         (name, installed, skill.is_file())

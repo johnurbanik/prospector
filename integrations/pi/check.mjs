@@ -255,79 +255,55 @@ export const optionsTool = {
       banned: {...strings, description:"Incompatible pairs of option IDs separated by a space."},
       locked: {...strings, description:"Required option IDs."},
       maximize: {type:"boolean"},
+      inspectSets: {type:"array", items:{...strings}, description:"Optional candidate option sets to evaluate directly in Rust for exact totals, feasibility, and per-constraint margins (eliminates manual fault-table math)."},
     } },
   async execute(_id, fields, signal) {
-    const { menu, meta } = parseMenuWithMeta(fields);
-    const { result } = await local("compare", { menu, analyze: true }, signal);
-    const decodedOutcome = decodeOutcome(result.outcome, meta);
-    const decodedWinner = decodedOutcome?.best;
-    const rivals = (result.rivals || []).map(r =>
-      r.unchecked ? { excluded: r.excluded, unchecked: true } : { excluded: r.excluded, outcome: decodeOutcome(r.outcome, meta) }
-    );
-    const decodedResult = {
-      ...result,
-      caps: meta.rawCaps,
-      outcome: decodedOutcome,
-      ...(result.optimalTies ? {
-        optimalTies: {
-          ...result.optimalTies,
-          witnesses: (result.optimalTies.witnesses || []).map(w => decodePlan(w, meta)),
-        }
-      } : {}),
-      ...(result.runnerUp ? {
-        runnerUp: {
-          ...result.runnerUp,
-          witnesses: (result.runnerUp.witnesses || []).map(w => decodePlan(w, meta)),
-        }
-      } : {}),
-      rivals,
-      sensitivity: decodeSensitivity(result.sensitivity, meta),
-      ...(result.range ? {
-        range: {
-          least: decodePlan(result.range.least, meta),
-          most: decodePlan(result.range.most, meta),
-          next: decodePlan(result.range.next, meta),
-        }
-      } : {}),
-    };
-    // Pre-solve & post-solve translation audit + incumbent tightening headroom per constraint.
-    const winnerHeadroom = decodedWinner && !decodedWinner.increase ? Object.fromEntries(
-      meta.units.flatMap((u, c) => {
-        if (meta.lowerBounds[c] !== null) {
-          return [[u, { kind: "min", bound: meta.lowerBounds[c], actual: decodedWinner.totals[c], slack: decodedWinner.totals[c] - meta.lowerBounds[c] }]];
-        }
-        if (meta.rawCaps[c] < Number.MAX_SAFE_INTEGER) {
-          return [[u, { kind: "max", bound: meta.rawCaps[c], actual: decodedWinner.totals[c], slack: meta.rawCaps[c] - decodedWinner.totals[c] }]];
-        }
-        return [];
-      })
-    ) : null;
-    const enteredBounds = Object.fromEntries(
-      meta.units.map((u, c) => {
-        if (meta.lowerBounds[c] !== null) return [u, `>= ${meta.lowerBounds[c]}`];
-        if (meta.rawCaps[c] >= Number.MAX_SAFE_INTEGER) {
-          return [u, c === meta.units.indexOf(meta.target) ? `${meta.direction} (uncapped)` : "uncapped"];
-        }
-        return [u, `<= ${meta.rawCaps[c]}`];
-      })
-    );
-    const translationAudit = {
-      groups: meta.groupsCount,
-      options: meta.optionsCount,
-      combinations: result.examined,
-      eligible: result.eligible,
-      direction: meta.direction,
-      target: meta.target,
-      enteredBounds,
-      banned: meta.bannedCount,
-      locked: meta.lockedCount,
-      lowerBoundedColumns: meta.units.filter((_, c) => meta.lowerBounds[c] !== null),
-      winnerHeadroom,
-    };
-    const details = { ...decodedResult, translationAudit };
-    const scope = "Only listed inputs. First verify translationAudit.enteredBounds word-for-word against the brief (e.g. '>=2 active replicas' means >= 2, not >= 3; include every erratum ban/lock). Use funnel (examined -> lockValid -> pairValid -> feasible) as the exact reproducible filter proof. Check optimalTies.count and optimalTies.witnesses before claiming a unique optimum, and runnerUp for the exact 2nd-best objective, gap, and tied runners-up. winnerHeadroom gives exact slack to every binding constraint. Each sensitivity flip relaxes only its named bound, reoptimizes the original objective there, and returns lastNonImprovingCap, admittedBetterCount, and all tiedWitnesses.";
-    return { content: [{ type: "text", text: JSON.stringify({scope,...details}) }], details };
+    // Validate via parseMenuWithMeta for immediate JS error parity, then run
+    // Rust's native `compare { table }` for exact margins, inspectSets & diagnosis.
+    parseMenuWithMeta(fields);
+    const { result: tableOut } = await local("compare", { table: fields }, signal);
+    const scope = "Only listed inputs. First verify translationAudit.enteredBounds word-for-word against the brief (e.g. '>=2 active replicas' means >= 2, not >= 3; include every erratum ban/lock). Use funnel (examined -> lockValid -> pairValid -> feasible) as the exact reproducible filter proof. Check optimalTies.count and optimalTies.witnesses before claiming a unique optimum, and runnerUp for the exact 2nd-best objective, gap, and tied runners-up. winnerMargins, runnerUpMargins, and inspectedSets give exact Rust-verified column totals and slack so you never compute fault-survivor counts by hand. Each sensitivity flip relaxes only its named bound, reoptimizes the original objective there, and returns lastNonImprovingCap, admittedBetterCount, and all tiedWitnesses.";
+    return { content: [{ type: "text", text: JSON.stringify({ scope, ...tableOut }) }], details: tableOut };
   }
+};
+
+export const modelsTool = {
+  name: "prospect_models",
+  label: "Discriminate rival models",
+  description: "Strong-Inference rival scientific/engineering model discriminator & experiment VoI selector in one verified Rust pass. Flags dated observation conflicts, falsifies inconsistent models, ranks in-budget experiments by pairwise separation & EIG bits, finds all-models-falsified anomaly windows, and emits an explicit stopping_rule certificate.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["models"],
+    properties: {
+      observations: { type: "array", items: { type: "object", additionalProperties: true }, description: "[{id, observable, lower, upper, as_of?, supersedes?, source?}]" },
+      models: { type: "array", items: { type: "object", additionalProperties: true }, description: "[{id, name?, predictions: {observable: [low, high]}}]" },
+      experiments: { type: "array", items: { type: "object", additionalProperties: true }, description: "[{id, observable, cost, label?}]" },
+      budget: { type: "number", description: "Optional maximum experiment cost." },
+    },
+  },
+  async execute(_id, fields, signal) {
+    const { result } = await local("compare", { models_disc: fields }, signal);
+    return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+  },
+};
+
+export const scheduleTool = {
+  name: "prospect_schedule",
+  label: "Verify STNU schedule",
+  description: "Verify Simple Temporal Network with Uncertainty (STNU) Dynamic Controllability in pure Rust. Distinguishes agent-controlled 'requirement' links from Nature/vendor 'contingent' [lower, upper] links, returning dynamically_controllable, conditional WAIT rules, and squeezed contingencies.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["links"],
+    properties: {
+      links: { type: "array", items: { type: "object", additionalProperties: true }, description: "[{id, source_event, target_event, lower, upper, kind: 'requirement'|'contingent'}]" },
+    },
+  },
+  async execute(_id, { links }, signal) {
+    const { result } = await local("compare", { schedule: links }, signal);
+    return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+  },
 };
 
 const WRITE_ACTIONS = new Set([
@@ -337,7 +313,7 @@ const WRITE_ACTIONS = new Set([
 
 const DECISION_ACTIONS = [
   "batch", "decide", "correct", "withdraw", "commit", "preview", "adopt", "undo", "prioritize",
-  "get", "list", "audit", "investigate", "inspect", "compile", "import",
+  "get", "list", "audit", "diagnose", "investigate", "inspect", "compile", "import",
   "policy", "experiment", "approve", "cancel", "settings", "model", "compare", "create", "bulk",
 ];
 
@@ -410,6 +386,7 @@ function normalizeExpr(node) {
 function normalizeChecks(checks) {
   if (!Array.isArray(checks)) return checks;
   return checks.map((c, idx) => {
+    if (typeof c === "string") return c;
     if (!c || typeof c !== "object") return c;
     const out = { ...c, ...(c.rule ? { rule: normalizeExpr(c.rule) } : {}) };
     if (!out.label || !String(out.label).trim()) {
@@ -438,7 +415,12 @@ function collectStepFactRefs(op) {
     for (const c of f?.conflicts_with || []) if (typeof c === "string") refs.add(c);
   }
   for (const c of patch.checks || []) {
-    if (c?.rule) collectExprFactRefs(c.rule, refs);
+    if (typeof c === "string") {
+      const exprPart = c.includes(":") && !/^[<>=]/.test(c.split(":")[1] || "") ? c.slice(c.indexOf(":") + 1) : c;
+      for (const tok of exprPart.match(/[A-Za-z_][A-Za-z0-9_]*/g) || []) refs.add(tok);
+    } else if (c?.rule) {
+      collectExprFactRefs(c.rule, refs);
+    }
   }
   for (const cl of patch.claims || []) {
     for (const fid of cl?.facts || []) if (typeof fid === "string") refs.add(fid);
@@ -619,12 +601,24 @@ function normalizeDecisionBody(action, rawBody) {
       body.patch = { ...lifted, ...(body.patch && typeof body.patch === "object" ? body.patch : {}) };
     }
   }
-  if (action === "correct" && body.patch && typeof body.patch === "object") {
+  if (body.patch && typeof body.patch === "object") {
     body.patch = { ...body.patch };
-    if (Array.isArray(body.patch.facts)) body.patch.facts = normalizeFacts(body.patch.facts);
-    if (Array.isArray(body.patch.checks)) body.patch.checks = normalizeChecks(body.patch.checks);
-  } else if (body.patch && typeof body.patch === "object") {
-    body.patch = { ...body.patch };
+    if (typeof body.patch.menu === "string") {
+      const menuNote = body.patch.menu.trim();
+      delete body.patch.menu;
+      if (menuNote) {
+        body.patch.facts = Array.isArray(body.patch.facts) ? [...body.patch.facts] : [];
+        body.patch.facts.push({
+          id: "menu_summary_note",
+          text: menuNote,
+          quote: menuNote,
+          source: "Owner update",
+          kind: "supplied",
+          quality: "exact",
+          auxiliary: true,
+        });
+      }
+    }
     if (Array.isArray(body.patch.facts)) body.patch.facts = normalizeFacts(body.patch.facts);
     if (Array.isArray(body.patch.checks)) body.patch.checks = normalizeChecks(body.patch.checks);
   }
@@ -644,7 +638,7 @@ function effectiveWriteAction(action, body) {
 }
 
 const EXISTING_WORKSPACE_ACTIONS = new Set([
-  "correct", "commit", "preview", "adopt", "undo", "withdraw", "prioritize", "get", "compile",
+  "correct", "commit", "preview", "adopt", "undo", "withdraw", "prioritize", "get", "compile", "diagnose",
 ]);
 
 async function resolveLatestWorkspace(signal) {
@@ -659,7 +653,7 @@ export const decisionTool = {
   description: [
     "Persistent local decision engine for linked decision graphs, dated provenance & contradictions (as_of, supersedes, conflicts_with, auxiliary), selective invalidation (impact), read-only hypotheticals (preview), undo, 1-call cold-restart recovery (audit auto-resolves the latest workspace when workspace_id is omitted and returns exact transitive_dependents + status buckets), and portable handoffs (compile/import).",
     "Exact JSON shapes (no need to read SKILL.md/MODELS.md):",
-    "- decide: {action:'decide', decision_id:'id', patch:{objective:'...', recommendation:'...', depends_on:['parent'], facts:[{id:'f', text:'...', kind:'observed|supplied|assumption', quality:'exact|hard_bound|estimate|unknown', value:10, unit:'W', source:'file', quote:'...', as_of:'YYYY-MM-DD', supersedes:'old_id', conflicts_with:['other_id'], auxiliary:false}], checks:[{id:'c', label:'...', rule:{kind:'compare', left:{fact:'a'}, op:'le|lt|ge|gt|eq', right:{fact:'b'}}}]}}. Use kind:'supplied' for derived/solver/user-stated facts without a file citation; reserve kind:'observed' for file-cited evidence with source. Commitment on decide is auto-split into decide+commit; forward fact/depends_on refs are auto-ordered.",
+    "- decide: {action:'decide', decision_id:'id', patch:{objective:'...', recommendation:'...', depends_on:['parent'], facts:[{id:'f', text:'...', kind:'observed|supplied|assumption', quality:'exact|hard_bound|estimate|unknown', value:10, unit:'W', source:'file', quote:'...', as_of:'YYYY-MM-DD', supersedes:'old_id', conflicts_with:['other_id'], auxiliary:false}], checks:['loop_ok: imu_ms + ekf_ms <= loop_cap']}}. Checks accept compact 1-line algebraic strings referencing fact IDs (preferred — 3x faster!) or {id,label,rule} objects. Use kind:'supplied' for derived/solver/user-stated facts without a file citation; reserve kind:'observed' for file-cited evidence with source. Commitment on decide is auto-split into decide+commit; forward fact/depends_on refs are auto-ordered.",
     "- commit: {action:'commit', decision_id:'id', patch:{commitment:'plain string'}}.",
     "- correct: {action:'correct', decision_id:'id', patch:{facts:[...]}} (persist each real incident/update in ONE single call so a later undo reverts it in 1 step; set auxiliary:true on non-gating metadata or unadopted-hypothetical assumption notes).",
     "- preview: {action:'preview', decision_id:'id', patch:{facts:[...]}} (read-only hypothetical; never mutates revision).",
@@ -685,7 +679,7 @@ export const decisionTool = {
       response_format: { type: "string", enum: ["turn", "full"], description: "Use 'turn' for compact fast write responses." },
       patch: { type: "object", description: "Structured decision patch (objective, recommendation, facts, checks, claims, advice_claims, depends_on, contingencies, owners, commitment, withdraw, priority, menu, next_test)." },
       preview: { type: "object", description: "Unchanged preview payload returned by preview for adopt." },
-      target: { type: "string", enum: ["short", "explanation", "agent", "portable"], description: "Compile output format." },
+      target: { type: "string", enum: ["short", "explanation", "agent", "portable", "spec", "slides", "checklist", "decision-note", "outline", "shortlist", "recipe", "gdd", "graph"], description: "Compile output format." },
       files: { type: "array", items: { type: "string" }, description: "Relative file paths for investigate." },
       payload: { type: "object", description: "Optional extra fields merged with top-level arguments." },
     },
@@ -757,7 +751,7 @@ export const decisionTool = {
       return { content: [{ type: "text", text: JSON.stringify(out) }], details: out };
     }
     const body = normalizeDecisionBody(action, baseBody);
-    const effectiveAction = effectiveWriteAction(action, body);
+    let effectiveAction = effectiveWriteAction(action, body);
     if (!body.workspace_id && !body.inline && !body.temporary && (EXISTING_WORKSPACE_ACTIONS.has(action) || EXISTING_WORKSPACE_ACTIONS.has(effectiveAction))) {
       const latest = await resolveLatestWorkspace(signal);
       if (latest) body.workspace_id = latest.id;
@@ -765,11 +759,12 @@ export const decisionTool = {
     let singleHead = null;
     if (WRITE_ACTIONS.has(effectiveAction) && body.workspace_id && !body.inline) {
       const needsRev = body.revision == null;
-      const needsObj = effectiveAction === "decide" && body.patch && typeof body.patch === "object" && (!body.patch.objective || !String(body.patch.objective).trim()) && (!body.text || !String(body.text).trim());
+      const needsObj = (effectiveAction === "decide" || effectiveAction === "correct") && body.patch && typeof body.patch === "object" && (!body.patch.objective || !String(body.patch.objective).trim()) && (!body.text || !String(body.text).trim());
       if (needsRev || needsObj) {
         singleHead = await local("get", { workspace_id: body.workspace_id }, signal);
         if (needsRev && singleHead && typeof singleHead.revision === "number") body.revision = singleHead.revision;
         if (needsObj && singleHead && !(singleHead.decisions || []).some(d => d.id === body.decision_id)) {
+          if (effectiveAction === "correct") effectiveAction = "decide";
           body.patch.objective = String(body.patch.recommendation || body.decision_id || "Decision");
         }
       }
@@ -825,41 +820,71 @@ export const decisionTool = {
 
 export const checkTool = {
   name: "prospect_check",
-  label: "Check arithmetic",
-  description: "Check numeric comparisons locally in one verified Rust pass, including alternative cases, negative numbers, labels and boundaries. " + syntax,
-  parameters: { type: "object", additionalProperties: false,
-    properties: { lines: { type: "string", description: "Numeric comparisons separated by newlines or semicolons. Optional 'label:' prefix. Operators + - * / ( ) <= >= < > = and unary minus." } },
-    required: ["lines"] },
-  async execute(_id, { lines }, signal) {
-    if (typeof lines !== "string") throw Error(syntax);
-    const rows = lines.split(/[\n;]/).map(s => s.trim()).filter(Boolean);
-    if (!rows.length) throw Error("Supply at least one comparison.");
-    const results = new Array(rows.length);
-    const batch = [];
-    const batchMap = [];
-    for (let idx = 0; idx < rows.length; idx++) {
-      const line = rows[idx];
-      try {
-        const { rule, facts, label } = translate(line);
-        batch.push({ rule, facts });
-        batchMap.push({ idx, line, label });
-      } catch (error) {
-        results[idx] = { line, status: "unchecked", repair: error.message };
-      }
+  label: "Check arithmetic and tail bounds",
+  description: "Check numeric comparisons (lines) or non-additive stage quantile / Fréchet–Hoeffding joint probability bounds (tail_bounds) locally in one verified Rust pass. " + syntax,
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      lines: { type: "string", description: "Numeric comparisons separated by newlines or semicolons. Optional 'label:' prefix. Operators + - * / ( ) <= >= < > = and unary minus." },
+      tail_bounds: {
+        type: "object",
+        additionalProperties: true,
+        description: "Non-additive stage quantile & Fréchet joint event bound analyzer: {stages?: [{id, min, p99, max?}], target_quantile?: 0.99, sla_limit?: number, unit?: string, events?: [{id, prob}]}",
+      },
+      tailBounds: {
+        type: "object",
+        additionalProperties: true,
+        description: "Alias of tail_bounds.",
+      },
+    },
+  },
+  async execute(_id, fields, signal) {
+    const { lines, tail_bounds, tailBounds } = fields || {};
+    const tb = tail_bounds || tailBounds;
+    if (typeof lines !== "string" && (!tb || typeof tb !== "object")) {
+      throw Error(syntax);
     }
-    if (batch.length) {
-      const { results: evals } = await local("compare", { batch }, signal);
-      for (let k = 0; k < batchMap.length; k++) {
-        const { idx, line, label } = batchMap[k];
-        const res = evals[k];
-        if (!res || res.error) {
-          results[idx] = { ...(label ? { label } : {}), line, status: "unchecked", repair: res?.error || "Check failed" };
-        } else {
-          results[idx] = { ...(label ? { label } : {}), line, status: res.status, summary: res.summary, ...res.detail };
+    let lineResults;
+    if (typeof lines === "string") {
+      const rows = lines.split(/[\n;]/).map(s => s.trim()).filter(Boolean);
+      if (!rows.length) throw Error("Supply at least one comparison.");
+      lineResults = new Array(rows.length);
+      const batch = [];
+      const batchMap = [];
+      for (let idx = 0; idx < rows.length; idx++) {
+        const line = rows[idx];
+        try {
+          const { rule, facts, label } = translate(line);
+          batch.push({ rule, facts });
+          batchMap.push({ idx, line, label });
+        } catch (error) {
+          lineResults[idx] = { line, status: "unchecked", repair: error.message };
+        }
+      }
+      if (batch.length) {
+        const { results: evals } = await local("compare", { batch }, signal);
+        for (let k = 0; k < batchMap.length; k++) {
+          const { idx, line, label } = batchMap[k];
+          const res = evals[k];
+          if (!res || res.error) {
+            lineResults[idx] = { ...(label ? { label } : {}), line, status: "unchecked", repair: res?.error || "Check failed" };
+          } else {
+            lineResults[idx] = { ...(label ? { label } : {}), line, status: res.status, summary: res.summary, ...res.detail };
+          }
         }
       }
     }
+    let tailOut;
+    if (tb && typeof tb === "object") {
+      const { result } = await local("compare", { tail_bounds: tb }, signal);
+      tailOut = result;
+    }
+    if (tailOut && !lineResults) {
+      return { content: [{ type: "text", text: JSON.stringify(tailOut) }], details: tailOut };
+    }
     const scope = "Arithmetic for proposed numbers only. Verify units, sources, rounding and omitted cases separately. Repair unchecked lines once.";
-    return { content: [{ type: "text", text: JSON.stringify({ scope, results }) }], details: { results } };
+    const payload = { scope, results: lineResults, ...(tailOut ? { tail_bounds: tailOut } : {}) };
+    return { content: [{ type: "text", text: JSON.stringify(payload) }], details: { results: lineResults, ...(tailOut ? { tail_bounds: tailOut } : {}) } };
   },
 };

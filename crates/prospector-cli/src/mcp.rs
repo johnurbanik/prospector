@@ -163,25 +163,42 @@ impl McpServer {
         let args = if args.is_null() { json!({}) } else { args };
         match name {
             "prospect_decision" => {
-                if args["action"]=="settings" {
+                if args["action"] == "settings" {
                     return Self::tool_error("Set local workspace permissions directly in Studio or the CLI.");
                 }
-                if args["action"]=="decide" && !args["patch"].is_object() {
-                    return Self::tool_error("Use this conversation to supply patch. No nested provider is required.");
+                if args["action"] == "decide" && !args["patch"].is_object() {
+                    let has_lifted = [
+                        "objective",
+                        "recommendation",
+                        "facts",
+                        "checks",
+                        "claims",
+                        "depends_on",
+                        "sources",
+                    ]
+                    .iter()
+                    .any(|k| args.get(*k).is_some_and(|v| !v.is_null()));
+                    if !has_lifted {
+                        return Self::tool_error(
+                            "Use this conversation to supply patch. No nested provider is required.",
+                        );
+                    }
                 }
-                match crate::decision_service::dispatch(args) {
-                    Ok(mut v)=>{
+                match crate::decision_norm::dispatch_interactive(args) {
+                    Ok(mut v) => {
                         if v.get("response_format").is_none() {
                             crate::decision_service::compact(&mut v);
                         }
-                        // Returning both representations lets hosts choose their
-                        // normal MCP path. Both include revision and identity.
-                        let text=v.to_string();
-                        Self::tool_ok_with_text(v,text)
+                        let text = v.to_string();
+                        Self::tool_ok_with_text(v, text)
                     }
-                    Err(e)=>Ok(tool_result(e.0,true))
+                    Err(e) => Ok(tool_result(e.0, true)),
                 }
             }
+            "prospect_options" => self.tool_options(&args),
+            "prospect_models" => self.tool_models(&args),
+            "prospect_schedule" => self.tool_schedule(&args),
+            "prospect_scout" => self.tool_scout(&args),
             "prospect_domains" => self.tool_domains(&args),
             "prospect_check" => self.tool_check(&args),
             "prospect_compile" => self.tool_compile(&args),
@@ -234,7 +251,156 @@ impl McpServer {
         }))
     }
 
+    fn tool_options(&self, args: &Value) -> Result<Value, (i64, String)> {
+        let input: prospector_core::menu::MenuTableInput =
+            serde_json::from_value(args.clone()).map_err(|e| (-32602, format!("invalid prospect_options input: {e}")))?;
+        match prospector_core::menu::analyze_table(&input) {
+            Ok(out) => Self::tool_ok(serde_json::to_value(out).map_err(|e| (-32603, e.to_string()))?),
+            Err(msg) => Self::tool_error(&msg),
+        }
+    }
+
+    fn tool_models(&self, args: &Value) -> Result<Value, (i64, String)> {
+        let req: prospector_core::models_disc::ModelDiscriminationRequest =
+            serde_json::from_value(args.clone()).map_err(|e| (-32602, format!("invalid prospect_models input: {e}")))?;
+        match prospector_core::models_disc::discriminate_models(&req) {
+            Ok(out) => Self::tool_ok(serde_json::to_value(out).map_err(|e| (-32603, e.to_string()))?),
+            Err(msg) => Self::tool_error(&msg),
+        }
+    }
+
+    fn tool_schedule(&self, args: &Value) -> Result<Value, (i64, String)> {
+        let links_val = args
+            .get("links")
+            .or_else(|| args.get("temporal_links"))
+            .cloned()
+            .ok_or_else(|| (-32602, "prospect_schedule requires 'links' array of TemporalLink objects".to_string()))?;
+        let links: Vec<prospector_core::solvers::stnu::TemporalLink> =
+            serde_json::from_value(links_val).map_err(|e| (-32602, format!("invalid STNU links: {e}")))?;
+        match prospector_core::solvers::stnu::check_dynamic_controllability(&links) {
+            Ok(out) => Self::tool_ok(serde_json::to_value(out).map_err(|e| (-32603, e.to_string()))?),
+            Err(msg) => Self::tool_error(&msg),
+        }
+    }
+
+    fn tool_scout(&self, args: &Value) -> Result<Value, (i64, String)> {
+        let query = str_arg(args, &["query", "q"])
+            .ok_or_else(|| (-32602, "prospect_scout requires 'query'".to_string()))?;
+        let dir_raw = str_arg(args, &["dir", "root", "directory"])
+            .ok_or_else(|| (-32602, "prospect_scout requires an explicit 'dir' root".to_string()))?;
+        let root = PathBuf::from(&dir_raw)
+            .canonicalize()
+            .map_err(|e| (-32602, format!("invalid scout 'dir': {e}")))?;
+        if !root.is_dir() {
+            return Err((-32602, "prospect_scout 'dir' must be a directory".to_string()));
+        }
+        let top_k = args
+            .get("top_k")
+            .and_then(Value::as_u64)
+            .map(|n| (n as usize).clamp(1, 25))
+            .unwrap_or(6);
+        let max_files = args
+            .get("max_files")
+            .and_then(Value::as_u64)
+            .map(|n| (n as usize).clamp(1, 500))
+            .unwrap_or(200);
+        let explicit_files: Option<Vec<String>> = args
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect());
+
+        let mut docs: Vec<(String, String)> = Vec::new();
+        const EXTS: &[&str] = &["md", "txt", "log", "toml", "csv", "json", "yaml", "yml"];
+        const MAX_DOC_BYTES: u64 = 1024 * 1024;
+
+        if let Some(files) = explicit_files {
+            for rel in files.into_iter().take(max_files) {
+                if rel.contains("..") {
+                    return Err((-32602, format!("path traversal rejected: '{rel}'")));
+                }
+                let candidate = root.join(&rel);
+                if let Ok(canon) = candidate.canonicalize()
+                    && canon.starts_with(&root)
+                    && canon.is_file()
+                    && canon.metadata().is_ok_and(|m| m.len() <= MAX_DOC_BYTES)
+                    && let Ok(txt) = std::fs::read_to_string(&canon)
+                {
+                    let rel_norm = canon
+                        .strip_prefix(&root)
+                        .unwrap_or(&canon)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    docs.push((rel_norm, txt));
+                }
+            }
+        } else {
+            let mut stack = vec![root.clone()];
+            while let Some(cur) = stack.pop() {
+                if docs.len() >= max_files {
+                    break;
+                }
+                let Ok(entries) = std::fs::read_dir(&cur) else {
+                    continue;
+                };
+                let mut sorted_entries: Vec<_> = entries.flatten().collect();
+                sorted_entries.sort_by_key(|e| e.file_name());
+                for entry in sorted_entries {
+                    if docs.len() >= max_files {
+                        break;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "pdfs") {
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        stack.push(p);
+                    } else if ft.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+                        && entry.metadata().is_ok_and(|m| m.len() <= MAX_DOC_BYTES)
+                        && let Ok(canon) = p.canonicalize()
+                        && canon.starts_with(&root)
+                        && let Ok(txt) = std::fs::read_to_string(&canon)
+                    {
+                        let rel_norm = canon
+                            .strip_prefix(&root)
+                            .unwrap_or(&canon)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        docs.push((rel_norm, txt));
+                    }
+                }
+            }
+        }
+
+        let index = prospector_core::scout::ScoutIndex::from_documents(&docs, 10);
+        let report = index.search(&query, top_k);
+        Self::tool_ok(serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))?)
+    }
+
     fn tool_check(&self, args: &Value) -> Result<Value, (i64, String)> {
+        if let Some(lines) = args.get("lines").and_then(Value::as_str) {
+            match crate::decision_service::dispatch(json!({"action": "compare", "lines": lines})) {
+                Ok(out) => return Self::tool_ok(out),
+                Err(e) => return Ok(tool_result(e.0, true)),
+            }
+        }
+        if let Some(tb) = args.get("tail_bounds") {
+            let req: prospector_core::tail_bounds::TailBoundRequest =
+                serde_json::from_value(tb.clone()).map_err(|e| (-32602, format!("invalid tail_bounds: {e}")))?;
+            match prospector_core::tail_bounds::analyze_tail_bounds(&req) {
+                Ok(out) => return Self::tool_ok(serde_json::to_value(out).map_err(|e| (-32603, e.to_string()))?),
+                Err(msg) => return Self::tool_error(&msg),
+            }
+        }
         let graph = match graph_arg(args) {
             Ok(g) => g,
             Err(e) => return Err((-32602, e)),
@@ -676,6 +842,67 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         crate::decision_service::tool(),
         json!({
+            "name": "prospect_options",
+            "description": "Proof-grade combinatorial menu & set-cover optimizer (up to 4,000,000 combinations in one pure-Rust pass). Supports upper caps (mass<=760), minimum coverage bounds (z1>=2), uncapped columns (cost=*), banned pairs, locked options, and inspectSets. Returns winner, runnerUp, all optimalTies, filter funnel (examined -> lockValid -> pairValid -> feasible), winnerMargins, inspectedSets, infeasibleDiagnosis, single-bound sensitivity flips, and translationAudit.enteredBounds.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["columns", "target", "rows"],
+                "properties": {
+                    "columns": {"type": "string", "description": "Space-separated column bounds: name<=cap, name=cap, name>=min, or name=*."},
+                    "target": {"type": "string", "description": "Objective column name."},
+                    "rows": {"type": "array", "items": {"type": "string"}, "description": "Each row: '<group> <unique_option_id> <col1> <col2> ...' (nonnegative integers)."},
+                    "fixed": {"type": "string", "description": "Optional base amounts in column order."},
+                    "banned": {"type": "array", "items": {"type": "string"}, "description": "Incompatible option pairs '<optA> <optB>'."},
+                    "locked": {"type": "array", "items": {"type": "string"}, "description": "Required option IDs."},
+                    "maximize": {"type": "boolean", "description": "Maximize target instead of minimizing."},
+                    "inspectSets": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "description": "Optional candidate option sets to evaluate for exact totals, feasibility, and per-constraint margins."},
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "prospect_models",
+            "description": "Strong-Inference rival scientific/engineering model discriminator & experiment VoI selector. Flags dated observation conflicts, falsifies inconsistent models, ranks in-budget experiments by pairwise separation & EIG bits, identifies all-models-falsified windows, and emits an explicit stopping_rule certificate.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["models"],
+                "properties": {
+                    "observations": {"type": "array", "items": {"type": "object"}, "description": "[{id, observable, lower, upper, as_of?, supersedes?, source?}]"},
+                    "models": {"type": "array", "items": {"type": "object"}, "description": "[{id, name?, predictions: {observable: [low, high]}}]"},
+                    "experiments": {"type": "array", "items": {"type": "object"}, "description": "[{id, observable, cost, label?}]"},
+                    "budget": {"type": "number", "description": "Optional maximum experiment cost."},
+                },
+                "additionalProperties": true,
+            },
+        }),
+        json!({
+            "name": "prospect_schedule",
+            "description": "Verify Morris/Cairo Simple Temporal Network with Uncertainty (STNU) Dynamic Controllability. Distinguishes agent-controlled Requirement links from Nature/vendor Contingent intervals [lower, upper], returning dynamically_controllable, conditional WAIT gates, and squeezed contingencies.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["links"],
+                "properties": {
+                    "links": {"type": "array", "items": {"type": "object"}, "description": "[{id, source_event, target_event, lower, upper, kind: 'requirement'|'contingent'}]"},
+                },
+                "additionalProperties": true,
+            },
+        }),
+        json!({
+            "name": "prospect_scout",
+            "description": "Zero-dependency BM25 local file & research corpus scout. Indexes authorized markdown/text/log/config files under an explicit local 'dir' (and optional relative 'files'), returning top-ranked passages with exact path#Lstart-Lend citations, YYYY-MM-DD as_of_hint dates, and dated_conflict_candidates.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query", "dir"],
+                "properties": {
+                    "query": {"type": "string", "description": "Search terms or claim to ground."},
+                    "dir": {"type": "string", "description": "Explicit authorized local directory root."},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit relative file list under dir."},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 25},
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
             "name": "prospect_domains",
             "description": "List the starter Prospector domain packs (hardware-design, research, presentation-decks, personal-introspection).",
             "inputSchema": {
@@ -688,12 +915,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_check",
-            "description": "Run the unified solver core on a ProspectGraph and return WorkspaceDiagnostics (feasibility, QuickXplain conflicts/relaxations, resource borders, DSM cycles, STNU wait rules, morphology survival).",
+            "description": "Dual-mode local verifier: (1) pass lines='margin: (90-4)*220 >= 9600+78*120; ...' for batched exact arithmetic comparisons; (2) pass tail_bounds={stages:[{id,min,p99,max?}], target_quantile:0.99, sla_limit:180, unit:'ms'} for non-additive p99/Frechet bounds; or (3) pass graph={...} to run WorkspaceSolver across Morphology, Arguments, Borders, DSM cycles, and STNU schedules.",
             "inputSchema": {
                 "type": "object",
-                "required": ["graph"],
                 "properties": {
                     "graph": graph_schema,
+                    "lines": {"type": "string", "description": "Semicolon- or newline-separated numeric comparisons with optional 'label:' prefix."},
+                    "tail_bounds": {"type": "object", "description": "Non-additive stage quantile or joint event Frechet bound check."},
                 },
                 "additionalProperties": true,
             },
