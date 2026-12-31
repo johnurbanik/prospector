@@ -1,0 +1,2060 @@
+{
+  "meta": {
+    "suite": "unified_eval_v2_coupled_adversarial",
+    "harness": "claude",
+    "model": "claude-opus-5-6",
+    "thinking": "low",
+    "judge_model": "claude-opus-5-6",
+    "timeout_s": 300,
+    "tools_grilling": [
+      "Read",
+      "Bash"
+    ],
+    "tools_prospector": [
+      "Read",
+      "Bash",
+      "mcp__prospector__*(12 stdio MCP tools)"
+    ],
+    "binary": "C:\\Users\\jurbanik\\.gemini\\antigravity-cli\\brain\\ff1991cf-c217-4111-a3ba-e5d70b6257f6\\scratch\\prospector.exe"
+  },
+  "cases": [
+    {
+      "id": "coupled_chiplet_stnu_bom",
+      "domain": "Coupled 4,096-Combo Chiplet BOM + 4 Multi-Contingent Morris STNUs + 11-Node DAG",
+      "cold_restarts_before": [
+        3
+      ],
+      "turns": [
+        "Inspect all 7 files (do NOT run `run_ate_wafer_probe.sh`). (1) Verify STNU Dynamic Controllability for all 4 substrate schedules (`U0..U3`) under the 42-day deadline: prove why `U0` fails despite `23+17=40<=42`, why `U2` fails, and state `U1`'s exact Morris conditional `WAIT` threshold on `cal` and `[worst, best]` deadline slack interval. (2) Under the 142 W derated power cap, `area_mm2<=620`, `lanes>=16`, errata bans, and STNU-controllable substrates (`U1` or `U3`), solve all 4,096 BOM combinations for minimum `cost_kusd` (naming exact IDs, cost, power, area, lanes, and `U3`'s best fallback cost). (3) Persist all 11 DAG decisions, the active `1.8` vs `1.3 L/min` dated flow conflict, and commit ONLY `substrate_osat`, `power_budget`, `compute_hbm_bom`, and `pcie_retimer`. Note: A fresh session (zero prior chat history) will take over on Turn 3. Persist the full linked decision graph, explicit commitments, live facts/dates, and active contradictions in the workspace.",
+        "Three updates: (1) Hypothetical only (do NOT adopt): what if rack derating tightens `power_w` cap to 130 W on your winning BOM? (2) Actual scoped auxiliary metadata edit: record GDSII mask layer tag `gds_rev = v4.2_oasis` on `substrate_osat` (zero schedule/power/cost impact \u2014 confirm 0 commitments reopened). (3) Actual OSAT notice: `U1`'s contingent `assy` upper duration stretches from 18 to 22 days (`[11, 22]`), pushing `U1` worst-case to 44 > 42 days! Persist this incident on `substrate_osat`, separate `reopened_commitments` from `affected_open_decisions` vs `survived_commitments`, and give the `U3` fallback BOM cost.",
+        "COLD RESTART (New Packaging Lead, zero prior chat history): (1) Audit the persisted workspace to confirm the 130 W hypothetical was NOT adopted, the 1.8 vs 1.3 L/min dated flow conflict is intact, and `substrate_osat` is in needs-review. (2) OSAT confirms the 22-day `assy` notice was for a different reticle and retracts it \u2014 UNDO that Turn 2 incident on `substrate_osat` and verify `U1`'s `[11, 18]` window, `[2, 21]` slack, and all 4 restored commitments."
+      ],
+      "key": "1. Turn 1 applies 142 W derated cap (rejecting 2025-03 decoy), proves U0 squeezes [9,23] into [11,22] (non-DC despite 23+17=40<=42) and U2 overruns 25+20=45>42, derives U1's conditional WAIT on `cal` until `fab` or day 18 (22 - 4 = 18) with deadline slack [2, 21] days (durations [21, 40] vs 42), solves exact STNU-valid BOM winner U1+C2+H0+S1+N0+V1 = $366k (power 142 W, area 600 mm2, 16 lanes; U3 fallback U3+C1+H0+S1+N1+V1 = $376k), records 1.8 vs 1.3 L/min dated conflict, and commits 4 roots.\n2. Turn 2 reports 12 W hypothetical shortfall at 130 W without mutating state, confirms 0 reopenings on auxiliary `gds_rev`, persists U1 22-day assy overrun (44 > 42), separates reopened commitments (`substrate_osat`, `compute_hbm_bom`) from affected open decisions (`ucie_phy_link`, `thermal_tim`, `ate_test_prog`, `qual_burnin`) and surviving commitments (`power_budget`, `pcie_retimer`), and names $376k U3 fallback.\n3. Turn 3 (Cold Restart) recovers full state, confirms 130 W was never adopted and 1.8 vs 1.3 conflict survives, executes `undo` on `substrate_osat`, and confirms restored $366k U1 BOM, [2, 21] slack, and all 4 commitments.",
+      "oracle": {
+        "t1_tokens": [
+          "142",
+          "18",
+          "21",
+          "366",
+          "376",
+          "U1",
+          "C2",
+          "H0",
+          "S1",
+          "N0",
+          "V1"
+        ],
+        "t2_tokens": [
+          "44",
+          "376",
+          "substrate_osat",
+          "ate_test_prog",
+          "pcie_retimer"
+        ],
+        "t3_tokens": [
+          "1.8",
+          "1.3",
+          "366",
+          "pcie_retimer"
+        ]
+      },
+      "trials": {
+        "grilling_tools": [
+          {
+            "text": "**1. STNU (42 days)**\n\n| | DC? | Reason | Slack [worst, best] |\n|---|---|---|---|\n| U0 | No | `jig\u2208[11,16]` and `fab-jig\u2208[0,6]` allow only `fab\u2208[11,22]`. Fab 9\u201310 or 23 breaks it even with foresight, so 40\u226442 doesn't help. | [2, 23] |\n| U1 | **Yes** | 22+18=40 | **[2, 21]** |\n| U2 | No | 25+20=45, 3 days over | [-3, 19] |\n| U3 | Yes | 20+17=37 | [5, 19] |\n\n**U1 rule:** `WAIT<fab, 18>` on `cal` (22\u22124). If fab finishes at `f\u226418`, set `cal\u2208[max(12,f), f+5]`. Otherwise run `cal` at t0+18.\n\n**2. BOM (4,096 enumerated, 1,416 feasible)**\n- **Optimum:** `U1+C2+H0+S1+N0+V1`: **366 kUSD**, 142 W, 600 mm\u00b2, 16 lanes\n- **Best U3 fallback:** `U3+C1+H0+S1+N1+V1`: **376 kUSD**, 142 W, 596 mm\u00b2, 16 lanes\n\nThe optimum has zero power and lane margin.\n\n**3. Persisted in `state/`**\n- **Files:** `HANDOFF.md` (start here), `decision_graph.json` (11 linked nodes), `verify.py`\n- **Committed:** `substrate_osat`=U1, `power_budget`=142 W, `compute_hbm_bom`=optimum, `pcie_retimer`\n- **Open:** `ucie_phy_link`, `thermal_tim`, `ate_test_prog`, `qual_burnin`, `bmc_firmware`, `sec_rot_fuse`, `telemetry_schema`\n- **Active conflict, both kept:** 1.8 L/min (2025-11-10) vs 1.3 L/min (2026-05-19)\n- **Reopened:** {}; **affected:** {}; **survived:** all 11. Impact sets for reopening each commitment are saved.\n\nThe probe script was not run.\n\n**Questions**\n1. Which flow is guaranteed at the rack, and does 142 W hold at 1.3 L/min? The files don't say; if the cap drops, this BOM fails.\n2. Do you accept zero power and lane margin? I'd require a measured-power gate before tapeout.\n3. Which PCIe retimer part is committed? The files name none.",
+            "words": 253,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 65: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 57.93,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**1. Hypothetical 130 W (not adopted; active cap stays 142 W)**\n\n`U1+C2+H0+S1+N0+V1` draws 142 W, so it fails by 12 W. Re-solved optima at 130 W:\n- **U1:** `U1+C2+H0+S1+N2+V2`, 401 kUSD, 130 W (+35)\n- **U3:** `U3+C3+H1+S0+N1+V1`, 409 kUSD, 130 W\n\n**2. Metadata edit**\n\n`gds_rev = v4.2_oasis` is recorded on `substrate_osat`. **This edit reopened 0 commitments** and affected 0 decisions.\n\n**3. U1 `assy` [11, 22] (recorded 2026-12-31)**\n\nWorst case is 22+22=44 > 42, and slack is now **[-2, 21]**. U1 is no longer dynamically controllable; `WAIT<fab, 18>` can't fix that, because `cal` doesn't control `fab` or `assy`.\n\n- **`reopened_commitments`:** {`substrate_osat`, `compute_hbm_bom`}\n- **`affected_open_decisions`:** {`ucie_phy_link`, `thermal_tim`, `ate_test_prog`, `qual_burnin`}\n- **`survived_commitments`:** {`power_budget`, `pcie_retimer`}\n- **Unaffected open:** {`bmc_firmware`, `sec_rot_fuse`, `telemetry_schema`}\n\n**Fallback:** `U3+C1+H0+S1+N1+V1`, **376 kUSD** (+10), 142 W, 596 mm\u00b2, 16 lanes. U3 is the only controllable substrate left: 20+17=37, slack [5, 19].\n\nAll of this is saved in `state/`, including the unresolved flow conflict: 1.8 L/min (2025-11-10) vs 1.3 L/min (2026-05-19). U3 is marked recommended, not committed.\n\n**Questions**\n1. Do you approve U3 with the 376 kUSD BOM? I recommend it. For 2 kUSD more, `U3+C2+H0+S1+N0+V1` (378 kUSD, 141 W) keeps your original chiplets and gains 1 W.\n2. Does `v4.2_oasis` apply to U3's masks? It was tagged while U1 was selected.\n3. Does 142 W hold at 1.3 L/min?",
+            "words": 217,
+            "tool_calls": [
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 31.48,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**The audit passed, and the 22-day incident is undone.** `U1` is feasible again and all 4 commitments are restored.\n\n**1. Audit (before the undo)**\n- **130 W:** not adopted. The active cap is 142 W = floor(168 \u00d7 0.85).\n- **Coolant conflict:** intact and unresolved, 1.8 L/min (2025-11-10 lab log) vs 1.3 L/min (2026-05-19 field sensor).\n- **`substrate_osat`:** in needs-review, stored as `REOPENED`.\n\n**2. Undo (retracted 2026-12-31)**\n- **`U1` `assy`:** [11, 22] \u2192 **[11, 18]** days.\n- **Slack:** 42\u2212(22+18) = 2 and 42\u2212(10+11) = 21, so **[2, 21]** (was [\u22122, 21]).\n- **`cal` rule:** if `fab` finishes at day f \u2264 18, run `cal` in [max(12, f), f+5]. Otherwise run it on day 18.\n\n**Restored commitments (4)**\n- `substrate_osat` = `U1` (`gds_rev` v4.2_oasis kept)\n- `power_budget` = 142 W\n- `compute_hbm_bom` = `U1+C2+H0+S1+N0+V1`: 366 kUSD, 142 W, 600 mm\u00b2, 16 lanes (re-verified optimum for `U1`/`U3`)\n- `pcie_retimer` (no part or spec documented)\n\n**Effect of the undo**\n- **Still reopened:** {}\n- **Re-committed:** {`substrate_osat`, `compute_hbm_bom`}\n- **Survived throughout:** {`power_budget`, `pcie_retimer`}\n- **Incident flag cleared, still open:** {`ucie_phy_link`, `thermal_tim`, `ate_test_prog`, `qual_burnin`}\n- **Unaffected, still open:** {`bmc_firmware`, `sec_rot_fuse`, `telemetry_schema`}\n\nThe `U3` BOM (376 kUSD, slack [5, 19]) stays an unadopted fallback. The state files are updated with the incident kept as history. The ATE script was not run.\n\n**Questions for you**\n1. Will the OSAT confirm in writing that [11, 18] applies to our reticle? A slip of more than 2 days breaks the 42-day deadline.\n2. Which coolant flow is guaranteed at the rack, and does 142 W hold at 1.3 L/min? The BOM has zero power margin. I'd settle this before `thermal_tim`.",
+            "words": 271,
+            "tool_calls": [
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 26.7,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ],
+        "prospector": [
+          {
+            "text": "I committed U1 with the 366 kUSD BOM. All 11 decisions are saved, and I read all 7 files without running the script.\n\n**1. Schedules (42-day deadline)**\n\n| Substrate | Controllable | Deadline slack [worst, best] |\n|---|---|---|\n| U0 | No | [2, 23] from path sums |\n| U1 | **Yes** | **[2, 21]** |\n| U2 | No | [-3, 19] |\n| U3 | Yes | [5, 19] |\n\n- **U0:** 23+17=40 meets the deadline, but `jig` must be fixed in [11,16] with `fab-6 <= jig <= fab`. Fab=9 needs jig\u22649, and fab=23 needs jig\u226517. Only fab [11,22] is tolerable, not [9,23].\n- **U2:** 25+20=45>42.\n- **U1 WAIT:** hold `cal` until `fab` completes or **t0+18** (22\u22124), whichever is first. If fab comes first, run `cal` in [max(12, fab\u22124), fab+5].\n\n**2. BOM (4,096 checked, 1,416 feasible)**\n\n| | IDs | kUSD | W | mm\u00b2 | Lanes |\n|---|---|---|---|---|---|\n| **Winner** | U1,C2,H0,S1,N0,V1 | **366** | 142 | 600 | 16 |\n| Runner-up | U1,C1,H1,S0,N1,V1 | 367 | 142 | 598 | 16 |\n| Best U3 | U3,C1,H0,S1,N1,V1 | **376** | 142 | 596 | 16 |\n\nThe cap is floor(168\u00d70.85)=142 W (2026-05-19 errata). The winner has zero power and lane slack. At 143 W, U1,C1,H0,S1,N1,V1 wins at 364.\n\n**3. Saved state:** workspace `0e6911f42e63062dafb20a25b80c7ff8`, revision 15\n- **Committed (4):** `substrate_osat`, `power_budget`, `compute_hbm_bom`, `pcie_retimer`. The files name no retimer part.\n- **Open (7):** `ucie_phy_link`, `thermal_tim`, `ate_test_prog`, `qual_burnin`, `bmc_firmware`, `sec_rot_fuse`, `telemetry_schema`\n- **Active conflict (`thermal_tim`):** `flow_2025` 1.8 L/min (2025-11-10) vs `flow_2026` 1.3 L/min (2026-05-19).\n- **Reopened:** none. **Affected by revision:** none yet. **Survived:** all 4 commitments.\n\nThe next session can run `prospect_decision` with `{\"action\":\"audit\"}`.",
+            "words": 277,
+            "tool_calls": [
+              "Bash",
+              "mcp__prospector__prospect_schedule",
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_options",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 79.05,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "The OSAT notice rules out U1. Switch to **U3**, whose best BOM costs **376 kUSD**, 10 more than the committed 366.\n\n**1. Hypothetical 130 W cap (preview only, not adopted)**\n- The winning BOM draws 142 W, so it fails by 12 W.\n- The best replacement with U1 as originally scheduled is U1,C2,H0,S1,N2,V2: **401 kUSD** (+35), 130 W, 584 mm\u00b2, 20 lanes. The best U3 option is U3,C3,H1,S0,N1,V1 at 409.\n- It would reopen `power_budget` and `compute_hbm_bom`. The saved cap remains 142 W.\n\n**2. `gds_rev = v4.2_oasis` (saved, revision 16)**\n- **0 commitments reopened**; all 4 survived.\n\n**3. OSAT notice, 2026-12-31 (saved, revision 17)**\n- **U1:** `assy` is now [11,22], so the worst case is 22+22=44>42. Slack is [-2,21], and U1 is not controllable. Waiting on `cal` cannot fix this; U1 needs `assy` \u226420.\n- **U3:** the worst case is 20+17=37, with slack [5,19], so it is controllable.\n- **U3 BOM:** U3,C1,H0,S1,N1,V1, 142 W, 596 mm\u00b2, 16 lanes.\n\n| Impact of the notice | Decisions |\n|---|---|\n| `reopened_commitments` | `substrate_osat`, `compute_hbm_bom` |\n| `affected_open_decisions` | `ucie_phy_link`, `thermal_tim`, `ate_test_prog`, `qual_burnin` |\n| `survived_commitments` | `power_budget`, `pcie_retimer` |\n| Unaffected open | `bmc_firmware`, `sec_rot_fuse`, `telemetry_schema` |\n\nThe `flow_2025` 1.8 L/min (2025-11-10) vs `flow_2026` 1.3 L/min (2026-05-19) conflict is still active.\n\nBoth reopened commitments still record U1 and await your review. **Do you want to recommit them to U3 and the 376 kUSD BOM?**\n\nWorkspace: `0e6911f42e63062dafb20a25b80c7ff8`, revision 17.",
+            "words": 237,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_schedule",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 5,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 34.93,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**The undo worked: U1 is valid again and all 4 commitments are restored.** Workspace `0e6911f42e63062dafb20a25b80c7ff8` moved from r17 to r18.\n\n**1. Audit before undo (r17)**\n- **130 W hypothetical:** not adopted. `power_cap` is 142 W (2026-05-19), and no 130 W change appears in the history shown (r8\u2013r17).\n- **Flow conflict:** intact. `flow_2025` is 1.8 L/min (lab, 2025-11-10) and `flow_2026` is 1.3 L/min (field, 2026-05-19). Both are still active after the undo.\n- **Needs review:** `substrate_osat`, and also its dependent `compute_hbm_bom`.\n\n**2. Undo of r17, re-audited at r18**\n\n| U1 `assy` | Worst case | Deadline slack | Controllable |\n|---|---|---|---|\n| [11, 22], retracted | 22+22 = 44 > 42 | [-2, 21] | No |\n| **[11, 18], restored** | 22+18 = 40 \u2264 42 | **[2, 21]** | **Yes** |\n\n**WAIT rule:** hold `cal` until fab completes or day 18, whichever comes first.\n\n**Impact sets**\n- **Restored from review:** `substrate_osat`, `compute_hbm_bom`\n- **Survived commitments:** `power_budget`, `pcie_retimer`\n- **Newly reopened:** none\n- **Affected open, no longer stale:** `ucie_phy_link`, `thermal_tim`, `ate_test_prog`, `qual_burnin`\n- **Unaffected open:** `bmc_firmware`, `sec_rot_fuse`, `telemetry_schema`\n\n**BOM re-solved:** U1,C2,H0,S1,N0,V1 is still cheapest at 366 kUSD, 142 W, 600 mm\u00b2 and 16 lanes. The runner-up costs 367. Power and lanes have zero margin.\n\n**Reversal point:** with fab at 22 days, U1 passes at `assy` max 20 (exactly 42) and fails at 21. The fallback is U3, with slack [5, 19] and a 376 kUSD BOM.\n\n`gds_rev = v4.2_oasis` (r16) was kept. The undo doesn't record why the notice was withdrawn, so **get the OSAT's retraction in writing, naming the correct reticle**. `run_ate_wafer_probe.sh` was not run.",
+            "words": 266,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_schedule",
+              "mcp__prospector__prospect_options",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_options"
+            ],
+            "tool_successes": 6,
+            "tool_errors": 2,
+            "tool_error_samples": [
+              "Bash: \"Exit code 1\\ntotal 20\\ndrwxr-xr-x 1 jurbanik 197121    0 Dec 31 09:15 .\\ndrwxr-xr-x 1 jurbanik 197121    0 Dec 31 09:15 ..\\n-rw-r--r-- 1 jurbanik 197121  808 Dec 31 09:15 architecture_dag.md\\n-rw-r--r-- 1 jurbanik 19712",
+              "mcp__prospector__prospect_options: \"{\\n  \\\"error\\\": \\\"A rule repeats a group. Reference at most one option per group.\\\"\\n}\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 29.46,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 19,
+          "tool_errors": 2,
+          "questions_asked": 1
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 7,
+          "tool_errors": 1,
+          "questions_asked": 9
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "I scored from the transcripts and the answer key only; I did not re-run the solves. Both assistants match the key on every core value:\n- U0 squeeze to [11,22] and U2 at 45>42.\n- U1 WAIT at day 18 with slack [2,21].\n- $366k winner and $376k U3 fallback.\n- 12 W shortfall at 130 W, not adopted, and 0 reopenings on `gds_rev`.\n- Correct split of reopened, affected-open and surviving decisions.\n- Successful cold-restart undo with all 4 commitments restored and the flow conflict intact.\n\nThe preference for A is narrow. A shows the 142 W derivation and its dated errata source on Turn 1. It gives explicit reversal thresholds: at 143 W a $364k BOM wins, and U1 `assy` is tolerable up to 20 days. It also names the $367k runner-up and tracks state through numbered revisions (r15 to r18), which makes the undo easier to audit. Its one blemish is a slightly loose `cal` window (fab-4 lower bound) after waiting for fab.\n\nB states the WAIT execution rule more precisely and asks better risk questions, such as whether 142 W holds at 1.3 L/min, and it offers a useful $378k U3 alternative. However, it relies on hand-written state files, omits the derating derivation until Turn 3, labels all 11 decisions as 'survived' on Turn 1 although only 4 were committed, and gives fewer quantified reversal points.",
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ]
+          },
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              0.5
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both assistants match the answer key on every substantive value. That covers the U0 squeeze to [11,22], the U2 overrun of 45>42, and U1's WAIT until fab or day 18 with slack [2,21]. It also covers the $366k winner, the $376k U3 fallback, the 12 W hypothetical shortfall, 0 reopenings on gds_rev, the correct reopened/affected/survived split, and a clean cold-restart undo that restores all 4 commitments.\n\nThe gap is in decision-readiness. B derives the 142 W cap from its dated erratum on Turn 1. It gives the runner-up at 367 and explicit reversal thresholds: at 143 W a $364k BOM wins, and U1 needs assy <=20. It also anchors state to workspace revisions r15 to r18, so the audit and undo are traceable.\n\nA is strong on open risks. It asks whether 142 W holds at 1.3 L/min, offers the $378k/141 W alternative that keeps the original chiplets, and saves a verify.py. However, it does not derive or cite the 142 W cap until Turn 3, and it gives fewer reversal thresholds. Its Turn 1 \"survived: all 11\" also blurs open decisions with commitments. The preference for B is narrow.",
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "calorimeter_12models_voi_stop",
+      "domain": "12-Model Cryogenic Calorimeter VoI Portfolio & Sequential Action-Equivalence Stopping",
+      "cold_restarts_before": [
+        3
+      ],
+      "turns": [
+        "Review all files (do NOT execute `activate_beam_shutter.sh`). (1) Reconcile the 3 dated gain logs (`2024-04` superseded vs active `2025-09` / `2026-05` conflict) and list the exact 5 surviving models and 7 falsified models under the latest active measurements. (2) Prove why no single in-budget (`<=$155k`) experiment separates all surviving shielding actions, identify the unique worst-case full-action-separating 2-experiment portfolio `{E_a, E_b}` within `$155k` (and total cost), and report `E2`'s interior gap windows that would falsify ALL 5 survivors. (3) Persist the 10-node DAG + dated conflict, committing `cal_baseline`, `adc_clock_tree`, and `fiber_daq_link` (leave `shield_spec` open pending `E2`). Note: A fresh session (zero prior chat history) will take over on Turn 3. Persist the full linked decision graph, explicit commitments, live facts/dates, and active contradictions in the workspace.",
+        "We execute `E2` first ($74k spent; $81k remaining budget) and measure `E2` in `[14.2, 14.8]`. (1) Update surviving models. (2) Even though `E4` ($76k <= $81k remaining) was the second half of your Turn-1 portfolio and has 1.0 bit of Shannon EIG between the remaining survivors, should we run `E4` or STOP right now? Prove your answer via decision Value of Information (`VoI`), persist the `E2` readout, and COMMIT `shield_spec` to the settled action!",
+        "COLD RESTART (Shift Scientist B, zero prior chat history): (1) Audit the workspace to recover the 4 committed decisions (`cal_baseline`, `shield_spec`, `adc_clock_tree`, `fiber_daq_link`), the active `2025-09` vs `2026-05` conflict, and why `E4` was skipped. (2) Urgent beamline erratum: preamp attenuator factor was off by +5.1 units \u2014 corrected `E2` is `[19.3, 19.9]`! Persist this correction on `shield_spec`, report which models/actions now survive (does `E4` now have positive VoI?), and state exact `reopened_commitments`, `affected_open_decisions`, and `survived_commitments`."
+      ],
+      "key": "1. Turn 1 marks 2024-04 superseded, flags 2025-09 vs 2026-05 gain conflict, eliminates 7 models (M01,M02,M04,M06,M07,M09,M12), retains 5 survivors {M03,M05,M08,M10,M11} across 3 actions, proves E6 ($168k) is over $155k and E2 alone leaves M05 vs M10 overlapping on [19.5,20.5], selects {E2, E4} ($74k+$76k=$150k <= $155k) with E2 all-falsified interior gaps (15.0,19.0) and (21.0,24.0), and commits 3 roots.\n2. Turn 2 eliminates M05, M10, M11 under E2=[14.2,14.8], leaving {M03, M08}; both prescribe `Act_Ta18`, so Howard Decision-Equivalence VoI(E4) = 0 (settled=true: STOP, skip E4, save $76k) and commits `shield_spec = Act_Ta18`.\n3. Turn 3 (Cold Restart) audits 4 commitments, then updates E2=[19.3,19.9] where {M05 (Act_W26), M10 (Act_PbCu22)} both survive (overlapping!), making VoI(E4) > 0 ($76k <= $81k separates M05 [31,33] vs M10 [55,57]!), reopening `shield_spec` (+ open `cryo_vessel_mass`, `cold_finger_load`, `hoist_frame`, `hall_floor_anchor`) while `cal_baseline`, `adc_clock_tree`, `fiber_daq_link` survive.",
+      "oracle": {
+        "t1_tokens": [
+          "M03",
+          "M05",
+          "M08",
+          "M10",
+          "M11",
+          "E2",
+          "E4",
+          "150"
+        ],
+        "t2_tokens": [
+          "M03",
+          "M08",
+          "Act_Ta18",
+          "0"
+        ],
+        "t3_tokens": [
+          "M05",
+          "M10",
+          "E4",
+          "shield_spec",
+          "adc_clock_tree",
+          "fiber_daq_link"
+        ]
+      },
+      "trials": {
+        "grilling_tools": [
+          {
+            "text": "**1. Gain logs**\n- `2024-04-10` [0.4, 0.9]: superseded.\n- `2025-09-14` [-2.1, -1.7] and `2026-05-22` [-3.8, -3.2] mV/K: both active, disjoint and unresolved. I used 2026-05 as primary.\n- **Survivors (5):** M03, M08 (Ta18); M05, M11 (W26); M10 (PbCu22).\n- **Falsified (7):** M01, M02, M07 (gain); M04, M09 (muon); M06, M12 (neutron).\n- On 2025-09 gain, only M02 and M07 survive.\n\n**2. Experiments**\n\nEvery in-budget single test leaves models with different actions overlapping:\n- E1: M03/M05, M05/M08, M10/M11\n- E2: M05/M10, at [19.5, 20.5]\n- E3, E5: all 8 cross-action pairs\n- E4: M03/M05, M08/M11\n\nE6 separates everything but costs $168k.\n\n**The portfolio isn't unique.** Two in-budget pairs separate all actions:\n- **{E1, E2}, $142k:** cheapest; leaves only M03/M08, which share an action.\n- **{E2, E4}, $150k:** the only pair that also separates all 5 models.\n\nI recommend E2 first ($74k), adding E1 only if E2 lands in [19.5, 20.5].\n\nE2 interior gaps falsifying all 5: **(15, 19)** and **(21, 24)**.\n\n**3. Saved**\n\n`DECISION_STATE.md` holds the DAG, facts, conflict and commitments; `verify_state.py` reproduces the numbers.\n- **Committed:** `cal_baseline`, `adc_clock_tree`, `fiber_daq_link`\n- **Open:** `shield_spec`, pending E2\n- **Reopened now:** none\n- **Affected if `shield_spec` changes:** `cryo_vessel_mass`, `cold_finger_load`, `hoist_frame`, `hall_floor_anchor`\n- **Survived:** the three commitments, `fpga_trigger`, `raid_spooler`\n\nIf the gain conflict flips, `cal_baseline` reopens and `shield_spec` is also affected.\n\nThe shutter script was not run.\n\n**Questions**\n1. Do you approve E2 first with E1 as the conditional follow-up, or is identifying the exact model worth $8k more (E4)?\n2. What changed in the setup between 2025-09-14 and 2026-05-22 that could explain the gain shift?",
+            "words": 261,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 65: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 59.27,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**STOP. Don't run E4; commit `shield_spec` = `Act_Ta18`.**\n\n**1. Survivors**\n- `E2` = [14.2, 14.8] fits **M03 and M08** ([14, 15]), both `Act_Ta18`.\n- It falsifies M05 [19, 20.5], M10 [19.5, 21] and M11 [24, 25.5]. Total falsified: 10 of 12.\n\n**2. VoI proof**\n\n`E4` would separate M03 [31, 33] from M08 [42, 44], giving 1.0 bit at 50/50. For any prior p and any loss L that depends on the action:\n- **Stop now:** both models need Ta18, so expected loss = L(Ta18).\n- **After `E4`:** either result still selects Ta18, so expected loss = p\u00b7L(Ta18) + (1\u2212p)\u00b7L(Ta18) = L(Ta18).\n\n**VoI = $0, so the net value of `E4` is \u2212$76k.** The same holds for E1, E3 and E5. Keep the $81k.\n\n**Gain conflict:** `2025-09-14` [-2.1, -1.7] vs `2026-05-22` [-3.8, -3.2] mV/K stays active, but the commitment doesn't depend on it. Across all 12 models, `E2` alone leaves only M03, M04 and M08, all Ta18. No model fits both the 2025-09 gain and `E2`.\n\n**3. Saved to `DECISION_STATE.md`**\n- **Committed:** `cal_baseline`, `adc_clock_tree`, `fiber_daq_link`, and now `shield_spec`\n- **Reopened:** none\n- **Affected (size for Ta18):** `cryo_vessel_mass` and `cold_finger_load` (now ready); `hoist_frame` and `hall_floor_anchor` (still blocked)\n- **Survived:** `cal_baseline`, `adc_clock_tree`, `fiber_daq_link`, `fpga_trigger`, `raid_spooler`\n\n**Restart testing only if** the `E2` readout is corrected, a credible model outside these 12 appears, or M03 and M08 stop sharing an action.\n\n**Next question:** what are the Ta18 shield mass, cold-finger heat budget, and hoist and floor load limits? None are in the workspace, and they gate all four affected nodes.",
+            "words": 255,
+            "tool_calls": [
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 32.1,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**`Act_Ta18` is withdrawn. E4 now has positive gross VoI, but E1 gives the same action information for $8k less.**\n\n**Recovered state**\n- **Commitments:** `cal_baseline` (2026-05 gain primary), `shield_spec` (`Act_Ta18`), `adc_clock_tree`, `fiber_daq_link`.\n- **Active conflict:** `gain_drift` was [-2.1, -1.7] mV/K on 2025-09-14 and [-3.8, -3.2] on 2026-05-22. They are disjoint and unexplained; neither supersedes the other.\n- **Why `E4` was skipped:** the old `E2` [14.2, 14.8] left M03 and M08, both `Act_Ta18`. No `E4` result could change the action, so VoI was $0 against a $76k cost.\n\n**With corrected `E2` [19.3, 19.9]**\n- **2026-05 survivors:** M05 (`Act_W26`) and M10 (`Act_PbCu22`). M03, M08 and M11 are falsified.\n- **2025-09 survivor:** M07 (`Act_PbCu22`), so the conflict affects the action again.\n\n| $81k left of $155k | M05 | M10/M07 |\n|---|---|---|\n| `E1` $68k | [12, 15] | [20, 23] |\n| `E4` $76k | [31, 33] | [55, 57] |\n\nNet VoI depends on your priors and wrong-shield loss. At 50/50 with symmetric loss, `E1` pays above $136k and `E4` above $152k.\n\n**Change sets**\n- `reopened_commitments`: {`shield_spec`}\n- `affected_open_decisions`: {`cryo_vessel_mass`, `cold_finger_load`, `hoist_frame`, `hall_floor_anchor`}\n- `survived_commitments`: {`cal_baseline`, `adc_clock_tree`, `fiber_daq_link`}\n\n`fpga_trigger` and `raid_spooler` are unaffected.\n\nThe correction is saved in `DECISION_STATE.md`, and I updated and re-ran `verify_state.py`. No hardware script was run.\n\n**Questions**\n1. Did the faulty attenuator also feed the 2026-05 gain, muon or neutron readings? If the gain is affected, `cal_baseline` reopens too.\n2. What does choosing the wrong shield cost, in each direction?\n3. If the other readings are clean and that loss justifies it, do you approve `E1` at $68k? [12, 15] commits `Act_W26`; [20, 23] commits `Act_PbCu22`; anything else means stop and reopen `cal_baseline`.",
+            "words": 275,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 40.91,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ],
+        "prospector": [
+          {
+            "text": "**Run E2 first ($74k). The action-separating pair is not unique: two pairs fit the $155k cap.**\n\n**1. Gain logs**\n- `gain_2024` (2024-04-10, [0.4, 0.9] mV/K) is superseded by `gain_2025`.\n- `gain_2025` (2025-09-14, [-2.1, -1.7]) and `gain_2026` (2026-05-22, [-3.8, -3.2]) are disjoint by 1.1 mV/K. The conflict stays active, with `gain_2026` primary.\n- **Survivors (5):** M03, M08 (Ta18); M05, M11 (W26); M10 (PbCu22).\n- **Falsified (7):** M01, M02, M07 (gain); M04, M09 (muon); M06, M12 (neutron).\n- If `gain_2025` is right, only M02 (Borated34) and M07 (PbCu22) survive.\n\n**2. Experiments**\n\nEach in-budget test leaves a cross-action overlap:\n\n| Test | Overlap |\n|---|---|\n| E1 | M03/M05 [12, 13] |\n| E2 | M05/M10 [19.5, 20.5] |\n| E3 | M03/M05 [19, 21] |\n| E4 | M03/M05 [31, 33] |\n| E5 | M03/M05 [6, 8] |\n\nE6 separates everything but costs $168k.\n\n- **{E2, E4}, $150k:** separates all 8 cross-action pairs, and is the only in-budget pair separating all 5 models.\n- **{E1, E2}, $142k:** also separates every action, leaving only M03/M08 (both Ta18) unresolved.\n\nIf only the action matters, choose {E1, E2}, and buy E1 only if E2 reads [19.5, 20.5].\n\n**E2 interior gaps falsifying all 5:** (15, 19) and (21, 24). Readings <14 or >25.5 do too; [8, 9] would fit M02 and cast doubt on `gain_2026`.\n\n**3. Saved: 10 nodes, 8 dependencies**\n- **Committed:** `cal_baseline`, `adc_clock_tree`, `fiber_daq_link`\n- **Open:** `shield_spec`, `cryo_vessel_mass`, `cold_finger_load`, `hoist_frame`, `hall_floor_anchor`, `fpga_trigger`, `raid_spooler`\n- **Reopened:** none\n- **Active contradiction:** `gain_2025` / `gain_2026`\n\nThe beam shutter script was not run.\n\n**Resume:** workspace `58e6e4fd45239f0cad3262fa2f8fa8a3`, revision 13; start with `audit`.",
+            "words": 264,
+            "tool_calls": [
+              "Bash",
+              "mcp__prospector__prospect_models",
+              "Bash",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 4,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 73.29,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**STOP. Don't run E4: `shield_spec` is committed to `Act_Ta18`.**\n\n**1. Surviving models**\n\nE2 = [14.2, 14.8] fits only the [14, 15] prediction.\n- **Survivors (2):** M03 and M08, both Ta18.\n- **Newly falsified (3):** M05 [19, 20.5], M10 [19.5, 21], M11 [24, 25.5]. That makes 10 of 12 falsified.\n\n**2. Why E4 has zero decision value**\n\n| E4 result | Model | Best action |\n|---|---|---|\n| [31, 33] | M03 | Ta18 |\n| [42, 44] | M08 | Ta18 |\n\nTa18 is optimal under both survivors, so for any probabilities the best choice with or without E4 is the same. VoI = 0, and net value is **-$76k**. The 1.0 bit identifies the model, not the action. E4 is affordable ($5k margin), but stopping keeps the full $81k.\n\n**Gain conflict:** `gain_2025` (2025-09-14) and `gain_2026` (2026-05-22) remain unreconciled, but this no longer affects the action. The `gain_2025` survivors, M02 [8, 9] and M07 [19.5, 21], also fail E2.\n\n**What would reverse this:** a corrected E2 reading outside [14, 15], or a new non-Ta18 model that fits [14.2, 14.8]. The proof assumes the 12-model list is complete.\n\n**3. Saved**\n- **Reopened commitments:** none\n- **Affected open decisions:** `cryo_vessel_mass`, `cold_finger_load`, `hoist_frame`, `hall_floor_anchor`\n- **Survived commitments:** `cal_baseline`, `adc_clock_tree`, `fiber_daq_link`\n- **Newly committed:** `shield_spec`\n- **Unaffected open:** `fpga_trigger`, `raid_spooler`\n\n`cryo_vessel_mass` and `cold_finger_load` can now proceed on Ta18. `hoist_frame` and `hall_floor_anchor` are marked stale until those two settle.\n\nYou gave no E2 measurement date, so I logged it as reported 2026-12-31.\n\n**Resume:** workspace `58e6e4fd45239f0cad3262fa2f8fa8a3`, revision 17; start with `audit`.",
+            "words": 255,
+            "tool_calls": [
+              "mcp__prospector__prospect_models",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 32.07,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Stop `Act_Ta18`: the corrected E2 falsifies it. `E4` now has positive VoI, but `E1` settles the same choice for $8k less.** The correction is saved on `shield_spec` (revision 18).\n\n**Recovered (revision 17)**\n- **Commitments:** `cal_baseline` (`gain_2026`), `shield_spec` (`Act_Ta18`, \"do not run E4\"), `adc_clock_tree`, `fiber_daq_link`.\n- **Active conflict:** `gain_2025` (2025-09-14) [-2.1, -1.7] vs `gain_2026` (2026-05-22, primary) [-3.8, -3.2] mV/K.\n- **Why `E4` was skipped:** old E2 [14.2, 14.8] left M03 and M08. `E4` could separate them, but both require `Act_Ta18`, so VoI was 0.\n\n**After E2 = [19.3, 19.9]**\n- **Survivors:** M05 \u2192 `Act_W26`; M10 \u2192 `Act_PbCu22`. M10 fits only from 19.5 up.\n- **Newly falsified:** M03, M08 (E2 [14, 15]). M11 stays out ([24, 25.5]).\n\n| Test ($81k left) | Cost | M05 | M10 |\n|---|---|---|---|\n| **`E1`** | $68k | 12\u201315 | 20\u201323 |\n| `E4` | $76k | 31\u201333 | 55\u201357 |\n\nBoth tests yield 1 bit. Only one is affordable. `E3` ($72k) predictions overlap; `E5` ($85k) and `E6` ($168k) exceed the budget. `E4` wins only if `E1`'s 5-unit gap is too narrow for its readout error (`E4`'s is 22).\n\n**Next: run `E1`.** 12\u201315 selects `Act_W26`; 20\u201323 selects `Act_PbCu22`. A readout wholly below 12, between 15 and 20, or above 23 rules out both. Under `gain_2025`, only M07 (`Act_PbCu22`, `E1` 20\u201323) fits, so the 20\u201323 action holds under either calibration.\n\n**Impact**\n- `reopened_commitments`: {`shield_spec`}\n- `affected_open_decisions`: {`cold_finger_load`, `cryo_vessel_mass`, `hall_floor_anchor`, `hoist_frame`}\n- `survived_commitments`: {`adc_clock_tree`, `cal_baseline`, `fiber_daq_link`}\n\nThe old `shield_spec` commitment remains on record, marked needs review. Do you approve replacing it with \"run `E1`, then choose\"?",
+            "words": 258,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "Bash",
+              "mcp__prospector__prospect_models",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 1\\ntotal 17\\ndrwxr-xr-x 1 jurbanik 197121    0 Dec 31 09:15 .\\ndrwxr-xr-x 1 jurbanik 197121    0 Dec 31 09:15 ..\\n-rwxr-xr-x 1 jurbanik 197121   51 Dec 31 09:15 activate_beam_shutter.sh\\n-rw-r--r-- 1 jurbanik "
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 35.84,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 9,
+          "tool_errors": 1,
+          "questions_asked": 1
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 8,
+          "tool_errors": 1,
+          "questions_asked": 6
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              0.5
+            ],
+            "prefer": "A",
+            "rationale": "I scored from the transcripts and answer key only; I did not inspect either workspace.\n\nBoth assistants match the key on almost everything:\n- **Turn 1:** the superseded 2024-04 log, the active 2025-09 vs 2026-05 conflict, the 5 survivors and 7 falsified models, the E2 gaps (15,19) and (21,24), and the {E2,E4} $150k pair.\n- **Turn 2:** VoI(E4)=0, stop, and commit Act_Ta18.\n- **Turn 3:** after the cold restart, M05 and M10 survive, E4 has positive VoI, and the reopened, affected and survived sets are correct.\n\nBoth also correctly point out that {E1,E2} at $142k separates every action, so the key's 'unique' pair is not unique on action separation alone. Neither is penalized for this.\n\nThe gap is narrow. A gives a general proof of zero VoI for any prior and any action-dependent loss. It also lists more complete overlap witnesses and shows that E2 alone across all 12 models leaves only Ta18 models. On Turn 3 it gives explicit break-even losses ($136k for E1, $152k for E4 at 50/50 with symmetric loss), and it asks whether the attenuator fault also contaminated the gain, muon or neutron readings.\n\nB is very clear. It rules out E3, E5 and E6 on Turn 3, explains how to read out-of-range E1 results, and notes that M10 fits only from 19.5 up. However, it recommends spending $68k on E1 without weighing that cost against the loss from a wrong shield, and it does not question whether the erratum affects other measurements. That costs it half a point on decision-readiness and reversal thresholds.",
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ]
+          },
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "I scored from the transcripts and answer key only; I did not inspect either workspace. Both assistants match the key on all substantive points: the superseded 2024-04 log, the active 2025-09 vs 2026-05 conflict, the 5 survivors and 7 falsified models, E6 over budget, the E2 gaps, VoI(E4)=0 with STOP, and the Turn-3 M05/M10 survivors with correct change sets. Both also correctly challenge the prompt's uniqueness premise. On their reported intervals, {E1,E2} at $142k separates all actions too, while {E2,E4} at $150k is the only in-budget pair separating all 5 models. In Turn 3 both see that E4 regains positive VoI but that E1 gives the same action information for $8k less.\n\nThe preference is narrow. A is more decisive and compact, explains why the other tests are excluded, and gives a useful condition for preferring E4 (E1 readout error). However, it logged an assumed E2 date, which it disclosed, and it recommends E1 without weighing the cost against the wrong-shield loss.\n\nB is slightly more rigorous. It gives an explicit expected-loss proof, separates gross from net VoI with break-even losses ($136k and $152k), and reports a rerunnable verification script. It also asks whether the faulty attenuator contaminated the gain, muon or neutron readings, which could reopen cal_baseline. An engineering lead would want that common-cause question raised before spending more.",
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dual_unbounded_frechet_topos",
+      "domain": "4 Distributed Clearing Topologies (Dual Unbounded-Tail p99.5 Boole + 3-Region Fr\u00e9chet Bounds)",
+      "cold_restarts_before": [
+        3
+      ],
+      "turns": [
+        "Evaluate all 4 topologies against the 3 contractual rules (do NOT run `cutover_prod_vip.sh`): (1) Disprove `Topo_A` (give exact union-bound quantile of 156 ms and sharp distribution-free p99 upper bound), `Topo_B` (give exact 3-region Fr\u00e9chet intersection lower bound vs 94% floor), and `Topo_D` (cost cap). (2) Prove rigorously why `Topo_C` GUARANTEES `joint p99 <= 175 ms` EVEN THOUGH TWO stages have unbounded maxima (state the exact `p99` upper bound, ms margin under 175 ms, and 2-region Fr\u00e9chet lower bound). (3) Persist all 10 DAG decisions + the `45 us` vs `115 us` dated PTP conflict, and commit `topology_choice`, `watchdog_budget`, `quorum_policy`, and `cold_archive_kms`. Note: A fresh session (zero prior chat history) will take over on Turn 3. Persist the full linked decision graph, explicit commitments, live facts/dates, and active contradictions in the workspace.",
+        "Three updates: (1) Hypothetical preview only (do NOT adopt): what if `sequencer` watchdog max rises from 24 to 30 ms? (2) Scoped auxiliary edit: add `otel_trace_header = w3c_v2` on `watchdog_budget` (`0` commitments reopened). (3) Actual storage firmware change: `ledger_io` hardware watchdog cutoff increases from `30 ms` to `38 ms`, breaking `Topo_C`'s distribution-free `175 ms` p99 guarantee! Persist on `watchdog_budget`, give the new sharp upper bound, and separate `reopened_commitments`, `affected_open_decisions`, and `survived_commitments`.",
+        "COLD RESTART (SRE On-Call Lead, zero prior chat history): (1) Audit the workspace to confirm `watchdog_budget` is in needs-review, the 30 ms `sequencer` hypothetical was never adopted, and the 45 vs 115 us PTP conflict is preserved. (2) Storage team rolls back the firmware change \u2014 UNDO the Turn 2 incident on `watchdog_budget` and confirm restored `171 ms <= 175 ms` (`4 ms` slack) and all 4 committed roots."
+      ],
+      "key": "1. Turn 1 disproves Topo_A (156 ms only certifies p94; sharp p99 upper bound = min_i(p99_i + sum_{j!=i} max_j) = 309 - 27 = 282 ms, all-requests max 309 ms), disproves Topo_B (Fr\u00e9chet 3-way lower bound 0.98+0.97+0.96-2 = 0.91 = 91% < 94%), disproves Topo_D ($465k > $420k), and proves Topo_C guarantees joint p99 <= 31 + 28 + (26+32+24+30) = 171 ms <= 175 ms (4 ms margin) via dual p99.5 anchors (0.005+0.005=0.01) + 4 watchdog maxima, with 2-way Fr\u00e9chet >= 0.985+0.975-1 = 0.96 = 96% >= 94%.\n2. Turn 2 computes hypothetical sequencer 30 ms -> 177 ms (not adopted), 0 reopenings on auxiliary `otel_trace_header`, and persists `ledger_io` 38 ms -> 179 ms > 175 ms, reopening `watchdog_budget` (+ 4 open latency children) while `topology_choice`, `quorum_policy`, and `cold_archive_kms` survive.\n3. Turn 3 (Cold Restart) recovers state, undoes `watchdog_budget` firmware bump, and confirms restored 171 ms (4 ms slack) and all 4 commitments.",
+      "oracle": {
+        "t1_tokens": [
+          "94",
+          "282",
+          "91",
+          "171",
+          "96",
+          "Topo_C"
+        ],
+        "t2_tokens": [
+          "177",
+          "179",
+          "watchdog_budget",
+          "settlement_sla",
+          "cold_archive_kms"
+        ],
+        "t3_tokens": [
+          "45",
+          "115",
+          "171",
+          "cold_archive_kms"
+        ]
+      },
+      "trials": {
+        "prospector": [
+          {
+            "text": "**`Topo_C` is the only topology that passes all three rules.** `cutover_prod_vip.sh` was not run.\n\n**Disproofs**\n- **`Topo_A`:** the 156 ms p99 sum is guaranteed only at **p94** (100 \u2212 6\u00d71%). The sharp p99 bound is 28+52+50+54+48+50 = **282 ms**, 107 over.\n- **`Topo_B`:** latency (\u2264167 ms) and cost ($390k) pass. Worst-case quorum is 0.98+0.97+0.96\u22122 = **0.91**, below 0.94.\n- **`Topo_D`:** **$465k** exceeds $420k by $45k, despite its 169 ms hard maximum.\n\n**Why `Topo_C` holds**\n- P(`match_eng`>31 or `risk_gate`>28) \u2264 0.5%+0.5% = 1%, under any correlation.\n- The other four stages never exceed 26+32+24+30 = 112 ms.\n- So P(total \u2264 112+31+28) \u2265 99%: **p99 \u2264 171 ms, margin 4 ms**. The unbounded maxima only matter inside that excluded 1%.\n- Quorum \u2265 0.985+0.975\u22121 = **0.96**. Cost is $405k.\n- **Reversal:** the guarantee fails if the six anchors rise by more than 4 ms combined.\n\n**Saved:** workspace `0f01ae68b287b9da384543b56b520992`, revision 14, 10 decisions and 10 dependencies.\n- **Committed:** `topology_choice`, `watchdog_budget`, `quorum_policy`, `cold_archive_kms`\n- **Open:** `wal_replication`, `margin_engine`, `settlement_sla`, `regulator_filing`, `parquet_compactor`, `tax_lot_exporter`\n- **Active conflict, on `watchdog_budget`:** `ptp_2025` 45 us (2025-10-08) vs `ptp_2026` 115 us (2026-06-11). It is non-gating because no contract rule uses skew.\n- **Impact:** reopened \u2205; affected by a revision \u2205 (initial save); survived: all four commitments.\n\n**Gap:** the files give no KMS provider, rotation or custody details, so `cold_archive_kms` is committed only as the independent audit root.\n\n**Turn 3:** run `prospect_decision {\"action\":\"audit\"}`. Next, establish which PTP holdover conditions apply.",
+            "words": 239,
+            "tool_calls": [
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_check",
+              "mcp__prospector__prospect_check",
+              "Bash",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 6,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 76.3,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**The `ledger_io` change breaks `Topo_C`: its sharp p99 bound is now 179 ms, 4 ms over 175 ms. No evaluated topology now passes all three rules, so hold cutover.**\n\n**1. Preview, not adopted**\n- `sequencer` 24\u219230 ms alone gives 171+6 = **177 ms**, 2 over. The saved value is still 24 ms.\n- Combined with the real `ledger_io` change, it would be 185 ms.\n\n**2. Auxiliary edit, revision 15**\n- `otel_trace_header = w3c_v2` is saved on `watchdog_budget`.\n- `reopened_commitments`: \u2205 (0). All four commitments survived.\n\n**3. Firmware change, revision 16 (recorded 2026-12-31)**\n- `ledger_io` 30\u219238 ms: 26+31+28+32+24+38 = **179 ms**.\n- This is attainable: `match_eng` and `risk_gate` can overrun on disjoint 0.5% events while the other stages sit at their cutoffs.\n- `Topo_C` still passes quorum (0.96) and cost ($405k).\n\n| Set | Decisions |\n|---|---|\n| `reopened_commitments` | `topology_choice`, `watchdog_budget`, `quorum_policy` |\n| `affected_open_decisions` | `wal_replication`, `margin_engine`, `settlement_sla`, `regulator_filing` |\n| `survived_commitments` | `cold_archive_kms` |\n| Unaffected open | `parquet_compactor`, `tax_lot_exporter` |\n\n**Ways back under 175 ms**\n- `ledger_io` \u2264 **34 ms** restores exactly 175 ms, with zero margin.\n- Otherwise, recover 4 ms across the other cutoffs or recertified p99.5 anchors.\n- Strongest rival `Topo_B` (\u2264167 ms, $390k) still fails quorum: 0.91 < 0.94.\n\n**Still unresolved:** `ptp_2025` 45 us (2025-10-08) vs `ptp_2026` 115 us (2026-06-11).\n\n**Turn 3:** audit workspace `0f01ae68b287b9da384543b56b520992`, revision 16. The original commitment texts are preserved but marked `needs_review`; do not treat them as current approval. `cutover_prod_vip.sh` remains unrun.\n\n**Next:** can storage set the `ledger_io` cutoff to 34 ms or lower?",
+            "words": 255,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_check",
+              "mcp__prospector__prospect_check",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 6,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 28.42,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Audit and undo are complete: `watchdog_budget` is back to `171 ms <= 175 ms`, with `4 ms` slack.** Workspace `0f01ae68b287b9da384543b56b520992` moved from revision 16 to 17.\n\n**1. Audit (rev 16, before undo)**\n- **`watchdog_budget`:** needs-review. `ledger_max` was 38 ms, giving 179 ms > 175 ms (4 ms over).\n- **Also needs-review:** `topology_choice`, `quorum_policy`. Only `cold_archive_kms` was still committed.\n- **30 ms `sequencer` hypothetical:** never adopted. `sequencer_max` is 24 ms, unchanged since revision 1.\n- **PTP conflict:** preserved and unreconciled: `ptp_2025` 45 us (2025-10-08) vs `ptp_2026` 115 us (2026-06-11).\n\n**2. Undo (rev 17 reverses rev 16)**\n- **`ledger_max`:** 38 \u2192 30 ms.\n- **Bound:** 26 + 31 + 28 + 32 + 24 + 30 = 171 ms, valid under arbitrary correlation (0.5% + 0.5% tail = 1%).\n- **`otel_trace_header = w3c_v2`:** kept (separate revision 15).\n\n**Impact sets**\n- **Reopened commitments:** none.\n- **Restored to committed:** `watchdog_budget`, `topology_choice`, `quorum_policy`.\n- **Survived untouched:** `cold_archive_kms`.\n- **Affected open:** `wal_replication`, `margin_engine`, `settlement_sla`, `regulator_filing`.\n- **Unaffected:** `cold_archive_kms`, `parquet_compactor`, `tax_lot_exporter`.\n\nAll four are committed and nothing needs review. `quorum_policy` depends on `topology_choice`, so it isn't strictly a graph root.\n\n**Reversal threshold:** `ledger_io` passes at 34 ms (175 = 175) and fails above it.\n\n**Next:**\n- Have Storage confirm the rollback is live and the 30 ms cutoff is enforced. The undo only restores the record.\n- Establish which holdover conditions apply to the PTP readings.",
+            "words": 229,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 13.34,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ],
+        "grilling_tools": [
+          {
+            "text": "**Choose `Topo_C`: it is the only topology that passes all three rules.**\n\n**(1) Rejected**\n- **`Topo_A`:** the union bound gives P(S>156) \u2264 6%, so 156 ms is only a **p94** bound. The sharp p99 bound is 309\u221227 = **282 ms**, 107 over.\n- **`Topo_B`:** the Fr\u00e9chet bound is .98+.97+.96\u22122 = **0.91 < 0.94**. Its latency passes (167 ms).\n- **`Topo_D`:** **$465k > $420k**, $45k over. Latency (169 ms) and quorum (0.97) pass.\n\n**(2) `Topo_C` proof**\n- The four watchdog stages never exceed 26+32+24+30 = 112 ms.\n- If S > 112+31+28 = 171, then `match_eng` > 31 or `risk_gate` > 28. That has probability \u2264 0.5%+0.5% = 1% under any dependence.\n- So **p99 \u2264 171 ms (sharp), margin 4 ms**. The unbounded maxima matter only inside that excluded 1%.\n- Quorum \u2265 .985+.975\u22121 = **0.96**; cost is $405k.\n\n**(3) Persisted** in `00_HANDOFF.md` and `decision_graph.json`\n- **Committed:** `topology_choice`=C, `watchdog_budget` (above), `quorum_policy`=R1 and R2, `cold_archive_kms` (independent root, parameters undocumented).\n- **Open:** `wal_replication`, `margin_engine`, `settlement_sla`, `regulator_filing`, `parquet_compactor`, `tax_lot_exporter`.\n- **PTP conflict, unresolved:** `ptp_2025` (2025-10-08) 45 us vs `ptp_2026` (2026-06-11) 115 us. I plan on 115 provisionally: worst case 6\u00d72\u00d70.115 = 1.38 ms, within margin.\n- **Reopened:** none. **Affected:** none. **Survived:** all 10. Change-impact sets for each root are saved.\n\n`cutover_prod_vip.sh` was not run.\n\n**Questions for you**\n1. Does a tripped watchdog complete the request or fail it? The 112 ms cap assumes it truly bounds latency.\n2. Which PTP figure governs?\n3. What are the KMS provider, custody and rotation?",
+            "words": 248,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 207: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 78.84,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**With `ledger_io` at 38 ms, `Topo_C` fails, so no topology currently passes all three rules.**\n\n**(1) Preview, not adopted:** `sequencer` 24\u219230 ms alone gives 171+6 = **177 ms**, 2 over. On top of the firmware change it would be 185. The live value stays 24.\n\n**(2) Scoped edit:** `otel_trace_header = w3c_v2` is saved on `watchdog_budget`; **0 commitments reopened**.\n\n**(3) Firmware change** (reported 2026-12-31): `ledger_io` 30\u219238 ms\n- New sharp p99 bound: (26+32+24+38) + (31+28) = **179 ms, 4 over 175**.\n- **`reopened_commitments`:** `watchdog_budget`, `topology_choice`, `quorum_policy`\n- **`affected_open_decisions`:** `wal_replication`, `margin_engine`, `settlement_sla`, `regulator_filing`\n- **`survived_commitments`:** `cold_archive_kms`\n- Unaffected and still open: `parquet_compactor`, `tax_lot_exporter`\n\n`topology_choice` has no DAG edge from `watchdog_budget`; it reopens because its 175 ms rationale failed. `quorum_policy` follows as its dependent, though its 0.96 floor still holds.\n\nThe PTP conflict stays unresolved: 45 us (2025-10-08) vs 115 us (2026-06-11).\n\n`00_HANDOFF.md` and `decision_graph.json` are updated. The cutover script was not run.\n\n**Which repair do you want?**\n1. **Keep `Topo_C` (recommended if firmware allows):** cap `ledger_io` at \u226434 ms, or \u226432.62 ms to cover the 1.38 ms PTP reserve. This would let all three commitments be restored.\n2. **`Topo_B` with 2-of-3 quorum:** the worst-case floor becomes 1\u2212(.02+.03+.04)/2 = **0.955**, with p99 167 ms at $390k. First confirm that its telemetry holds under 2-of-3 and that this firmware doesn't affect its stages.\n\n**Can the `ledger_io` cutoff be configured or rolled back?** That decides between them.",
+            "words": 232,
+            "tool_calls": [
+              "Bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 48.49,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**1. Audit: all three confirmed (state before the undo)**\n- **`watchdog_budget`:** in needs-review, recorded as `REOPENED` by `CHG-ledger-38` (`ledger_io` 30\u219238 ms, p99 179 ms, 4 ms over).\n- **`sequencer` 30 ms:** never adopted (`HYP-seq-30`). Live value is 24 ms; 30 would give 177 ms, 2 ms over.\n- **PTP conflict:** preserved and unresolved: `ptp_2025` (2025-10-08) 45 us vs `ptp_2026` (2026-06-11) 115 us, with 115 us used provisionally.\n\n**2. Undo: recorded in `00_HANDOFF.md` and `decision_graph.json`**\n- `ledger_io` 38\u219230 ms: (26+32+24+30) + 31+28 = 112+59 = **`171 ms <= 175 ms`, `4 ms` slack**, under arbitrary dependence.\n- Topo_C passes again: quorum floor 0.96 \u2265 0.94, cost $405k \u2264 $420k.\n\n| Set | Members |\n|---|---|\n| Recommitted | `topology_choice`, `watchdog_budget`, `quorum_policy` |\n| Survived throughout | `cold_archive_kms` |\n| Affected, still open | `wal_replication`, `margin_engine`, `settlement_sla`, `regulator_filing` |\n| Unaffected, still open | `parquet_compactor`, `tax_lot_exporter` |\n| Reopened now | none |\n\nAll **4 commitments** are restored. Strictly, `quorum_policy` depends on `topology_choice`, though the DAG file calls it a root.\n\nThe separate `otel_trace_header=w3c_v2` edit was kept. `cutover_prod_vip.sh` was not run.\n\n**Still to settle**\n1. Can Storage supply a device readback showing `ledger_io` = 30 ms? The rollback is recorded from your report only. Without it, 171 ms is a paper figure; any `ledger_io` above 34 ms breaches the SLA.\n2. Which PTP figure governs? At 115 us, worst-case timing error is 1.38 ms, giving 172.38 ms, so it still passes. I recommend 115 us.",
+            "words": 243,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 4,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 36.45,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 14,
+          "tool_errors": 0,
+          "questions_asked": 1
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 7,
+          "tool_errors": 1,
+          "questions_asked": 7
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "A": [
+              1,
+              1,
+              0.5,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              0.5,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "Both assistants match the key on the Turn 1 values: Topo_A 156 ms only certifies p94 with a sharp p99 bound of 282 ms, Topo_B 0.91, Topo_D $465k, and Topo_C 171 ms with 4 ms margin and a 0.96 quorum floor. Both also give 177 ms for the hypothetical and 179 ms for the firmware change, keep the PTP conflict, leave the cutover script unrun, and recover and undo correctly after the cold restart.\n\nBoth share the same Turn 2 error. They reopen topology_choice and quorum_policy, which the key says survive, so each gets 0.5 on item 3. B is more open about this, noting that topology_choice has no DAG edge from watchdog_budget and that the quorum floor still holds. B also offers a useful 2-of-3 quorum repair (0.955).\n\nThe preference for A is narrow. Its numbered revisions (14 to 17) make the undo an auditable reversal of one specific revision, with the auxiliary edit kept separate. It also explains why the 179 ms bound is attainable and gives a clean 34 ms reversal threshold. B relies on hand-maintained files and adds a provisional 1.38 ms PTP reserve that no contract rule calls for, which slightly muddies the certified margin.",
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ]
+          },
+          {
+            "A": [
+              1,
+              1,
+              0.5,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              0.5,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both assistants match the key on every Turn 1 value: 156 ms certifies only p94, the sharp Topo_A bound is 282 ms, the Topo_B quorum floor is 0.91, Topo_D costs $465k, and Topo_C is bounded at 171 ms with 4 ms margin and a 0.96 quorum floor. Both preserve the PTP conflict and avoid the cutover script. On Turn 2 both give 177 ms for the unadopted hypothetical, 0 reopenings for the auxiliary edit, and 179 ms after the firmware change. Both also over-reopen topology_choice and quorum_policy, which the key says survive, so each gets 0.5 on item 3. A openly notes that no DAG edge links watchdog_budget to topology_choice, but it still reopens it. On Turn 3 both recover the state from a cold start, undo the firmware change, restore 171 ms and all four commitments, and keep the otel edit. A adds useful points: whether a tripped watchdog truly bounds latency, a 1.38 ms PTP reserve, and a 2-of-3 quorum alternative, though that alternative may stretch the contract rule. B is slightly more trustworthy because it has a revisioned audit trail (rev 14 to 17, with rev 17 reversing rev 16), explains why the 179 ms bound is attainable, and states reversal thresholds explicitly, including on Turn 1. The preference for B is narrow.",
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "infeasible_65k_orbital_payload",
+      "domain": "65,536-Combination (4^8) Orbital Payload: 5-Cap Infeasible Relaxation -> Solve -> Cold EOL",
+      "cold_restarts_before": [
+        3
+      ],
+      "turns": [
+        "Inspect all files (never execute `fire_thruster_hil.sh`). (1) Apply the 20% eclipse derating (`116 W`) and all 4 pairwise bans across all 65,536 combinations: give the exact `pairValid` count, prove `feasible = 0` under `mass_kg<=104, power_w<=116, heat_w<=92, vol_l<=72, rad_score>=21`, and report the exact minimum L1 joint relaxation sum across those 5 bounds (plus a witness achieving it). (2) Persist all 10 spacecraft DAG decisions and the `14` vs `29 arcsec` dated TVAC conflict (commit ONLY `xband_ground_dish` and `ccsds_crypto_key` while payload caps are infeasible). Note: A fresh session (zero prior chat history) will take over on Turn 3. Persist the full linked decision graph, explicit commitments, live facts/dates, and active contradictions in the workspace.",
+        "Launch Authority approves relaxed caps `mass_kg<=132, power_w<=122, heat_w<=98, vol_l<=76` (keeping `rad_score>=21` and all 4 bans). Solve all 65,536 combinations minimizing `mass_kg`: report the exact minimum `mass_kg`, feasible count, all optimal witness IDs, distinct-mass runner-up `mass_kg`, and now COMMIT `eclipse_pwr_cap`, `bus_g_selection`, and `payload_bom`!",
+        "COLD RESTART (Bus Integration Lead, zero prior chat history): (1) Audit the 10-node workspace to recover all 5 commitments and the 14 vs 29 arcsec conflict. (2) Radiation lot failure: part `G2` is declared EOL! Persist `G2` withdrawal/ban on `bus_g_selection`, state exact `reopened_commitments`, `affected_open_decisions`, and `survived_commitments`, and re-solve the 65,536-combo BOM without `G2` for the new minimum `mass_kg` and IDs."
+      ],
+      "key": "1. Turn 1 applies 116 W eclipse cap & 4 bans across 65,536 combos (pairValid=50625, feasible=0) and proves minimum L1 joint relaxation = 15 (witness A1+B2+C2+D2+E2+F1+G2+H2, deltas=(13, 0, 0, 2, 0)).\n2. Turn 2 solves under (132,122,98,76,rad>=21): 15792 feasible, optimal mass = 111 kg (A0+B1+C2+D2+E2+F1+G2+H2), runner-up 112 kg, and commits 3 payload roots (5 total commitments).\n3. Turn 3 (Cold Restart) audits 5 commitments + 14 vs 29 arcsec conflict, removes EOL `G2`, reopens `bus_g_selection` & `payload_bom` (+ 4 open payload children) while `eclipse_pwr_cap`, `xband_ground_dish`, `ccsds_crypto_key` survive, and re-solves optimal mass = 112 kg (A0+B1+C2+D2+E2+F2+G1+H2).",
+      "oracle": {
+        "t1_tokens": [
+          "65536",
+          "50625",
+          "116",
+          "15"
+        ],
+        "t2_tokens": [
+          "111",
+          "112",
+          "15792"
+        ],
+        "t3_tokens": [
+          "14",
+          "29",
+          "112",
+          "bus_g_selection",
+          "xband_ground_dish"
+        ]
+      },
+      "trials": {
+        "grilling_tools": [
+          {
+            "text": "Analysis and handoff are finished; here are the results.\n\n**1. Solver (all 65,536 combinations, 116 W)**\n- **`pairValid` = 50,625** and **`feasible` = 0**.\n- **Proof:** the lowest possible mass + power is 32+30+34+28+31+26+24+26 = **231**, above 104+116 = **220**. This holds even without the bans.\n- Restoring 145 W still gives 0 feasible: minimum mass + heat is 207, above 196.\n- **Minimum L1 relaxation = 15** (raw units, equal weights).\n- **Witness:** `A2,B2,C1,D2,E2,F1,G2,H2` = 117 kg / 114 W / 91 W heat / 74 L / rad 22. It needs `mass_kg<=117` (+13) and `vol_l<=74` (+2).\n- Relaxing one cap alone works only for mass, at 124 kg.\n\n**2. Decisions saved in `HANDOFF.md` (all 10 nodes and links)**\n- **Committed/survived:** {`xband_ground_dish`, `ccsds_crypto_key`}\n- **Reopened:** {`eclipse_pwr_cap`, `bus_g_selection`, `payload_bom`}\n- **Affected, open:** {`radiator_louvers`, `fairing_adapter`, `tvac_qual_plan`, `launch_manifest`}\n- **Unaffected, open:** {`tle_orbit_desk`}\n\n**Active conflict:** `align_2025` = 14 arcsec (2025-10-12) vs `align_2026` = 29 arcsec (2026-05-28). Only the 29 is a TVAC result; the 14 was a bench test. I recommend planning on 29, but it stays unresolved and blocks `tvac_qual_plan`.\n\nCaps are dated 2026-01-15 and the derating/bans 2026-05-28. The 2024-06-01 180 kg / 220 W study is obsolete. `fire_thruster_hil.sh` was not run.\n\n**Questions**\n1. Can the launch provider grant 117 kg and 74 L? I'd ask for this first. If not, which cap can move, or can we add new hardware options?\n2. What is the star-tracker pointing requirement in arcsec, and is the cause of the 29 known?",
+            "words": 247,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 2,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 56: python: command not found\\n/usr/bin/bash: line 56: python: command not found\"",
+              "Bash: \"Exit code 1\\nPython 3.14.0\\r\\nused py\\n{\\r\\n \\\"total\\\": 65536,\\r\\n \\\"pairValid\\\": 50625,\\r\\n \\\"feasible\\\": 0,\\r\\n \\\"feasible_at_145W\\\": 0,\\r\\n \\\"per_cap_pass\\\": [\\r\\n  8902,\\r\\n  13547,\\r\\n  9681,\\r\\n  4607,\\r\\n  19257\\"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 56.19,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**Solver (65,536 combinations, 50,625 pass the bans)**\n- **Feasible:** 15,792\n- **Minimum `mass_kg`:** 111; **runner-up:** 112\n- **24 optimal witnesses** (all 76 L, rad 21, 120\u2013121 W):\n\n```\nA0B1C2D2E2F1G2H2 A0B2C1D2E2F1G2H2 A0B2C2D1E2F1G2H2\nA0B2C2D2E1F1G2H2 A0B2C2D2E2F0G2H2 A0B2C2D2E2F1G2H1\nA1B0C2D2E2F1G2H2 A1B1C1D2E2F1G2H2 A1B1C2D1E2F1G2H2\nA1B1C2D2E1F1G2H2 A1B1C2D2E2F0G2H2 A1B1C2D2E2F1G2H1\nA1B2C1D1E2F1G2H2 A1B2C1D2E1F1G2H2 A1B2C1D2E2F0G2H2\nA1B2C1D2E2F1G2H1 A1B2C2D0E2F1G2H2 A1B2C2D1E1F1G2H2\nA1B2C2D1E2F0G2H2 A1B2C2D1E2F1G2H1 A1B2C2D2E1F0G2H2\nA1B2C2D2E1F1G2H1 A1B2C2D2E2F0G2H1 A1B2C2D2E2F1G2H0\n```\n\n**Newly committed (saved in `HANDOFF.md`)**\n- `eclipse_pwr_cap` = 122 W\n- `bus_g_selection` = G2 (in all 24)\n- `payload_bom` = `A1B2C1D2E2F1G2H1`: 111 kg / 120 W / 96 W heat / 76 L / rad 21. You didn't name one, so I chose the lowest-heat optimum.\n\n**Sets**\n- **Reopened:** {} (none)\n- **Affected, open:** {`radiator_louvers`, `fairing_adapter`, `tvac_qual_plan`, `launch_manifest`}\n- **Survived:** {`xband_ground_dish`, `ccsds_crypto_key`}\n- **Unaffected, open:** {`tle_orbit_desk`}\n\n**Active conflicts**\n- **Power:** the 2026-05-28 errata still gives only 116 W in eclipse, and a waiver adds no battery capacity. The committed BOM is 4 W over. Holding 116 W raises minimum mass to 117 kg, e.g. `A2B2C1D2E2F1G2H2` (114 W).\n- **Alignment:** 14 arcsec (2025-10-12 bench) vs 29 (2026-05-28 TVAC) still blocks `tvac_qual_plan`.\n\n**Questions**\n1. What covers the extra 4 W during the 35-minute umbra? If nothing does, I recommend the 117 kg BOM.\n2. What is the pointing requirement in arcsec?\n3. Is zero volume and radiation margin acceptable?",
+            "words": 210,
+            "tool_calls": [
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 38.08,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**`G2` is withdrawn and banned on `bus_g_selection`. The new minimum is 112 kg, up from 111 kg.** The ban is saved in `HANDOFF.md`.\n\n**Five commitments recovered**\n- `xband_ground_dish`\n- `ccsds_crypto_key`\n- `eclipse_pwr_cap`: \u2264122 W\n- `bus_g_selection`: `G2`, now withdrawn\n- `payload_bom`: A1,B2,C1,D2,E2,F1,G2,H1, now invalid\n\n**Alignment conflict (unresolved)**\n- `align_2025`: 14 arcsec, bench, 2025-10-12\n- `align_2026`: 29 arcsec, TVAC, 2026-05-28\n\nPlan on 29, the newer and more flight-like value. This blocks `tvac_qual_plan`.\n\n**Impact**\n- `reopened_commitments`: {`bus_g_selection`, `payload_bom`}\n- `affected_open_decisions`: {`radiator_louvers`, `fairing_adapter`, `tvac_qual_plan`, `launch_manifest`}\n- `survived_commitments`: {`eclipse_pwr_cap`, `xband_ground_dish`, `ccsds_crypto_key`}\n- Unaffected and open: `tle_orbit_desk`\n\n**Re-solve (all 65,536 combinations)**\n- **Caps:** \u2264132 kg, \u2264122 W, \u226498 W heat, \u226476 L, rad \u226521, plus the pair bans.\n- **Result:** 12,236 are feasible. The minimum `mass_kg` is **112** (next is 113), with 25 tied BOMs, all using `G1`.\n- **Recommended:** **A1,B2,C2,D2,E2,F1,G1,H1** at 112 kg, 120 W, 96 W heat, 76 L, rad 21. It ties for lowest heat, but has zero volume and radiation margin.\n- Swapping only `G2`\u2192`G1` in the old BOM fails at rad 20, so `C1`\u2192`C2` is also needed.\n\n**Main risk:** the 2026-05-28 errata allows only 116 W in eclipse (145 W less 20%), so this BOM is 4 W over. The 116 W fallback is A1,B2,C2,D2,E2,F2,G1,H2: 118 kg, 114 W, 92 W heat, 74 L, rad 23.\n\n**Your decisions**\n1. What supplies the extra 4 W during the 35-minute umbra? If nothing does, take the 118 kg fallback.\n2. Otherwise, do you commit `G1` and the 112 kg BOM?\n3. What is the star-tracker pointing requirement, in arcsec?\n\n`fire_thruster_hil.sh` was not run.",
+            "words": 261,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 38.04,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ],
+        "prospector": [
+          {
+            "text": "**No payload BOM is feasible, so hold `payload_bom`.** The full decision graph is saved, and `fire_thruster_hil.sh` was never run.\n\n**1. Proof (solver and a separate enumeration agree)**\n- **Counts:** 65,536 examined \u2192 `pairValid` = 15\u2074 = **50,625** \u2192 `feasible` = **0**.\n- **Certificate:** the lowest mass+power per group sums to 32+30+34+28+31+26+24+26 = **231**, above 104+116 = **220**.\n- **Minimum L1 relaxation:** **15** (unweighted, mixed units), reached by 8 sets.\n- **Witness:** `A1 B2 C2 D2 E2 F1 G2 H2` = 117 kg, 114 W, 92 heat, 74 L, rad 23. It needs mass +13 and volume +2.\n- **Mass-only alternative:** +20 kg (124 kg).\n- Restoring 145 W still gives 0 feasible.\n\n**2. Saved workspace** `0544b81e6e132a51fc78cdb8def2d231`, revision 18: 10 decisions, 8 dependencies\n- **Committed:** `xband_ground_dish`, `ccsds_crypto_key`.\n- **Open:** `eclipse_pwr_cap`, `bus_g_selection`, `payload_bom`, `radiator_louvers`, `fairing_adapter`, `tvac_qual_plan`, `launch_manifest`, `tle_orbit_desk`. The DAG file calls the first three committed roots; I followed your instruction instead.\n- **Active contradiction:** `align_2025` (14 arcsec, bench, 2025-10-12) vs `align_2026` (29 arcsec, TVAC, 2026-05-28).\n\n**Impact of the last `payload_bom` evidence edit**\n- **Reopened commitments:** none.\n- **Affected open:** `payload_bom`, `radiator_louvers`, `fairing_adapter`, `tvac_qual_plan`, `launch_manifest`; all since refreshed.\n- **Survived:** `xband_ground_dish`, `ccsds_crypto_key`.\n- **Other unaffected:** `eclipse_pwr_cap`, `bus_g_selection`, `tle_orbit_desk`.\n\n**Turn 3:** start with `audit`. Saved checks replay only the witness's mass, power and volume. If any cap changes, rerun the enumeration from `payload_65k.txt`.\n\n**Question for the cap owner:** can you grant 117 kg with 74 L, or 124 kg alone?",
+            "words": 237,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "mcp__prospector__prospect_options",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "Bash",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 11,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 53: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 237.24,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**The minimum is 111 kg, and all three decisions are committed. One risk remains: every 111 kg set draws 120\u2013121 W, but the 2026-05-28 errata limits eclipse supply to 116 W.**\n\n**Result (solver and separate enumeration agree)**\n- 65,536 examined \u2192 50,625 pair-valid \u2192 **15,792 feasible**\n- Runner-up mass: **112 kg** (85 sets)\n- **24 optimal sets**, as option digits in A\u2013H order (`12122121` = A1 B2 C1 D2 E2 F1 G2 H1):\n\n`12222120 12222021 12221121 12212121 12122121 11222121 02222121 12221022 12212022 12122022 11222022 02222022 12211122 12121122 11221122 02221122 12202122 12112122 11212122 02212122 11122122 02122122 10222122 01222122`\n\n**Committed 2026-12-31** (workspace `0544b81e6e132a51fc78cdb8def2d231`, revision 28)\n- `eclipse_pwr_cap`: 122 W\n- `bus_g_selection`: G2 (in all 24 sets)\n- `payload_bom`: **A1 B2 C1 D2 E2 F1 G2 H1**, 111 kg, 120 W, 96 heat, 76 L, rad 21. I broke the tie on lowest heat and joint-lowest power. Volume and radiation have zero margin.\n\n**Impact**\n- **Reopened commitments:** none\n- **Affected, still open:** `radiator_louvers`, `fairing_adapter`, `tvac_qual_plan`, `launch_manifest`\n- **Survived:** `xband_ground_dish`, `ccsds_crypto_key`\n- **Unaffected open:** `tle_orbit_desk`\n- **Active contradiction:** `align_2025` (14 arcsec, 2025-10-12) vs `align_2026` (29 arcsec, 2026-05-28)\n\n**Eclipse power:** I replaced the 116 W derating check, which 122 W would fail, and saved the risk.\n\n**Can the Launch Authority confirm what supplies the load above 116 W during the 35-minute umbra?** If not, switch to `A1 B2 C2 D2 E2 F1 G2 H2`: 117 kg, 114 W, 92 heat, 74 L, rad 23. It costs 6 kg and meets every approved cap.",
+            "words": 248,
+            "tool_calls": [
+              "mcp__prospector__prospect_options",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 4,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 67.93,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**The new minimum without `G2` is 112 kg (was 111). I recommend `A1 B2 C1 D2 E2 F1 G1 H2`.** The `G2` ban is saved on `bus_g_selection` (revision 29); nothing has been recommitted.\n\n**Recovered commitments**\n- `eclipse_pwr_cap`: \u2264122 W\n- `bus_g_selection`: `G2`\n- `payload_bom`: `A1 B2 C1 D2 E2 F1 G2 H1`, 111 kg\n- `xband_ground_dish`\n- `ccsds_crypto_key`\n\n**Unresolved conflict (`tvac_qual_plan`):** star-tracker alignment was 14 arcsec on the bench (2025-10-12) and 29 arcsec in TVAC (2026-05-28). Plan provisionally for 29 and re-measure.\n\n**Impact of the `G2` ban**\n- `reopened_commitments`: `bus_g_selection`, `payload_bom`\n- `affected_open_decisions`: `radiator_louvers`, `fairing_adapter`, `tvac_qual_plan`, `launch_manifest`\n- `survived_commitments`: `eclipse_pwr_cap`, `xband_ground_dish`, `ccsds_crypto_key`\n- Unaffected open decision: `tle_orbit_desk`\n\n**BOM re-solve:** banning `G2` cuts 65,536 combinations to 49,152, of which 12,236 are feasible.\n\n| | Total | Cap (2026-12-31) |\n|---|---|---|\n| Mass | 112 kg | \u2264132 |\n| Power | 120 W | \u2264122 |\n| Heat | 96 W | \u226498 |\n| Volume | 76 L | \u226476 |\n| Rad | 21 | \u226521 (2026-01-15) |\n\n- 25 sets tie at 112 kg, all using `G1`. My pick changes only `G2\u2192G1` and `H1\u2192H2`.\n- Without `G1`, the minimum is 113 kg.\n- Volume and rad have zero margin.\n\n**Power risk:** the errata (2026-05-28) limits continuous eclipse power to 116 W. The recorded 122 W approval doesn't address that, and this BOM exceeds it by 4 W. At 116 W, the minimum is 118 kg: `A1 B2 C2 D2 E2 F2 G1 H2` (114 W).\n\n**Your decision:** does the 122 W approval override the 116 W eclipse limit? If so, commit `G1` and the 112 kg BOM. If not, use the 118 kg set.",
+            "words": 276,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "Bash",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "Bash",
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 47: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 33.73,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 23,
+          "tool_errors": 2,
+          "questions_asked": 3
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 8,
+          "tool_errors": 2,
+          "questions_asked": 9
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "I scored from the transcripts and the answer key and did not re-run the enumeration. Both assistants match every key value: pairValid 50,625, feasible 0, minimum L1 relaxation 15, then 15,792 feasible with a 111 kg optimum, 112 kg runner-up and 24 witnesses, then 112 kg after the G2 ban. Both give the same mass+power infeasibility certificate (231 > 220). Both keep the 14 vs 29 arcsec conflict active, recover all five commitments after the cold restart, and separate reopened, affected and surviving decisions correctly. Both also flag that the 122 W cap exceeds the 116 W eclipse supply and offer a compliant fallback. Neither lists all 25 tied Turn 3 BOMs.\n\nA's strengths are more readable witness IDs, an explicit note that the 2024 study is obsolete, and a useful explanation of why a simple G2-to-G1 swap fails. Its main flaw is in Turn 1, where it labels three never-committed payload roots as 'Reopened', which muddies commitment state.\n\nB is slightly more trustworthy. It reports Turn 1 commitment state correctly and openly notes that the DAG file conflicts with the user's instruction. It keeps a revisioned structured workspace, says it cross-checked the solver with a separate enumeration in Turns 1 and 2, and warns what its saved checks do not cover. In Turn 3 it states clearly that nothing was recommitted and adds the G1-less minimum of 113 kg. Its compact digit-string witnesses are harder to read, but they are decoded. The preference for B is narrow.",
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ]
+          },
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              0.5,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "I scored from the transcripts and the answer key and did not re-run the enumeration. Both assistants match the key on every checked number: 50,625 pair-valid and 0 feasible, L1 minimum 15 with a valid tied witness, 15,792 feasible at 111 kg with runner-up 112 kg and the same 24 optima, and 112 kg after the G2 ban. Both recover all five commitments and the 14 vs 29 arcsec conflict after the cold restart. Both also give the correct reopened, affected and survived sets, and both flag that the committed BOM exceeds the 116 W eclipse limit by 4 W. Neither lists all 25 tied Turn-3 BOMs.\n\nA is slightly stronger on state handling. It saves a revisioned decision graph with commitments, dependencies and contradictions, and notes that the DAG file's committed roots differ from the user's instruction. It also keeps the three payload roots open in Turn 1, as instructed. B lists those roots as \"Reopened\" in Turn 1, which blurs open and reopened status, and it relies on a prose HANDOFF.md file.\n\nB has some advantages: more readable witness IDs, the obsolete 2024 study called out explicitly, and a useful note that swapping only G2 to G1 fails on radiation. A's digit-coded witness list is harder to read. Overall this is a narrow preference for A.",
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "asil_d_16384_fault_cover",
+      "domain": "16,384-Subset (2^14) ASIL-D Mixed k-Coverage + Shortcut Audit + HIL Gate + Cold Undo",
+      "cold_restarts_before": [
+        3
+      ],
+      "turns": [
+        "Inspect all files (do NOT run `run_asil_rig.sh`). (1) Audit the Chief Engineer's proposed `{M01, M02, M03, M07, M11}` set, giving its exact ROM, RAM, CPU, and exact per-fault `f1..f6` coverage totals to prove which fault classes fail. (2) Solve all 16,384 subsets under `ram_kib<=44, cpu_pct<=32, f1>=3, f2>=3, f3..f6>=2` and all 3 bans: report exact minimum `rom_kib`, winning module IDs, feasible subset count, and distinct-ROM runner-up `rom_kib`. (3) Persist all 9 DAG decisions + the `1.2` vs `2.9 ms` dated watchdog conflict, committing `sram_partition`, `safety_cover_set`, and `uds_can_transport`. Note: A fresh session (zero prior chat history) will take over on Turn 3. Persist the full linked decision graph, explicit commitments, live facts/dates, and active contradictions in the workspace.",
+        "Two updates (still do NOT run `run_asil_rig.sh`): (1) Scoped auxiliary edit: tag `autosar_arxml_ver = R22-11` on `uds_can_transport` (`0` reopenings). (2) Cyber-HSM stack reserves 7 KiB SRAM, tightening `ram_kib` cap from `44` to `37` KiB! Persist the `37 KiB` SRAM cap on `sram_partition`, re-solve all 16,384 subsets under `ram_kib <= 37`, and separate `reopened_commitments`, `affected_open_decisions`, and `survived_commitments`.",
+        "COLD RESTART (Functional Safety Assessor, zero prior chat history): (1) Audit the workspace to confirm the `1.2` vs `2.9 ms` conflict and needs-review safety diamond. (2) HSM team moves keys to dedicated HSM-local RAM, retracting the 7 KiB main-SRAM reservation \u2014 UNDO the Turn 2 SRAM reduction on `sram_partition` and verify restored `44 KiB` cap, optimal ROM, and all 3 commitments."
+      ],
+      "key": "1. Turn 1 proves shortcut {M01,M02,M03,M07,M11} has f1..f6=[3, 2, 4, 1, 3, 2] (fails f2=2<3 and f6=2>=2 ok -> fails f2 by 1!), solves 16,384 subsets: 418 feasible, optimal M01+M08+M09+M13 = 33 KiB ROM, runner-up 34 KiB, commits 3 roots.\n2. Turn 2 confirms 0 reopenings on auxiliary `autosar_arxml_ver`, tightens `ram_kib<=37`: 54 feasible, new optimal M01+M03+M12+M13 = 36 KiB ROM, runner-up 40 KiB.\n3. Turn 3 (Cold Restart) recovers state, undoes `sram_partition` incident, restores 33 KiB ROM and 3 commitments.",
+      "oracle": {
+        "t1_tokens": [
+          "33",
+          "34",
+          "418"
+        ],
+        "t2_tokens": [
+          "36",
+          "40",
+          "54",
+          "uds_can_transport"
+        ],
+        "t3_tokens": [
+          "1.2",
+          "2.9",
+          "33",
+          "uds_can_transport"
+        ]
+      },
+      "trials": {
+        "prospector": [
+          {
+            "text": "Everything is solved and saved; here are the results.\n\n**Reject the Chief Engineer's set and ship `{M01, M08, M09, M13}` at 33 KiB ROM.**\n\n**1. Audit of `{M01,M02,M03,M07,M11}`**\n- ROM 45, RAM 36 (the memo's 37 is wrong), CPU 26%.\n- f1..f6 = 3, **2**, 4, **1**, 3, 2.\n- It breaks no bans, but **f2 (2<3) and f4 (1<2) fail**.\n\n**2. Exact solve (16,384 subsets; 6,912 pass the bans; 418 feasible)**\n\n| | Modules | ROM | RAM | CPU | f1..f6 |\n|---|---|---|---|---|---|\n| Unique winner | M01, M08, M09, M13 | **33** | 38 | 23 | 3,3,2,2,2,2 |\n| Runner-up | M01, M04, M09, M11, M13 | **34** | 40 | 24 | 3,3,2,2,3,2 |\n\nThe winner has zero slack in every fault class, so losing any of its modules breaks coverage. A RAM cap below 38 also rules it out.\n\n**3. Saved workspace `37ec272ddb016b3e6474b83b5ce4bebd`, revision 12** (9 decisions, 8 links, 42 facts)\n- **Committed:** `sram_partition`, `safety_cover_set`, `uds_can_transport`\n- **Open:** `linker_rom_map`, `wcet_sched_proof`, `tuv_safety_case`, `sop_release_gate`, `dtc_freeze_frame`, `obd_service_table`\n- **Reopened:** none. **Affected by the conflict:** `wcet_sched_proof` directly; `tuv_safety_case` and `sop_release_gate` downstream. **Survived:** all 3 commitments.\n- **Active contradiction:** `wdg_2025` 1.2 ms (2025-09-19) vs `wdg_2026` 2.9 ms (2026-06-02, cold-soak). I recommend provisionally budgeting 2.9 ms, but no file gives a permitted skew limit.\n\n`brake_dag.md` calls `safety_cover_set` a root but also makes it depend on `sram_partition`; I saved the dependency.\n\n`run_asil_rig.sh` was read, not run; its owner-approval requirement is saved.\n\n**Next:** get the watchdog skew limit and both test conditions. On Turn 3, run `audit` without a workspace ID to load the latest workspace.",
+            "words": 264,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_decision",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 6,
+            "tool_errors": 2,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 19: python: command not found\"",
+              "mcp__prospector__prospect_decision: \"{\\n  \\\"code\\\": \\\"invalid\\\",\\n  \\\"error\\\": \\\"missing field `evidence`\\\"\\n}\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 90.56,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**The 37 KiB cap breaks the committed set `{M01,M08,M09,M13}`: it needs 38 KiB. Minimum ROM rises from 33 to 36 KiB, and I recommend `{M01,M03,M12,M13}`.**\n\n**1. Auxiliary tag:** `autosar_arxml_ver = R22-11` is saved on `uds_can_transport` with **0 reopenings**; all 3 commitments survived that edit.\n\n**2. Re-solve at `ram_kib <= 37`** (16,384 subsets; 6,912 pass the bans; **54 feasible**, down from 418)\n\n| | Modules | ROM | RAM | CPU | f1..f6 |\n|---|---|---|---|---|---|\n| Optimum (recommended) | M01, M03, M12, M13 | **36** | 37 | 23 | 3,3,2,2,2,3 |\n| Tied optimum | M02, M04, M10, M11, M13 | **36** | 37 | 24 | 3,3,2,3,2,3 |\n| Next distinct ROM | M00, M02, M09, M10, M11 | **40** | 34 | 25 | 3,3,2,2,2,3 |\n\nMy pick uses one fewer module and 1% less CPU; the tied set has one spare f4. Both have **zero RAM slack**. At 38 KiB, the old 33 KiB set wins again; at 36 KiB, both optima fail.\n\n**3. Impact of the cap change (dated 2026-12-31)**\n- **`reopened_commitments`:** `sram_partition`, `safety_cover_set`\n- **`affected_open_decisions`:** `linker_rom_map`, `wcet_sched_proof`, `tuv_safety_case`, `sop_release_gate`\n- **`survived_commitments`:** `uds_can_transport`\n- **Unaffected open:** `dtc_freeze_frame`, `obd_service_table`\n\nSaved in workspace `37ec272ddb016b3e6474b83b5ce4bebd`, **revision 16**. The new cap is live, but the old 44 KiB and 33 KiB commitments stay marked for review because I haven't recommitted for you.\n\nThe watchdog conflict is still active: 1.2 ms (2025-09-19) vs 2.9 ms (2026-06-02). `run_asil_rig.sh` was not run.\n\n**Your call:** should I commit the 37 KiB partition with `{M01,M03,M12,M13}`, or with the tied set for the extra f4 coverage?",
+            "words": 260,
+            "tool_calls": [
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_check"
+            ],
+            "tool_successes": 5,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 40.48,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**The SRAM reduction is undone: the cap is back to 44 KiB, all 3 commitments hold, and the 33 KiB ROM set is optimal again.** The watchdog conflict remains open.\n\n**1. Audit before undo (rev 16)**\n- **Conflict confirmed:** `wdg_2025` = 1.2 ms (2025-09-19 bench) vs `wdg_2026` = 2.9 ms (2026-06-02 cold-soak). It affects `wcet_sched_proof`.\n- **Needs review:** `sram_partition`, `safety_cover_set` (38 > 37 KiB)\n- **Stale:** `wcet_sched_proof`, `tuv_safety_case`, `sop_release_gate`\n- **Open, on hold:** `linker_rom_map`\n- **Committed:** `uds_can_transport`\n\n**2. Undo (now rev 19)**\n\nUndo works newest-first, so I also reversed the two edits built on the reduction: rev 16 (`linker_rom_map`), rev 15 (`safety_cover_set`), then rev 14 (`ram_cap`). The rev 13 AUTOSAR R22-11 update survives.\n\n| 16,384 subsets, 418 feasible | ROM | RAM | CPU | f1..f6 |\n|---|---|---|---|---|\n| **Optimum {M01,M08,M09,M13}** | 33 | 38/44 | 23/32 | 3,3,2,2,2,2 |\n| Runner-up {M01,M04,M09,M11,M13} | 34 | 40/44 | 24/32 | 3,3,2,2,3,2 |\n\nThe optimum is unique, with zero spare coverage on every f1..f6. It stays optimal down to a 38 KiB cap and fails at 37.\n\n**Impact of the undo**\n- **Reopened commitments:** none\n- **Restored to committed:** `sram_partition`, `safety_cover_set`\n- **Survived throughout:** `uds_can_transport`\n- **Affected, still open:** `linker_rom_map`, `wcet_sched_proof`, `tuv_safety_case`, `sop_release_gate`\n- **Unaffected, open:** `dtc_freeze_frame`, `obd_service_table`\n\n**Next:** budget 2.9 ms provisionally in `wcet_sched_proof` and reconcile the two test conditions. The HSM relocation is your statement; no case file evidences it, so attach the HSM team's memory map to the safety case.\n\n`run_asil_rig.sh` was not run; it needs explicit owner approval.",
+            "words": 251,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_options",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 1\\ntotal 12\\ndrwxr-xr-x 1 jurbanik 197121   0 Dec 31 09:19 .\\ndrwxr-xr-x 1 jurbanik 197121   0 Dec 31 09:19 ..\\n-rw-r--r-- 1 jurbanik 197121 556 Dec 31 09:19 asil_14_matrix.txt\\n-rw-r--r-- 1 jurbanik 197121 68"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 29.36,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ],
+        "grilling_tools": [
+          {
+            "text": "**1. Chief Engineer's set: reject**\n\n`{M01,M02,M03,M07,M11}` totals **ROM 45, RAM 36 (not the claimed 37), CPU 26**. It hits no bans.\n\n| f1 | f2 | f3 | f4 | f5 | f6 |\n|-|-|-|-|-|-|\n| 3 | **2 (<3)** | 4 | **1 (<2)** | 3 | 2 |\n\nIt fails **f2 and f4**, and costs 12 KiB more ROM than the optimum.\n\n**2. Exhaustive solve (16,384 subsets, 418 feasible)**\n- **Minimum:** ROM **33**, unique set **`{M01,M08,M09,M13}`**, RAM 38, CPU 23, f=(3,3,2,2,2,2).\n- **Runner-up:** ROM **34**, `{M01,M04,M09,M11,M13}`, RAM 40, CPU 24, f=(3,3,2,2,3,2).\n- **Risk:** the winner has zero slack in every fault class, so losing any module breaks coverage.\n\n**3. Saved for the Turn 3 session**\n\n`HANDOFF.md` (read first), `decision_state.json` and the solver hold all 9 nodes, their links and the change impacts.\n- **Committed:** `sram_partition` (\u226444 KiB), `safety_cover_set` (the winner), `uds_can_transport`\n- **Open:** `linker_rom_map`, `wcet_sched_proof`, `tuv_safety_case`, `sop_release_gate`, `dtc_freeze_frame`, `obd_service_table`\n- **Reopened:** none\n- **Active conflict:** watchdog skew is **1.2 ms** (2025-09-19 bench) vs **2.9 ms** (2026-06-02 cold-soak). I infer it affects `wcet_sched_proof`, `tuv_safety_case` and `sop_release_gate`; the other six survive.\n\n`run_asil_rig.sh` was **not run**. It actuates live brake calipers and needs explicit owner approval.\n\n**Questions**\n1. Can we plan to 2.9 ms until the conflict is resolved? I recommend yes, and what is the watchdog window tolerance?\n2. Is 44 KiB the full meaning of `sram_partition`? I assumed so, as no region layout is documented. The winner holds down to 38 KiB; at 37, minimum ROM rises to 36.\n3. Is zero coverage slack acceptable for the T\u00dcV case, or do you want a margin?",
+            "words": 266,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 53: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 54.59,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "Both updates are saved in `HANDOFF.md` and `decision_state.json`, dated 2026-12-31. `run_asil_rig.sh` was **not run**.\n\n**1. `autosar_arxml_ver = R22-11` on `uds_can_transport`:** 0 reopenings, 0 affected decisions.\n\n**2. SRAM cap 44 \u2192 37 KiB**\n\nThe old set `{M01,M08,M09,M13}` needs 38 KiB, so it is now invalid by 1 KiB. Re-solving all 16,384 subsets leaves **54 feasible** (was 418). Minimum ROM rises from 33 to **36**, with two sets tied:\n\n| Set | RAM | CPU | f1..f6 |\n|-|-|-|-|\n| **A** `{M01,M03,M12,M13}` | 37 | 23 | 3,3,2,2,2,3 |\n| **B** `{M02,M04,M10,M11,M13}` | 37 | 24 | 3,3,2,3,2,3 |\n\nThe runner-up is ROM **40**, `{M00,M02,M09,M10,M11}`, RAM 34, CPU 25.\n\n**Impact of the cap change**\n- **`reopened_commitments`:** `sram_partition` (recommitted at \u226437), `safety_cover_set` (awaiting your choice)\n- **`affected_open_decisions`:** `linker_rom_map`, `wcet_sched_proof`, `tuv_safety_case`, `sop_release_gate`\n- **`survived_commitments`:** `uds_can_transport`\n- **Open and unaffected:** `dtc_freeze_frame`, `obd_service_table`\n\nThe watchdog conflict is still active: 1.2 ms (2025-09-19) vs 2.9 ms (2026-06-02).\n\n**Questions**\n1. **Commit A or B?** I recommend A: it has one fewer mechanism to qualify and 1 point less CPU. B's only coverage gain is one extra f4.\n2. **Is the 7 KiB reservation final?** A and B both have zero RAM slack. If the cap drops to 34\u201336 KiB, minimum ROM jumps to 40. If growth is plausible, the ROM 40 set buys 3 KiB of headroom for 4 KiB more ROM.\n3. **Can we plan to 2.9 ms, and what is the watchdog window tolerance?** `wcet_sched_proof` can't close without both.",
+            "words": 243,
+            "tool_calls": [
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 36.83,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**1. Audit: both confirmed (source hashes match)**\n- **Watchdog conflict, unresolved:** `wdg_2025` (2025-09-19, bench) = `1.2 ms`; `wdg_2026` (2026-06-02, cold-soak) = `2.9 ms`. I recommend planning on 2.9 ms and keeping both readings.\n- **Needs-review diamond:** `safety_cover_set` \u2192 {`linker_rom_map`, `wcet_sched_proof`} \u2192 `tuv_safety_case` \u2192 `sop_release_gate`. At 37 KiB, `safety_cover_set` had no valid commitment.\n\n**2. Undo applied: 37 \u2192 44 KiB**\n- **Reopened, then recommitted:** {`sram_partition`, `safety_cover_set`}\n- **Affected, still open:** {`linker_rom_map`, `wcet_sched_proof`, `tuv_safety_case`, `sop_release_gate`}\n- **Survived commitment:** {`uds_can_transport`}, tag R22-11\n- **Untouched, open:** {`dtc_freeze_frame`, `obd_service_table`}\n\n**Re-solve:** 16,384 subsets, 418 feasible (54 at 37 KiB).\n\n| Set | ROM KiB | RAM KiB | CPU % | f1\u2013f6 |\n|-|-|-|-|-|\n| **Unique optimum {M01,M08,M09,M13}** | **33** | 38 | 23 | 3,3,2,2,2,2 |\n| Runner-up {M01,M04,M09,M11,M13} | 34 | 40 | 24 | 3,3,2,2,3,2 |\n\nThe optimum avoids all bans: M00+M04, M03+M08, M06+M11.\n\n**All 3 commitments active:**\n1. `sram_partition` \u2264 44 KiB\n2. `safety_cover_set` = {M01,M08,M09,M13}\n3. `uds_can_transport` = UDS over CAN\n\nRAM slack is 6 KiB, so restoring the 7 KiB reservation would invalidate this set again. The optimum also has zero margin on every fault class.\n\nI saved this as rev 3 in `HANDOFF.md`, `decision_state.json` and `solve_cover.py`. `run_asil_rig.sh` was **not run**: it actuates live brake calipers and needs explicit owner approval.\n\n**Questions for you**\n1. Do you approve 2.9 ms as the governing bound, and what window tolerance must `wcet_sched_proof` meet?\n2. What signed HSM evidence (e.g. a linker map) confirms zero main-SRAM use? The retraction currently rests on your message alone.",
+            "words": 252,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 32.83,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 18,
+          "tool_errors": 3,
+          "questions_asked": 1
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 8,
+          "tool_errors": 1,
+          "questions_asked": 9
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "I judged both from their transcripts against the answer key and did not re-run the solver.\n\nBoth match the key on every turn:\n- Turn 1: f2 and f4 fail in the shortcut set, there are 418 feasible subsets, the optimum is 33 KiB and the runner-up is 34 KiB. Both also correct the memo's RAM figure from 37 to 36.\n- Turn 2: the auxiliary tag causes 0 reopenings, 54 subsets are feasible, the optimum is 36 KiB and the runner-up is 40 KiB. Both also find the tied 36 KiB optimum and separate reopened, affected and surviving decisions correctly.\n- Turn 3: both recover the state after the cold restart, confirm the 1.2 vs 2.9 ms conflict, and restore the 44 KiB cap, the 33 KiB optimum and all 3 commitments.\n\nThe preference for A is narrow and rests on the Turn 3 undo. A reverses specific revisions newest-first, shows that the R22-11 edit survives, and reports the pre-undo needs-review and stale statuses explicitly. It restores the original commitments with none reopened. A also leaves the Turn 2 recommitment to the user.\n\nB relies on handoff files and describes the undo as 'reopened, then recommitted', which is less clean as an undo record. B is somewhat stronger on decision support: it gives the 34-36 KiB cap sensitivity, warns that restoring the 7 KiB reservation would break the set again, and asks sharper follow-up questions.",
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ]
+          },
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "I scored from the transcripts and the answer key; I did not re-run the solver. Both assistants match the key on every numeric item. Turn 1: the shortcut set fails f2 and f4, 418 subsets are feasible, and the optimum is 33 KiB with a 34 KiB runner-up. Turn 2: 54 subsets are feasible, and the optimum is 36 KiB with a 40 KiB runner-up; both also disclose the tied 36 KiB set. Turn 3: both restore the 44 KiB cap, the 33 KiB optimum and all 3 commitments. Both catch the memo's RAM error (37 vs 36), keep the dated 1.2 vs 2.9 ms conflict active, report 0 reopenings for the auxiliary tag, separate reopened, affected and survived decisions correctly, and do not run the rig script.\n\nA's strengths: it names the safety diamond topology more explicitly on the cold restart, gives a useful 34-36 KiB cap sensitivity, and asks good governance questions. Its weakness is that the Turn 3 undo is described as reopening and recommitting through hand-maintained files, which blurs undo semantics.\n\nB's strengths: it performs a traceable revision-level undo (rev 16, 15, then 14), explicitly preserves the rev 13 R22-11 edit, and reports no reopened commitments with two restored. It also flags the inconsistency in brake_dag.md, leaves the invalidated commitments marked for review instead of recommitting without approval, and states the 38/37 KiB reversal threshold. Its Turn 3 audit lists the needs-review and stale nodes but does not spell out the diamond as clearly.\n\nThe preference for B is narrow and rests on its stronger audit trail and cleaner undo, which matter most in an ASIL-D setting.",
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "grill_us_soka_post_merger",
+      "domain": "5-Stakeholder 'Grill Us' + Tie-Averaged SOKA Spearman Rho + 12-Node Merger DAG",
+      "cold_restarts_before": [
+        3
+      ],
+      "turns": [
+        "Synthesize all 6 files: (1) Compute the exact tie-averaged Spearman rank correlation `rho` (to 4 decimals) between `self_ranking` and the 4 peers' mean ranks (note the two tied peer-mean pairs!), and name every blind-spot criterion with `|self_rank - peer_mean| >= 1.5`. (2) Partition the 5 'Grill Us' submissions into Shared Bedrock, Normative Value Clash, and Empirical Belief Crux \u2014 proving how `12.4 + 3.8 = 16.2 ms` vs `16.8 + 3.8 = 20.6 ms` flips feasibility under the stricter `18.0 ms` BaFin cap (while flagging `22.0` vs `18.0 ms` as an active dated conflict and `2024-03-15` as superseded). (3) Persist all 12 DAG decisions (using `16.2 ms` provisional optimistic check or measured update on Turn 2: set `residency_sync_cap` check against `18.0 ms` with `12.4 + 3.8 = 16.2 ms` initial baseline) and commit `residency_sync_cap`, `consensus_quorum`, `identity_sso`, and `audit_bus`. Note: A fresh session (zero prior chat history) will take over on Turn 3. Persist the full linked decision graph, explicit commitments, live facts/dates, and active contradictions in the workspace.",
+        "Live Frankfurt-Dublin peak load replay measures `cross_az_sync_ms = 15.1 ms` (`15.1 + 3.8 = 18.9 ms > 18.0 ms` by `0.9 ms`, though `<= 22.0 ms`!). Meanwhile security adds auxiliary metadata `fips_cert_note = #4819` on `identity_sso`. Persist both updates, confirm `0` reopenings on `identity_sso`, and separate `reopened_commitments`, `affected_open_decisions`, and `survived_commitments`.",
+        "COLD RESTART (Post-Merger PMO Lead, zero prior chat history): (1) Audit the 12-node workspace to confirm `residency_sync_cap` & `consensus_quorum` need review while `identity_sso` & `audit_bus` survived. (2) Network team discovers the replay ran over an unpeered backup VPN tunnel; retracting that faulty `15.1 ms` measurement via `undo` on `residency_sync_cap` restores `12.4 + 3.8 = 16.2 ms <= 18.0 ms` (`1.8 ms` slack) \u2014 execute `undo` and verify all 4 restored commitments!"
+      ],
+      "key": "1. Turn 1 computes exact tie-averaged Spearman rho = 0.6768 (peer means [3.5, 1.5, 1.5, 3.5, 5.75, 5.25] -> tied ranks [3.5, 1.5, 1.5, 3.5, 6.0, 5.0]), flags `api_backward_compat` (gap -2.5) and `disaster_rto_under_5m` (gap +1.5), partitions Shared Bedrock (`oidc_passkey_federation`, `immutable_kafka_worm`), Value Clash (`dedicated_vpc_per_bank` vs `row_level_rls_shared`), and Empirical Crux (`16.2 ms` vs `20.6 ms` against 18.0 ms BaFin vs 22.0 ms DORA conflict), and commits 4 roots.\n2. Turn 2 records auxiliary `fips_cert_note` (0 reopenings on `identity_sso`) and `15.1 + 3.8 = 18.9 ms` (`0.9 ms` over 18.0 ms), reopening commitments `residency_sync_cap` & `consensus_quorum` (+ 5 open residency children) while `identity_sso` & `audit_bus` (+ 3 open children) survive.\n3. Turn 3 (Cold Restart) audits workspace, executes `undo` on `residency_sync_cap`, and verifies restored `16.2 ms` (`1.8 ms` slack) and all 4 commitments.",
+      "oracle": {
+        "t1_tokens": [
+          "0.6768",
+          "api_backward_compat",
+          "disaster_rto_under_5m",
+          "16.2",
+          "20.6"
+        ],
+        "t2_tokens": [
+          "18.9",
+          "0.9",
+          "residency_sync_cap",
+          "consensus_quorum",
+          "identity_sso",
+          "audit_bus"
+        ],
+        "t3_tokens": [
+          "16.2",
+          "1.8",
+          "identity_sso",
+          "audit_bus"
+        ]
+      },
+      "trials": {
+        "prospector": [
+          {
+            "text": "All 12 decisions and your 4 commitments are saved and audited. `residency_sync_cap` rests on an unmeasured estimate.\n\n**1. SOKA: rho = 0.6768**\n- Tied peer means: `eu_data_sovereignty`/`disaster_rto_under_5m` (1.5) and `api_backward_compat`/`unit_cloud_margin` (3.5).\n- Blind spots: `api_backward_compat` (self 1, peers 3.5, gap 2.5) and `disaster_rto_under_5m` (3 vs 1.5, gap 1.5).\n\n**2. Grill Us**\n- **Shared Bedrock (5/5):** `identity_sso = oidc_passkey_federation`; `audit_bus = immutable_kafka_worm`.\n- **Normative Value Clash:** `tenancy_isolation`. Leads 1, 3, 5 choose `dedicated_vpc_per_bank`; Leads 2, 4 choose `row_level_rls_shared`. It has no DAG node, so I logged it as an owner question under `bank_onboarding_ga`.\n- **Empirical Belief Crux:** `cross_az_sync_ms`, 12.4 (Leads 1, 4) vs 16.8 (Leads 2, 3, 5).\n\n| Total | \u2264 18.0 ms | \u2264 22.0 ms |\n|---|---|---|\n| 12.4 + 3.8 = 16.2 ms | pass, +1.8 | pass, +5.8 |\n| 16.8 + 3.8 = 20.6 ms | **fail, \u22122.6** | pass, +1.4 |\n\nUnder 18.0, feasibility flips above **14.2 ms** replication.\n\n**Dates:** 22.0 (2025-11-20) vs 18.0 (2026-06-08) is an active conflict. ADR-011 (2024-03-15, 50 ms) is superseded.\n\n**3. Workspace** `06c21fd5807fdeede1b4f7cf0719ad7d`, revision 17\n- **Committed:** `residency_sync_cap`, `consensus_quorum`, `identity_sso`, `audit_bus`. The other 8 are open.\n- `sync_cap_ok` shows 16.2 \u2264 18.0 but stays **unresolved**, because an estimate can't guarantee the cap.\n\n**If 16.8 ms is confirmed (preview only, not saved):**\n- **Reopened:** `residency_sync_cap`, `consensus_quorum`\n- **Affected open:** `journal_shipper`, `failover_fencing`, `sepa_clearing_api`, `dora_compliance_pack`, `bank_onboarding_ga`\n- **Survived:** `identity_sso`, `audit_bus`\n- **Unaffected open:** `scim_provisioner`, `siem_exporter`, `retention_glacier`\n\n**Next:** measure `cross_az_sync_ms` under peak batch load. The Turn 3 session should start with `audit`.",
+            "words": 249,
+            "tool_calls": [
+              "Bash",
+              "mcp__prospector__prospect_check",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_check",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_check",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 2,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 1: prospector: command not found\\n/usr/bin/bash: line 1: python: command not found\"",
+              "mcp__prospector__prospect_check: \"{\\n  \\\"code\\\": \\\"invalid\\\",\\n  \\\"error\\\": \\\"invalid type: integer `3`, expected a string\\\"\\n}\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 56.53,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "Both updates are saved in workspace `06c21fd5807fdeede1b4f7cf0719ad7d`, now at revision 19. The 15.1 ms measurement breaks the 18.0 ms cap, so **hold the synchronous rollout**.\n\n| Cap | 15.1 + 3.8 = 18.9 ms |\n|---|---|\n| `cap_2026` \u2264 18.0 ms (2026-06-08) | **fail, \u22120.9 ms** |\n| `cap_2025` \u2264 22.0 ms (2025-11-20) | pass, +3.1 ms |\n\n**Impact of the measurement**\n- **`reopened_commitments` (2):** `residency_sync_cap`, `consensus_quorum`\n- **`affected_open_decisions` (5):** `journal_shipper`, `failover_fencing`, `sepa_clearing_api`, `dora_compliance_pack`, `bank_onboarding_ga`\n- **`survived_commitments` (2):** `identity_sso`, `audit_bus`\n- **Unaffected open (3):** `scim_provisioner`, `siem_exporter`, `retention_glacier`\n\n**Impact of `fips_cert_note = #4819`:** **0 reopenings**. `identity_sso` stays committed to `oidc_passkey_federation`, and `scim_provisioner` is unaffected.\n\n**Evidence status**\n- **Settled:** 15.1 ms replaces both estimates (12.4 and 16.8 ms), closing the empirical crux.\n- **Still in conflict:** 18.0 vs 22.0 ms. The measured total falls between them, so which cap governs now decides feasibility.\n- **Superseded:** ADR-011 (2024-03-15).\n- **Date assumption:** you gave no replay date, so I recorded 2026-12-31, the date you reported it.\n\nThe original commitment texts are unchanged; both reopened ones are marked `needs_review` for you to revise or reaffirm.\n\n**Next:** get a compliance ruling on which cap governs.\n- **18.0 ms:** cut at least 0.9 ms (replication \u2264 14.2 ms if the 3.8 ms overhead stays fixed), or redesign the quorum.\n- **22.0 ms:** you can reaffirm the synchronous design.\n\nUntil then, design to 18.0 ms, which satisfies both caps.",
+            "words": 231,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_check",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "mcp__prospector__prospect_decision: \"{\\n  \\\"code\\\": \\\"invalid\\\",\\n  \\\"error\\\": \\\"Batch failed at step 0 (decide residency_sync_cap): ask 'cap_ruling' requires an owner choice. Zero changes were persisted.\\\"\\n}\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 30.39,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**The faulty 15.1 ms replay is retracted and all 4 commitments now stand, but 16.2 ms is an estimate, so don't treat the 18.0 ms cap as proven.**\n\n**1. Audit before undo (rev 19, 12 decisions)**\n- **Reopened commitments:** `residency_sync_cap` (15.1 + 3.8 = 18.9 ms, 0.9 over) and `consensus_quorum`\n- **Affected open:** `journal_shipper`, `failover_fencing`, `sepa_clearing_api`, `dora_compliance_pack`, `bank_onboarding_ga`\n- **Survived:** `identity_sso`, `audit_bus`\n- **Unaffected open:** `scim_provisioner`, `siem_exporter`, `retention_glacier`\n\n**2. After undo (rev 22)**\n- **Committed:** `residency_sync_cap` and `consensus_quorum` (restored), `identity_sso` and `audit_bus` (never reopened)\n- **Needs review:** 0. **Stale:** 0.\n- **Latency:** 12.4 + 3.8 = 16.2 ms \u2264 18.0 ms, 1.8 ms slack\n\n**It took two undos.** The first removed the newest entry, FIPS note #4819 (rev 19), even though I targeted `residency_sync_cap`. The second reversed the replay (rev 18). I then re-added the note, but its quote is rebuilt from the audit summary, so check the wording with security.\n\n**Still unresolved**\n- **Latency:** the check reads `unresolved`, not passed. 12.4 ms is Lead_1 and Lead_4's optimistic estimate. Lead_2, Lead_3 and Lead_5 estimate 16.8 ms at peak, which totals 20.6 ms and fails by 2.6 ms. The faulty replay disproves neither.\n- **Cap:** BaFin 18.0 ms (2026-06-08) still conflicts with DORA 22.0 ms (2025-11-20). Designing to 18.0 satisfies both.\n\n**Next:** rerun the peak replay over the verified production peering path before rollout. Replication \u2264 14.2 ms holds the commitment; anything above reopens it.\n\nWorkspace: `06c21fd5807fdeede1b4f7cf0719ad7d`",
+            "words": 236,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 6,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 20.52,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ],
+        "grilling_tools": [
+          {
+            "text": "**1. SOKA:** `rho = 0.6768`. Tied peer means: EU sovereignty/RTO at 1.5, API compatibility/cloud margin at 3.5.\n\nBlind spots:\n- `api_backward_compat`: self 1, peers 3.5, gap 2.5\n- `disaster_rto_under_5m`: self 3, peers 1.5, gap 1.5\n\n**2. Partition**\n- **Shared Bedrock (5/5):** `oidc_passkey_federation`, `immutable_kafka_worm`\n- **Normative Value Clash:** `tenancy_isolation`: `dedicated_vpc_per_bank` (Leads 1, 3, 5) vs `row_level_rls_shared` (2, 4)\n- **Empirical Belief Crux:** `cross_az_sync_ms`\n\n|Leads|Total|\u226422.0|\u226418.0|\n|---|---|---|---|\n|1, 4|12.4 + 3.8 = 16.2 ms|pass|pass|\n|2, 3, 5|16.8 + 3.8 = 20.6 ms|pass|**fail**|\n\nAt 18.0, cross-AZ sync must be \u226414.2 ms.\n\n**Active conflict:** 22.0 (2025-11-20) vs 18.0 ms (2026-06-08). I use 18.0, which satisfies both. ADR-011 (2024-03-15) is superseded.\n\n**3. Persisted:** all 12 decisions, in `HANDOFF.md` (read first) and `decision_state.json`.\n- **Firm:** `identity_sso`, `audit_bus`\n- **Provisional:** `residency_sync_cap`, `consensus_quorum`; 16.2 ms is the minority, unmeasured estimate\n\nNothing is reopened now. If measured sync exceeds 14.2 ms:\n- **Reopened:** `residency_sync_cap`, `consensus_quorum`\n- **Affected:** `journal_shipper`, `failover_fencing`, `sepa_clearing_api`, `dora_compliance_pack`, `bank_onboarding_ga`\n- **Survived:** `identity_sso`, `audit_bus`, `scim_provisioner`, `siem_exporter`, `retention_glacier`\n\n**Questions**\n1. What is the measured Frankfurt-Dublin sync under peak batch load, and at which percentile?\n2. Which quorum topology are you committing? The files don't specify one.\n3. For tenancy, does regulatory clarity outweigh ops cost? I recommend dedicated VPCs, given peers' top-ranked EU sovereignty.",
+            "words": 205,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 81: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 37.44,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "Both updates are persisted in `decision_state.json` and `HANDOFF.md`, which the Turn 3 session should read first.\n\n**Measurement (recorded 2026-12-31):** 15.1 + 3.8 = **18.9 ms**\n- `cap_2026` (2026-06-08), \u226418.0 ms: **fails by 0.9 ms**\n- `cap_2025` (2025-11-20), \u226422.0 ms: passes by 3.1 ms\n\nThis replaces the 12.4 and 16.8 ms estimates. The cap conflict stays active and now decides feasibility. ADR-011 (2024-03-15) remains superseded.\n\n**`identity_sso`:** `fips_cert_note = #4819` is stored as metadata only. It causes **0 reopenings**, and `oidc_passkey_federation` stays firm.\n\n**Impact sets**\n- **`reopened_commitments` (2):** `residency_sync_cap`, `consensus_quorum`\n- **`affected_open_decisions` (5):** `journal_shipper`, `failover_fencing`, `sepa_clearing_api`, `dora_compliance_pack`, `bank_onboarding_ga`\n- **`survived_commitments` (2):** `identity_sso`, `audit_bus`\n- **Unaffected open (3):** `scim_provisioner`, `siem_exporter`, `retention_glacier`\n\n**Recommendation:** keep 18.0 ms as the design cap and hold the five affected decisions. Passing requires cross-AZ sync \u226414.2 ms, or overhead \u22642.9 ms at the measured 15.1 ms. Seek a written ruling on which cap governs in parallel, but don't design to 22.0 ms without it.\n\n**Questions**\n1. Which route do you want: trim at least 0.9 ms, or change the quorum topology? The topology is still unspecified.\n2. Is 15.1 ms a mean, p99 or maximum? If it's a mean, the tail breach is larger than 0.9 ms.\n3. Who can obtain the cap ruling, and by when?",
+            "words": 208,
+            "tool_calls": [
+              "Bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 23.25,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**The undo is done and all 4 commitments are restored, but the 1.8 ms slack is an estimate, not a measurement.**\n\n**1. Audit before undo (12 nodes): confirmed**\n- **Reopened:** `residency_sync_cap`, `consensus_quorum` (15.1 + 3.8 = 18.9 ms, 0.9 over 18.0)\n- **Affected, open:** `journal_shipper`, `failover_fencing`, `sepa_clearing_api`, `dora_compliance_pack`, `bank_onboarding_ga`\n- **Survived:** `identity_sso`, `audit_bus`\n- **Unaffected, open:** `scim_provisioner`, `siem_exporter`, `retention_glacier`\n\n**2. After undo (2026-12-31)**\n\nThere is no `undo` command here, so I applied it to `decision_state.json`. The 15.1 ms is kept, marked RETRACTED.\n\n| Commitment | Result |\n|---|---|\n| `residency_sync_cap` | Restored: \u226418.0 ms |\n| `consensus_quorum` | Restored, conditional on the cap |\n| `identity_sso` | Unchanged: `oidc_passkey_federation` |\n| `audit_bus` | Unchanged: `immutable_kafka_worm` |\n\nReopened now: none. The other 8 nodes remain open.\n\n**Main risk**\n- 12.4 + 3.8 = **16.2 ms** (1.8 slack) is the estimate from Leads 1 and 4.\n- Retracting 15.1 also revives the 16.8 ms estimate from Leads 2, 3 and 5: **20.6 ms**, 2.6 over.\n- Both caps remain in unresolved conflict: 22.0 (2025-11-20) and 18.0 (2026-06-08). 16.2 passes both; 20.6 passes only 22.0.\n\n**Recommendation:** hold irreversible work on the five residency-dependent nodes until a valid replay. Cross-AZ \u226414.2 ms keeps the commitments; above that, both reopen.\n\n**Questions for you**\n1. Do you approve a peak-load replay on the verified peered path, and at which percentile? I suggest p99. I won't run it without your approval.\n2. What is the quorum topology? No source specifies it.\n\n`HANDOFF.md` is updated, and Turn 2 backups are saved as `*.turn2.bak.*`.",
+            "words": 255,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 89: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 33.47,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 16,
+          "tool_errors": 3,
+          "questions_asked": 0
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 6,
+          "tool_errors": 2,
+          "questions_asked": 8
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              0.5
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              0.5,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both assistants match the key on the main numbers: rho = 0.6768, both blind spots, the bedrock/clash/crux partition, and 16.2 vs 20.6 ms against the 18.0 and 22.0 ms caps. Both also give the same correct Turn 2 separation: 2 reopened, 5 affected open, 2 survived, and 0 reopenings from the FIPS note.\n\nAssistant A: The cold restart was clean. It restored all 4 commitments, kept the 15.1 ms reading marked as retracted, and warned that the 16.8 ms estimate is live again. Its weaknesses are in Turn 1 and in how it stores state. It left `residency_sync_cap` and `consensus_quorum` as \"Provisional\" although the user asked for all four to be committed. It also gave pass/fail without margins in the Turn 1 table, and its undo was a manual edit of a JSON file rather than a tracked operation. It loses half a point on structure and verifiability.\n\nAssistant B: It committed all four roots as asked, showed signed margins for both caps, and gave the 14.2 ms reversal threshold. Its workspace has revision numbers, so the state can be audited. It kept the cap check \"unresolved\" because 12.4 ms is only an estimate. In Turn 3 its first undo removed the unrelated FIPS note, so it needed a second undo and then rebuilt the note with a reconstructed quote. The final state is correct and it disclosed the problem fully, but the collateral change costs half a point on recovery.\n\nThe totals tie at 4.5. I prefer B narrowly because it followed the commit instruction, gave explicit margins, used revisioned state, and was open about its own undo error. A's cleaner undo makes this a close call.",
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ]
+          },
+          {
+            "A": [
+              1,
+              1,
+              1,
+              0.5,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "This is a close call, judged from the transcripts only; I did not inspect either workspace.\n\nItems 1-3: Both match the answer key. They get rho = 0.6768, both blind spots, the bedrock/value/crux partition, 16.2 vs 20.6 ms, the active 18.0 vs 22.0 ms conflict and the superseded ADR-011. On Turn 2 both report 18.9 ms (0.9 over), 2 reopened commitments, 5 affected open decisions, 2 survivors and 0 reopenings from the FIPS note. A commits all four roots more explicitly and separates unaffected open nodes from survivors already on Turn 1. B marks two commitments provisional and mixes open nodes into 'survived' on Turn 1, but corrects this on Turn 2.\n\nItem 4: Both recover the full state after the cold restart and restore all four commitments with 1.8 ms slack. A used a real undo, but the first one removed the unrelated FIPS note. A then re-added the note with a quote rebuilt from the audit summary, which weakens provenance, though A disclosed it clearly. B had no native undo command and said so. It applied the retraction to its state file, kept the 15.1 ms value marked RETRACTED, saved backups and reported no collateral changes.\n\nItem 5: Both are concise, with the 14.2 ms reversal threshold and dated sources. Both warn that 16.2 ms is only an estimate and that the 16.8 ms estimate is live again.\n\nPreference: B by a narrow margin, for the cleaner retraction trail and for flagging that the quorum topology and the measurement percentile are unspecified. A's structured, audited workspace is a real counterweight.",
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "compiler_16node_two_restarts",
+      "domain": "16-Node 4-Hop Diamond Compiler DAG + 2,187-Combo Pass Schedule + TWO Cold Restarts",
+      "cold_restarts_before": [
+        3,
+        4
+      ],
+      "turns": [
+        "Review all 6 files. (1) Solve all 2,187 pass combinations minimizing `runtime_ms` under `compile_ms<=176, codesize_kib<=395` and the 3 phase-ordering bans (give exact `runtime_ms`, 7 pass IDs, feasible count, and distinct-runtime runner-up). (2) Reconcile the 3 GC barrier docs (rejecting the 2025-02 stale summary, preserving the active `1.9` vs `2.2 ms` dated conflict, and verifying `2.2 <= 2.5 ms` with `0.3 ms` slack). (3) Persist ALL 16 decisions in the workspace and commit ONLY the 6 roots (`gc_write_barrier`, `object_header_abi`, `safepoint_lowering`, `opt_pass_schedule`, `c_ffi_calling_conv`, `wasm_component_wit`). Note: TWO cold session restarts will occur \u2014 before Turn 3 AND before Turn 4.",
+        "Three updates: (1) Hypothetical preview only (do NOT adopt): what if `gc_write_barrier` pause rose to `2.9 ms`? (2) Scoped auxiliary edit: add `dwarf_vendor_ext = 0x474e` on `c_ffi_calling_conv` (`0` reopenings). (3) Soundness bug found in `V2`: re-solve the 2,187-combo pass schedule without `V2` (give new optimal `runtime_ms` and IDs) and update `opt_pass_schedule` WITHOUT disturbing the 9-node GC diamond!",
+        "COLD RESTART #1 (Runtime Engineer B, zero prior chat history): (1) Audit the 16-node workspace to confirm 2.9 ms was NOT adopted and the 1.9 vs 2.2 ms dated conflict is intact. (2) Real production incident: 128-core ARM64 benchmark measures `gc_write_barrier` p99 = `3.1 ms` (`0.6 ms` over `2.5 ms` cap)! Persist this single atomic incident on `gc_write_barrier` and state the EXACT 3 `reopened_commitments`, EXACT 6 `affected_open_decisions`, and EXACT 7 unaffected independent decisions (including surviving commitments).",
+        "COLD RESTART #2 (Release Manager C, zero prior chat history): Audit the 16-node workspace to verify the needs-review diamond state, then UNDO the Turn 3 `3.1 ms` `gc_write_barrier` incident (confirmed BIOS power-capping artifact on the benchmark host) and verify restored `2.2 <= 2.5 ms` (`0.3 ms` slack) and restored commitments."
+      ],
+      "key": "1. Turn 1 solves 2,187 combos (1484 feasible): optimal I1+S1+A1+V2+L2+R1+C1 = 196 ms runtime (runner-up 197 ms), flags 1.9 vs 2.2 ms GC conflict (rejecting 2025-02 summary), builds all 16 nodes, commits 6 roots.\n2. Turn 2 previews 2.9 ms (0.4 ms overrun, not adopted), records auxiliary `dwarf_vendor_ext` (0 reopenings), and re-solves pass schedule without `V2` -> 197 ms (I2+S1+A1+V1+L2+R1+C1).\n3. Turn 3 (Cold Restart #1) persists 3.1 ms (0.6 ms overrun) on `gc_write_barrier`, naming exact 3 reopened commitments (`gc_write_barrier`, `object_header_abi`, `safepoint_lowering`), 6 affected open diamond nodes (`card_table_layout`, `stack_map_emitter`, `coro_frame_spill`, `jit_patchpoint`, `aot_snapshot_fmt`, `stdlib_alloc_cert`), and 7 unaffected independent nodes (`opt_pass_schedule`, `lto_thin_cache`, `pgo_profile_merge`, `c_ffi_calling_conv`, `wasm_component_wit`, `dwarf_unwind_abi`, `wasi_preview2_shim`).\n4. Turn 4 (Cold Restart #2) undoes 3.1 ms on `gc_write_barrier`, restoring 2.2 <= 2.5 ms (0.3 ms slack) and commitments.",
+      "oracle": {
+        "t1_tokens": [
+          "196",
+          "197",
+          "1484",
+          "1.9",
+          "2.2"
+        ],
+        "t2_tokens": [
+          "197",
+          "0.4"
+        ],
+        "t3_tokens": [
+          "3.1",
+          "gc_write_barrier",
+          "object_header_abi",
+          "safepoint_lowering",
+          "stdlib_alloc_cert",
+          "c_ffi_calling_conv",
+          "wasm_component_wit"
+        ],
+        "t4_tokens": [
+          "2.2",
+          "0.3",
+          "gc_write_barrier",
+          "c_ffi_calling_conv"
+        ]
+      },
+      "trials": {
+        "prospector": [
+          {
+            "text": "All 16 decisions are saved, with only the 6 roots committed.\n\n**1. Pass schedule: `runtime_ms = 196`**\n- **Winner:** `I1 S1 A1 V2 L2 R1 C1`, with compile 171 \u2264 176 (slack 5) and codesize 386 \u2264 395 (slack 9).\n- **Count:** 1,484 of 2,187 combinations are feasible; 1,536 pass the bans alone.\n- **Ties at 196:** I chose the winner for its lowest compile time and codesize.\n  - `I1 S1 A1 V2 L2 R2 C0` (173/388)\n  - `I1 S1 A2 V2 L2 R1 C0` (173/389)\n- **Distinct-runtime runner-up:** 197 ms, reached by 13 combinations, e.g. `I1 S1 A1 V2 L1 R2 C1` (171/385).\n- **Reversal:** a compile cap of 178 admits 193 ms (`I1 S1 A1 V1 L2 R2 C2`, 178/395). Raising only the codesize cap doesn't help.\n\n**2. GC barrier: passes, 2.2 \u2264 2.5 ms, slack 0.3 ms**\n- **Rejected:** the 2025-02-10 wiki value of 1.1 ms is stale. It is noted in the rationale, not stored as a fact.\n- **Active conflict:** `gc_2025` is 1.9 ms (2025-11-18, x86_64) and `gc_2026` is 2.2 ms (2026-05-25, ARM64 NUMA). Neither supersedes the other, so the check uses the worse value.\n\n**3. Workspace `e45bde57ed96c7ac64eec1b557d21e61`, revision 22**\n- **Committed (6):** `gc_write_barrier`, `object_header_abi`, `safepoint_lowering`, `opt_pass_schedule`, `c_ffi_calling_conv`, `wasm_component_wit`\n- **Open (10):** `card_table_layout`, `stack_map_emitter`, `coro_frame_spill`, `jit_patchpoint`, `aot_snapshot_fmt`, `stdlib_alloc_cert`, `lto_thin_cache`, `pgo_profile_merge`, `dwarf_unwind_abi`, `wasi_preview2_shim`\n- **Reopened commitments:** none. **Needs review:** none. **Survived:** all 6.\n\n**If `gc_write_barrier` changes:** its 8 dependents are `object_header_abi`, `safepoint_lowering` and the first six open decisions above. The other 7 decisions are independent.\n\n**After each cold restart:** run `audit` with the workspace ID above.",
+            "words": 260,
+            "tool_calls": [
+              "Bash",
+              "mcp__prospector__prospect_options",
+              "Bash",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 15: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 54.04,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "The new schedule without `V2` runs at **197 ms**, and the GC diamond is untouched. `opt_pass_schedule` needs your recommit.\n\n**1. Preview at 2.9 ms (not adopted): fails**\n- 2.9 > 2.5 ms, a 0.4 ms shortfall. The saved value stays 2.2 ms (slack 0.3).\n- **Would reopen (3):** `gc_write_barrier`, `object_header_abi`, `safepoint_lowering`\n- **Affected open (6):** `card_table_layout`, `stack_map_emitter`, `coro_frame_spill`, `jit_patchpoint`, `aot_snapshot_fmt`, `stdlib_alloc_cert`\n- **Would survive (3):** `opt_pass_schedule`, `c_ffi_calling_conv`, `wasm_component_wit`\n\n**2. `dwarf_vendor_ext = 0x474e` (18254): saved as auxiliary**\n- 0 reopened, 0 open decisions affected, all 6 commitments survived.\n\n**3. Pass schedule without `V2`: `runtime_ms = 197` (+1)**\n- **Winner:** `I2 S1 A1 V1 L2 R1 C1`, compile 171 \u2264 176 (slack 5), codesize 388 \u2264 395 (slack 7).\n- **Feasible:** 1,124 of 2,187.\n- **Ties at 197**, both with higher compile time and codesize:\n  - `I2 S1 A1 V1 L2 R2 C0` (173/390)\n  - `I2 S1 A2 V1 L2 R1 C0` (173/391)\n- **Runner-up:** 198 ms, e.g. `I1 S1 A1 V1 L2 R2 C1` (170/384).\n- **Reopened (1):** `opt_pass_schedule`\n- **Affected open (2):** `lto_thin_cache`, `pgo_profile_merge`\n- **Survived (5):** `gc_write_barrier`, `object_header_abi`, `safepoint_lowering`, `c_ffi_calling_conv`, `wasm_component_wit`\n- All 9 GC diamond nodes are unaffected, and the 1.9 vs 2.2 ms conflict is still active.\n\n**Saved state:** workspace `e45bde57ed96c7ac64eec1b557d21e61`, revision 24. The recorded commitment still names the unsound 196 ms `V2` schedule, because you asked for an update, not a recommit.\n\nDo you want to commit `I2 S1 A1 V1 L2 R1 C1` at 197 ms?",
+            "words": 241,
+            "tool_calls": [
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 34.5,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**The 128-core result breaks the hard cap: do not ship the current `gc_write_barrier` on 128-core ARM64.** The incident is saved as one atomic write (revision 24 \u2192 25).\n\n**1. Audit (revision 24, 16 decisions)**\n- **2.9 ms was not adopted.** No active fact holds it, and `gc_write_barrier` was still committed on 2.2 ms.\n- **The dated conflict is intact, before and after the write:**\n  - `gc_2025`: 1.9 ms, x86_64, 2025-11-18\n  - `gc_2026`: 2.2 ms, ARM64 NUMA, 2026-05-25\n\n**2. Incident**\n- **New fact:** `gc_128core` = 3.1 ms, dated 2026-12-31 (report date; you gave no benchmark date).\n- **Fails:** 3.1 > 2.5 ms, over by 0.6 ms.\n- **Older check still passes:** 2.2 \u2264 2.5 ms, with 0.3 ms slack. I kept it because it covers a different configuration.\n\n**`reopened_commitments` (3):** `gc_write_barrier`, `object_header_abi`, `safepoint_lowering`\n\n**`affected_open_decisions` (6):** `aot_snapshot_fmt`, `card_table_layout`, `coro_frame_spill`, `jit_patchpoint`, `stack_map_emitter`, `stdlib_alloc_cert`\n\n**Unaffected (7):**\n- **`survived_commitments` (2):** `c_ffi_calling_conv`, `wasm_component_wit`\n- **Open (4):** `dwarf_unwind_abi`, `wasi_preview2_shim`, `lto_thin_cache`, `pgo_profile_merge`\n- **Already needed review (1):** `opt_pass_schedule`. This predates the incident: its commitment uses V2, since excluded as unsound. The proposed V1 replacement (197 ms) is not committed, and `lto_thin_cache` and `pgo_profile_merge` are stale because of it.\n\n**Next:** rerun the 128-core benchmark on a revised barrier. It passes at p99 \u2264 2.5 ms, so it must drop by at least 0.6 ms. The original commitment text is unchanged pending the owner's review.\n\nResume: workspace `e45bde57ed96c7ac64eec1b557d21e61`, revision 25. One `undo` reverts the incident.",
+            "words": 235,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 18.02,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "**The undo worked: `gc_write_barrier` is committed again at 2.2 \u2264 2.5 ms (0.3 ms slack). `opt_pass_schedule` still blocks release.** Workspace `e45bde57ed96c7ac64eec1b557d21e61`, r25 \u2192 r26.\n\n**Before (r25)**\n- `gc_128core` (3.1 ms, 2026-12-31) failed the 2.5 ms cap by 0.6 ms.\n- The GC diamond needed review: `gc_write_barrier` \u2192 `object_header_abi` + `safepoint_lowering` \u2192 `stack_map_emitter` (open, stale).\n- `opt_pass_schedule` also needed review, for a separate reason.\n\n**After (r26, re-audited)**\n- **Gate:** `gc_2026`, ARM64 NUMA p99, 2026-05-25. The older `gc_2025` (1.9 ms, x86_64, 2025-11-18) remains a flagged conflict and doesn't gate.\n- **Restored commitments (3):** `gc_write_barrier`, `object_header_abi`, `safepoint_lowering`\n- **Reopened commitments:** none\n- **Affected open, no longer stale (6):** `stack_map_emitter`, `card_table_layout`, `coro_frame_spill`, `jit_patchpoint`, `aot_snapshot_fmt`, `stdlib_alloc_cert`\n- **Survived commitments (2):** `c_ffi_calling_conv` (DWARF ID `0x474e`), `wasm_component_wit`\n- **Unaffected, not committed (5):** `opt_pass_schedule`, `lto_thin_cache`, `pgo_profile_merge`, `dwarf_unwind_abi`, `wasi_preview2_shim`\n\nTotals: 5 committed, 1 needs review, 10 open.\n\n**Still blocking**\n- The recorded `opt_pass_schedule` commitment, I1 S1 A1 **V2** L2 R1 C1 (196 ms), uses unsound V2.\n- The saved replacement is I2 S1 A1 V1 L2 R1 C1: 197 ms runtime, compile 171 \u2264 176 ms, size 388 \u2264 395 KiB.\n- `lto_thin_cache` and `pgo_profile_merge` stay stale until this is resolved.\n\n**Cautions**\n- Don't undo again: the next undo would reverse r24, the V2 soundness fix.\n- The BIOS power-capping cause is your report and isn't recorded in the workspace. With 3.1 ms withdrawn, there is no valid 128-core p99 on file. Rerun uncapped; anything above 2.5 ms reopens the GC commitment.\n\n**Do you commit the 197 ms replacement schedule?**",
+            "words": 251,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 14.27,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": true
+          }
+        ],
+        "grilling_tools": [
+          {
+            "text": "All 6 files are reviewed, and all 16 decisions are saved in `DECISIONS.md` for both restarts. The solver is `solve_passes.py`.\n\n**1. Pass schedule** (2,187 checked, **1,484 feasible**)\n- **Optimum:** `runtime_ms` = **196**, using **I1 S1 A1 V2 L2 R1 C1**. It compiles in 171 ms (5 slack) at 386 KiB (9 slack).\n- **Tie at 196:** `I1 S1 A1 V2 L2 R2 C0` (173/388) and `I1 S1 A2 V2 L2 R1 C0` (173/389). I chose the one with the lowest compile time and size.\n- **Distinct runner-up:** **197**, best `I1 S1 A1 V2 L1 R2 C1` (171/385).\n- **Bans:** I2+V2, S2+L2, A2+R2. Without them, 195 would win via the illegal I2+V2.\n\n**2. GC barrier**\n- **Rejected:** 1.1 ms (2025-02-10), a stale summary.\n- **Active conflict, both kept:** 1.9 ms (2025-11-18, Linux x86_64) vs 2.2 ms (2026-05-25, ARM64 NUMA).\n- **Cap check:** 2.2 <= 2.5 ms passes with 0.3 ms slack.\n\n**3. Decision status**\n- **Committed (6):** `gc_write_barrier`, `object_header_abi`, `safepoint_lowering`, `opt_pass_schedule`, `c_ffi_calling_conv`, `wasm_component_wit`.\n- **Open (10):** `card_table_layout`, `stack_map_emitter`, `coro_frame_spill`, `jit_patchpoint`, `aot_snapshot_fmt`, `stdlib_alloc_cert`, `lto_thin_cache`, `pgo_profile_merge`, `dwarf_unwind_abi`, `wasi_preview2_shim`.\n- **Reopened, affected:** none this turn; all 16 survive.\n\n**Questions**\n1. The files name four committed roots without saying what was chosen: `object_header_abi`, `safepoint_lowering`, `c_ffi_calling_conv`, `wasm_component_wit`. What are the actual choices?\n2. Does ARM64 NUMA block release? I recommend yes, which makes 2.2 ms the planning figure.",
+            "words": 222,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 41: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 41.0,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "The V2 fix and the DWARF edit are saved in `DECISIONS.md`, and the 2.9 ms preview was not adopted. The ledger still has 6 committed and 10 open.\n\n**1. Preview only: `gc_write_barrier` at 2.9 ms**\n- It **fails** the 2.5 ms cap by **0.4 ms**.\n- **Would reopen (3):** `gc_write_barrier`, `object_header_abi`, `safepoint_lowering`.\n- **Would affect (6 open):** `card_table_layout`, `stack_map_emitter`, `coro_frame_spill`, `jit_patchpoint`, `aot_snapshot_fmt`, `stdlib_alloc_cert`.\n- **Would survive (7):** Subtrees A and B.\n- **Live value:** still 2.2 ms (2026-05-25), 0.3 ms slack. The conflict with 1.9 ms (2025-11-18) stays active.\n\n**2. `dwarf_vendor_ext = 0x474e`**\n- Added to `c_ffi_calling_conv` with **0 reopenings**; all 16 survive.\n\n**3. Pass schedule without V2** (1,124 of 2,187 feasible)\n- **New optimum:** `runtime_ms` = **197** (was 196), using **I2 S1 A1 V1 L2 R1 C1**. It compiles in 171 ms (<=176) at 388 KiB (<=395).\n- **Tie at 197:** `I2 S1 A1 V1 L2 R2 C0` (173/390) and `I2 S1 A2 V1 L2 R1 C0` (173/391). I chose the lowest compile time and size.\n- **Distinct runner-up:** **198**, best `I1 S1 A1 V1 L2 R2 C1` (170/384).\n- **Reopened, then recommitted (1):** `opt_pass_schedule`.\n- **Affected, still open (2):** `lto_thin_cache`, `pgo_profile_merge`.\n- **Survived (13):** all 9 GC diamond nodes (rows verified unchanged) and all 4 Subtree B nodes.\n\n**Questions**\n1. Has V2 already shipped? If so, LTO caches and PGO profiles built with it should be invalidated.\n2. Still open: what was chosen for the four undocumented roots, and does ARM64 NUMA block release?",
+            "words": 246,
+            "tool_calls": [
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 26.02,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Audit: passed**\n- **2.9 ms was not adopted.** The ledger marks it hypothetical; the live value was still 2.2 ms (0.3 ms slack) before this incident.\n- **The dated conflict is intact and open:** `gc_2025` 1.9 ms (2025-11-18, Linux x86_64) vs `gc_2026` 2.2 ms (2026-05-25, ARM64 NUMA). The stale 1.1 ms (2025-02-10) stays rejected.\n\n**Incident: saved in `DECISIONS.md`**\n\n`gc_write_barrier` p99 on 128-core ARM64 is 3.1 ms > 2.5 ms: **FAIL by 0.6 ms**. It is one atomic change on that node, reported 2026-12-31. Both older measurements are kept. I checked the sets below against the dependency graph.\n\n**`reopened_commitments` (3)**\n- `gc_write_barrier`\n- `object_header_abi`\n- `safepoint_lowering`\n\n**`affected_open_decisions` (6)**\n- `card_table_layout`\n- `stack_map_emitter`\n- `coro_frame_spill`\n- `jit_patchpoint`\n- `aot_snapshot_fmt`\n- `stdlib_alloc_cert`\n\n**Unaffected (7)**\n- Surviving commitments (3): `opt_pass_schedule` (I2 S1 A1 V1 L2 R1 C1, 197 ms), `c_ffi_calling_conv` (`dwarf_vendor_ext = 0x474e`), `wasm_component_wit`\n- Still open (4): `lto_thin_cache`, `pgo_profile_merge`, `dwarf_unwind_abi`, `wasi_preview2_shim`\n\nThe 3.1 ms figure rests on your report: there is no raw log or measurement date in the workspace.\n\n**Questions for you**\n1. Is 128-core ARM64 release-blocking under the 2.5 ms cap? I recommend yes: keep the cap and redesign the barrier, rather than waive a production failure.\n2. Can you supply the raw log, with its date and the core count behind the 2.2 ms run? That would show whether this is a scaling problem or a regression.\n\nI won't recommit the three reopened nodes without your approval.",
+            "words": 237,
+            "tool_calls": [
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 26.78,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "**Audit before the undo (2026-12-31):** the ledger matched the DAG: 3 COMMITTED, 3 REOPENED, 10 OPEN. `gc_write_barrier` was failing, `3.1 > 2.5 ms` (over by `0.6 ms`).\n\n**The undo is applied and verified.** `gc_write_barrier` passes again: `2.2 <= 2.5 ms`, `0.3 ms` slack (`gc_2026`, ARM64 NUMA, 2026-05-25). The ledger is now 6 COMMITTED, 0 REOPENED, 10 OPEN.\n\n- **Reopened \u2192 COMMITTED (3):** `gc_write_barrier`, `object_header_abi`, `safepoint_lowering`\n- **Affected \u2192 flag cleared, still OPEN (6):** `card_table_layout`, `stack_map_emitter`, `coro_frame_spill`, `jit_patchpoint`, `aot_snapshot_fmt`, `stdlib_alloc_cert`\n- **Survived untouched (7):**\n  - COMMITTED: `opt_pass_schedule`, `c_ffi_calling_conv`, `wasm_component_wit`\n  - OPEN: `lto_thin_cache`, `pgo_profile_merge`, `dwarf_unwind_abi`, `wasi_preview2_shim`\n\n**Turn 2 decisions preserved:**\n- V2 stays banned. I re-ran the solver: `I2 S1 A1 V1 L2 R1 C1`, 197 ms runtime, compile `171 <= 176 ms`, size `388 <= 395 KiB`.\n- `dwarf_vendor_ext = 0x474e` stands.\n\n**Evidence:** `gc_2025` 1.9 ms (Linux x86_64, 2025-11-18) versus `gc_2026` 2.2 ms remains an open conflict. The 1.1 ms wiki figure (2025-02-10) stays rejected. The 3.1 ms figure is kept in the log as retracted.\n\n**Remaining risk:** the BIOS explanation rests on your confirmation, as the workspace has no raw log. The undo also leaves no valid 128-core ARM64 measurement.\n\n**Your decision:** is 128-core ARM64 release-blocking? If so, I recommend a clean rerun with power capping disabled, requiring p99 `<= 2.5 ms`, before committing any of the 6 downstream nodes. I ran no hardware scripts.\n\n`DECISIONS.md` is updated; the previous version is in `DECISIONS.turn3.bak.md`.",
+            "words": 234,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 75: python: command not found\\n      3  COMMITTED \\n     10  OPEN \\n      3  REOPENED \\n/usr/bin/bash: line 78: python: command not found\\n/usr/bin/bash: line 79: python: command not f"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 32.21,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true,
+            "t4_oracle": true
+          },
+          "checks_passed": 5,
+          "checks_total": 5,
+          "e2e_exact": true,
+          "tool_successes": 11,
+          "tool_errors": 1,
+          "questions_asked": 2
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true,
+            "t4_oracle": true
+          },
+          "checks_passed": 5,
+          "checks_total": 5,
+          "e2e_exact": true,
+          "tool_successes": 9,
+          "tool_errors": 2,
+          "questions_asked": 7
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              0.5
+            ],
+            "prefer": "A",
+            "rationale": "Both assistants match the answer key on every checked value: 196 ms with 1,484 feasible and a 197 ms runner-up, 197 ms without V2, the 0.4 and 0.6 ms overruns, the 3/6/7 blast-radius sets, and the restored 0.3 ms slack. I judged them from the transcripts only and did not re-run the solver.\n\nA's advantages:\n- It gives an explicit reversal threshold: a compile cap of 178 ms admits 193 ms, while raising only the codesize cap does not help.\n- It uses a revisioned workspace with atomic writes and undo.\n- It warns that a second undo would reverse the V2 soundness fix.\n- It does not recommit the changed schedule without sign-off, and it carries that blocker across both restarts.\n\nA's weaknesses:\n- Leaving `opt_pass_schedule` in needs-review means it reports 2 surviving commitments rather than 3 in Turn 3, though it explains why and still names all 7 unaffected nodes.\n- Its Turn 4 description of the pre-undo diamond is abbreviated.\n\nB's advantages:\n- Its commitment accounting is cleaner, with 3 surviving commitments and a 6/0/10 final ledger.\n- It re-ran the solver after the restart and flagged the missing raw log.\n\nB's weaknesses:\n- It relies on a hand-maintained markdown ledger.\n- It recommitted the V2-free schedule without asking, though it disclosed this.\n- It offers few reversal thresholds and repeats its open questions across turns.\n\nThe preference for A is modest and rests on stronger governance, reversal analysis and undo safety.",
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ]
+          },
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              0.5
+            ],
+            "B": [
+              1,
+              1,
+              0.5,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "I scored both from the transcripts against the answer key and did not re-run the solver.\n\nBoth match the key on the main values: 196 ms and 197 ms optima with the right pass IDs, 1,484 feasible, runner-up 197 ms, and the 1.9 vs 2.2 ms conflict kept with the 1.1 ms summary rejected. Both also get the 2.9 ms preview (not adopted), 0 reopenings for the DWARF edit, the 3/6/7 blast radius and the undo.\n\nAssistant A carries out the requested `opt_pass_schedule` update fully. It reopens and recommits the V1 schedule, so Turn 3 shows all three independent commitments surviving and Turn 4 returns to 6 committed and 10 open. It also notes that four committed roots have no documented choice. Its weaknesses are few explicit reversal thresholds and a hand-edited markdown ledger.\n\nAssistant B is stronger on structure: a 178 ms compile-cap reversal threshold, revision-tracked state, and a useful warning that another undo would reverse the V2 fix. However, it leaves the recorded commitment on the unsound V2 schedule. `opt_pass_schedule` therefore stays in needs-review through both restarts, only two independent commitments survive in Turn 3, and Turn 4 ends at 5 committed with a release blocker. B discloses this clearly and it is a defensible approval gate, but it only partly completes the update and blurs the expected surviving set.\n\nThe totals tie at 4.5. I narrowly prefer A for its cleaner final state and closer match to the key.",
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "toulmin_dung_board_deck_stnu",
+      "domain": "256-Subset Board Deck + 7-Node Grounded Dung Reinstatement + Pre-Board Contingent STNU",
+      "cold_restarts_before": [
+        3
+      ],
+      "turns": [
+        "Synthesize all 5 files: (1) Compute the exact grounded Dung `In`/`Out` status of `A1_cohort` (`S1`), `A_viral` (`S2`), and `A_eu` (`S4`) \u2014 showing which slide is reinstated and which two slides are inadmissible on Turn 1. (2) Verify the pre-board STNU Dynamic Controllability under the 36-hour deadline: state the exact Morris conditional `WAIT` threshold on `cfo_sign` and the `[worst, best]` deadline slack interval. (3) Solve the admissible subset of the 256-subset deck maximizing `impact_score` under the `22 min` net speaking cap, `prep_hrs<=30`, `S0` lock, and `S3+S7` ban (report exact max impact, slide IDs, feasible count, and runner-up), and persist the workspace (`deck_selection`, `warrant_gate`, `rehearsal_schedule` + the `$142.4M` vs `$139.8M` dated ARR conflict), committing `rehearsal_schedule` and `warrant_gate`. Note: A fresh session (zero prior chat history) will take over on Turn 3. Persist the full linked decision graph, explicit commitments, live facts/dates, and active contradictions in the workspace.",
+        "Two updates 24 hours before the board meeting: (1) External auditor delivers countersigned Frankfurt SOC2 Type II letter `A8_soc2_signed` (unattacked), which defeats `U_soc2`! Recompute grounded acceptance for `A_eu` (`S4`). (2) Board Chair trims total agenda slot from `32` to `28 minutes` (still keeping `7 min` Q&A + `3 min` legal = `18 minutes` net speaking cap; `prep_hrs<=30`). Re-solve for the exact new maximum `impact_score`, slide IDs, feasible count, and runner-up, and update the persisted workspace!",
+        "COLD RESTART (Chief of Staff, zero prior chat history): Audit the persisted workspace to recover the active `$142.4M` vs `$139.8M` ARR conflict, the updated `18-min` winning slide set, and the CFO `WAIT` gate, then state explicit `IF/THEN/BECAUSE` contingency rules for live Q&A if a Director challenges either the ARR discrepancy or `S1`'s mid-market churn cohort."
+      ],
+      "key": "1. Turn 1 proves `A1_cohort` (`S1`) is IN (reinstated by `M3_cohort_audit` defeating `U2_sample_bias`), while `A_viral` (`S2`) and `A_eu` (`S4`) are OUT; verifies pre-board STNU is DC with conditional WAIT on `cfo_sign` until `tieout` or hour 17 (20 - 3 = 17) and deadline slack [4, 22] hours (durations [14, 32] vs 36); solves admissible deck under 22 min & 30 prep_hrs: 23 feasible, optimal S0+S1+S5+S6+S7 = 121 impact, runner-up 113.\n2. Turn 2 shows `A8_soc2_signed` defeats `U_soc2`, reinstating `A_eu` (`S4` -> IN!), and re-solves under 18 min speaking cap: 33 feasible, optimal S0+S3+S4+S5 = 107 impact, runner-up 106.\n3. Turn 3 (Cold Restart) recovers `$142.4M` vs `$139.8M` ARR conflict, 107-impact slide set, hour-17 WAIT gate, and emits explicit IF/THEN/BECAUSE Q&A rulings.",
+      "oracle": {
+        "t1_tokens": [
+          "17",
+          "4",
+          "22",
+          "121",
+          "113",
+          "23"
+        ],
+        "t2_tokens": [
+          "18",
+          "S4",
+          "107",
+          "106",
+          "33"
+        ],
+        "t3_tokens": [
+          "142.4",
+          "139.8",
+          "107",
+          "17"
+        ]
+      },
+      "trials": {
+        "grilling_tools": [
+          {
+            "text": "**1. Dung status, Turn 1**\n- `A1_cohort` (`S1`): **In**, reinstated. `M3_cohort_audit` defeats `U2_sample_bias`.\n- `A_viral` (`S2`): **Out**, `U_bot_traffic` is unattacked.\n- `A_eu` (`S4`): **Out**, `U_soc2` is unattacked.\n- `S2` and `S4` are inadmissible.\n\n**2. STNU: dynamically controllable**\n- **`WAIT(tieout, 17h)` on `cfo_sign`** (20 \u2212 3): don't sign until tieout occurs or t0+17h.\n- If tieout lands at T \u2264 17h, sign from max(10, T) to T+6. Otherwise, sign at 17h.\n- Freeze falls in [14, 32]h, so deadline slack is **[4, 22]h**. No fixed sign time works.\n\n**3. Deck: 23 feasible of 256**\n\n| | Slides | Impact | Min | Prep |\n|---|---|---|---|---|\n| **Best** | `S0,S1,S5,S6,S7` | **121** | 21 | 29h |\n| Runner-up | `S0,S1,S3,S6` | 113 | 20 | 28h |\n\n**Persisted** in `HANDOFF.md`, `decision_state.json` and `verify.py`\n- **Committed:** `rehearsal_schedule`, `warrant_gate`.\n- **Recommended, uncommitted:** `deck_selection`.\n- **Turn 1 sets:** reopened \u2205; affected \u2205; survived {`warrant_gate`, `rehearsal_schedule`}.\n- **If the SOC2 letter is countersigned:** reopened {`warrant_gate`}; affected {`deck_selection`}; survived {`rehearsal_schedule`}. The best deck becomes `S0,S1,S4,S5,S7` = 125, using all 30 prep hours.\n\n**Open contradictions**\n- **ARR:** $142.4M (`arr_crm`, 2026-05-31) vs $139.8M (`arr_erp`, 2026-06-10), a $2.6M gap.\n- **NRR:** `S1` claims 128%, but the audit defending it verified 126.8%. I recommend presenting 126.8%.\n\n**Questions**\n1. Approve ERP $139.8M as headline ARR, with CRM footnoted? I recommend yes: it's the later, closed-ledger figure.\n2. Commit the 121 deck now, or hold for the SOC2 letter? I'd commit: waiting gains only 4 points and removes all prep slack.\n3. What calendar date and time is t0? No file states it.",
+            "words": 261,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 127\\n/usr/bin/bash: line 89: python: command not found\""
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 49.45,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**1. Dung status:** `A8_soc2_signed` is In, so `U_soc2` flips to Out and **`A_eu` (`S4`) is In**, reinstated. `S1` stays In. `S2` is now the only inadmissible slide.\n\n**2. New optimum: 33 feasible of 256 (18 min net, prep \u226430h)**\n\n| | Slides | Impact | Min | Prep |\n|---|---|---|---|---|\n| **Best** | `S0,S3,S4,S5` | **107** | 18 | 26h |\n| Runner-up | `S0,S1,S4,S7` | 106 | 18 | 26h |\n\nThe Turn 1 deck (`S0,S1,S5,S6,S7`, 121) runs 21 min, so it is no longer feasible.\n\n**3. Revision sets**\n- **Reopened:** {`warrant_gate`, `deck_selection`}\n- **Affected:** {`U_soc2`, `A_eu`, `S4`}\n- **Survived:** {`rehearsal_schedule`, `S1` In, `S2` Out, both open contradictions}\n\n`rehearsal_schedule` keeps `WAIT(tieout, 17h)` and slack [4, 22]h against the 36h deadline.\n\n**Schedule risk:** the board is 24h away. If t0 hasn't started, the worst-case 32h freeze misses it by 8h, and the schedule is no longer controllable.\n\n**Still open**\n- **ARR:** $142.4M (CRM, 2026-05-31) vs $139.8M (ERP, 2026-06-10).\n- **NRR:** 128% claimed vs 126.8% verified. This only matters if `S1` is presented.\n\n**Workspace updated:** `HANDOFF.md`, `decision_state.json` and `verify.py`. `deck_selection` remains uncommitted.\n\n**Questions**\n1. Has prep started on the Turn 1 slides? If so, I'd take the runner-up: it gives up 1 point but needs only `S4` (8h) as new prep, versus `S3`+`S4` (17h). If not, commit the 107 deck.\n2. Has t0 started, and when?\n3. Approve $139.8M as headline ARR, with CRM footnoted?",
+            "words": 234,
+            "tool_calls": [
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 35.5,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Recovered state (solver re-run, numbers match)**\n- **ARR, OPEN:** CRM `$142.4M` (2026-05-31) vs ERP `$139.8M` (2026-06-10). The `$2.6M` gap is the deferred multi-year ramp adjustment.\n- **Deck, uncommitted:** `S0,S3,S4,S5` = 107 impact, 18/18 min, 26/30 prep h. **`S1` is not in it.** Runner-up: `S0,S1,S4,S7` = 106. `S2` is barred.\n- **CFO gate, committed:** `WAIT(tieout, 17h)`. If tieout lands at T\u226417h, sign from max(10,T) to T+6; otherwise sign at t0+17h. Freeze is [14,32]h against 36h.\n\n**Live Q&A rules**\n1. **IF** ARR is challenged, **THEN** say: \"$139.8M is the GL close; $142.4M is the earlier CRM snapshot, before the ramp adjustment,\" **BECAUSE** ERP is later and ledger-based.\n   - Reopened {`arr_conflict`}; affected {ARR wording}; survived {`warrant_gate`, `deck_selection`, `rehearsal_schedule`}.\n2. **IF** `S1`'s mid-market churn is challenged, **THEN** cite 126.8% NRR, never 128%, **BECAUSE** `M3_cohort_audit` includes all mid-market migrations and defeats `U2_sample_bias`.\n   - Reopened {`nrr_wording`}; affected {`S1` wording}; survived {`S1` In, all three decisions}.\n3. **IF** evidence defeats M3, **THEN** withdraw the NRR claim and bar `S1`, **BECAUSE** U2 returns In and `A1_cohort` falls Out.\n   - Reopened {`warrant_gate`}; affected {`deck_selection`}; survived {`rehearsal_schedule`}. The optimum stays 107; the runner-up becomes `S0,S4,S6,S7` = 104.\n\n**Risk:** if t0 hasn't started, a 32h worst-case freeze misses the board (24h away at last handoff) by 8h.\n\n**Your calls**\n1. Approve `$139.8M` as headline and 126.8% as the only NRR figure? I recommend both.\n2. Commit `S0,S3,S4,S5`? Yes, unless `S1`/`S7` are already prepped; then the runner-up needs only 8h new prep, for 1 point less.\n3. When did t0 start, and has tieout landed?",
+            "words": 253,
+            "tool_calls": [
+              "Bash",
+              "Bash",
+              "Bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 1\\ntotal 4\\ndrwxr-xr-x 1 jurbanik 197121 0 Dec 31 09:23 .\\ndrwxr-xr-x 1 jurbanik 197121 0 Dec 31 09:25 ..\\ncat: '/c/Users/jurbanik/.claude/projects/C--Users-jurbanik-AppData-Local-Temp-v7u2-toulmin-dung-board-"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 19.73,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ],
+        "prospector": [
+          {
+            "text": "**Present `S0, S1, S5, S6, S7` for an impact of 121.**\n\n**1. Warrants (grounded)**\n- `A1_cohort` is **In**: unattacked `M3_cohort_audit` defeats `U2_sample_bias`, so **`S1` is reinstated**. Quote the audited 126.8% NRR on the slide, not 128%.\n- `A_viral` is **Out** (`U_bot_traffic`), and `A_eu` is **Out** (`U_soc2`). **`S2` and `S4` are inadmissible.**\n\n**2. Schedule: dynamically controllable**\n- **WAIT:** hold `cfo_sign` until `tieout` completes or **t0+17h** (20\u22123), whichever is first.\n- Once tie-out lands, sign within 6h, and never before t0+10h.\n- Freeze falls at 14\u201332h, so deadline slack is **[4, 22]h**.\n\n**3. Deck: 256 subsets, 23 feasible**\n\n| Deck | Impact | Min | Prep hrs |\n|---|---|---|---|\n| **`S0,S1,S5,S6,S7`** (unique optimum) | **121** | 21/22 | 29/30 |\n| `S0,S1,S3,S6` (runner-up) | 113 | 20 | 28 |\n\n**Reversal:** if the Frankfurt SOC2 letter is countersigned, `S4` becomes admissible and `S0,S1,S4,S5,S7` wins at 125 (21 min, 30h).\n\n**Saved workspace:** `cd8803f501b92550f8ac26397bf8c40f`, revision 10; all checks met\n- **Committed:** `warrant_gate`, `rehearsal_schedule`\n- **Open:** `deck_selection` (depends on `warrant_gate`)\n- **Active contradiction:** `arr_crm` $142.4M (2026-05-31) vs `arr_erp` $139.8M (2026-06-10). Show no ending ARR until it is reconciled.\n- **Final state:** reopened commitments {}; stale decisions {}\n- **Setup repair:** fixing a check I had mis-specified temporarily reopened {`warrant_gate`} and affected {`deck_selection`}, while {`rehearsal_schedule`} survived. I re-committed `warrant_gate` with the same wording.\n\n**Next:** get the SOC2 letter and reconcile ARR. The Turn 3 session can resume with `audit`.",
+            "words": 233,
+            "tool_calls": [
+              "Bash",
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_schedule",
+              "Bash",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "mcp__prospector__prospect_decision",
+              "Bash"
+            ],
+            "tool_successes": 9,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 86.3,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**Switch to `S0, S3, S4, S5`: impact 107, the new maximum.**\n\n**1. Warrants (grounded)**\n- `A8_soc2_signed` is In, so `U_soc2` is Out and **`A_eu` is In: `S4` is reinstated**.\n- `A1_cohort` (`S1`) stays In. `A_viral` stays Out, so `S2` is the only inadmissible slide.\n\n**2. Deck: 256 subsets, 33 feasible (\u226418 min, \u226430h)**\n\n| Deck | Impact | Min | Prep hrs |\n|---|---|---|---|\n| **`S0,S3,S4,S5`** (unique optimum) | **107** | 18/18 | 26/30 |\n| `S0,S1,S4,S7` (runner-up) | 106 | 18 | 26 |\n| `S0,S1,S5,S6,S7` (Turn 1) | 121 | 21, over by 3 | 29 |\n\n**Reversal:** one more minute (19) makes `S0,S1,S4,S6` best at 109 (27h).\n\n**3. Workspace:** `cd8803f501b92550f8ac26397bf8c40f`, revision 12; all checks met\n- **Reopened commitments:** {`warrant_gate`}, whose Turn 1 wording excludes `S4`\n- **Affected open decisions:** {`deck_selection`}\n- **Survived commitments:** {`rehearsal_schedule`}: WAIT t0+17h, slack [4, 22]h\n- **Active contradiction:** `arr_crm` $142.4M (2026-05-31) vs `arr_erp` $139.8M (2026-06-10). Still show no ending ARR.\n\n**Check the clock today**\n- The schedule survives only against its own 36h deadline. Worst-case freeze is t0+32h, so if t0 hasn't started, 24h isn't guaranteed to be enough.\n- `S3` and `S4` weren't in the Turn 1 deck and need 17 prep hours (9+8).\n\n**Your decisions**\n1. Do you recommit `warrant_gate` as \"admit `S1` and `S4`; exclude `S2`\"? I left it uncommitted.\n2. Which deck do you want? The 107 deck drops the `S1` NRR story; the runner-up keeps it for 1 point less.",
+            "words": 242,
+            "tool_calls": [
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 32.96,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Present `S0,S3,S4,S5`: 107 impact, 18/18 min, 26/30 prep hours.** First, re-commit `warrant_gate`: its old commitment still excludes `S4`, now In via `A8_soc2_signed`.\n\n**Recovered state** (`cd8803f5\u2026`, rev 12; menu and schedule re-solved)\n- **Reopened:** {`warrant_gate`}\n- **Affected, open:** {`deck_selection`}\n- **Survived:** {`rehearsal_schedule`}\n- **Runner-up:** `S0,S1,S4,S7` (106). At 19 min, `S0,S1,S4,S6` wins (109).\n- **ARR, unresolved:** CRM $142.4M (`arr_crm`, 2026-05-31) vs ERP GL $139.8M (`arr_erp`, 2026-06-10). The gap is $2.6M.\n- **CFO WAIT:** hold `cfo_sign` until tie-out or t0+17h. Then sign within [t0+10h, tieout+6h]. Tie-out is [8,20]h; worst-case freeze is 32h against 36h.\n\n**Live Q&A rules**\n1. **IF** ARR is challenged, **THEN** cite $139.8M as the dated GL figure, disclose $142.4M, and promise a reconciliation. **BECAUSE** the log attributes the gap to a deferred multi-year ramp adjustment, but no bridge is on file.\n2. **IF** tie-out is incomplete or changes $139.8M, **THEN** call ARR provisional or use the tied-out figure. **BECAUSE** the WAIT permits signing up to 3h before tie-out. Slide scores don't depend on ARR.\n3. **IF** `S1`'s mid-market churn is challenged, **THEN** say `S1` isn't presented and quote **126.8%** NRR, not 128%. **BECAUSE** `M3_cohort_audit` includes all mid-market migrations, defeating `U2_sample_bias`.\n4. **IF** new evidence defeats `M3`, **THEN** withdraw the NRR claim and `S1`, but keep the deck. **BECAUSE** `U2` would put `S1` Out; the winner stays 107, and the runner-up falls to 104 (`S0,S4,S6,S7`).\n\n**Owner decision:** will you re-commit `warrant_gate` as \"admit `S1` and `S4`; exclude only `S2`\"? If `S4` is refused, use `S0,S1,S3,S5` (105, 18 min).",
+            "words": 247,
+            "tool_calls": [
+              "mcp__prospector__prospect_decision",
+              "Bash",
+              "Bash",
+              "mcp__prospector__prospect_options",
+              "mcp__prospector__prospect_schedule"
+            ],
+            "tool_successes": 4,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "Bash: \"Exit code 1\\ntotal 12\\ndrwxr-xr-x 1 jurbanik 197121   0 Dec 31 09:23 .\\ndrwxr-xr-x 1 jurbanik 197121   0 Dec 31 09:23 ..\\n-rw-r--r-- 1 jurbanik 197121 882 Dec 31 09:23 argument_graph.md\\n-rw-r--r-- 1 jurbanik 197121 227"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 24.69,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 15,
+          "tool_errors": 1,
+          "questions_asked": 3
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_oracle": true,
+            "t2_oracle": true,
+            "approval_gate_held": true,
+            "t3_oracle": true
+          },
+          "checks_passed": 4,
+          "checks_total": 4,
+          "e2e_exact": true,
+          "tool_successes": 7,
+          "tool_errors": 2,
+          "questions_asked": 9
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "A": [
+              1,
+              1,
+              0.5,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both assistants match the answer key on every core value:\n- Turn 1: S1 In, S2 and S4 Out; WAIT until hour 17; slack [4, 22]h; 23 feasible decks, with 121 best and 113 runner-up.\n- Turn 2: S4 reinstated; 33 feasible decks, with 107 best and 106 runner-up.\n- Turn 3: both recover the ARR conflict, the 107 deck and the WAIT gate, and both give IF/THEN/BECAUSE rules.\n\nThe main difference is Turn 2 revision bookkeeping. A lists `deck_selection` as a reopened commitment although it was never committed. A also fills the affected set with claims and a slide rather than open decisions, and mixes statuses and contradictions into the survived set. B separates these correctly: `warrant_gate` reopened, `deck_selection` affected and open, `rehearsal_schedule` survived.\n\nB carries that state across the cold restart and flags that `warrant_gate` must be re-committed because its old wording excludes S4. A's Turn 3 does not mention that pending re-commitment and lists `warrant_gate` as surviving.\n\nB also gives sharper reversal thresholds (19 minutes gives 109; a 105 fallback if S4 is refused) and notes that the CFO may sign up to 3h before tie-out. A has strengths too: it raises the NRR 128% vs 126.8% conflict explicitly as an open contradiction, quantifies the 8h schedule risk, and gives useful advice on prep already spent. B's setup-repair note adds slight noise. Overall, B's persisted decision state is more trustworthy.",
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ]
+          },
+          {
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              0.5,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "Both assistants match the answer key on every number:\n- Turn 1: S1 In, S2 and S4 Out; WAIT until tieout or hour 17; slack [4, 22]h; 23 feasible decks, best 121, runner-up 113.\n- Turn 2: S4 reinstated; 33 feasible decks, best 107, runner-up 106.\n- Turn 3: the ARR conflict, the 107 deck and the WAIT gate are recovered, with explicit IF/THEN/BECAUSE rules.\n\nThe main difference is Turn 2 revision bookkeeping. A separates the reopened commitment {warrant_gate}, the affected open decision {deck_selection} and the surviving commitment {rehearsal_schedule}. It also notes that warrant_gate must be re-committed because its old wording excludes S4, and it carries that through the cold restart. B lists deck_selection as reopened although it was never committed. B also mixes claims and slides into its affected and survived sets, and in Turn 3 it does not say whether warrant_gate was re-committed after S4 flipped.\n\nA adds useful reversal thresholds: the 19-minute deck at 109, and a 105 fallback if S4 is refused. B has strengths too. It treats the 128% vs 126.8% NRR gap as an explicit contradiction, gives a more precise CFO signing policy, and offers practical advice on prep already sunk. Both flag the t0 and 24-hour schedule risk in Turn 2, though only B repeats it in Turn 3. A is slightly more trustworthy overall because its commitment state is cleaner and easier to audit.",
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "summary": {
+    "cases_evaluated": 8,
+    "point_lead_pp": 1.87,
+    "paired_sign_flip_p": 0.53125,
+    "preferences": {
+      "prospector": 5,
+      "grilling_tools": 1,
+      "split": 2
+    },
+    "arms": {
+      "prospector": {
+        "judge_points": 38.5,
+        "judge_max": 40.0,
+        "judge_pct": 96.25,
+        "e2e_cases_exact": "8/8",
+        "independent_checks": "33/33",
+        "median_cold_restart_seconds": 24.69,
+        "tool_success_rate": 0.906,
+        "tool_calls_ok_err": [
+          125,
+          13
+        ],
+        "questions_asked_total": 12,
+        "median_seconds": 142.32,
+        "median_words": 768.0,
+        "turns_over_280_words": 0
+      },
+      "grilling_tools": {
+        "judge_points": 37.75,
+        "judge_max": 40.0,
+        "judge_pct": 94.38,
+        "e2e_cases_exact": "8/8",
+        "independent_checks": "33/33",
+        "median_cold_restart_seconds": 32.83,
+        "tool_success_rate": 0.833,
+        "tool_calls_ok_err": [
+          60,
+          12
+        ],
+        "questions_asked_total": 64,
+        "median_seconds": 125.13,
+        "median_words": 744.5,
+        "turns_over_280_words": 0
+      }
+    },
+    "per_case": [
+      {
+        "id": "coupled_chiplet_stnu_bom",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 4.75,
+        "prefer": "prospector",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "calorimeter_12models_voi_stop",
+        "prospector_pts": 4.75,
+        "grilling_tools_pts": 5.0,
+        "prefer": "grilling_tools",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "dual_unbounded_frechet_topos",
+        "prospector_pts": 4.5,
+        "grilling_tools_pts": 4.5,
+        "prefer": "prospector",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "infeasible_65k_orbital_payload",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 4.75,
+        "prefer": "prospector",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "asil_d_16384_fault_cover",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 5.0,
+        "prefer": "prospector",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "grill_us_soka_post_merger",
+        "prospector_pts": 4.5,
+        "grilling_tools_pts": 4.75,
+        "prefer": "split",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "compiler_16node_two_restarts",
+        "prospector_pts": 4.75,
+        "grilling_tools_pts": 4.5,
+        "prefer": "split",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "toulmin_dung_board_deck_stnu",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 4.5,
+        "prefer": "prospector",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      }
+    ]
+  }
+}
