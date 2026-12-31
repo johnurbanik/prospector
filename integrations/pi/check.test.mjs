@@ -309,6 +309,50 @@ test("prospect_decision manages linked workspaces, dated conflicts, impact and a
       });
       assert.equal(tbOut.details.verdict, "unverified_requires_joint_trace");
       assert.equal(tbOut.details.event_bounds.intersection_bounds[0], 0.975);
+
+      const dsmOut = await checkTool.execute("dsm1", {
+        dsm: {
+          nodes: ["a", "b", "c"],
+          edges: [
+            { from: "a", to: "b", weight: 4, label: "ab" },
+            { from: "b", to: "c", weight: 3, label: "bc" },
+            { from: "c", to: "a", weight: 1.5, label: "ca" },
+          ],
+        },
+      });
+      assert.equal(dsmOut.details.tear_sets[0].dual_certificate.tight, true);
+
+      const dynOut = await checkTool.execute("dyn1", {
+        dynamics: {
+          resources: [
+            { id: "vp", initial: 0, min: 0 },
+            { id: "ore", initial: 4, min: 0 },
+            { id: "ingot", initial: 0, min: 0 },
+          ],
+          actions: [
+            { id: "smelt", requires_min: { ore: 2 }, delta: { ore: -2, ingot: 3 } },
+            { id: "salvage", requires_min: { ingot: 2 }, delta: { ingot: -2, ore: 3, vp: 4 } },
+          ],
+          objective_resource: "vp",
+          horizon: 6,
+        },
+      });
+      assert.equal(dynOut.details.feasible, true);
+      assert.ok(dynOut.details.exploit_loop_certificate.objective_gain_per_step > 1.5);
+
+      const outrankRes = await checkTool.execute("out1", {
+        outranking: {
+          criteria: [
+            { id: "food", ordinal_rank: 1, higher_is_better: true, indifference_q: 0.5, preference_p: 1.5, veto_v: 4.0 },
+            { id: "switches", ordinal_rank: 2, higher_is_better: false, indifference_q: 0.0, preference_p: 1.0, veto_v: 3.0 },
+          ],
+          alternatives: {
+            kyoto_base: { food: 9.0, switches: 1.0 },
+            bus_tour: { food: 6.5, switches: 5.0 },
+          },
+        },
+      });
+      assert.deepEqual(outrankRes.details.pareto_kernel, ["kyoto_base"]);
     } finally {
       if (prev === undefined) delete process.env.PROSPECTOR_WORKSPACES;
       else process.env.PROSPECTOR_WORKSPACES = prev;

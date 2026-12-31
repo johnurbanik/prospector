@@ -450,6 +450,9 @@ pub(crate) fn canonical_domain(raw: &str) -> String {
         "research_study" | "research" => "research".to_string(),
         "exec_deck" | "presentation-decks" | "presentation" => "presentation-decks".to_string(),
         "personal_career" | "personal-introspection" | "personal" => "personal-introspection".to_string(),
+        "travel" | "vacation" | "itinerary" | "trip" | "travel-planning" => "travel-planning".to_string(),
+        "game" | "games" | "gdd" | "mechanics" | "game-design" | "game-mechanics" => "game-mechanics".to_string(),
+        "habit" | "habits" | "coaching" | "behavior" | "habit-coaching" => "habit-coaching".to_string(),
         other => other.to_string(),
     }
 }
@@ -472,6 +475,9 @@ fn embedded_domain_pack(canonical_id: &str) -> Option<String> {
         "research" => include_str!("../../../domains/research.toml"),
         "presentation-decks" => include_str!("../../../domains/presentation-decks.toml"),
         "personal-introspection" => include_str!("../../../domains/personal-introspection.toml"),
+        "travel-planning" => include_str!("../../../domains/travel-planning.toml"),
+        "game-mechanics" => include_str!("../../../domains/game-mechanics.toml"),
+        "habit-coaching" => include_str!("../../../domains/habit-coaching.toml"),
         _ => return None,
     };
     Some(raw.to_string())
@@ -489,11 +495,11 @@ pub(crate) fn resolve_domain_pack(raw_id: &str, domains_dir_flag: Option<String>
     if let Some(raw) = embedded_domain_pack(&canonical) {
         return parse_domain_pack(&raw).map(Some);
     }
-    Err(format!("unknown domain '{raw_id}' (known: hardware-design, research, presentation-decks, personal-introspection, general; or pass --domains-dir)"))
+    Err(format!("unknown domain '{raw_id}' (known: hardware-design, research, presentation-decks, personal-introspection, travel-planning, game-mechanics, habit-coaching, general; or pass --domains-dir)"))
 }
 
 /// All starter domain packs for MCP `prospect_domains` / `GET /api/domains`:
-/// the on-disk `domains/` dir when discoverable from cwd, else the four
+/// the on-disk `domains/` dir when discoverable from cwd, else the seven
 /// packs embedded in the binary (so a copied binary works from any cwd).
 pub(crate) fn builtin_domain_packs() -> Vec<DomainPack> {
     if let Some(dir) = find_domains_dir(None)
@@ -502,10 +508,18 @@ pub(crate) fn builtin_domain_packs() -> Vec<DomainPack> {
     {
         return packs.into_values().collect();
     }
-    ["hardware-design", "research", "presentation-decks", "personal-introspection"]
-        .iter()
-        .filter_map(|id| embedded_domain_pack(id).and_then(|raw| parse_domain_pack(&raw).ok()))
-        .collect()
+    [
+        "hardware-design",
+        "research",
+        "presentation-decks",
+        "personal-introspection",
+        "travel-planning",
+        "game-mechanics",
+        "habit-coaching",
+    ]
+    .iter()
+    .filter_map(|id| embedded_domain_pack(id).and_then(|raw| parse_domain_pack(&raw).ok()))
+    .collect()
 }
 
 fn read_classic_state(path: &str) -> Result<ElicitationSessionState, String> {

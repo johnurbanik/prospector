@@ -138,6 +138,26 @@ pub struct WaitRule {
     pub activation: String,
     pub wait: f64,
     pub description: String,
+    /// Explicit link-regression derivation of this conditional wait threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StnuCycleStep {
+    pub from: String,
+    pub to: String,
+    pub weight: f64,
+    pub derivation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StnuConflictCertificate {
+    pub cycle: Vec<String>,
+    pub steps: Vec<StnuCycleStep>,
+    /// Sum of step weights around the cycle (`< 0.0` proves causal uncontrollability on paper).
+    pub total_weight: f64,
+    pub summary: String,
 }
 
 /// A contingent duration that the requirement network forces into a strictly narrower window
@@ -181,6 +201,9 @@ pub struct StnuDcResult {
     pub dynamically_controllable: bool,
     /// Events on a negative cycle of the (AllMax) labelled distance graph, if any.
     pub negative_cycle: Option<Vec<String>>,
+    /// Explicit link-by-link negative cycle derivation when not dynamically controllable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_certificate: Option<StnuConflictCertificate>,
     pub squeezed_contingencies: Vec<SqueezedContingency>,
     pub wait_rules: Vec<WaitRule>,
     /// Derived requirement bounds `(from, to, lower, upper)` on `to - from` between controllable
@@ -198,8 +221,10 @@ struct Contingent {
     lower: f64,
 }
 
-/// Floyd–Warshall with predecessor tracking. Returns the first negative cycle found (node ids).
-fn shortest_paths(w: &[Vec<f64>]) -> (Vec<Vec<f64>>, Option<Vec<usize>>) {
+type ShortestPathsOut = (Vec<Vec<f64>>, Vec<Vec<Option<usize>>>, Option<Vec<usize>>);
+
+/// Floyd–Warshall with predecessor tracking. Returns `(closure, next, first_negative_cycle)`.
+fn shortest_paths_with_next(w: &[Vec<f64>]) -> ShortestPathsOut {
     let n = w.len();
     let mut d = w.to_vec();
     let mut next: Vec<Vec<Option<usize>>> = (0..n)
@@ -223,7 +248,6 @@ fn shortest_paths(w: &[Vec<f64>]) -> (Vec<Vec<f64>>, Option<Vec<usize>>) {
         }
     }
     let cycle = (0..n).find(|&i| d[i][i] < -DC_EPS).map(|start| {
-        // Walk the successor chain i -> ... -> i (bounded) to recover the cycle.
         let mut path = vec![start];
         let mut cur = next[start][start];
         while let Some(c) = cur {
@@ -236,7 +260,92 @@ fn shortest_paths(w: &[Vec<f64>]) -> (Vec<Vec<f64>>, Option<Vec<usize>>) {
         path.push(start);
         path
     });
-    (d, cycle)
+    (d, next, cycle)
+}
+
+fn shortest_paths(w: &[Vec<f64>]) -> (Vec<Vec<f64>>, Option<Vec<usize>>) {
+    let (d, _, cyc) = shortest_paths_with_next(w);
+    (d, cyc)
+}
+
+fn fmt_stnu_num(x: f64) -> String {
+    let r = (x * 1e4).round() / 1e4;
+    if (r - r.round()).abs() < 1e-9 {
+        format!("{}", r.round() as i64)
+    } else {
+        format!("{r}")
+    }
+}
+
+fn walk_derivation(
+    i: usize,
+    j: usize,
+    next: &[Vec<Option<usize>>],
+    step_why: &[Vec<String>],
+    n: usize,
+) -> String {
+    if i == j {
+        return "0".into();
+    }
+    let mut parts = Vec::new();
+    let mut cur = i;
+    let mut guard = 0usize;
+    while cur != j && guard <= n {
+        let Some(nxt) = next[cur][j] else {
+            break;
+        };
+        if !step_why[cur][nxt].is_empty() {
+            parts.push(step_why[cur][nxt].clone());
+        }
+        if nxt == cur {
+            break;
+        }
+        cur = nxt;
+        guard += 1;
+    }
+    if parts.is_empty() {
+        step_why[i][j].clone()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+fn build_stnu_conflict_cert(
+    cyc: &[usize],
+    mat: &[Vec<f64>],
+    mat_why: &[Vec<String>],
+    names: &[String],
+) -> StnuConflictCertificate {
+    let round6 = |x: f64| (x * 1e6).round() / 1e6;
+    let cycle_names: Vec<String> = cyc.iter().map(|&i| names[i].clone()).collect();
+    let mut steps = Vec::new();
+    let mut total = 0.0f64;
+    for win in cyc.windows(2) {
+        let (u, v) = (win[0], win[1]);
+        let w = mat[u][v];
+        if w.is_finite() {
+            total += w;
+        }
+        steps.push(StnuCycleStep {
+            from: names[u].clone(),
+            to: names[v].clone(),
+            weight: round6(w),
+            derivation: mat_why[u][v].clone(),
+        });
+    }
+    let total_weight = round6(total);
+    let summary = format!(
+        "Negative cycle {} sums to {:.4} < 0 ({} regressed steps).",
+        cycle_names.join(" -> "),
+        total_weight,
+        steps.len()
+    );
+    StnuConflictCertificate {
+        cycle: cycle_names,
+        steps,
+        total_weight,
+        summary,
+    }
 }
 
 /// Check full Dynamic Controllability of an STNU given as requirement + contingent links.
@@ -257,6 +366,7 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
     let n = names.len();
     let inf = f64::INFINITY;
     let mut d = vec![vec![inf; n]; n];
+    let mut d_why = vec![vec![String::new(); n]; n];
     for (i, row) in d.iter_mut().enumerate() {
         row[i] = 0.0;
     }
@@ -286,8 +396,14 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
             ctg.push(Contingent { activation: a, node: b, lower: l.lower });
             ctg_ids.push(l.id.as_str());
         }
-        d[a][b] = d[a][b].min(l.upper);
-        d[b][a] = d[b][a].min(-l.lower);
+        if l.upper < d[a][b] {
+            d[a][b] = l.upper;
+            d_why[a][b] = format!("{}.upper({})", l.id, fmt_stnu_num(l.upper));
+        }
+        if -l.lower < d[b][a] {
+            d[b][a] = -l.lower;
+            d_why[b][a] = format!("-{}.lower({})", l.id, fmt_stnu_num(-l.lower));
+        }
     }
     if ctg.iter().any(|c| ctg.iter().any(|o| o.activation == c.node && o.node == c.activation)) {
         return Err("Contingent links may not form a 2-cycle.".into());
@@ -331,11 +447,13 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
     }
 
     // Squeeze detection on the plain STN closure.
-    let (closure, stn_cycle) = shortest_paths(&d);
+    let (closure, stn_next, stn_cycle) = shortest_paths_with_next(&d);
     if let Some(cyc) = stn_cycle {
+        let cert = build_stnu_conflict_cert(&cyc, &d, &d_why, &names);
         return Ok(StnuDcResult {
             dynamically_controllable: false,
             negative_cycle: Some(cyc.iter().map(|&i| names[i].clone()).collect()),
+            conflict_certificate: Some(cert),
             squeezed_contingencies: Vec::new(),
             wait_rules: Vec::new(),
             tightened_bounds: Vec::new(),
@@ -343,6 +461,14 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
             propagation_rounds: 0,
             violation_reason: Some("Requirement network is inconsistent (negative cycle) even before contingencies.".into()),
         });
+    }
+    let prev_d_why = d_why.clone();
+    for i in 0..n {
+        for j in 0..n {
+            if i != j && closure[i][j].is_finite() && (closure[i][j] < d[i][j] - DC_EPS || d_why[i][j].is_empty()) {
+                d_why[i][j] = walk_derivation(i, j, &stn_next, &prev_d_why, n);
+            }
+        }
     }
     let mut squeezed = Vec::new();
     for (c, id) in ctg.iter().zip(&ctg_ids) {
@@ -362,9 +488,11 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
     // Labelled distance graph: ordinary `d`, upper-case edges `upper[x][c]` (x -> A_c labelled C),
     // lower-case edges A_c -> C labelled c with weight `lower_c` (fixed).
     let mut upper = vec![vec![inf; ctg.len()]; n];
+    let mut upper_why = vec![vec![String::new(); ctg.len()]; n];
     for (ci, c) in ctg.iter().enumerate() {
         let link = links.iter().find(|l| l.id == ctg_ids[ci]).ok_or("internal: missing link")?;
         upper[c.node][ci] = -link.upper;
+        upper_why[c.node][ci] = format!("-{}.upper({})", link.id, fmt_stnu_num(-link.upper));
     }
     let mut d = closure;
     let cutoff = (n * n).max(16);
@@ -373,19 +501,23 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
         rounds += 1;
         // AllMax projection: upper-case edges behave like ordinary ones.
         let mut allmax = d.clone();
+        let mut allmax_why = d_why.clone();
         for (x, row) in upper.iter().enumerate() {
             for (ci, &w) in row.iter().enumerate() {
                 let a = ctg[ci].activation;
                 if w < allmax[x][a] {
                     allmax[x][a] = w;
+                    allmax_why[x][a] = format!("WAIT[{}]({})", ctg_ids[ci], upper_why[x][ci]);
                 }
             }
         }
-        let (_, cyc) = shortest_paths(&allmax);
+        let (_, _, cyc) = shortest_paths_with_next(&allmax);
         if let Some(cyc) = cyc {
+            let cert = build_stnu_conflict_cert(&cyc, &allmax, &allmax_why, &names);
             return Ok(StnuDcResult {
                 dynamically_controllable: false,
                 negative_cycle: Some(cyc.iter().map(|&i| names[i].clone()).collect()),
+                conflict_certificate: Some(cert),
                 squeezed_contingencies: squeezed,
                 wait_rules: Vec::new(),
                 tightened_bounds: Vec::new(),
@@ -400,6 +532,7 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
             return Ok(StnuDcResult {
                 dynamically_controllable: false,
                 negative_cycle: None,
+                conflict_certificate: None,
                 squeezed_contingencies: squeezed,
                 wait_rules: Vec::new(),
                 tightened_bounds: Vec::new(),
@@ -410,17 +543,16 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
         }
 
         let mut changed = false;
-        let mut tighten = |slot: &mut f64, val: f64| {
-            if val < *slot - DC_EPS {
-                *slot = val;
-                changed = true;
-            }
-        };
         // No-case: ordinary closure.
-        let (closed, _) = shortest_paths(&d);
+        let (closed, next_closed, _) = shortest_paths_with_next(&d);
+        let snap_why = d_why.clone();
         for i in 0..n {
             for j in 0..n {
-                tighten(&mut d[i][j], closed[i][j]);
+                if closed[i][j] < d[i][j] - DC_EPS {
+                    d[i][j] = closed[i][j];
+                    d_why[i][j] = walk_derivation(i, j, &next_closed, &snap_why, n);
+                    changed = true;
+                }
             }
         }
         for (ci, c) in ctg.iter().enumerate() {
@@ -430,10 +562,15 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
                 if !w.is_finite() {
                     continue;
                 }
+                let uw_q = upper_why[q][ci].clone();
                 for p in 0..n {
                     if p != q && d[p][q].is_finite() {
                         let val = d[p][q] + w;
-                        tighten(&mut upper[p][ci], val);
+                        if val < upper[p][ci] - DC_EPS {
+                            upper[p][ci] = val;
+                            upper_why[p][ci] = format!("{} + {}", d_why[p][q], uw_q);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -441,14 +578,32 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
             for r in 0..n {
                 if r != c.node && d[c.node][r] < 0.0 {
                     let val = c.lower + d[c.node][r];
-                    tighten(&mut d[c.activation][r], val);
+                    if val < d[c.activation][r] - DC_EPS {
+                        d[c.activation][r] = val;
+                        d_why[c.activation][r] = format!(
+                            "{}.lower({}) + ({})",
+                            ctg_ids[ci],
+                            fmt_stnu_num(c.lower),
+                            d_why[c.node][r]
+                        );
+                        changed = true;
+                    }
                 }
             }
             // Cross-case: A --c:x--> C --D:w--> R_D, w < 0, D != C  =>  A --D:(x+w)--> R_D
             for (di, _) in ctg.iter().enumerate() {
                 if di != ci && upper[c.node][di] < 0.0 {
                     let val = c.lower + upper[c.node][di];
-                    tighten(&mut upper[c.activation][di], val);
+                    if val < upper[c.activation][di] - DC_EPS {
+                        upper[c.activation][di] = val;
+                        upper_why[c.activation][di] = format!(
+                            "{}.lower({}) + ({})",
+                            ctg_ids[ci],
+                            fmt_stnu_num(c.lower),
+                            upper_why[c.node][di]
+                        );
+                        changed = true;
+                    }
                 }
             }
         }
@@ -456,8 +611,10 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
         for (ci, c) in ctg.iter().enumerate() {
             for r in 0..n {
                 let w = upper[r][ci];
-                if w.is_finite() && w >= -c.lower - DC_EPS {
-                    tighten(&mut d[r][c.activation], w);
+                if w.is_finite() && w >= -c.lower - DC_EPS && w < d[r][c.activation] - DC_EPS {
+                    d[r][c.activation] = w;
+                    d_why[r][c.activation] = format!("label_remove({})", upper_why[r][ci]);
+                    changed = true;
                 }
             }
         }
@@ -480,6 +637,7 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
             }
             let (event, contingent, activation) =
                 (names[r].clone(), names[c.node].clone(), names[c.activation].clone());
+            let derivation = Some(upper_why[r][ci].clone()).filter(|s| !s.is_empty());
             wait_rules.push(WaitRule {
                 description: format!(
                     "Hold '{event}' until EITHER contingent '{contingent}' completes OR {} time units elapse after '{activation}'.",
@@ -489,6 +647,7 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
                 contingent,
                 activation,
                 wait: -w,
+                derivation,
             });
         }
     }
@@ -509,6 +668,7 @@ pub fn check_dynamic_controllability(links: &[TemporalLink]) -> Result<StnuDcRes
     Ok(StnuDcResult {
         dynamically_controllable: true,
         negative_cycle: None,
+        conflict_certificate: None,
         squeezed_contingencies: squeezed,
         wait_rules,
         tightened_bounds: tightened,

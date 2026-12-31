@@ -384,7 +384,13 @@ impl OutputFormat {
             "recipe" | "cooking" | "meal" | "dish" => Self::Recipe,
             "shortlist" | "restaurant-shortlist" | "restaurant" | "ranked-shortlist"
             | "options" => Self::Shortlist,
-            "gdd" | "game-design" | "game-design-doc" | "game" | "design-doc" => Self::Gdd,
+            "gdd" | "game-design" | "game-design-doc" | "game" | "design-doc" | "game-mechanics" => Self::Gdd,
+            "itinerary" | "travel" | "travel-planning" | "vacation" => {
+                Self::Custom("Travel Itinerary & Contingency Playbook".to_string())
+            }
+            "habit" | "habits" | "habit-protocol" | "habit-coaching" => {
+                Self::Custom("Habit Protocol & Relapse Playbook".to_string())
+            }
             "slides" | "slide" | "deck" | "presentation" | "slide-plan" => Self::Slides,
             "spec" | "specification" | "system-spec" | "engineering-spec" => Self::Spec,
             "decision" | "decision-memo" | "memo" => Self::Decision,
@@ -427,8 +433,12 @@ pub fn detect_output_format(graph: &ProspectGraph) -> OutputFormat {
     let has = |needle: &str| hay.contains(needle);
     if has("recipe") || has("dinner") || has("meal") || has("dish") || has("cooking") || has("dinner_party") {
         OutputFormat::Recipe
-    } else if has("game") || has("gdd") || has("playtest") || has("indie game") {
+    } else if graph.domain_id.contains("game") || has("game") || has("gdd") || has("playtest") || has("indie game") {
         OutputFormat::Gdd
+    } else if graph.domain_id.contains("travel") || has("vacation") || has("itinerary") {
+        OutputFormat::Custom("Travel Itinerary & Contingency Playbook".to_string())
+    } else if graph.domain_id.contains("habit") || has("habit protocol") {
+        OutputFormat::Custom("Habit Protocol & Relapse Playbook".to_string())
     } else if graph.domain_id.contains("presentation") || has("slide") || has("deck") || has("pitch") {
         OutputFormat::Slides
     } else if has("shortlist") || has("restaurant") {

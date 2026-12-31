@@ -16,4 +16,4 @@ pub mod scout;
 pub mod solvers;
 pub mod team_diff;
 pub mod workspace_solver;
-pub use solvers::{calculation, expr_parse, menu, models_disc, tail_bounds};
+pub use solvers::{calculation, dynamics, expr_parse, menu, models_disc, outranking, tail_bounds};

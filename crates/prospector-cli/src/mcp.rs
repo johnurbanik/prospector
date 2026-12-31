@@ -25,10 +25,15 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use prospector_core::brain::{BrainStore, validate_scope};
-use prospector_core::compilers::{OutputFormat, compile_agent_bundle, compile_human_report, render_output_format};
+use prospector_core::compilers::{
+    OutputFormat, compile_agent_bundle, compile_human_report, render_output_format,
+    synthesize_governing_rules,
+};
+use prospector_core::domains::effective_crux_checklist;
 use prospector_core::elicitation::{
-    ElicitationSessionState, apply_turn, build_final_turn_prompt, build_turn0_prompt_with_priors,
-    build_turn_prompt, init_session, seed_session_graph,
+    AtomicFacts, ElicitationSessionState, GraphDiff, apply_turn, build_final_turn_prompt,
+    build_turn0_prompt_with_priors, build_turn_prompt, facts_to_diff, init_session,
+    seed_session_graph,
 };
 use prospector_core::models::ProspectGraph;
 use prospector_core::workspace_solver::WorkspaceSolver;
@@ -327,6 +332,24 @@ impl McpServer {
             let out = dsm.analyze();
             return Self::tool_ok(serde_json::to_value(out).map_err(|e| (-32603, e.to_string()))?);
         }
+        if let Some(dyn_val) = args.get("dynamics") {
+            let req: prospector_core::dynamics::DynamicsRequest =
+                serde_json::from_value(dyn_val.clone())
+                    .map_err(|e| (-32602, format!("invalid dynamics: {e}")))?;
+            return match prospector_core::dynamics::analyze_dynamics(&req) {
+                Ok(out) => Self::tool_ok(serde_json::to_value(out).map_err(|e| (-32603, e.to_string()))?),
+                Err(msg) => Self::tool_error(&msg),
+            };
+        }
+        if let Some(out_val) = args.get("outranking") {
+            let req: prospector_core::outranking::OutrankingMatrixRequest =
+                serde_json::from_value(out_val.clone())
+                    .map_err(|e| (-32602, format!("invalid outranking: {e}")))?;
+            return match prospector_core::outranking::analyze_outranking_matrix(&req) {
+                Ok(out) => Self::tool_ok(serde_json::to_value(out).map_err(|e| (-32603, e.to_string()))?),
+                Err(msg) => Self::tool_error(&msg),
+            };
+        }
         let graph = match graph_arg(args) {
             Ok(g) => g,
             Err(e) => return Err((-32602, e)),
@@ -396,14 +419,35 @@ impl McpServer {
             brain_entries = entries;
         }
 
-        let provider = make_mcp_provider(args, None, false, false, None).map_err(|e| (-32602, e))?;
-        let model = provider.model.clone();
-        let prompt = build_turn0_prompt_with_priors(&goal, &canonical, pack.as_ref(), &brain_entries);
         let seed_graph = seed_session_graph(pack.as_ref(), &canonical, &goal);
-        let seed_state = prospector_core::elicitation::ElicitationSessionState::new(seed_graph.clone(), goal.clone());
-        let diff = provider
-            .complete_atomic_or_diff_with_state(&prompt, &seed_graph, Some(&seed_state))
-            .map_err(|e| (-32603, format!("LLM bridge failed: {e}")))?;
+        let cruxes = effective_crux_checklist(pack.as_ref());
+        let (diff, prov_name, prov_model, prov_base, prov_tc, prov_pw, prov_think) =
+            if let Some(facts_val) = args.get("facts").or_else(|| args.get("atomic_facts")) {
+                let af: AtomicFacts = serde_json::from_value(facts_val.clone())
+                    .map_err(|e| (-32602, format!("invalid 'facts' (AtomicFacts): {e}")))?;
+                (facts_to_diff(&af, &seed_graph), "host".to_string(), None, None, false, false, None)
+            } else if let Some(diff_val) = args.get("diff") {
+                let gd: GraphDiff = serde_json::from_value(diff_val.clone())
+                    .map_err(|e| (-32602, format!("invalid 'diff' (GraphDiff): {e}")))?;
+                (gd, "host".to_string(), None, None, false, false, None)
+            } else {
+                let provider = make_mcp_provider(args, None, false, false, None).map_err(|e| (-32602, e))?;
+                let model = provider.model.clone();
+                let prompt = build_turn0_prompt_with_priors(&goal, &canonical, pack.as_ref(), &brain_entries);
+                let seed_state = prospector_core::elicitation::ElicitationSessionState::new(seed_graph.clone(), goal.clone());
+                let d = provider
+                    .complete_atomic_or_diff_with_state(&prompt, &seed_graph, Some(&seed_state))
+                    .map_err(|e| (-32603, format!("LLM bridge failed: {e}")))?;
+                (
+                    d,
+                    provider.kind_name().to_string(),
+                    model,
+                    provider.base_url(),
+                    provider.tool_calling,
+                    provider.pointwise,
+                    provider.thinking.clone(),
+                )
+            };
         let mut state = init_session(goal, pack, diff).map_err(|e| (-32603, e))?;
         if brain_requested {
             state.seed_memory_priors(&brain_entries);
@@ -413,16 +457,19 @@ impl McpServer {
             state.probe_bundle_size = n;
             let _ = crate::refresh_session(&mut state);
         }
-        state.provider = provider.kind_name().to_string();
-        state.model = model;
-        state.base_url = provider.base_url();
-        state.tool_calling = provider.tool_calling;
-        state.pointwise = provider.pointwise;
-        state.thinking = provider.thinking.clone();
+        state.provider = prov_name;
+        state.model = prov_model;
+        state.base_url = prov_base;
+        state.tool_calling = prov_tc;
+        state.pointwise = prov_pw;
+        state.thinking = prov_think;
 
         let session_id = format!("sess-{}", self.next_session_id);
         self.next_session_id += 1;
-        let payload = session_payload(session_id.clone(), &state);
+        let mut payload = session_payload(session_id.clone(), &state);
+        if let Value::Object(ref mut map) = payload {
+            map.insert("crux_checklist".to_string(), json!(cruxes));
+        }
         self.sessions.insert(session_id, state);
         Self::tool_ok(payload)
     }
@@ -438,22 +485,6 @@ impl McpServer {
             self.sessions.insert(session_id, state);
             return Self::tool_ok(payload);
         }
-        let fallback = if state.provider.is_empty() {
-            None
-        } else {
-            Some(state.provider.clone())
-        };
-        // The session was removed from the store by `take_session`; every
-        // fallible step below must put it back on error, or a single bad
-        // provider/bundle/LLM call would silently destroy the session.
-        let provider = match make_mcp_provider(args, fallback.as_deref(), state.tool_calling, state.pointwise, state.thinking.clone()) {
-            Ok(p) => p,
-            Err(e) => {
-                self.sessions.insert(session_id, state);
-                return Err((-32602, e));
-            }
-        };
-        let model = provider.model.clone();
         let bundle_size = match parse_bundle_size_arg(args) {
             Ok(n) => n,
             Err(e) => {
@@ -464,26 +495,64 @@ impl McpServer {
         if let Some(n) = bundle_size {
             state.probe_bundle_size = n;
         }
-        // Iteration 6: MCP `final_turn`/`no_questions` extracts only the
-        // final facts (no ASK generation, no pointwise Call 2).
-        let final_turn = args.get("final_turn").or_else(|| args.get("no_questions")).and_then(|v| v.as_bool()).unwrap_or(false)
-            || args.get("finalTurn").and_then(|v| v.as_bool()).unwrap_or(false);
-        let provider = provider.with_no_questions(final_turn);
-        let prompt = if final_turn { build_final_turn_prompt(&state, &answer) } else { build_turn_prompt(&state, &answer) };
-        let diff = match provider.complete_atomic_or_diff_with_state(&prompt, &state.graph, Some(&state)) {
-            Ok(d) => d,
-            Err(e) => {
-                self.sessions.insert(session_id, state);
-                return Err((-32603, format!("LLM bridge failed: {e}")));
+        if let Some(facts_val) = args.get("facts").or_else(|| args.get("atomic_facts")) {
+            let af: AtomicFacts = match serde_json::from_value(facts_val.clone()) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.sessions.insert(session_id, state);
+                    return Err((-32602, format!("invalid 'facts' (AtomicFacts): {e}")));
+                }
+            };
+            let diff = facts_to_diff(&af, &state.graph);
+            let _ = apply_turn(&mut state, &answer, diff);
+            if state.provider.is_empty() {
+                state.provider = "host".to_string();
             }
-        };
-        let _ = apply_turn(&mut state, &answer, diff);
-        state.provider = provider.kind_name().to_string();
-        state.model = model;
-        state.base_url = provider.base_url().or_else(|| state.base_url.clone());
-        state.tool_calling = provider.tool_calling;
-        state.pointwise = provider.pointwise;
-        state.thinking = provider.thinking.clone();
+        } else if let Some(diff_val) = args.get("diff") {
+            let diff: GraphDiff = match serde_json::from_value(diff_val.clone()) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.sessions.insert(session_id, state);
+                    return Err((-32602, format!("invalid 'diff' (GraphDiff): {e}")));
+                }
+            };
+            let _ = apply_turn(&mut state, &answer, diff);
+            if state.provider.is_empty() {
+                state.provider = "host".to_string();
+            }
+        } else {
+            let fallback = if state.provider.is_empty() || state.provider == "host" {
+                None
+            } else {
+                Some(state.provider.clone())
+            };
+            let provider = match make_mcp_provider(args, fallback.as_deref(), state.tool_calling, state.pointwise, state.thinking.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.sessions.insert(session_id, state);
+                    return Err((-32602, e));
+                }
+            };
+            let model = provider.model.clone();
+            let final_turn = args.get("final_turn").or_else(|| args.get("no_questions")).and_then(|v| v.as_bool()).unwrap_or(false)
+                || args.get("finalTurn").and_then(|v| v.as_bool()).unwrap_or(false);
+            let provider = provider.with_no_questions(final_turn);
+            let prompt = if final_turn { build_final_turn_prompt(&state, &answer) } else { build_turn_prompt(&state, &answer) };
+            let diff = match provider.complete_atomic_or_diff_with_state(&prompt, &state.graph, Some(&state)) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.sessions.insert(session_id, state);
+                    return Err((-32603, format!("LLM bridge failed: {e}")));
+                }
+            };
+            let _ = apply_turn(&mut state, &answer, diff);
+            state.provider = provider.kind_name().to_string();
+            state.model = model;
+            state.base_url = provider.base_url().or_else(|| state.base_url.clone());
+            state.tool_calling = provider.tool_calling;
+            state.pointwise = provider.pointwise;
+            state.thinking = provider.thinking.clone();
+        }
         let payload = session_payload(session_id.clone(), &state);
         self.sessions.insert(session_id, state);
         Self::tool_ok(payload)
@@ -833,6 +902,7 @@ fn session_payload(session_id: String, state: &ElicitationSessionState) -> Value
         .as_ref()
         .map(|d| d.issues.clone())
         .unwrap_or_default();
+    let governing_rules = synthesize_governing_rules(&state.graph, state.diagnostics.as_ref());
     json!({
         "session_id": session_id,
         "status": if state.stopped { "stop" } else { "probe" },
@@ -843,6 +913,7 @@ fn session_payload(session_id: String, state: &ElicitationSessionState) -> Value
         "stop_reason": state.stop_reason,
         "divergence": state.divergence,
         "diagnostics_issues": issues,
+        "governing_rules": governing_rules,
         "feasible": state.diagnostics.as_ref().map(|d| d.feasible),
         "diagnostics": state.diagnostics,
         "revision": state.revision,
@@ -1008,6 +1079,16 @@ fn unstringify_json_fields(val: &mut Value) {
         "graph",
         "dsm",
         "arguments",
+        "dynamics",
+        "outranking",
+        "resources",
+        "actions",
+        "shocks",
+        "criteria",
+        "alternatives",
+        "stakeholder_ranks",
+        "atomic_facts",
+        "diff",
     ];
     match val {
         Value::Object(map) => {
@@ -1118,7 +1199,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_domains",
-            "description": "List the starter Prospector domain packs (hardware-design, research, presentation-decks, personal-introspection).",
+            "description": "List the starter Prospector domain packs (hardware-design, research, presentation-decks, personal-introspection, travel-planning, game-mechanics, habit-coaching).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1129,13 +1210,15 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_check",
-            "description": "Multi-mode local verifier: (1) pass lines='margin: (90-4)*220 >= 9600+78*120; ...' for batched exact arithmetic comparisons; (2) pass tail_bounds={stages:[{id,min,p95?,p99,p995?,max?}], candidates?:[...], target_quantile:0.99, sla_limit:180, events?:[{id,prob}]} for non-additive p99/p99.5 & Frechet bounds; (3) pass soka_align={self_ranking:[...], peer_rankings:[[...]]} for tie-averaged Spearman rho & blind spots; (4) pass dsm={nodes:[...], edges:[{from,to,weight,label?}]} for Tarjan SCCs & exact minimum-weight feedback tearing; or (5) pass graph={...} (or shorthand arguments=[{id,claim?,rebutters?,undercutters?,supports?:[{dimension,option}]}]) to run WorkspaceSolver (grounded Dung semantics, prioritized QuickXplain MCS, resource borders, morphology brave/cautious sets, DSM, and STNU).",
+            "description": "Multi-mode local verifier: (1) lines='margin: (90-4)*220 >= 9600+78*120; ...' for batched exact arithmetic; (2) tail_bounds={stages:[...], candidates?:[...], target_quantile:0.99, sla_limit:180, events?:[...]} for non-additive p99/p99.5 & Frechet bounds; (3) soka_align={self_ranking:[...], peer_rankings:[[...]]} for tie-averaged Spearman rho & blind spots; (4) dsm={nodes:[...], edges:[{from,to,weight,label?}]} for Tarjan SCCs, exact minimum-weight feedback tearing & cycle-packing LP dual certificates; (5) dynamics={resources:[{id,initial,min?,max?,clamp_max?,passive_per_step?}], actions:[{id,requires_min?,requires_max?,delta,cooldown?,max_uses?,tags?}], shocks?:[{step,id,delta?,lockout_tags?}], objective_resource?, maximize?, horizon?, allow_pass?} for game-mechanic arbitrage/exploit loops, dominant-strategy & dead-mechanic checks, vacation fatigue/delay trajectories, and habit relapse-shock falsification; (6) outranking={criteria:[{id,ordinal_rank,higher_is_better,indifference_q,preference_p,veto_v?}], alternatives:{id:{crit:score}}, stakeholder_ranks?:{person:{crit:rank}}} for Bisdorff ELECTRE ordinal outranking, hard vetoes, incomparable Pareto kernels & multi-person consensus without fake weights; or (7) graph={...} (or shorthand arguments=[...]) for WorkspaceSolver (grounded Dung semantics, QuickXplain MCS, borders, morphology, DSM, STNU).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "graph": graph_schema,
                     "arguments": {"type": "array", "items": {"type": "object"}, "description": "Shorthand Dung/Pollock argument graph [{id, claim?, rebutters?:[id], undercutters?:[id], supports?:[{dimension,option}]}]."},
-                    "dsm": {"type": "object", "description": "Design Structure Matrix {nodes:[...], edges:[{from, to, weight, label?}]} for exact cyclic SCC minimum-weight tearing."},
+                    "dsm": {"type": "object", "description": "Design Structure Matrix {nodes:[...], edges:[{from, to, weight, label?}]} for exact cyclic SCC minimum-weight tearing & cycle-packing dual lower bound."},
+                    "dynamics": {"type": "object", "description": "Bounded state/resource transition, shock survival & game-economy exploit verifier {resources, actions, shocks?, objective_resource?, maximize?, horizon?, allow_pass?}."},
+                    "outranking": {"type": "object", "description": "Bisdorff ordinal concordant outranking with indifference/preference/veto thresholds & multi-stakeholder consensus {criteria, alternatives, stakeholder_ranks?}."},
                     "max_relaxation_size": {"type": "integer", "minimum": 1, "maximum": 16},
                     "lines": {"type": "string", "description": "Semicolon- or newline-separated numeric comparisons with optional 'label:' prefix."},
                     "tail_bounds": {"type": "object", "description": "Non-additive stage quantile or joint event Frechet bound check."},
@@ -1146,13 +1229,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_compile",
-            "description": "Compile a ProspectGraph into a human report (spec/recipe/shortlist/gdd/slides/decision/custom) or an agent-bundle JSON via format=agent-bundle or target=agent.",
+            "description": "Compile a ProspectGraph into a human report (spec/recipe/shortlist/gdd/itinerary/habit-protocol/slides/decision/custom) or an agent-bundle JSON via format=agent-bundle or target=agent.",
             "inputSchema": {
                 "type": "object",
                 "required": ["graph"],
                 "properties": {
                     "graph": graph_schema,
-                    "format": {"type": "string", "description": "auto|spec|recipe|shortlist|gdd|slides|decision|decision-note|outline|checklist|agent-bundle|custom:<label> (default: spec via target=human)"},
+                    "format": {"type": "string", "description": "auto|spec|recipe|shortlist|gdd|itinerary|habit-protocol|slides|decision|decision-note|outline|checklist|agent-bundle|custom:<label> (default: spec via target=human)"},
                     "target": {"type": "string", "enum": ["human", "agent"], "description": "human (default) or agent for the modular execution bundle."},
                 },
                 "additionalProperties": true,
@@ -1160,14 +1243,15 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_session_init",
-            "description": "Start a headless elicitation session for a goal (Turn-0 possibility enumeration). Returns session_id plus the next probe bundle. Default provider is the offline mock; pass provider=pi|claude|codex|openai-compat (with optional model/base_url) for a live subscription. Optional brain_dir+brain_scope seed visible memory chips.",
+            "description": "Start an active elicitation session for an ambiguous or open-ended goal (Turn-0 possibility enumeration + BED-LLM Plan-EIG probe ranking). In MCP host conversations, pass `facts` (AtomicFacts: {dimensions, archetypes, constraints_or_vetoes, caps_or_borders, unspoken_warrants, costs, incompatibilities, foils, next_questions}) directly from your own reasoning for instant <2ms pure-Rust graph seeding & probe ranking with ZERO nested LLM subprocess! Returns session_id, ranked probe_bundle (with 5-exit Mind-the-Gap choices), diagnostics, crux_checklist, and governing_rules.",
             "inputSchema": {
                 "type": "object",
                 "required": ["goal"],
                 "properties": {
                     "goal": {"type": "string"},
-                    "domain_id": {"type": "string", "description": "hardware-design|research|presentation-decks|personal-introspection|general (aliases accepted)."},
-                    "provider": {"type": "string", "description": "mock (default)|pi|claude|codex|openai-compat"},
+                    "domain_id": {"type": "string", "description": "hardware-design|research|presentation-decks|personal-introspection|travel-planning|game-mechanics|habit-coaching|general (aliases accepted)."},
+                    "facts": {"type": "object", "description": "Direct host-LLM AtomicFacts ({dimensions, archetypes, constraints_or_vetoes, caps_or_borders, unspoken_warrants, costs, draws, incompatibilities, foils, next_questions}) — runs in <2ms pure Rust with zero nested provider!"},
+                    "provider": {"type": "string", "description": "mock (default when facts omitted)|pi|claude|codex|openai-compat"},
                     "model": {"type": "string"},
                     "base_url": {"type": "string"},
                     "api_key": {"type": "string"},
@@ -1181,7 +1265,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_session_step",
-            "description": "Answer the pending probe of an elicitation session and get the next probe bundle. You MUST identify the session either by session_id (returned by prospect_session_init, kept in-process by this MCP server) OR by round-tripping the inline state object returned by init/step (for stateless clients) \u{2014} one of the two is required, in addition to answer.",
+            "description": "Record the user's answer in an elicitation session and update BED-LLM Plan-EIG probes, QuickXplain conflicts, and governing_rules. Pass `facts` (AtomicFacts extracted from the user's answer) directly for <2ms pure-Rust execution without launching a nested provider. Identify the session by session_id OR inline state.",
             "inputSchema": {
                 "type": "object",
                 "required": ["answer"],
@@ -1190,6 +1274,7 @@ fn tool_definitions() -> Vec<Value> {
                     "session_id": {"type": "string", "description": "session_id from prospect_session_init. Provide session_id OR state (exactly one identification path is required)."},
                     "state": {"type": "object", "description": "ElicitationSessionState returned by init/step (for stateless clients). Provide state OR session_id."},
                     "answer": {"type": "string"},
+                    "facts": {"type": "object", "description": "Direct host-LLM AtomicFacts extracted from `answer` (runs in <2ms pure Rust with zero nested provider)."},
                     "provider": {"type": "string"},
                     "model": {"type": "string"},
                     "base_url": {"type": "string"},

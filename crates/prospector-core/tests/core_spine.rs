@@ -216,8 +216,11 @@ fn morris_2001_stnu_squeeze_and_conditional_wait() {
 fn simonian_graph_dual_compilers_and_domain_packs() {
     let domains_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../domains");
     let packs = load_domain_packs(&domains_dir).unwrap();
-    assert_eq!(packs.len(), 4);
+    assert_eq!(packs.len(), 7);
     assert!(packs["personal-introspection"].local_only_default);
+    assert!(packs["habit-coaching"].local_only_default);
+    assert!(packs.contains_key("travel-planning"));
+    assert!(packs.contains_key("game-mechanics"));
 
     let graph = ProspectGraph {
         id: "hw-sensor-rev1".into(),

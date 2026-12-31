@@ -8108,6 +8108,7 @@ mod tests {
         diag.temporal = Some(crate::solvers::stnu::StnuDcResult {
             dynamically_controllable: false,
             negative_cycle: None,
+            conflict_certificate: None,
             squeezed_contingencies: vec![crate::solvers::stnu::SqueezedContingency { link_id: "fab".to_string(), declared: (10.0, 24.0), allowed: (10.0, 17.0), source_text: String::new(), unit: String::new() }],
             wait_rules: vec![],
             tightened_bounds: vec![],

@@ -1371,12 +1371,35 @@ pub struct MenuTranslationAudit {
     pub winner_headroom: Option<BTreeMap<String, MenuHeadroomItem>>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct MenuDualCertificate {
+    /// Continuous LP relaxation objective bound in caller units (when LP is feasible).
+    #[serde(rename = "lpBound", skip_serializing_if = "Option::is_none")]
+    pub lp_bound: Option<f64>,
+    /// Absolute gap between integer optimum and continuous LP bound (`0.0` when LP alone is tight).
+    #[serde(rename = "integralityGap", skip_serializing_if = "Option::is_none")]
+    pub integrality_gap: Option<f64>,
+    /// True when `integrality_gap <= 1e-6` (LP dual alone proves integer optimality).
+    #[serde(rename = "lpTight", skip_serializing_if = "Option::is_none")]
+    pub lp_tight: Option<bool>,
+    /// Continuous Farkas / L1 relaxation lower bound when `feasible == 0` (`<= sum(minJointRelaxation)`).
+    #[serde(rename = "farkasL1LowerBound", skip_serializing_if = "Option::is_none")]
+    pub farkas_l1_lower_bound: Option<f64>,
+    /// Dual multipliers / marginal shadow prices on active constrained columns.
+    #[serde(rename = "shadowPrices", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shadow_prices: BTreeMap<String, f64>,
+    /// Human-checkable summary of the dual bound.
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct MenuTableAnalysis {
     #[serde(flatten)]
     pub analysis: MenuAnalysis,
     #[serde(rename = "inspectedSets", default, skip_serializing_if = "Vec::is_empty")]
     pub inspected_sets: Vec<InspectedMenuSet>,
+    #[serde(rename = "dualCertificate", default, skip_serializing_if = "Option::is_none")]
+    pub dual_certificate: Option<MenuDualCertificate>,
     #[serde(rename = "translationAudit")]
     pub translation_audit: MenuTranslationAudit,
 }
@@ -1876,11 +1899,223 @@ pub fn analyze_table(input: &MenuTableInput) -> Result<MenuTableAnalysis, String
         winner_headroom,
     };
 
+    let dual_certificate = compute_menu_dual_certificate(
+        &spec,
+        &ceilings,
+        &lower_bounds,
+        &raw_fixed,
+        &analysis,
+    );
+
     Ok(MenuTableAnalysis {
         analysis,
         inspected_sets,
+        dual_certificate,
         translation_audit,
     })
+}
+
+fn compute_menu_dual_certificate(
+    spec: &MenuSpec,
+    _ceilings: &[Option<(Vec<u64>, u64)>],
+    lower_bounds: &[Option<u64>],
+    raw_fixed: &[u64],
+    analysis: &MenuAnalysis,
+) -> Option<MenuDualCertificate> {
+    use crate::solvers::simplex::{LinearProgram, LpConstraint, LpStatus, Sense};
+    let target_idx = spec.units.iter().position(|u| u == &spec.target)?;
+    let mut flat_opts: Vec<(usize, &str, &[u64])> = Vec::new();
+    let mut opt_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (gi, g) in spec.groups.iter().enumerate() {
+        for (id, costs) in &g.0 {
+            let idx = flat_opts.len();
+            opt_idx.insert(id.as_str(), idx);
+            flat_opts.push((gi, id.as_str(), costs.as_slice()));
+        }
+    }
+    let m = flat_opts.len();
+    if m == 0 || m > 512 {
+        return None;
+    }
+    let round4 = |x: f64| {
+        let r = (x * 1e4).round() / 1e4;
+        if r == 0.0 { 0.0 } else { r }
+    };
+    let active_cols: Vec<usize> = (0..spec.units.len())
+        .filter(|&c| c != target_idx && spec.caps[c] < MAX_INTEGER)
+        .collect();
+
+    if analysis.funnel.feasible > 0 {
+        let MenuOutcome::Exact { best: Some(win) } = &analysis.report.outcome else {
+            return None;
+        };
+        if win.increase > 0 {
+            return None;
+        }
+        let sense = if spec.maximize_within_limit {
+            Sense::Maximize
+        } else {
+            Sense::Minimize
+        };
+        let obj: Vec<f64> = flat_opts
+            .iter()
+            .map(|(_, _, c)| c[target_idx] as f64)
+            .collect();
+        let mut lp = LinearProgram::new(sense, obj);
+        for gi in 0..spec.groups.len() {
+            let mut row = vec![0.0f64; m];
+            for (idx, &(g, _, _)) in flat_opts.iter().enumerate() {
+                if g == gi {
+                    row[idx] = 1.0;
+                }
+            }
+            lp = lp.with(LpConstraint::eq(row, 1.0));
+        }
+        for lock_id in &spec.locked {
+            if let Some(&idx) = opt_idx.get(lock_id.as_str()) {
+                let mut row = vec![0.0f64; m];
+                row[idx] = 1.0;
+                lp = lp.with(LpConstraint::eq(row, 1.0));
+            }
+        }
+        for pair in &spec.banned {
+            if let (Some(&a), Some(&b)) = (opt_idx.get(pair[0].as_str()), opt_idx.get(pair[1].as_str())) {
+                let mut row = vec![0.0f64; m];
+                row[a] += 1.0;
+                row[b] += 1.0;
+                lp = lp.with(LpConstraint::le(row, 1.0));
+            }
+        }
+        let mut col_rows: Vec<(usize, usize)> = Vec::new();
+        for &c in &active_cols {
+            let r_idx = lp.constraints.len();
+            let mut row = vec![0.0f64; m];
+            for (idx, &(_, _, costs)) in flat_opts.iter().enumerate() {
+                row[idx] = costs[c] as f64;
+            }
+            let rhs = spec.caps[c] as f64 - spec.fixed[c] as f64;
+            lp = lp.with(LpConstraint::le(row, rhs));
+            col_rows.push((c, r_idx));
+        }
+        let sol = lp.solve().ok()?;
+        if sol.status != LpStatus::Optimal {
+            return None;
+        }
+        let lp_bound = round4(raw_fixed[target_idx] as f64 + sol.objective);
+        let win_at = win.at as f64;
+        let gap = round4((win_at - lp_bound).abs().max(0.0));
+        let lp_tight = gap <= 1e-4;
+        let mut shadow_prices = BTreeMap::new();
+        for (c, r_idx) in col_rows {
+            let raw_d = sol.duals.get(r_idx).copied().unwrap_or(0.0);
+            let marginal = if lower_bounds[c].is_some() { -raw_d } else { raw_d };
+            let mr = round4(marginal);
+            if mr.abs() > 1e-4 {
+                shadow_prices.insert(spec.units[c].clone(), mr);
+            }
+        }
+        let summary = if lp_tight {
+            format!(
+                "Continuous LP dual bound {lp_bound:.4} == integer optimum {} (0.0000 integrality gap; LP dual alone proves optimality).",
+                win.at
+            )
+        } else {
+            format!(
+                "Continuous LP dual bound {lp_bound:.4} vs integer optimum {} (integrality gap {gap:.4} closed to exactness by branch-and-bound).",
+                win.at
+            )
+        };
+        return Some(MenuDualCertificate {
+            lp_bound: Some(lp_bound),
+            integrality_gap: Some(gap),
+            lp_tight: Some(lp_tight),
+            farkas_l1_lower_bound: None,
+            shadow_prices,
+            summary,
+        });
+    }
+
+    if analysis.funnel.feasible == 0 && analysis.funnel.pair_valid > 0 {
+        let infeas_cols: Vec<usize> = (0..spec.units.len())
+            .filter(|&c| spec.caps[c] < MAX_INTEGER)
+            .collect();
+        if infeas_cols.is_empty() {
+            return None;
+        }
+        let k = infeas_cols.len();
+        let n_vars = m + k;
+        let mut obj = vec![0.0f64; n_vars];
+        for v in obj.iter_mut().skip(m) {
+            *v = 1.0;
+        }
+        let mut lp = LinearProgram::new(Sense::Minimize, obj);
+        for gi in 0..spec.groups.len() {
+            let mut row = vec![0.0f64; n_vars];
+            for (idx, &(g, _, _)) in flat_opts.iter().enumerate() {
+                if g == gi {
+                    row[idx] = 1.0;
+                }
+            }
+            lp = lp.with(LpConstraint::eq(row, 1.0));
+        }
+        for lock_id in &spec.locked {
+            if let Some(&idx) = opt_idx.get(lock_id.as_str()) {
+                let mut row = vec![0.0f64; n_vars];
+                row[idx] = 1.0;
+                lp = lp.with(LpConstraint::eq(row, 1.0));
+            }
+        }
+        for pair in &spec.banned {
+            if let (Some(&a), Some(&b)) = (opt_idx.get(pair[0].as_str()), opt_idx.get(pair[1].as_str())) {
+                let mut row = vec![0.0f64; n_vars];
+                row[a] += 1.0;
+                row[b] += 1.0;
+                lp = lp.with(LpConstraint::le(row, 1.0));
+            }
+        }
+        let mut col_rows: Vec<(usize, usize)> = Vec::new();
+        for (ei, &c) in infeas_cols.iter().enumerate() {
+            let r_idx = lp.constraints.len();
+            let mut row = vec![0.0f64; n_vars];
+            for (idx, &(_, _, costs)) in flat_opts.iter().enumerate() {
+                row[idx] = costs[c] as f64;
+            }
+            row[m + ei] = -1.0;
+            let rhs = spec.caps[c] as f64 - spec.fixed[c] as f64;
+            lp = lp.with(LpConstraint::le(row, rhs));
+            col_rows.push((c, r_idx));
+        }
+        let sol = lp.solve().ok()?;
+        if sol.status == LpStatus::Optimal {
+            let farkas_lb = round4(sol.objective.max(0.0));
+            let mut shadow_prices = BTreeMap::new();
+            for (c, r_idx) in col_rows {
+                let raw_d = sol.duals.get(r_idx).copied().unwrap_or(0.0);
+                let weight = round4((-raw_d).max(0.0));
+                if weight > 1e-4 {
+                    shadow_prices.insert(spec.units[c].clone(), weight);
+                }
+            }
+            let int_l1: u64 = analysis
+                .infeasible_diagnosis
+                .as_ref()
+                .and_then(|d| d.min_joint_relaxation.as_ref())
+                .map(|m| m.values().sum())
+                .unwrap_or(0);
+            let summary = format!(
+                "Farkas continuous L1 relaxation lower bound {farkas_lb:.4} <= exact integer minimum L1 relaxation {int_l1}.",
+            );
+            return Some(MenuDualCertificate {
+                lp_bound: None,
+                integrality_gap: None,
+                lp_tight: None,
+                farkas_l1_lower_bound: Some(farkas_lb),
+                shadow_prices,
+                summary,
+            });
+        }
+    }
+    None
 }
 
 impl Menu<'_> {

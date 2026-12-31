@@ -123,6 +123,8 @@ struct Request {
     scout: Option<Value>,
     soka_align: Option<Value>,
     dsm: Option<prospector_core::solvers::dsm::Dsm>,
+    dynamics: Option<prospector_core::dynamics::DynamicsRequest>,
+    outranking: Option<prospector_core::outranking::OutrankingMatrixRequest>,
 }
 
 pub(crate) fn command(args: &[String]) -> ExitCode {
@@ -804,7 +806,9 @@ fn validate_action(req: &Request) -> Result<()> {
             || req.schedules.is_some()
             || req.scout.is_some()
             || req.soka_align.is_some()
-            || req.dsm.is_some())
+            || req.dsm.is_some()
+            || req.dynamics.is_some()
+            || req.outranking.is_some())
             && op != "compare")
         || (req.graph.is_some() && !matches!(op, "create" | "decide" | "compare"))
         || (req.target.is_some() && op != "compile")
@@ -910,6 +914,8 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
         || req.scout.is_some()
         || req.soka_align.is_some()
         || req.dsm.is_some()
+        || req.dynamics.is_some()
+        || req.outranking.is_some()
         || req.joint.is_some()
         || req.rule.is_some()
         || !req.owners.is_empty()
@@ -1684,6 +1690,14 @@ fn compare(mut req: Request) -> Result<Value> {
     }
     if let Some(dsm) = req.dsm.take() {
         let out = dsm.analyze();
+        return Ok(json!({ "result": out }));
+    }
+    if let Some(dyn_req) = req.dynamics.take() {
+        let out = prospector_core::dynamics::analyze_dynamics(&dyn_req)?;
+        return Ok(json!({ "result": out }));
+    }
+    if let Some(out_req) = req.outranking.take() {
+        let out = prospector_core::outranking::analyze_outranking_matrix(&out_req)?;
         return Ok(json!({ "result": out }));
     }
     if let Some(soka_args) = req.soka_align.take() {

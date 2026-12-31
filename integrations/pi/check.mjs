@@ -871,13 +871,31 @@ export const checkTool = {
       dsm: {
         type: "object",
         additionalProperties: true,
-        description: "Design Structure Matrix {nodes: [string], edges: [{from, to, weight, label?}]} for Tarjan SCCs & exact minimum-weight feedback tearing.",
+        description: "Design Structure Matrix {nodes: [string], edges: [{from, to, weight, label?}]} for Tarjan SCCs, exact minimum-weight feedback tearing & cycle-packing LP dual certificates.",
+      },
+      dynamics: {
+        type: "object",
+        additionalProperties: true,
+        description: "Bounded state-transition, resource-flow, shock survival & game-balance verifier {resources, actions, shocks?, objective_resource?, maximize?, horizon?, allow_pass?}.",
+      },
+      outranking: {
+        type: "object",
+        additionalProperties: true,
+        description: "Bisdorff ordinal concordant outranking with indifference/preference/veto thresholds & multi-stakeholder consensus {criteria, alternatives, stakeholder_ranks?}.",
       },
     },
   },
   async execute(_id, fields, signal) {
-    const { lines, tail_bounds, tailBounds, soka_align, dsm } = fields || {};
+    const { lines, tail_bounds, tailBounds, soka_align, dsm, dynamics, outranking } = fields || {};
     const tb = tail_bounds || tailBounds;
+    if (dynamics && typeof dynamics === "object" && typeof lines !== "string" && !tb && !soka_align && !dsm && !outranking) {
+      const { result } = await local("compare", { dynamics }, signal);
+      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+    }
+    if (outranking && typeof outranking === "object" && typeof lines !== "string" && !tb && !soka_align && !dsm) {
+      const { result } = await local("compare", { outranking }, signal);
+      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+    }
     if (dsm && typeof dsm === "object" && typeof lines !== "string" && !tb && !soka_align) {
       const { result } = await local("compare", { dsm }, signal);
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };

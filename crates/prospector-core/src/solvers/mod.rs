@@ -7,6 +7,7 @@
 pub mod calculation;
 pub mod constraint_store;
 pub mod dsm;
+pub mod dynamics;
 pub mod eig;
 pub mod expr_parse;
 pub mod menu;
