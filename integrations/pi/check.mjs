@@ -226,11 +226,17 @@ function decodeSensitivity(sensitivity, meta) {
         };
       }
       const decoded = decodePlan(entry.firstBetter, meta);
+      const tiedWitnesses = (entry.tiedWitnesses || []).map(w => decodePlan(w, meta));
+      const relaxedMinTo = isLower ? meta.lowerBounds[j] - decoded.increase : undefined;
       return {
         target: entry.target,
-        ...(isLower ? { relaxedMinTo: meta.lowerBounds[j] - decoded.increase, decrease: decoded.increase } : {}),
+        ...(isLower
+          ? { relaxedMinTo, decrease: decoded.increase, lastNonImprovingMin: relaxedMinTo + 1 }
+          : { ...(entry.lastNonImprovingCap !== undefined ? { lastNonImprovingCap: entry.lastNonImprovingCap } : {}) }),
         firstBetter: decoded,
         objectiveAtThreshold: entry.objectiveAtThreshold,
+        ...(entry.admittedBetterCount !== undefined ? { admittedBetterCount: entry.admittedBetterCount } : {}),
+        ...(tiedWitnesses.length ? { tiedWitnesses } : {}),
       };
     }),
   };
@@ -262,6 +268,18 @@ export const optionsTool = {
       ...result,
       caps: meta.rawCaps,
       outcome: decodedOutcome,
+      ...(result.optimalTies ? {
+        optimalTies: {
+          ...result.optimalTies,
+          witnesses: (result.optimalTies.witnesses || []).map(w => decodePlan(w, meta)),
+        }
+      } : {}),
+      ...(result.runnerUp ? {
+        runnerUp: {
+          ...result.runnerUp,
+          witnesses: (result.runnerUp.witnesses || []).map(w => decodePlan(w, meta)),
+        }
+      } : {}),
       rivals,
       sensitivity: decodeSensitivity(result.sensitivity, meta),
       ...(result.range ? {
@@ -297,13 +315,13 @@ export const optionsTool = {
       winnerHeadroom,
     };
     const details = { ...decodedResult, translationAudit };
-    const scope = "Only listed inputs. Verify translationAudit (groups, options, caps, lowerBoundedColumns, bans, locks) against the brief before relying on the answer. winnerHeadroom gives exact slack to every binding constraint (zero slack means any tightening breaks the winner). Every alternative misses at least one winning option, so the best feasible exclusion is the fallback. Each sensitivity flip relaxes only its named bound, then reoptimizes the original objective there. A null firstBetter means that bound alone cannot admit a strictly better plan.";
+    const scope = "Only listed inputs. Verify translationAudit (groups, options, caps, lowerBoundedColumns, bans, locks) against the brief before relying on the answer. Use funnel (examined -> lockValid -> pairValid -> feasible, plus eliminatedBy) as the exact reproducible filter proof. Check optimalTies.count and optimalTies.witnesses before claiming a unique optimum, and runnerUp for the exact 2nd-best objective, gap, and tied runners-up. winnerHeadroom gives exact slack to every binding constraint. Each sensitivity flip relaxes only its named bound, reoptimizes the original objective there, and returns lastNonImprovingCap, admittedBetterCount, and all tiedWitnesses.";
     return { content: [{ type: "text", text: JSON.stringify({scope,...details}) }], details };
   }
 };
 
 const WRITE_ACTIONS = new Set([
-  "decide", "correct", "withdraw", "commit", "adopt", "undo", "prioritize",
+  "batch", "decide", "correct", "withdraw", "commit", "adopt", "undo", "prioritize",
   "import", "policy", "experiment", "approve", "cancel", "settings", "bulk", "create",
 ]);
 
@@ -421,15 +439,7 @@ export const decisionTool = {
       if (!ops || !ops.length) {
         throw Error("Batch requires a non-empty operations array.");
       }
-      let wsId = baseBody.workspace_id;
-      let rev = baseBody.revision;
-      if (wsId && rev == null) {
-        const current = await local("audit", { workspace_id: wsId }, signal);
-        rev = current.revision;
-      }
-      const steps = [];
-      for (let i = 0; i < ops.length; i++) {
-        const raw = ops[i];
+      const normalizedOps = ops.map((raw, i) => {
         if (!raw || typeof raw !== "object" || typeof raw.action !== "string" || raw.action === "batch") {
           throw Error(`Batch step ${i} must be an object with a valid non-batch action.`);
         }
@@ -441,48 +451,21 @@ export const decisionTool = {
           opAction,
           { ...(opPayload && typeof opPayload === "object" ? opPayload : {}), ...opRest },
         );
-        if (opAction === "compare" && typeof opBody.text === "string") {
-          throw Error(`Batch step ${i}: compare needs a structured rule and facts, or a menu.`);
-        }
-        if (wsId && !opBody.workspace_id && opAction !== "list" && opAction !== "model" && opAction !== "compare" && opAction !== "import") {
-          opBody.workspace_id = wsId;
-        }
-        if (rev != null && opBody.revision == null && (WRITE_ACTIONS.has(opAction) || opAction === "preview")) {
-          if (opBody.workspace_id) opBody.revision = rev;
-        }
-        if (WRITE_ACTIONS.has(opAction) && !opBody.operation_id) {
-          opBody.operation_id = randomUUID();
-        }
-        if (WRITE_ACTIONS.has(opAction) && !opBody.response_format) {
-          opBody.response_format = "turn";
-        }
-        let data;
-        try {
-          data = await local(opAction, opBody, signal);
-        } catch (err) {
-          throw Error(`Batch failed at step ${i} (${opAction}${opBody.decision_id ? " " + opBody.decision_id : ""}): ${err.message}. Prior completed state: workspace_id=${wsId || "none"}, revision=${rev ?? 0}.`);
-        }
-        if (data.workspace_id && opAction !== "preview") {
-          wsId = data.workspace_id;
-        }
-        if (typeof data.revision === "number" && opAction !== "preview") {
-          rev = data.revision;
-        }
-        steps.push({
-          step: i,
-          action: opAction,
-          decision_id: opBody.decision_id || data.focus,
-          revision: data.revision,
-          status: data.decision?.status,
-          stale: data.decision?.stale,
-          results: data.decision?.results?.map(r => ({ id: r.id, status: r.status, summary: r.summary })),
-          ...(data.impact ? { impact: data.impact } : {}),
-          ...(opAction === "preview" && data.preview ? { preview: data.preview } : {}),
-          ...(data.answer ? { answer: data.answer } : {}),
-        });
-      }
-      const audit = wsId ? await local("audit", { workspace_id: wsId }, signal) : null;
-      const out = { workspace_id: wsId, revision: rev, steps, ...(audit ? { audit } : {}) };
+        delete opBody.workspace_id;
+        delete opBody.revision;
+        delete opBody.operation_id;
+        delete opBody.response_format;
+        return { action: opAction, ...opBody };
+      });
+      const batchReq = {
+        operation_id: baseBody.operation_id || randomUUID(),
+        ...(baseBody.workspace_id ? { workspace_id: baseBody.workspace_id } : {}),
+        ...(baseBody.revision != null ? { revision: baseBody.revision } : {}),
+        ...(baseBody.temporary ? { temporary: true } : {}),
+        ...(baseBody.inline ? { inline: baseBody.inline } : {}),
+        operations: normalizedOps,
+      };
+      const out = await local("batch", batchReq, signal);
       return { content: [{ type: "text", text: JSON.stringify(out) }], details: out };
     }
     const body = normalizeDecisionBody(action, baseBody);

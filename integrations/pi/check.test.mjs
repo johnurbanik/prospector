@@ -125,6 +125,11 @@ test("lower-bound coverage constraints (>=) solve 9-column depot set-cover in on
     assert.deepEqual(details.translationAudit.lowerBoundedColumns, ["d1","d2","d3","d4","d5","d6","d7","d8"]);
     assert.equal(details.translationAudit.winnerHeadroom.d1.kind, "min");
     assert.equal(details.translationAudit.winnerHeadroom.d1.actual >= 2, true);
+    assert.equal(details.funnel.examined, 1024);
+    assert.equal(details.funnel.pairValid, 1024);
+    assert.equal(details.funnel.feasible > 0, true);
+    assert.equal(details.optimalTies.count >= 1, true);
+    assert.equal(details.runnerUp.objective > 30, true);
   });
 
 test("prospect_decision manages linked workspaces, dated conflicts, impact and audit offline",
@@ -181,6 +186,22 @@ test("prospect_decision manages linked workspaces, dated conflicts, impact and a
       assert.deepEqual(batched.details.audit.decisions.find(d => d.id === "power").dependents, ["rf"]);
       assert.equal(batched.details.audit.facts.find(f => f.id === "sup").value, 620);
       assert.equal(batched.details.audit.facts.find(f => f.id === "hdr").auxiliary, true);
+      // Native batch rolls back atomically on failure without advancing revision.
+      await assert.rejects(
+        () => decisionTool.execute("d5", {
+          action: "batch",
+          workspace_id: batched.details.workspace_id,
+          revision: batched.details.revision,
+          operations: [
+            { action: "correct", decision_id: "power", patch: { facts: [{ id: "never_saved", text: "Tmp", kind: "observed", quality: "exact", source: "Ops", quote: "tmp", auxiliary: true }] } },
+            { action: "commit", decision_id: "missing_id", patch: { commitment: "Fail" } },
+          ],
+        }),
+        /Zero changes were persisted/,
+      );
+      const afterFail = await decisionTool.execute("d6", { action: "audit", workspace_id: batched.details.workspace_id });
+      assert.equal(afterFail.details.revision, batched.details.revision);
+      assert.equal(afterFail.details.facts.some(f => f.id === "never_saved"), false);
     } finally {
       if (prev === undefined) delete process.env.PROSPECTOR_WORKSPACES;
       else process.env.PROSPECTOR_WORKSPACES = prev;
