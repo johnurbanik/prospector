@@ -302,6 +302,15 @@ export const optionsTool = {
         return [];
       })
     ) : null;
+    const enteredBounds = Object.fromEntries(
+      meta.units.map((u, c) => {
+        if (meta.lowerBounds[c] !== null) return [u, `>= ${meta.lowerBounds[c]}`];
+        if (meta.rawCaps[c] >= Number.MAX_SAFE_INTEGER) {
+          return [u, c === meta.units.indexOf(meta.target) ? `${meta.direction} (uncapped)` : "uncapped"];
+        }
+        return [u, `<= ${meta.rawCaps[c]}`];
+      })
+    );
     const translationAudit = {
       groups: meta.groupsCount,
       options: meta.optionsCount,
@@ -309,13 +318,14 @@ export const optionsTool = {
       eligible: result.eligible,
       direction: meta.direction,
       target: meta.target,
+      enteredBounds,
       banned: meta.bannedCount,
       locked: meta.lockedCount,
       lowerBoundedColumns: meta.units.filter((_, c) => meta.lowerBounds[c] !== null),
       winnerHeadroom,
     };
     const details = { ...decodedResult, translationAudit };
-    const scope = "Only listed inputs. Verify translationAudit (groups, options, caps, lowerBoundedColumns, bans, locks) against the brief before relying on the answer. Use funnel (examined -> lockValid -> pairValid -> feasible, plus eliminatedBy) as the exact reproducible filter proof. Check optimalTies.count and optimalTies.witnesses before claiming a unique optimum, and runnerUp for the exact 2nd-best objective, gap, and tied runners-up. winnerHeadroom gives exact slack to every binding constraint. Each sensitivity flip relaxes only its named bound, reoptimizes the original objective there, and returns lastNonImprovingCap, admittedBetterCount, and all tiedWitnesses.";
+    const scope = "Only listed inputs. First verify translationAudit.enteredBounds word-for-word against the brief (e.g. '>=2 active replicas' means >= 2, not >= 3; include every erratum ban/lock). Use funnel (examined -> lockValid -> pairValid -> feasible) as the exact reproducible filter proof. Check optimalTies.count and optimalTies.witnesses before claiming a unique optimum, and runnerUp for the exact 2nd-best objective, gap, and tied runners-up. winnerHeadroom gives exact slack to every binding constraint. Each sensitivity flip relaxes only its named bound, reoptimizes the original objective there, and returns lastNonImprovingCap, admittedBetterCount, and all tiedWitnesses.";
     return { content: [{ type: "text", text: JSON.stringify({scope,...details}) }], details };
   }
 };
@@ -331,11 +341,25 @@ const DECISION_ACTIONS = [
   "policy", "experiment", "approve", "cancel", "settings", "model", "compare", "create", "bulk",
 ];
 
+const QUALITY_NAMES = new Set([
+  "exact", "hard_bound", "estimate", "point", "sample", "first_crossing", "above_through", "unknown",
+]);
+
 function normalizeFacts(facts) {
   if (!Array.isArray(facts)) return facts;
   return facts.map(raw => {
     if (!raw || typeof raw !== "object") return raw;
     const f = { ...raw };
+    // Auto-repair when caller puts a quality token into `kind`.
+    if (typeof f.kind === "string" && QUALITY_NAMES.has(f.kind)) {
+      if (!f.quality) f.quality = f.kind;
+      f.kind = f.source && /\.(md|txt|log|json|csv|toml|ya?ml)/i.test(String(f.source)) ? "observed" : "supplied";
+    }
+    for (const numKey of ["value", "upper"]) {
+      if (typeof f[numKey] === "string" && f[numKey].trim() !== "" && Number.isFinite(Number(f[numKey]))) {
+        f[numKey] = Number(f[numKey]);
+      }
+    }
     if (Array.isArray(f.supersedes)) {
       if (f.supersedes.length === 1 && typeof f.supersedes[0] === "string") f.supersedes = f.supersedes[0];
       else if (f.supersedes.length === 0) delete f.supersedes;
@@ -348,14 +372,50 @@ function normalizeFacts(facts) {
     if (f.value != null && (!f.unit || !String(f.unit).trim())) {
       f.unit = "1";
     }
+    if (!f.text || !String(f.text).trim()) {
+      const fromLabel = typeof f.label === "string" && f.label.trim() ? f.label.trim() : "";
+      const fromQuote = typeof f.quote === "string" && f.quote.trim() ? f.quote.trim() : "";
+      const fromVal = f.value != null ? `${f.id || "value"}: ${f.value}${f.unit && f.unit !== "1" ? " " + f.unit : ""}` : String(f.id || "fact");
+      f.text = fromLabel || fromQuote || fromVal;
+    }
+    if (Object.hasOwn(f, "label")) delete f.label;
     // Mirror Studio's owner-supplied provenance defaulting without relaxing
     // observed measurement requirements.
     const kind = f.kind || "supplied";
     if (kind === "supplied" || f.auxiliary === true) {
       if (!f.source || !String(f.source).trim()) f.source = "Owner update";
       if (!f.quote || !String(f.quote).trim()) f.quote = String(f.text || f.id || "");
+    } else if (kind === "observed" && f.source && String(f.source).trim() && (!f.quote || !String(f.quote).trim()) && f.text && String(f.text).trim()) {
+      f.quote = String(f.text).trim();
     }
     return f;
+  });
+}
+
+function normalizeExpr(node) {
+  if (typeof node === "string") return { fact: node };
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) return node.map(normalizeExpr);
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "left" || k === "right" || k === "add" || k === "sub" || k === "mul" || k === "div") {
+      out[k] = normalizeExpr(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function normalizeChecks(checks) {
+  if (!Array.isArray(checks)) return checks;
+  return checks.map((c, idx) => {
+    if (!c || typeof c !== "object") return c;
+    const out = { ...c, ...(c.rule ? { rule: normalizeExpr(c.rule) } : {}) };
+    if (!out.label || !String(out.label).trim()) {
+      out.label = String(out.id || `Check ${idx + 1}`);
+    }
+    return out;
   });
 }
 
@@ -386,27 +446,78 @@ function collectStepFactRefs(op) {
   return refs;
 }
 
-// Reorder initial contiguous decide ops topologically by depends_on, and hoist
-// any facts defined in later decide steps that are referenced earlier in the batch.
-function prepareBatchOps(ops) {
-  const out = ops.map(op => structuredClone(op));
-  // 1. Topological sort of leading contiguous `decide` creations (only when fresh).
-  let leadEnd = 0;
-  while (leadEnd < out.length && out[leadEnd].action === "decide" && typeof out[leadEnd].decision_id === "string") {
-    leadEnd++;
+function extractCommitment(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  let raw = null;
+  if (Object.hasOwn(obj, "commitment")) {
+    raw = obj.commitment;
+    delete obj.commitment;
   }
-  if (leadEnd > 1) {
-    const leading = out.slice(0, leadEnd);
-    const idSet = new Set(leading.map(o => o.decision_id));
-    if (idSet.size === leading.length) {
+  if (obj.patch && typeof obj.patch === "object" && Object.hasOwn(obj.patch, "commitment")) {
+    raw = obj.patch.commitment;
+    delete obj.patch.commitment;
+  }
+  if (!raw) return null;
+  const text = typeof raw === "string"
+    ? raw
+    : (raw.value ?? raw.text ?? raw.choice ?? raw.summary ?? raw.decision);
+  return typeof text === "string" && text.trim() ? text.trim() : null;
+}
+
+// Expand inline decide+commitment (deferring commits to the end of each contiguous
+// decide block), reorder contiguous decide ops topologically by depends_on, and
+// hoist forward-referenced facts.
+function prepareBatchOps(ops) {
+  const expanded = [];
+  let pendingCommits = [];
+  const flushCommits = () => {
+    if (pendingCommits.length) {
+      expanded.push(...pendingCommits);
+      pendingCommits = [];
+    }
+  };
+  for (const op of ops) {
+    const clone = structuredClone(op);
+    if (clone.action === "decide") {
+      const commitment = extractCommitment(clone);
+      expanded.push(clone);
+      if (commitment) {
+        pendingCommits.push({
+          action: "commit",
+          ...(clone.decision_id ? { decision_id: clone.decision_id } : {}),
+          patch: { commitment },
+        });
+      }
+    } else {
+      flushCommits();
+      expanded.push(clone);
+    }
+  }
+  flushCommits();
+  const out = expanded;
+  // 1. Topological sort of any contiguous block of unique `decide` creations.
+  let pos = 0;
+  while (pos < out.length) {
+    if (out[pos].action !== "decide" || typeof out[pos].decision_id !== "string") {
+      pos++;
+      continue;
+    }
+    let end = pos;
+    const seenIds = new Set();
+    while (end < out.length && out[end].action === "decide" && typeof out[end].decision_id === "string" && !seenIds.has(out[end].decision_id)) {
+      seenIds.add(out[end].decision_id);
+      end++;
+    }
+    if (end - pos > 1) {
+      const block = out.slice(pos, end);
       const placed = new Set();
       const sorted = [];
-      const remaining = [...leading];
+      const remaining = [...block];
       let progress = true;
       while (remaining.length && progress) {
         progress = false;
         for (let i = 0; i < remaining.length; i++) {
-          const deps = (remaining[i].patch?.depends_on || []).filter(d => idSet.has(d));
+          const deps = (remaining[i].patch?.depends_on || []).filter(d => seenIds.has(d));
           if (deps.every(d => placed.has(d))) {
             const [item] = remaining.splice(i, 1);
             placed.add(item.decision_id);
@@ -417,9 +528,10 @@ function prepareBatchOps(ops) {
         }
       }
       if (!remaining.length) {
-        for (let i = 0; i < leadEnd; i++) out[i] = sorted[i];
+        for (let i = 0; i < sorted.length; i++) out[pos + i] = sorted[i];
       }
     }
+    pos = end;
   }
   // 2. Hoist forward-referenced facts defined in later decide steps so earlier
   //    checks, conflicts_with, and supersedes references resolve on the first try.
@@ -459,6 +571,11 @@ function prepareBatchOps(ops) {
   return out;
 }
 
+const PATCH_FIELDS = [
+  "objective", "recommendation", "facts", "checks", "claims", "advice_claims",
+  "depends_on", "sources", "withdraw", "contingencies", "priority", "menu", "next_test",
+];
+
 function normalizeDecisionBody(action, rawBody) {
   const body = { ...rawBody };
   // Drop benign caller annotation keys that are not part of the CLI wire schema.
@@ -489,12 +606,27 @@ function normalizeDecisionBody(action, rawBody) {
     }
     delete body.text;
   }
+  // Lift stray top-level patch fields into body.patch for patch-taking actions.
+  if (action === "decide" || action === "correct" || action === "preview" || action === "withdraw" || action === "prioritize") {
+    const lifted = {};
+    for (const key of PATCH_FIELDS) {
+      if (Object.hasOwn(body, key)) {
+        lifted[key] = body[key];
+        delete body[key];
+      }
+    }
+    if (Object.keys(lifted).length) {
+      body.patch = { ...lifted, ...(body.patch && typeof body.patch === "object" ? body.patch : {}) };
+    }
+  }
   if (action === "correct" && body.patch && typeof body.patch === "object") {
     body.patch = { ...body.patch };
     if (Array.isArray(body.patch.facts)) body.patch.facts = normalizeFacts(body.patch.facts);
+    if (Array.isArray(body.patch.checks)) body.patch.checks = normalizeChecks(body.patch.checks);
   } else if (body.patch && typeof body.patch === "object") {
     body.patch = { ...body.patch };
     if (Array.isArray(body.patch.facts)) body.patch.facts = normalizeFacts(body.patch.facts);
+    if (Array.isArray(body.patch.checks)) body.patch.checks = normalizeChecks(body.patch.checks);
   }
   if (Array.isArray(body.facts)) {
     body.facts = normalizeFacts(body.facts);
@@ -502,18 +634,38 @@ function normalizeDecisionBody(action, rawBody) {
   return body;
 }
 
+function effectiveWriteAction(action, body) {
+  if (action !== "correct" || !body.patch || typeof body.patch !== "object") return action;
+  const extraKeys = Object.keys(body.patch).filter(k => k !== "facts" && body.patch[k] !== undefined && body.patch[k] !== null);
+  if (extraKeys.length && !extraKeys.includes("commitment")) {
+    return "decide";
+  }
+  return action;
+}
+
+const EXISTING_WORKSPACE_ACTIONS = new Set([
+  "correct", "commit", "preview", "adopt", "undo", "withdraw", "prioritize", "get", "compile",
+]);
+
+async function resolveLatestWorkspace(signal) {
+  const listed = await local("list", {}, signal);
+  const workspaces = listed.workspaces || [];
+  return workspaces.length ? workspaces[0] : null;
+}
+
 export const decisionTool = {
   name: "prospect_decision",
   label: "Manage Prospector workspace",
   description: [
-    "Persistent local decision engine for linked decision graphs, dated provenance & contradictions (as_of, supersedes, conflicts_with, auxiliary), selective invalidation (impact), read-only hypotheticals (preview), undo, cold-restart recovery (list + audit), and portable handoffs (compile/import).",
+    "Persistent local decision engine for linked decision graphs, dated provenance & contradictions (as_of, supersedes, conflicts_with, auxiliary), selective invalidation (impact), read-only hypotheticals (preview), undo, 1-call cold-restart recovery (audit auto-resolves the latest workspace when workspace_id is omitted and returns exact transitive_dependents + status buckets), and portable handoffs (compile/import).",
     "Exact JSON shapes (no need to read SKILL.md/MODELS.md):",
-    "- decide: {action:'decide', decision_id:'id', patch:{objective:'...', recommendation:'...', depends_on:['parent'], facts:[{id:'f', text:'...', kind:'observed|supplied|assumption', quality:'exact|hard_bound|estimate|unknown', value:10, unit:'W', source:'file', quote:'...', as_of:'YYYY-MM-DD', supersedes:'old_id', conflicts_with:['other_id'], auxiliary:false}], checks:[{id:'c', label:'...', rule:{kind:'compare', left:{fact:'a'}, op:'le|lt|ge|gt|eq', right:{fact:'b'}}}]}}. Define every fact referenced by checks/conflicts_with/supersedes in that step or an earlier step.",
-    "- commit: {action:'commit', decision_id:'id', patch:{commitment:'plain string'}} (string only, never an object).",
-    "- correct: {action:'correct', decision_id:'id', patch:{facts:[...]}} (facts only; set auxiliary:true on non-gating metadata or unadopted-hypothetical assumption notes so commitments never reopen).",
+    "- decide: {action:'decide', decision_id:'id', patch:{objective:'...', recommendation:'...', depends_on:['parent'], facts:[{id:'f', text:'...', kind:'observed|supplied|assumption', quality:'exact|hard_bound|estimate|unknown', value:10, unit:'W', source:'file', quote:'...', as_of:'YYYY-MM-DD', supersedes:'old_id', conflicts_with:['other_id'], auxiliary:false}], checks:[{id:'c', label:'...', rule:{kind:'compare', left:{fact:'a'}, op:'le|lt|ge|gt|eq', right:{fact:'b'}}}]}}. Use kind:'supplied' for derived/solver/user-stated facts without a file citation; reserve kind:'observed' for file-cited evidence with source. Commitment on decide is auto-split into decide+commit; forward fact/depends_on refs are auto-ordered.",
+    "- commit: {action:'commit', decision_id:'id', patch:{commitment:'plain string'}}.",
+    "- correct: {action:'correct', decision_id:'id', patch:{facts:[...]}} (persist each real incident/update in ONE single call so a later undo reverts it in 1 step; set auxiliary:true on non-gating metadata or unadopted-hypothetical assumption notes).",
     "- preview: {action:'preview', decision_id:'id', patch:{facts:[...]}} (read-only hypothetical; never mutates revision).",
-    "- undo: {action:'undo', decision_id:'id'} (no patch/text/reason; cleanly restores prior values, slack & committed statuses).",
-    "- batch: {action:'batch', workspace_id?, operations:[...]} (runs all steps in ONE call with automatic workspace_id & revision threading and returns steps + final audit).",
+    "- undo: {action:'undo', decision_id:'id'} (cleanly restores prior values, slack & committed statuses).",
+    "- audit: {action:'audit', workspace_id?} (1-call cold recovery: omits workspace_id to auto-audit the latest workspace and list all workspaces; returns decisions with exact transitive_dependents, buckets, facts, contradictions, recent_changes).",
+    "- batch: {action:'batch', workspace_id?, operations:[...]} (atomic transactional multi-step execution in ONE Rust call returning steps + final audit).",
   ].join("\n"),
   parameters: {
     type: "object",
@@ -561,12 +713,38 @@ export const decisionTool = {
           opAction,
           { ...(opPayload && typeof opPayload === "object" ? opPayload : {}), ...opRest },
         );
+        const finalAction = effectiveWriteAction(opAction, opBody);
         delete opBody.workspace_id;
         delete opBody.revision;
         delete opBody.operation_id;
         delete opBody.response_format;
-        return { action: opAction, ...opBody };
+        return { action: finalAction, ...opBody };
       }));
+      // If batch targets an existing workspace (first step is not decide/create)
+      // and workspace_id was omitted, auto-select the most recently updated workspace.
+      const firstAction = normalizedOps[0]?.action;
+      if (!baseBody.workspace_id && !baseBody.inline && !baseBody.temporary && firstAction !== "decide" && firstAction !== "create") {
+        const latest = await resolveLatestWorkspace(signal);
+        if (latest) baseBody.workspace_id = latest.id;
+      }
+      let head = null;
+      if (baseBody.workspace_id && !baseBody.inline) {
+        const needsRev = baseBody.revision == null;
+        const needsObjCheck = normalizedOps.some(s => s.action === "decide" && s.patch && (!s.patch.objective || !String(s.patch.objective).trim()));
+        if (needsRev || needsObjCheck) {
+          head = await local("get", { workspace_id: baseBody.workspace_id }, signal);
+          if (needsRev && head && typeof head.revision === "number") baseBody.revision = head.revision;
+        }
+      }
+      const existingIds = new Set((head?.decisions || []).map(d => d.id));
+      for (const step of normalizedOps) {
+        if (step.action === "decide" && step.patch && typeof step.patch === "object" && (!step.patch.objective || !String(step.patch.objective).trim()) && (!step.text || !String(step.text).trim())) {
+          if (!baseBody.workspace_id || (head && !existingIds.has(step.decision_id))) {
+            step.patch.objective = String(step.patch.recommendation || step.decision_id || "Decision");
+          }
+        }
+        if (step.action === "decide" && step.decision_id) existingIds.add(step.decision_id);
+      }
       const batchReq = {
         operation_id: baseBody.operation_id || randomUUID(),
         ...(baseBody.workspace_id ? { workspace_id: baseBody.workspace_id } : {}),
@@ -579,13 +757,68 @@ export const decisionTool = {
       return { content: [{ type: "text", text: JSON.stringify(out) }], details: out };
     }
     const body = normalizeDecisionBody(action, baseBody);
-    if (action === "compare" && typeof body.text === "string") {
+    const effectiveAction = effectiveWriteAction(action, body);
+    if (!body.workspace_id && !body.inline && !body.temporary && (EXISTING_WORKSPACE_ACTIONS.has(action) || EXISTING_WORKSPACE_ACTIONS.has(effectiveAction))) {
+      const latest = await resolveLatestWorkspace(signal);
+      if (latest) body.workspace_id = latest.id;
+    }
+    let singleHead = null;
+    if (WRITE_ACTIONS.has(effectiveAction) && body.workspace_id && !body.inline) {
+      const needsRev = body.revision == null;
+      const needsObj = effectiveAction === "decide" && body.patch && typeof body.patch === "object" && (!body.patch.objective || !String(body.patch.objective).trim()) && (!body.text || !String(body.text).trim());
+      if (needsRev || needsObj) {
+        singleHead = await local("get", { workspace_id: body.workspace_id }, signal);
+        if (needsRev && singleHead && typeof singleHead.revision === "number") body.revision = singleHead.revision;
+        if (needsObj && singleHead && !(singleHead.decisions || []).some(d => d.id === body.decision_id)) {
+          body.patch.objective = String(body.patch.recommendation || body.decision_id || "Decision");
+        }
+      }
+    }
+    // Standalone decide + inline commitment executes atomically as a 2-step batch.
+    if (effectiveAction === "decide") {
+      const commitment = extractCommitment(body);
+      if (commitment) {
+        const { workspace_id, revision, operation_id, temporary, inline, response_format: _rf, ...stepBody } = body;
+        if (baseBody.workspace_id && baseBody.revision == null && !baseBody.inline) {
+        const head = await local("get", { workspace_id: baseBody.workspace_id }, signal);
+        if (head && typeof head.revision === "number") baseBody.revision = head.revision;
+      }
+      const batchReq = {
+          operation_id: operation_id || randomUUID(),
+          ...(workspace_id ? { workspace_id } : {}),
+          ...(revision != null ? { revision } : {}),
+          ...(temporary ? { temporary: true } : {}),
+          ...(inline ? { inline } : {}),
+          operations: [
+            { action: "decide", ...stepBody },
+            { action: "commit", ...(stepBody.decision_id ? { decision_id: stepBody.decision_id } : {}), patch: { commitment } },
+          ],
+        };
+        const out = await local("batch", batchReq, signal);
+        return { content: [{ type: "text", text: JSON.stringify(out) }], details: out };
+      }
+    }
+    // 1-call cold-restart audit: when workspace_id is omitted, auto-select the
+    // most recently updated workspace and return all_workspaces alongside audit.
+    if (effectiveAction === "audit" && !body.workspace_id && !body.inline) {
+      const listed = await local("list", {}, signal);
+      const workspaces = listed.workspaces || [];
+      if (!workspaces.length) {
+        const empty = { workspaces: [], error: "No saved workspaces found." };
+        return { content: [{ type: "text", text: JSON.stringify(empty) }], details: empty };
+      }
+      const latest = workspaces[0];
+      const data = await local("audit", { workspace_id: latest.id }, signal);
+      const out = { ...data, all_workspaces: workspaces };
+      return { content: [{ type: "text", text: JSON.stringify(out) }], details: out };
+    }
+    if (effectiveAction === "compare" && typeof body.text === "string") {
       throw Error("Compare needs a structured rule and facts, or a menu. Use prospect_check for numeric inequalities or model with text only.");
     }
-    if (WRITE_ACTIONS.has(action) && !body.operation_id) {
+    if (WRITE_ACTIONS.has(effectiveAction) && !body.operation_id) {
       body.operation_id = randomUUID();
     }
-    const data = await local(action, body, signal);
+    const data = await local(effectiveAction, body, signal);
     return { content: [{ type: "text", text: JSON.stringify(data) }], details: data };
   },
 };

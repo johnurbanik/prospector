@@ -125,6 +125,7 @@ test("lower-bound coverage constraints (>=) solve 9-column depot set-cover in on
     assert.deepEqual(details.translationAudit.lowerBoundedColumns, ["d1","d2","d3","d4","d5","d6","d7","d8"]);
     assert.equal(details.translationAudit.winnerHeadroom.d1.kind, "min");
     assert.equal(details.translationAudit.winnerHeadroom.d1.actual >= 2, true);
+    assert.equal(details.translationAudit.enteredBounds.d1, ">= 2");
     assert.equal(details.funnel.examined, 1024);
     assert.equal(details.funnel.pairValid, 1024);
     assert.equal(details.funnel.feasible > 0, true);
@@ -213,6 +214,47 @@ test("prospect_decision manages linked workspaces, dated conflicts, impact and a
       });
       assert.equal(reordered.details.audit.counts.decisions, 2);
       assert.equal(reordered.details.steps[2].impact.reopened.includes("child_first"), true);
+      // Missing workspace_id on preview/correct/undo + missing fact text + missing check label + missing objective on new batch all auto-resolve cleanly.
+      const diamond = await decisionTool.execute("d8", {
+        action: "batch",
+        operations: [
+          { action: "decide", decision_id: "leaf_c", patch: { recommendation: "C", depends_on: ["mid_b"] } },
+          { action: "decide", decision_id: "root_a", commitment: "Lock A", patch: { objective: "Root A", recommendation: "A", facts: [{ id: "cap_a", kind: "observed", quality: "hard_bound", value: 20, unit: "ms", source: "dag.md#L1" }, { id: "use_a", text: "Use 16 ms", kind: "observed", quality: "exact", value: 16, unit: "ms", source: "dag.md#L2" }], checks: [{ id: "loop_ok", rule: { kind: "compare", left: { fact: "use_a" }, op: "le", right: { fact: "cap_a" } } }] } },
+          { action: "decide", decision_id: "mid_b", patch: { objective: "Mid B", recommendation: "B", depends_on: ["root_a"] } },
+        ],
+      });
+      const autoAudit = await decisionTool.execute("d9", { action: "audit" });
+      assert.equal(autoAudit.details.workspace_id, diamond.details.workspace_id);
+      assert.deepEqual(autoAudit.details.buckets.committed, ["root_a"]);
+      assert.deepEqual(
+        autoAudit.details.decisions.find(d => d.id === "root_a").transitive_dependents,
+        ["leaf_c", "mid_b"],
+      );
+      // Preview + auxiliary batch without workspace_id auto-resolves latest workspace.
+      const prevBatch = await decisionTool.execute("d9b", {
+        action: "batch",
+        operations: [
+          { action: "preview", decision_id: "root_a", patch: { facts: [{ id: "use_a", text: "Hyp 22 ms", kind: "supplied", quality: "exact", value: 22, unit: "ms" }] } },
+          { action: "correct", decision_id: "root_a", patch: { facts: [{ id: "decal", text: "Decal blue", kind: "supplied", quality: "exact", auxiliary: true }] } },
+        ],
+      });
+      assert.equal(prevBatch.details.steps[0].results[0].status, "failed");
+      assert.deepEqual(prevBatch.details.steps[1].impact.reopened, []);
+      // Correct with facts + recommendation without workspace_id/revision auto-upgrades to 1 atomic revision so 1 undo restores cleanly.
+      const inc = await decisionTool.execute("d10", {
+        action: "correct",
+        decision_id: "root_a",
+        patch: {
+          recommendation: "Re-evaluate after spike",
+          facts: [{ id: "use_a", text: "Spike 23 ms", kind: "supplied", quality: "exact", value: 23, unit: "ms" }],
+        },
+      });
+      assert.deepEqual(inc.details.impact.needs_review, ["root_a"]);
+      const undone = await decisionTool.execute("d11", {
+        action: "undo",
+        decision_id: "root_a",
+      });
+      assert.equal(undone.details.audit ? undone.details.audit.counts.committed : undone.details.decision.status, "committed");
     } finally {
       if (prev === undefined) delete process.env.PROSPECTOR_WORKSPACES;
       else process.env.PROSPECTOR_WORKSPACES = prev;

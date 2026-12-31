@@ -469,14 +469,43 @@ fn audit(state: &Session) -> Result<Value> {
 
     let total_facts = h.facts().count();
     let withdrawn_facts = h.facts().filter(|f| f.withdrawn).count();
+    // Precompute reverse adjacency and exact multi-hop transitive dependents
+    // so deep diamond graphs recover exact blast radii in one audit call.
+    let mut direct_children: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for d in &decisions {
+        for parent in &d.depends_on {
+            direct_children
+                .entry(parent.clone())
+                .or_default()
+                .push(d.id.clone());
+        }
+    }
+    let transitive_of = |root: &str| -> Vec<String> {
+        let mut visited = std::collections::BTreeSet::new();
+        let mut stack: Vec<String> = direct_children.get(root).cloned().unwrap_or_default();
+        while let Some(cur) = stack.pop() {
+            if visited.insert(cur.clone())
+                && let Some(next) = direct_children.get(&cur)
+            {
+                stack.extend(next.iter().cloned());
+            }
+        }
+        visited.into_iter().collect()
+    };
+    let mut committed_ids = Vec::new();
+    let mut open_ids = Vec::new();
+    let mut needs_review_ids = Vec::new();
     let decision_summaries: Vec<_> = decisions
         .iter()
         .map(|d| {
-            let dependents: Vec<_> = decisions
-                .iter()
-                .filter(|other| other.depends_on.contains(&d.id))
-                .map(|other| other.id.clone())
-                .collect();
+            match d.status {
+                Status::Committed => committed_ids.push(d.id.clone()),
+                Status::Open => open_ids.push(d.id.clone()),
+                Status::NeedsReview => needs_review_ids.push(d.id.clone()),
+            }
+            let dependents = direct_children.get(&d.id).cloned().unwrap_or_default();
+            let transitive_dependents = transitive_of(&d.id);
             json!({
                 "id": d.id,
                 "objective": d.objective,
@@ -487,6 +516,7 @@ fn audit(state: &Session) -> Result<Value> {
                 "priority": d.priority,
                 "depends_on": d.depends_on,
                 "dependents": dependents,
+                "transitive_dependents": transitive_dependents,
                 "sources": d.sources,
                 "results": d.results.iter().map(|r| json!({
                     "id": r.id,
@@ -552,6 +582,11 @@ fn audit(state: &Session) -> Result<Value> {
             "stale_experiments": stale_experiments.len(),
         },
         "decisions": decision_summaries,
+        "buckets": {
+            "committed": committed_ids,
+            "open": open_ids,
+            "needs_review": needs_review_ids,
+        },
         "facts": active_facts,
         "needs_review": needs_review,
         "stale": stale,
