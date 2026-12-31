@@ -162,16 +162,23 @@ test("prospect_decision manages linked workspaces, dated conflicts, impact and a
         operations: [
           { action: "decide", decision_id: "power", patch: { objective: "Power bus", recommendation: "620 W bus", facts: [{ id: "sup", text: "Supply", value: 620, unit: "W", quality: "exact", source: "Spec", quote: "620 W" }, { id: "load", text: "Load", value: 600, unit: "W", quality: "exact", source: "Spec", quote: "600 W" }], checks: [{ id: "p_ok", label: "Power fits", rule: { kind: "compare", left: { fact: "load" }, op: "le", right: { fact: "sup" } } }] } },
           { action: "decide", decision_id: "rf", patch: { objective: "RF link", recommendation: "Ka-band", depends_on: ["power"] } },
-          { action: "commit", decision_id: "power", patch: { commitment: "620 W bus" } },
+          { action: "commit", decision_id: "power", patch: { commitment: { value: "620 W bus" } } },
           { action: "preview", decision_id: "power", patch: { facts: [{ id: "sup", text: "Hypothetical 558 W", value: 558, unit: "W", kind: "supplied", quality: "exact", source: "Owner proposal", quote: "558 W" }] } },
           { action: "correct", decision_id: "power", patch: { facts: [{ id: "hdr", text: "Telemetry header 16 B", value: 16, unit: "B", kind: "observed", quality: "exact", source: "Log", quote: "16 B", auxiliary: true }] } },
+          { action: "correct", decision_id: "power", patch: { facts: [{ id: "sup", text: "Derated 585 W", value: 585, unit: "W", kind: "observed", quality: "exact", source: "Fault", quote: "585 W" }] } },
+          { action: "undo", decision_id: "power", reason: "Retracted test-rig fault", text: "ignored" },
         ],
       });
-      assert.equal(batched.details.steps.length, 5);
+      assert.equal(batched.details.steps.length, 7);
       assert.equal(batched.details.steps[3].results[0].status, "failed");
       assert.deepEqual(batched.details.steps[4].impact.reopened, []);
+      assert.deepEqual(batched.details.steps[4].impact.survived_commitments, ["power"]);
+      assert.deepEqual(batched.details.steps[4].impact.unaffected_decisions, ["rf"]);
+      assert.deepEqual(batched.details.steps[5].impact.needs_review, ["power"]);
+      assert.deepEqual(batched.details.steps[5].impact.affected_decisions, ["power", "rf"]);
       assert.equal(batched.details.audit.counts.committed, 1);
       assert.equal(batched.details.audit.counts.stale, 0);
+      assert.deepEqual(batched.details.audit.decisions.find(d => d.id === "power").dependents, ["rf"]);
       assert.equal(batched.details.audit.facts.find(f => f.id === "sup").value, 620);
       assert.equal(batched.details.audit.facts.find(f => f.id === "hdr").auxiliary, true);
     } finally {

@@ -475,6 +475,8 @@ fn initial_commit_and_auxiliary_metadata_facts_never_falsely_reopen_or_dirty_chi
     assert_eq!(aux_added["impact"]["reopened"], json!([]));
     assert_eq!(aux_added["impact"]["needs_review"], json!([]));
     assert_eq!(aux_added["impact"]["survived_commitments_count"], 1);
+    assert_eq!(aux_added["impact"]["survived_commitments"], json!(["power_bus"]));
+    assert_eq!(aux_added["impact"]["unaffected_decisions"], json!(["rf_link"]));
 
     // Auxiliary facts cannot be used inside a check.
     ws.run(

@@ -313,10 +313,80 @@ const DECISION_ACTIONS = [
   "policy", "experiment", "approve", "cancel", "settings", "model", "compare", "create", "bulk",
 ];
 
+function normalizeFacts(facts) {
+  if (!Array.isArray(facts)) return facts;
+  return facts.map(raw => {
+    if (!raw || typeof raw !== "object") return raw;
+    const f = { ...raw };
+    if (Array.isArray(f.supersedes)) {
+      if (f.supersedes.length === 1 && typeof f.supersedes[0] === "string") f.supersedes = f.supersedes[0];
+      else if (f.supersedes.length === 0) delete f.supersedes;
+    }
+    if (typeof f.conflicts_with === "string") {
+      f.conflicts_with = f.conflicts_with.trim() ? [f.conflicts_with.trim()] : [];
+    }
+    if (f.as_of === null || f.as_of === "") delete f.as_of;
+    if (f.supersedes === null || f.supersedes === "") delete f.supersedes;
+    return f;
+  });
+}
+
+function normalizeDecisionBody(action, rawBody) {
+  const body = { ...rawBody };
+  // Drop benign caller annotation keys that are not part of the CLI wire schema.
+  for (const extra of ["reason", "note", "comment", "rationale"]) {
+    if (Object.hasOwn(body, extra)) delete body[extra];
+  }
+  if (action === "undo") {
+    delete body.text;
+    delete body.patch;
+    return body;
+  }
+  if (action === "audit" || action === "list" || action === "get") {
+    delete body.text;
+    delete body.patch;
+    return body;
+  }
+  if (action === "commit") {
+    if (body.patch && typeof body.patch === "object") {
+      body.patch = { ...body.patch };
+    } else if (typeof body.commitment === "string") {
+      body.patch = { commitment: body.commitment };
+      delete body.commitment;
+    }
+    if (body.patch && body.patch.commitment && typeof body.patch.commitment === "object") {
+      const c = body.patch.commitment;
+      const text = c.value ?? c.text ?? c.choice ?? c.summary ?? c.decision;
+      if (typeof text === "string") body.patch.commitment = text;
+    }
+    delete body.text;
+  }
+  if (action === "correct" && body.patch && typeof body.patch === "object") {
+    body.patch = { ...body.patch };
+    if (Array.isArray(body.patch.facts)) body.patch.facts = normalizeFacts(body.patch.facts);
+  } else if (body.patch && typeof body.patch === "object") {
+    body.patch = { ...body.patch };
+    if (Array.isArray(body.patch.facts)) body.patch.facts = normalizeFacts(body.patch.facts);
+  }
+  if (Array.isArray(body.facts)) {
+    body.facts = normalizeFacts(body.facts);
+  }
+  return body;
+}
+
 export const decisionTool = {
   name: "prospect_decision",
   label: "Manage Prospector workspace",
-  description: "Persistent local decision engine for multi-decision dependency graphs, dated provenance & contradiction tracking (as_of, supersedes, conflicts_with, auxiliary), selective invalidation (impact), hypothetical previews (preview/adopt), undo (restores prior values and committed statuses when retracting an erroneous recent update), approval-gated experiments, cold-restart recovery (list + audit returns all decisions, facts, dates, contradictions, and checks in 2 calls), and portable handoffs (compile/import). Use action='batch' with an operations array to run multiple linked decide/commit/preview/correct/undo steps in ONE call with automatic workspace_id & revision threading and a final audit summary.",
+  description: [
+    "Persistent local decision engine for linked decision graphs, dated provenance & contradictions (as_of, supersedes, conflicts_with, auxiliary), selective invalidation (impact), read-only hypotheticals (preview), undo, cold-restart recovery (list + audit), and portable handoffs (compile/import).",
+    "Exact JSON shapes (no need to read SKILL.md/MODELS.md):",
+    "- decide: {action:'decide', decision_id:'id', patch:{objective:'...', recommendation:'...', depends_on:['parent'], facts:[{id:'f', text:'...', kind:'observed|supplied|assumption', quality:'exact|hard_bound|estimate|unknown', value:10, unit:'W', source:'file', quote:'...', as_of:'YYYY-MM-DD', supersedes:'old_id', conflicts_with:['other_id'], auxiliary:false}], checks:[{id:'c', label:'...', rule:{kind:'compare', left:{fact:'a'}, op:'le|lt|ge|gt|eq', right:{fact:'b'}}}]}}. Define every fact referenced by checks/conflicts_with/supersedes in that step or an earlier step.",
+    "- commit: {action:'commit', decision_id:'id', patch:{commitment:'plain string'}} (string only, never an object).",
+    "- correct: {action:'correct', decision_id:'id', patch:{facts:[...]}} (facts only; set auxiliary:true on non-gating metadata or unadopted-hypothetical assumption notes so commitments never reopen).",
+    "- preview: {action:'preview', decision_id:'id', patch:{facts:[...]}} (read-only hypothetical; never mutates revision).",
+    "- undo: {action:'undo', decision_id:'id'} (no patch/text/reason; cleanly restores prior values, slack & committed statuses).",
+    "- batch: {action:'batch', workspace_id?, operations:[...]} (runs all steps in ONE call with automatic workspace_id & revision threading and returns steps + final audit).",
+  ].join("\n"),
   parameters: {
     type: "object",
     additionalProperties: true,
@@ -367,7 +437,10 @@ export const decisionTool = {
           throw Error(`Batch step ${i} has unsupported action: ${raw.action}`);
         }
         const { action: opAction, payload: opPayload, ...opRest } = raw;
-        const opBody = { ...(opPayload && typeof opPayload === "object" ? opPayload : {}), ...opRest };
+        const opBody = normalizeDecisionBody(
+          opAction,
+          { ...(opPayload && typeof opPayload === "object" ? opPayload : {}), ...opRest },
+        );
         if (opAction === "compare" && typeof opBody.text === "string") {
           throw Error(`Batch step ${i}: compare needs a structured rule and facts, or a menu.`);
         }
@@ -412,7 +485,7 @@ export const decisionTool = {
       const out = { workspace_id: wsId, revision: rev, steps, ...(audit ? { audit } : {}) };
       return { content: [{ type: "text", text: JSON.stringify(out) }], details: out };
     }
-    const body = baseBody;
+    const body = normalizeDecisionBody(action, baseBody);
     if (action === "compare" && typeof body.text === "string") {
       throw Error("Compare needs a structured rule and facts, or a menu. Use prospect_check for numeric inequalities or model with text only.");
     }

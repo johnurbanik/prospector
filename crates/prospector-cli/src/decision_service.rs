@@ -254,33 +254,38 @@ fn impact_summary(
 ) -> Value {
     use prospector_core::decisions::Status;
     let mut reopened = Vec::new();
+    let mut affected_decisions = Vec::new();
     let mut needs_review = Vec::new();
     let mut refreshed_only = Vec::new();
-    let mut survived_commitments_count = 0usize;
-    let mut unaffected_count = 0usize;
+    let mut survived_commitments = Vec::new();
+    let mut unaffected_decisions = Vec::new();
 
     for cur in after.current() {
         match before.decision(&cur.id) {
             None => {
+                affected_decisions.push(cur.id.clone());
                 if cur.status == Status::Committed {
-                    survived_commitments_count += 1;
+                    survived_commitments.push(cur.id.clone());
                 }
             }
             Some(prev) => {
                 let was_stale = prev.stale || prev.status == Status::NeedsReview;
                 let now_stale = cur.stale || cur.status == Status::NeedsReview;
+                if cur.revision != prev.revision {
+                    affected_decisions.push(cur.id.clone());
+                }
                 if !was_stale && now_stale {
                     reopened.push(cur.id.clone());
                 } else if cur.revision != prev.revision {
                     refreshed_only.push(cur.id.clone());
                 } else {
-                    unaffected_count += 1;
+                    unaffected_decisions.push(cur.id.clone());
                 }
                 if prev.status == Status::Committed {
                     if cur.status == Status::NeedsReview {
                         needs_review.push(cur.id.clone());
                     } else if cur.status == Status::Committed {
-                        survived_commitments_count += 1;
+                        survived_commitments.push(cur.id.clone());
                     }
                 }
             }
@@ -291,10 +296,15 @@ fn impact_summary(
         .into_iter()
         .map(|(a, b)| json!([a, b]))
         .collect::<Vec<_>>();
+    let survived_commitments_count = survived_commitments.len();
+    let unaffected_count = unaffected_decisions.len();
     json!({
         "reopened": reopened,
+        "affected_decisions": affected_decisions,
         "needs_review": needs_review,
         "refreshed_only": refreshed_only,
+        "survived_commitments": survived_commitments,
+        "unaffected_decisions": unaffected_decisions,
         "survived_commitments_count": survived_commitments_count,
         "unaffected_count": unaffected_count,
         "active_contradictions": contradictions,
@@ -378,6 +388,11 @@ fn audit(state: &Session) -> Result<Value> {
     let decision_summaries: Vec<_> = decisions
         .iter()
         .map(|d| {
+            let dependents: Vec<_> = decisions
+                .iter()
+                .filter(|other| other.depends_on.contains(&d.id))
+                .map(|other| other.id.clone())
+                .collect();
             json!({
                 "id": d.id,
                 "objective": d.objective,
@@ -387,6 +402,7 @@ fn audit(state: &Session) -> Result<Value> {
                 "recommendation": d.recommendation,
                 "priority": d.priority,
                 "depends_on": d.depends_on,
+                "dependents": dependents,
                 "sources": d.sources,
                 "results": d.results.iter().map(|r| json!({
                     "id": r.id,
