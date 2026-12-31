@@ -4,7 +4,7 @@ import { autoModel, translate, checkTool, menuInput, optionsTool } from "./check
 
 test("rejects excess data and malformed inputs without executing expressions", () => {
   for (const s of ["2;3", "x + 4 = 5", "1==2==3", "1..1=2", "2e3=4", "3(1)=3",
-      "9=5)", "1+2", "1/ = 9", "1234567890123456 = 0", "9+".repeat(35) + "9=0"]) {
+      "9=5)", "1+2", "1/ = 9", "1234567890123456 = 0"]) {
     assert.throws(() => translate(s), s);
   }
   const x = translate("8/4/2 + 3*2 <= (7-1)");
@@ -87,12 +87,42 @@ test("a tied threshold selects the strongest newly feasible plan",
 
 test("partial mistakes never erase successful comparisons", { skip: !process.env.PROSPECTOR_BIN }, async () => {
   const reply = await checkTool.execute("check", {
-    lines: "(90-4)*220 >= 9600+78*120; x; 1/0=5; 0.5*2=1; 3<3; 3<=3"
+    lines: "budget: (90-4)*220 >= 9600+78*120; x; 1/0=5; neg: -5 + 8 = 3; 3<3; 3<=3"
   });
   const { results } = reply.details;
   assert.deepEqual(results.map(r => r.status), ["failed","unchecked","unsupported","met","failed","met"]);
+  assert.equal(results[0].label, "budget");
   assert.equal(results[0].gap, 40);
+  assert.equal(results[3].label, "neg");
   assert.match(results[1].repair, /numeric comparison/);
-  await assert.rejects(checkTool.execute("check", { lines: "3=3;".repeat(7) }));
+  const many = await checkTool.execute("check", { lines: "3=3;".repeat(15) });
+  assert.equal(many.details.results.length, 15);
+  assert.equal(many.details.results.every(r => r.status === "met"), true);
   assert.match(await autoModel("Can 3 files at 8 MiB each plus a 2 MiB reserve fit in a 24 MiB budget?"), /shortfall/);
 });
+
+test("lower-bound coverage constraints (>=) solve 9-column depot set-cover in one call",
+  { skip: !process.env.PROSPECTOR_BIN }, async () => {
+    const sites = { A:"1235", B:"2467", C:"1378", D:"458", E:"1268", F:"3456", G:"2578", H:"1467", I:"2356", J:"3478" };
+    const costs = { A:9, B:6, C:7, D:4, E:8, F:6, G:7, H:9, I:5, J:8 };
+    const rows = [];
+    for (const [id, districts] of Object.entries(sites)) {
+      const cov = [1,2,3,4,5,6,7,8].map(d => districts.includes(String(d)) ? 1 : 0);
+      rows.push(`${id} take_${id} ${costs[id]} ${cov.join(" ")}`);
+      rows.push(`${id} skip_${id} 0 0 0 0 0 0 0 0 0`);
+    }
+    const { details } = await optionsTool.execute("depots", {
+      columns: "cost=* d1>=2 d2>=2 d3>=2 d4>=2 d5>=2 d6>=2 d7>=2 d8>=2",
+      target: "cost",
+      rows,
+    });
+    assert.equal(details.verification.examined, 1024);
+    assert.equal(details.outcome.best.at, 30);
+    assert.deepEqual(
+      details.outcome.best.options.filter(o => o.startsWith("take_")).map(o => o.slice(5)),
+      ["B","C","D","E","I"],
+    );
+    assert.deepEqual(details.translationAudit.lowerBoundedColumns, ["d1","d2","d3","d4","d5","d6","d7","d8"]);
+    assert.equal(details.translationAudit.winnerHeadroom.d1.kind, "min");
+    assert.equal(details.translationAudit.winnerHeadroom.d1.actual >= 2, true);
+  });

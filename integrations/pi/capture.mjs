@@ -36,7 +36,7 @@ export function decide(request) {
   return new Promise((resolve, reject) => {
     const child = execFile(process.env.PROSPECTOR_BIN || "prospector",
       ["decision", "decide", "--json", "-"],
-      { windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024 },
+      { windowsHide: true, timeout: 30000, maxBuffer: 16 * 1024 * 1024 },
       (error, stdout) => {
         if (error) return reject(error);
         try { resolve(JSON.parse(stdout)); } catch (err) { reject(err); }
@@ -131,9 +131,6 @@ function open(pi, ctx, save) {
       if (sensitive(prompt) || sensitive(answer)) return pause();
       if (!plan.notes || !route(prompt).notes) return;
       if (!prompt.trim() || !answer.trim() || /^[/!<]/.test(prompt)) return;
-      if ([prompt, answer].some(value => Buffer.byteLength(value) > 16384)) {
-        return warn("Prospector skipped an oversized turn (16 KiB per message).");
-      }
       const entries = session.getBranch().filter(entry => entry.type === "message");
       const user = entries.findLast(entry => entry.message === turn[0]);
       const assistant = entries.findLast(entry => entry.message === turn.at(-1));
@@ -147,7 +144,7 @@ function open(pi, ctx, save) {
 export function install(pi, save = decide) {
   pi.registerTool?.(checkTool);
   pi.registerTool?.(optionsTool);
-  let chat, active = false, previous = [], plan, readCount;
+  let chat, active = false, previous = [], plan;
   pi.on("session_start", (_, ctx) => { chat = open(pi, ctx, save); });
   pi.on("before_agent_start", event => {
     previous = [];
@@ -156,7 +153,6 @@ export function install(pi, save = decide) {
     const prompt = question({ content: event.prompt });
     if (sensitive(prompt)) chat.pause();
     plan = route(prompt);
-    readCount = 0;
     const tools = pi.getActiveTools();
     const check = tools.includes("prospect_check");
     const systemPrompt = event.systemPrompt + "\n\n" + guidance(plan, chat.isPaused(), tools.includes("read"), check, tools.includes("prospect_options"));
@@ -171,15 +167,18 @@ export function install(pi, save = decide) {
       return { block: true, reason: "Compare needs a structured rule and facts, or a menu. Use prospect_check if available for numeric inequalities. For a complete capacity sentence use model with text only." };
     }
     if (!active || !plan.sources || event.toolName !== "read") return;
-    if (++readCount > 3) return { block: true, reason: "Source lookup limit reached. Report any remaining uncertainty." };
-    const { offset = 1, limit = 100 } = event.input;
-    if (!Number.isSafeInteger(offset) || offset < 1 || !Number.isSafeInteger(limit) || limit < 1) {
-      return { block: true, reason: "Provide a positive integer offset and limit." };
+    const { offset, limit } = event.input;
+    if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 1)) {
+      return { block: true, reason: "Provide a positive integer offset." };
     }
-    event.input.limit = Math.min(limit, 100);
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+      return { block: true, reason: "Provide a positive integer limit." };
+    }
   });
   pi.on("tool_result", event => {
-    if (active && plan.sources && event.toolName === "read") return citeRead(event);
+    if (active && plan.sources && event.toolName === "read") {
+      return citeRead(event);
+    }
   });
   pi.on("agent_end", event => {
     if (!active) return;

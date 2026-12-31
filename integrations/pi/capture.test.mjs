@@ -62,25 +62,26 @@ test("routes material limits, uncertainty, sources and owner actions away from a
   assert.match(harness(assert.fail, [], "new", true, []).turn("Cite sources", answer("A")), /Pi read is unavailable/);
 });
 
-test("limits evidence reads and cites only successful text using actual returned line counts", () => {
+test("validates evidence reads without artificial count caps and cites successful text using actual line counts", () => {
   const hooks = harness(assert.fail).hooks;
   const start = prompt => hooks.before_agent_start({ messageType: "user", prompt, systemPrompt: "" });
   start("Which database should I choose?");
   const event = { toolName: "read", input: { path: "docs/spec.md", offset: 8, limit: 700 } };
   assert.equal(hooks.tool_call(event), undefined);
-  assert.equal(event.input.limit, 100);
+  assert.equal(event.input.limit, 700);
   const content = [{ type: "text", text: "one\ntwo" }];
   const cite = (extra = {}) => hooks.tool_result({ ...event, content, ...extra });
   assert.match(cite().content.at(-1).text, /docs\/spec.md#L8-L9/);
   assert.equal(cite({ isError: true }), undefined);
   assert.equal(cite({ details: { truncation: {} } }), undefined);
   assert.equal(cite({ content: [{ type: "image" }] }), undefined);
-  assert.equal(cite({ content: [{ type: "text", text: "x".repeat(16385) }] }), undefined);
+  // Invalid offset or limit is still rejected, while arbitrary valid read counts succeed.
   assert.equal(hooks.tool_call({ toolName: "read", input: { limit: -1 } }).block, true);
-  assert.equal(hooks.tool_call(event), undefined);
-  assert.equal(hooks.tool_call(event).block, true);
-  start("Please cite the current docs");
-  assert.equal(hooks.tool_call(event), undefined);
+  assert.equal(hooks.tool_call({ toolName: "read", input: { offset: 0 } }).block, true);
+  for (let i = 0; i < 20; i++) {
+    assert.equal(hooks.tool_call(event), undefined);
+    assert.match(cite().content.at(-1).text, /docs\/spec.md#L8-L9/);
+  }
   start("How do I start?");
   event.input.limit = 500;
   assert.equal(hooks.tool_call(event), undefined);
