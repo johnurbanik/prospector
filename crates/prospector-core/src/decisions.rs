@@ -12,6 +12,7 @@ pub use claims::{Claim, ClaimResult, ClaimStatus, OutcomeRecord, OutcomeReport, 
 mod revise;
 pub use revise::{Patch, apply_limit, validate_contingencies, validate_id};
 mod answer;
+pub mod graph_bridge;
 mod menu_action;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

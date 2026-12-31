@@ -635,6 +635,31 @@ pub struct MenuSensitivity {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuConstraintMargin {
+    pub total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound: Option<u64>,
+    pub op: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack: Option<i64>,
+    pub satisfied: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuInfeasibleDiagnosis {
+    #[serde(rename = "lockConflict", default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_conflict: bool,
+    #[serde(rename = "pairConflictOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    pub pair_conflict_only: bool,
+    #[serde(rename = "minimalBlockingColumns", default, skip_serializing_if = "Vec::is_empty")]
+    pub minimal_blocking_columns: Vec<String>,
+    #[serde(rename = "minJointRelaxation", skip_serializing_if = "Option::is_none")]
+    pub min_joint_relaxation: Option<BTreeMap<String, u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub witness: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct MenuAnalysis {
     #[serde(flatten)]
     pub report: MenuReport,
@@ -643,6 +668,12 @@ pub struct MenuAnalysis {
     pub optimal_ties: Option<MenuTieSummary>,
     #[serde(rename = "runnerUp", skip_serializing_if = "Option::is_none")]
     pub runner_up: Option<MenuRunnerUp>,
+    #[serde(rename = "winnerMargins", skip_serializing_if = "Option::is_none")]
+    pub winner_margins: Option<BTreeMap<String, MenuConstraintMargin>>,
+    #[serde(rename = "runnerUpMargins", skip_serializing_if = "Option::is_none")]
+    pub runner_up_margins: Option<BTreeMap<String, MenuConstraintMargin>>,
+    #[serde(rename = "infeasibleDiagnosis", skip_serializing_if = "Option::is_none")]
+    pub infeasible_diagnosis: Option<MenuInfeasibleDiagnosis>,
     pub rivals: Vec<MenuRival>,
     #[serde(rename = "objectiveBound")]
     pub objective_bound: MenuObjectiveBound,
@@ -1088,15 +1119,741 @@ pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
         },
     };
 
+    let winner_margins = winner
+        .filter(|w| w.increase == 0)
+        .map(|w| compute_spec_margins(spec, &w.totals));
+    let runner_up_margins = runner_up
+        .as_ref()
+        .and_then(|ru| ru.witnesses.first())
+        .map(|w| compute_spec_margins(spec, &w.totals));
+    let infeasible_diagnosis = if funnel.feasible == 0 {
+        Some(diagnose_infeasible(&menu, &funnel))
+    } else {
+        None
+    };
+
     Ok(MenuAnalysis {
         report,
         funnel,
         optimal_ties,
         runner_up,
+        winner_margins,
+        runner_up_margins,
+        infeasible_diagnosis,
         rivals,
         objective_bound,
         omitted_exclusions: 0,
         sensitivity,
+    })
+}
+
+fn compute_spec_margins(spec: &MenuSpec, totals: &[u64]) -> BTreeMap<String, MenuConstraintMargin> {
+    let mut out = BTreeMap::new();
+    for ((u, &tot), &cap) in spec.units.iter().zip(totals).zip(&spec.caps) {
+        if cap >= MAX_INTEGER {
+            out.insert(
+                u.clone(),
+                MenuConstraintMargin {
+                    total: tot,
+                    bound: None,
+                    op: "<=".into(),
+                    slack: None,
+                    satisfied: true,
+                },
+            );
+        } else {
+            let slack = (cap as i128 - tot as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            out.insert(
+                u.clone(),
+                MenuConstraintMargin {
+                    total: tot,
+                    bound: Some(cap),
+                    op: "<=".into(),
+                    slack: Some(slack),
+                    satisfied: tot <= cap,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn diagnose_infeasible(menu: &Menu<'_>, funnel: &MenuFunnel) -> MenuInfeasibleDiagnosis {
+    if funnel.lock_valid == 0 {
+        return MenuInfeasibleDiagnosis {
+            lock_conflict: true,
+            pair_conflict_only: false,
+            minimal_blocking_columns: Vec::new(),
+            min_joint_relaxation: None,
+            witness: None,
+        };
+    }
+    if funnel.pair_valid == 0 {
+        return MenuInfeasibleDiagnosis {
+            lock_conflict: false,
+            pair_conflict_only: true,
+            minimal_blocking_columns: Vec::new(),
+            min_joint_relaxation: None,
+            witness: None,
+        };
+    }
+    let width = menu.spec.units.len();
+    let n_groups = menu.spec.groups.len();
+    let mut selected = vec![0usize; n_groups];
+    let mut totals = vec![0u64; width];
+    let mut best_overrun: Option<(u128, Vec<String>, BTreeMap<String, u64>)> = None;
+    let mut col_always_violated = vec![true; width];
+
+    for mut index in 0..menu.count {
+        totals.copy_from_slice(&menu.spec.fixed);
+        let mut start = menu.options.len();
+        let mut ok_add = true;
+        for (g_idx, group) in menu.spec.groups.iter().enumerate().rev() {
+            let size = group.0.len();
+            start -= size;
+            let slot = start + index as usize % size;
+            index /= size as u64;
+            selected[g_idx] = slot;
+            for (total, cost) in totals.iter_mut().zip(menu.options[slot].1) {
+                match total.checked_add(*cost).and_then(|v| amount(v).ok()) {
+                    Some(v) => *total = v,
+                    None => {
+                        ok_add = false;
+                        break;
+                    }
+                }
+            }
+            if !ok_add {
+                break;
+            }
+        }
+        if !ok_add || !menu.locked.iter().all(|&(g, slot)| selected[g] == slot) {
+            continue;
+        }
+        if menu
+            .banned
+            .iter()
+            .any(|&[(g1, s1), (g2, s2)]| selected[g1] == s1 && selected[g2] == s2)
+        {
+            continue;
+        }
+        let mut sum_excess = 0u128;
+        let mut deltas = BTreeMap::new();
+        for (j, (&tot, &cap)) in totals.iter().zip(&menu.spec.caps).enumerate() {
+            if tot <= cap {
+                col_always_violated[j] = false;
+            } else {
+                let d = tot - cap;
+                sum_excess += u128::from(d);
+                deltas.insert(menu.spec.units[j].clone(), d);
+            }
+        }
+        let opts: Vec<String> = selected
+            .iter()
+            .map(|&slot| menu.options[slot].0.to_string())
+            .collect();
+        if best_overrun
+            .as_ref()
+            .is_none_or(|(best_s, best_o, _)| (sum_excess, &opts) < (*best_s, best_o))
+        {
+            best_overrun = Some((sum_excess, opts, deltas));
+        }
+    }
+
+    let mut minimal_blocking_columns: Vec<String> = menu
+        .spec
+        .units
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| col_always_violated[*j])
+        .map(|(_, u)| u.clone())
+        .collect();
+    if minimal_blocking_columns.is_empty()
+        && let Some((_, _, ref deltas)) = best_overrun
+    {
+        minimal_blocking_columns = deltas.keys().cloned().collect();
+    }
+
+    MenuInfeasibleDiagnosis {
+        lock_conflict: false,
+        pair_conflict_only: false,
+        minimal_blocking_columns,
+        min_joint_relaxation: best_overrun.as_ref().map(|(_, _, d)| d.clone()),
+        witness: best_overrun.map(|(_, o, _)| o),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-level tabular menu parser + lower-bound (`>=`) complement + set inspector
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuTableInput {
+    pub columns: String,
+    pub target: String,
+    pub rows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banned: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked: Vec<String>,
+    #[serde(default)]
+    pub maximize: bool,
+    #[serde(default, rename = "inspectSets", alias = "inspect_sets", skip_serializing_if = "Vec::is_empty")]
+    pub inspect_sets: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct InspectedMenuSet {
+    pub options: Vec<String>,
+    pub valid_selection: bool,
+    pub lock_valid: bool,
+    pub pair_valid: bool,
+    pub feasible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub totals: Vec<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub margins: BTreeMap<String, MenuConstraintMargin>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuHeadroomItem {
+    pub kind: String,
+    pub bound: u64,
+    pub actual: u64,
+    pub slack: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuTranslationAudit {
+    pub groups: usize,
+    pub options: usize,
+    pub combinations: u64,
+    pub eligible: u64,
+    pub direction: String,
+    pub target: String,
+    #[serde(rename = "enteredBounds")]
+    pub entered_bounds: BTreeMap<String, String>,
+    pub banned: usize,
+    pub locked: usize,
+    #[serde(rename = "lowerBoundedColumns")]
+    pub lower_bounded_columns: Vec<String>,
+    #[serde(rename = "winnerHeadroom", skip_serializing_if = "Option::is_none")]
+    pub winner_headroom: Option<BTreeMap<String, MenuHeadroomItem>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuTableAnalysis {
+    #[serde(flatten)]
+    pub analysis: MenuAnalysis,
+    #[serde(rename = "inspectedSets", default, skip_serializing_if = "Vec::is_empty")]
+    pub inspected_sets: Vec<InspectedMenuSet>,
+    #[serde(rename = "translationAudit")]
+    pub translation_audit: MenuTranslationAudit,
+}
+
+fn split_ws_comma(s: &str) -> Vec<&str> {
+    s.split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn parse_u64_cell(cell: &str) -> Result<u64, String> {
+    if cell.is_empty() || !cell.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "All costs and limits must be exact nonnegative integers (bad value: {cell}). Rescale every row together."
+        ));
+    }
+    let val: u64 = cell
+        .parse()
+        .map_err(|_| format!("Integer out of range: {cell}"))?;
+    amount(val)
+}
+
+/// Parse a `MenuTableInput` (including `>=` minimum coverage bounds via exact
+/// per-group complement), run `analyze`, decode all totals/thresholds back into
+/// caller units, and evaluate any `inspect_sets` with exact per-column margins.
+pub fn analyze_table(input: &MenuTableInput) -> Result<MenuTableAnalysis, String> {
+    let col_tokens = split_ws_comma(&input.columns);
+    if col_tokens.is_empty() {
+        return Err("List each column as name=limit, name<=limit, name>=min, or name=*.".into());
+    }
+    let mut units = Vec::new();
+    let mut raw_caps = Vec::new();
+    let mut lower_bounds: Vec<Option<u64>> = Vec::new();
+
+    for field in col_tokens {
+        if let Some((name, bound)) = field.split_once(">=") {
+            if name.is_empty() || name.contains(['=', '<', '>']) {
+                return Err(format!("Check column '{field}'."));
+            }
+            let min_val = parse_u64_cell(bound)?;
+            units.push(name.to_string());
+            raw_caps.push(min_val);
+            lower_bounds.push(Some(min_val));
+        } else if let Some((name, bound)) = field
+            .split_once("<=")
+            .or_else(|| field.split_once('='))
+        {
+            if name.is_empty() || name.contains(['=', '<', '>']) {
+                return Err(format!("Check column '{field}'."));
+            }
+            let cap_val = if bound == "*" {
+                MAX_INTEGER
+            } else {
+                parse_u64_cell(bound)?
+            };
+            units.push(name.to_string());
+            raw_caps.push(cap_val);
+            lower_bounds.push(None);
+        } else {
+            return Err(format!(
+                "List each column as name=limit, name>=min, or name=* for uncapped. Check column {field}"
+            ));
+        }
+    }
+
+    let Some(target_idx) = units.iter().position(|u| u == &input.target) else {
+        return Err(format!("Target column '{}' must appear in columns.", input.target));
+    };
+    if lower_bounds[target_idx].is_some() {
+        return Err(format!(
+            "Use name=* or name=limit for target column '{}' (with maximize:true if higher is better).",
+            input.target
+        ));
+    }
+
+    let mut group_order: Vec<String> = Vec::new();
+    let mut group_map: BTreeMap<String, Vec<(String, Vec<u64>)>> = BTreeMap::new();
+    let mut seen_opts: BTreeMap<String, (usize, Vec<u64>)> = BTreeMap::new();
+
+    for row in &input.rows {
+        let parts = split_ws_comma(row);
+        if parts.len() != units.len() + 2 {
+            return Err(format!(
+                "Use one group name, a globally unique option name, then a cost per column. Check row {row}"
+            ));
+        }
+        let g_name = parts[0].to_string();
+        let opt_id = parts[1].to_string();
+        if seen_opts.contains_key(&opt_id) {
+            return Err(format!(
+                "Use one group name, a globally unique option name, then a cost per column. Duplicate option {opt_id}"
+            ));
+        }
+        let costs: Vec<u64> = parts[2..]
+            .iter()
+            .map(|c| parse_u64_cell(c))
+            .collect::<Result<_, _>>()?;
+        let g_idx = if let Some(pos) = group_order.iter().position(|g| g == &g_name) {
+            pos
+        } else {
+            group_order.push(g_name.clone());
+            group_order.len() - 1
+        };
+        seen_opts.insert(opt_id.clone(), (g_idx, costs.clone()));
+        group_map.entry(g_name).or_default().push((opt_id, costs));
+    }
+    if group_order.is_empty() {
+        return Err("Provide at least one option row.".into());
+    }
+
+    let raw_fixed: Vec<u64> = match &input.fixed {
+        None => vec![0; units.len()],
+        Some(f) => {
+            let parts = split_ws_comma(f);
+            if parts.len() != units.len() {
+                return Err(format!(
+                    "Fixed base vector must have {} entries matching columns.",
+                    units.len()
+                ));
+            }
+            parts.iter().map(|c| parse_u64_cell(c)).collect::<Result<_, _>>()?
+        }
+    };
+
+    let group_list: Vec<&Vec<(String, Vec<u64>)>> =
+        group_order.iter().map(|g| &group_map[g]).collect();
+
+    // Exact per-group complement ceilings for `>=` lower-bounded columns.
+    let mut ceilings: Vec<Option<(Vec<u64>, u64)>> = Vec::with_capacity(units.len());
+    for c in 0..units.len() {
+        if lower_bounds[c].is_none() {
+            ceilings.push(None);
+            continue;
+        }
+        let peaks: Vec<u64> = group_list
+            .iter()
+            .map(|g| g.iter().map(|(_, v)| v[c]).max().unwrap_or(0))
+            .collect();
+        let max_total = peaks
+            .iter()
+            .try_fold(raw_fixed[c], |acc, &p| acc.checked_add(p))
+            .and_then(|v| amount(v).ok())
+            .ok_or("Lower-bound column ceiling exceeds exact integer range.")?;
+        ceilings.push(Some((peaks, max_total)));
+    }
+
+    let mut caps = Vec::with_capacity(units.len());
+    for c in 0..units.len() {
+        if let Some(lb) = lower_bounds[c] {
+            let ceil = ceilings[c].as_ref().unwrap().1;
+            if lb > ceil {
+                return Err(format!(
+                    "Lower bound {}>={lb} is impossible: maximum attainable sum across all groups is {ceil}.",
+                    units[c]
+                ));
+            }
+            caps.push(ceil - lb);
+        } else {
+            caps.push(raw_caps[c]);
+        }
+    }
+
+    let solver_fixed: Vec<u64> = (0..units.len())
+        .map(|c| if lower_bounds[c].is_none() { raw_fixed[c] } else { 0 })
+        .collect();
+
+    let solver_groups: Vec<MenuGroup> = group_list
+        .iter()
+        .enumerate()
+        .map(|(gi, g)| {
+            MenuGroup(
+                g.iter()
+                    .map(|(id, vals)| {
+                        let transformed: Vec<u64> = vals
+                            .iter()
+                            .enumerate()
+                            .map(|(c, &v)| match &ceilings[c] {
+                                None => v,
+                                Some((peaks, _)) => peaks[gi] - v,
+                            })
+                            .collect();
+                        (id.clone(), transformed)
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+
+    let banned_pairs: Vec<[String; 2]> = input
+        .banned
+        .iter()
+        .map(|b| {
+            let parts = split_ws_comma(b);
+            if parts.len() != 2 {
+                return Err(format!("Each banned entry must name two options (got '{b}')."));
+            }
+            Ok([parts[0].to_string(), parts[1].to_string()])
+        })
+        .collect::<Result<_, _>>()?;
+
+    let spec = MenuSpec {
+        status: MenuStatus::Model,
+        evidence: MenuEvidence::ExactAdditive,
+        units: units.clone(),
+        caps,
+        fixed: solver_fixed,
+        target: input.target.clone(),
+        maximize_within_limit: input.maximize,
+        groups: solver_groups,
+        banned: banned_pairs.clone(),
+        locked: input.locked.clone(),
+        condition: None,
+        support: Vec::new(),
+    };
+
+    let mut analysis = analyze(&spec)?;
+
+    let decode_totals = |tots: &[u64]| -> Vec<u64> {
+        tots.iter()
+            .enumerate()
+            .map(|(c, &v)| match &ceilings[c] {
+                None => v,
+                Some((_, max_tot)) => max_tot - v,
+            })
+            .collect()
+    };
+    let decode_plan = |p: &mut MenuPlan| {
+        p.totals = decode_totals(&p.totals);
+    };
+    let decode_outcome = |out: &mut MenuOutcome| match out {
+        MenuOutcome::Exact { best: Some(p) } => decode_plan(p),
+        MenuOutcome::Choice { free, required, .. } => {
+            if let Some(p) = free {
+                decode_plan(p);
+            }
+            if let Some(p) = required {
+                decode_plan(p);
+            }
+        }
+        MenuOutcome::Extra {
+            safe,
+            affected,
+            steps,
+            ..
+        } => {
+            if let Some(p) = safe {
+                decode_plan(p);
+            }
+            if let Some(p) = affected {
+                decode_plan(p);
+            }
+            for s in steps {
+                if let Some(p) = &mut s.base {
+                    decode_plan(p);
+                }
+            }
+        }
+        _ => {}
+    };
+
+    analysis.report.caps = raw_caps.clone();
+    decode_outcome(&mut analysis.report.outcome);
+    if let Some(r) = &mut analysis.report.range {
+        if let Some(p) = &mut r.least {
+            decode_plan(p);
+        }
+        if let Some(p) = &mut r.most {
+            decode_plan(p);
+        }
+        if let Some(p) = &mut r.next {
+            decode_plan(p);
+        }
+    }
+    if let Some(ties) = &mut analysis.optimal_ties {
+        for w in &mut ties.witnesses {
+            decode_plan(w);
+        }
+    }
+    if let Some(ru) = &mut analysis.runner_up {
+        for w in &mut ru.witnesses {
+            decode_plan(w);
+        }
+    }
+    for riv in &mut analysis.rivals {
+        if let Some(out) = &mut riv.outcome {
+            decode_outcome(out);
+        }
+    }
+    for flip in &mut analysis.sensitivity.flips {
+        let col_idx = units.iter().position(|u| u == &flip.target);
+        if let Some(Some(p)) = &mut flip.first_better {
+            decode_plan(p);
+            if let Some(ci) = col_idx
+                && let Some((_, max_tot)) = &ceilings[ci]
+            {
+                let raw_min = lower_bounds[ci].unwrap();
+                p.at = max_tot - p.at;
+                p.limit = raw_min;
+                p.increase = raw_min.saturating_sub(p.at);
+            }
+        }
+        for w in &mut flip.tied_witnesses {
+            decode_plan(w);
+            if let Some(ci) = col_idx
+                && let Some((_, max_tot)) = &ceilings[ci]
+            {
+                let raw_min = lower_bounds[ci].unwrap();
+                w.at = max_tot - w.at;
+                w.limit = raw_min;
+                w.increase = raw_min.saturating_sub(w.at);
+            }
+        }
+        if let Some(ci) = col_idx
+            && let Some((_, max_tot)) = &ceilings[ci]
+            && let Some(lnic) = flip.last_non_improving_cap
+        {
+            flip.last_non_improving_cap = Some(max_tot - lnic);
+        }
+    }
+
+    let build_raw_margins = |raw_tots: &[u64]| -> BTreeMap<String, MenuConstraintMargin> {
+        let mut out = BTreeMap::new();
+        for (c, u) in units.iter().enumerate() {
+            let tot = raw_tots[c];
+            if let Some(lb) = lower_bounds[c] {
+                let slack = (tot as i128 - lb as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                out.insert(
+                    u.clone(),
+                    MenuConstraintMargin {
+                        total: tot,
+                        bound: Some(lb),
+                        op: ">=".into(),
+                        slack: Some(slack),
+                        satisfied: tot >= lb,
+                    },
+                );
+            } else if raw_caps[c] >= MAX_INTEGER {
+                out.insert(
+                    u.clone(),
+                    MenuConstraintMargin {
+                        total: tot,
+                        bound: None,
+                        op: "<=".into(),
+                        slack: None,
+                        satisfied: true,
+                    },
+                );
+            } else {
+                let cap = raw_caps[c];
+                let slack = (cap as i128 - tot as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                out.insert(
+                    u.clone(),
+                    MenuConstraintMargin {
+                        total: tot,
+                        bound: Some(cap),
+                        op: "<=".into(),
+                        slack: Some(slack),
+                        satisfied: tot <= cap,
+                    },
+                );
+            }
+        }
+        out
+    };
+
+    let win_totals = match &analysis.report.outcome {
+        MenuOutcome::Exact { best: Some(p) } if p.increase == 0 => Some(p.totals.clone()),
+        _ => None,
+    };
+    analysis.winner_margins = win_totals.as_deref().map(&build_raw_margins);
+    analysis.runner_up_margins = analysis
+        .runner_up
+        .as_ref()
+        .and_then(|ru| ru.witnesses.first())
+        .map(|w| build_raw_margins(&w.totals));
+
+    let winner_headroom = win_totals.as_ref().map(|wt| {
+        let mut h = BTreeMap::new();
+        for (c, u) in units.iter().enumerate() {
+            if let Some(lb) = lower_bounds[c] {
+                h.insert(
+                    u.clone(),
+                    MenuHeadroomItem {
+                        kind: "min".into(),
+                        bound: lb,
+                        actual: wt[c],
+                        slack: wt[c] as i64 - lb as i64,
+                    },
+                );
+            } else if raw_caps[c] < MAX_INTEGER {
+                h.insert(
+                    u.clone(),
+                    MenuHeadroomItem {
+                        kind: "max".into(),
+                        bound: raw_caps[c],
+                        actual: wt[c],
+                        slack: raw_caps[c] as i64 - wt[c] as i64,
+                    },
+                );
+            }
+        }
+        h
+    });
+
+    // Evaluate any caller-requested `inspect_sets` directly in Rust!
+    let mut inspected_sets = Vec::new();
+    for set in &input.inspect_sets {
+        let mut used_groups = BTreeSet::new();
+        let mut totals = raw_fixed.clone();
+        let mut err_msg: Option<String> = None;
+        for id in set {
+            let Some((gi, costs)) = seen_opts.get(id) else {
+                err_msg = Some(format!("Unknown option '{id}'."));
+                break;
+            };
+            if !used_groups.insert(*gi) {
+                err_msg = Some(format!("Multiple options selected from group '{}'.", group_order[*gi]));
+                break;
+            }
+            for (t, &v) in totals.iter_mut().zip(costs) {
+                *t = t.saturating_add(v);
+            }
+        }
+        if err_msg.is_none() && used_groups.len() != group_order.len() {
+            err_msg = Some(format!(
+                "Selection picks {}/{} groups (must pick exactly one option per group).",
+                used_groups.len(),
+                group_order.len()
+            ));
+        }
+        if let Some(e) = err_msg {
+            inspected_sets.push(InspectedMenuSet {
+                options: set.clone(),
+                valid_selection: false,
+                lock_valid: false,
+                pair_valid: false,
+                feasible: false,
+                error: Some(e),
+                totals: Vec::new(),
+                margins: BTreeMap::new(),
+            });
+            continue;
+        }
+        let set_lookup: BTreeSet<&str> = set.iter().map(String::as_str).collect();
+        let lock_valid = input.locked.iter().all(|l| set_lookup.contains(l.as_str()));
+        let pair_valid = !banned_pairs
+            .iter()
+            .any(|[a, b]| set_lookup.contains(a.as_str()) && set_lookup.contains(b.as_str()));
+        let margins = build_raw_margins(&totals);
+        let bounds_ok = margins.values().all(|m| m.satisfied);
+        inspected_sets.push(InspectedMenuSet {
+            options: set.clone(),
+            valid_selection: true,
+            lock_valid,
+            pair_valid,
+            feasible: lock_valid && pair_valid && bounds_ok,
+            error: None,
+            totals,
+            margins,
+        });
+    }
+
+    let mut entered_bounds = BTreeMap::new();
+    for (c, u) in units.iter().enumerate() {
+        let desc = if let Some(lb) = lower_bounds[c] {
+            format!(">= {lb}")
+        } else if raw_caps[c] >= MAX_INTEGER {
+            if c == target_idx {
+                format!("{} (uncapped)", if input.maximize { "maximize" } else { "minimize" })
+            } else {
+                "uncapped (*)".into()
+            }
+        } else {
+            format!("<= {}", raw_caps[c])
+        };
+        entered_bounds.insert(u.clone(), desc);
+    }
+
+    let lower_bounded_columns: Vec<String> = units
+        .iter()
+        .enumerate()
+        .filter(|(c, _)| lower_bounds[*c].is_some())
+        .map(|(_, u)| u.clone())
+        .collect();
+
+    let translation_audit = MenuTranslationAudit {
+        groups: group_order.len(),
+        options: seen_opts.len(),
+        combinations: analysis.report.examined,
+        eligible: analysis.report.eligible,
+        direction: if input.maximize { "maximize".into() } else { "minimize".into() },
+        target: input.target.clone(),
+        entered_bounds,
+        banned: banned_pairs.len(),
+        locked: input.locked.len(),
+        lower_bounded_columns,
+        winner_headroom,
+    };
+
+    Ok(MenuTableAnalysis {
+        analysis,
+        inspected_sets,
+        translation_audit,
     })
 }
 
@@ -2047,5 +2804,54 @@ locked = []
         assert_eq!(flip.last_non_improving_cap, Some(5));
         assert_eq!(flip.admitted_better_count, Some(2));
         assert_eq!(flip.tied_witnesses.len(), 2);
+    }
+
+    #[test]
+    fn analyze_table_decodes_lower_bounds_inspects_sets_and_diagnoses_infeasible_menus() {
+        let tbl = MenuTableInput {
+            columns: "cost=* z1>=2 z2>=2".into(),
+            target: "cost".into(),
+            rows: vec![
+                "R0 R0_off 0 0 0".into(),
+                "R0 R0_on 10 1 1".into(),
+                "R1 R1_off 0 0 0".into(),
+                "R1 R1_on 12 1 1".into(),
+                "R2 R2_off 0 0 0".into(),
+                "R2 R2_on 15 1 0".into(),
+            ],
+            fixed: None,
+            banned: vec![],
+            locked: vec![],
+            maximize: false,
+            inspect_sets: vec![
+                vec!["R0_on".into(), "R1_on".into(), "R2_off".into()],
+                vec!["R0_on".into(), "R1_off".into(), "R2_on".into()],
+            ],
+        };
+        let out = analyze_table(&tbl).unwrap();
+        assert_eq!(out.translation_audit.entered_bounds["z1"], ">= 2");
+        assert_eq!(out.analysis.winner_margins.as_ref().unwrap()["cost"].total, 22);
+        assert_eq!(out.analysis.winner_margins.as_ref().unwrap()["z1"].slack, Some(0));
+        assert_eq!(out.inspected_sets.len(), 2);
+        assert!(out.inspected_sets[0].feasible);
+        assert!(!out.inspected_sets[1].feasible);
+        assert_eq!(out.inspected_sets[1].margins["z2"].slack, Some(-1));
+
+        let impossible = MenuTableInput {
+            columns: "cost<=15 z1>=2".into(),
+            target: "cost".into(),
+            rows: vec![
+                "R0 R0_off 0 0".into(),
+                "R0 R0_on 10 1".into(),
+                "R1 R1_off 0 0".into(),
+                "R1 R1_on 12 1".into(),
+            ],
+            ..Default::default()
+        };
+        let inf = analyze_table(&impossible).unwrap();
+        assert_eq!(inf.analysis.funnel.feasible, 0);
+        let diag = inf.analysis.infeasible_diagnosis.unwrap();
+        assert!(!diag.minimal_blocking_columns.is_empty());
+        assert!(diag.min_joint_relaxation.is_some());
     }
 }

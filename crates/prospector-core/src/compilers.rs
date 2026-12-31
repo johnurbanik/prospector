@@ -53,6 +53,9 @@ pub struct AgentExecutionBundle {
     /// Ordered multi-step checks in sequence ("both, in order").
     #[serde(default)]
     pub ordered_checks: Vec<OrderedCheck>,
+    /// Solver-grounded governing IF/THEN/BECAUSE decision & boundary rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub governing_rules: Vec<String>,
     pub research_spikes: Vec<SpikeTask>,
 }
 
@@ -170,6 +173,8 @@ pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
     let mut seen_spikes: BTreeSet<(String, String)> = BTreeSet::new();
     spikes.retain(|s| seen_spikes.insert((s.source_id.clone(), s.question.clone())));
 
+    let governing_rules = synthesize_governing_rules(graph, ledger_diag(graph).as_ref());
+
     AgentExecutionBundle {
         workspace_id: graph.id.clone(),
         title: graph.title.clone(),
@@ -180,8 +185,150 @@ pub fn compile_agent_bundle(graph: &ProspectGraph) -> AgentExecutionBundle {
         module_tasks,
         morphology_commitments: graph.morphology_commitments.locked.clone(),
         ordered_checks: graph.ordered_checks.clone(),
+        governing_rules,
         research_spikes: spikes,
     }
+}
+
+/// Synthesize explicit, quote-auditable Governing Decision Rules (`IF ... THEN ... BECAUSE ...`)
+/// directly from verified `ResourceBorder` margins/thresholds, Toulmin `ArgumentNode` warrants &
+/// undercutters, `ScenarioTest` boundary invariants, and off-diagonal `Seam` tensions.
+pub fn synthesize_governing_rules(
+    graph: &ProspectGraph,
+    diag: Option<&WorkspaceDiagnostics>,
+) -> Vec<String> {
+    let mut rules = Vec::new();
+    if let Some(d) = diag {
+        for bs in &d.resource_borders {
+            if bs.unaccounted {
+                continue;
+            }
+            let min_ceil = bs
+                .exact_minimum_ceiling
+                .map(|m| format!("; minimum feasible ceiling: {m:.2} {}", bs.unit))
+                .unwrap_or_default();
+            let fallback = match bs.stretch_ceiling {
+                Some(sc) if !bs.hard_limit => format!(
+                    "authorize elastic stretch up to {sc:.2} {} or swap to the next lower-draw configuration",
+                    bs.unit
+                ),
+                _ => "swap to a lower-draw surviving configuration or relax a locked high-draw choice".into(),
+            };
+            rules.push(format!(
+                "IF `{}` ({}) exceeds {:.2} {} (booked: {:.2} {}, slack: {:+.2} {}{min_ceil}), THEN {fallback} BECAUSE `{}` is a {} conservation border.",
+                bs.id,
+                bs.label,
+                bs.ceiling,
+                bs.unit,
+                bs.total_draw,
+                bs.unit,
+                bs.slack,
+                bs.unit,
+                bs.id,
+                if bs.hard_limit { "hard" } else { "elastic" }
+            ));
+        }
+    } else {
+        for b in &graph.resource_borders {
+            if b.provisional {
+                continue;
+            }
+            rules.push(format!(
+                "IF `{}` ({}) exceeds {:.2} {}, THEN retire the highest-draw unlocked option BECAUSE `{}` is a {} ceiling.",
+                b.id,
+                b.label,
+                b.ceiling,
+                b.unit,
+                b.id,
+                if b.hard_limit { "hard" } else { "elastic" }
+            ));
+        }
+    }
+
+    for module in &graph.modules {
+        for arg in &module.arguments {
+            if arg.claim.starts_with("Rejected:") || arg.claim.starts_with("Foil:") {
+                continue;
+            }
+            let has_warrant = !arg.warrant.trim().is_empty();
+            let has_defeater = !arg.undercutters.is_empty() || !arg.rebutters.is_empty();
+            if !has_warrant && !has_defeater {
+                continue;
+            }
+            let grounds = if arg.grounds.is_empty() {
+                String::new()
+            } else {
+                format!(" [grounds: {}]", arg.grounds.join("; "))
+            };
+            let warrant_clause = if has_warrant {
+                format!("BECAUSE warrant \"{}\"{grounds}", arg.warrant.trim())
+            } else {
+                format!("on grounds{grounds}")
+            };
+            if has_defeater {
+                let defeaters: Vec<&str> = arg
+                    .undercutters
+                    .iter()
+                    .chain(&arg.rebutters)
+                    .map(String::as_str)
+                    .collect();
+                let affected = if arg.supports.is_empty() {
+                    format!("module `{}`", module.name)
+                } else {
+                    arg.supports
+                        .iter()
+                        .map(|c| format!("{}={}", c.dimension, c.option))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                rules.push(format!(
+                    "HOLD \"{}\" {warrant_clause}; REOPEN {affected} IF defeater [{}] holds.",
+                    arg.claim.trim(),
+                    defeaters.join("; ")
+                ));
+            } else {
+                rules.push(format!("HOLD \"{}\" {warrant_clause}.", arg.claim.trim()));
+            }
+        }
+    }
+
+    for sc in &graph.scenarios {
+        if sc.context == "Explicitly rejected candidate" {
+            continue;
+        }
+        let ctx = if sc.context.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" (context: {})", sc.context.trim())
+        };
+        let tier = if sc.is_veto_invariant {
+            "hard veto invariant"
+        } else {
+            "boundary ruling"
+        };
+        rules.push(format!(
+            "WHEN {}{ctx}, THEN {} [{tier} `{}`].",
+            sc.stimulus.trim(),
+            sc.expected_outcome.trim(),
+            sc.id
+        ));
+    }
+
+    for seam in &graph.seams {
+        if let Some(ref tension) = seam.unresolved_tension
+            && !tension.trim().is_empty()
+        {
+            rules.push(format!(
+                "ACROSS SEAM `{}` <-> `{}` (\"{}\"): RESOLVE \"{}\" before locking downstream interface.",
+                seam.source_module_id,
+                seam.target_module_id,
+                seam.interface_contract.trim(),
+                tension.trim()
+            ));
+        }
+    }
+
+    rules
 }
 
 // ---------------------------------------------------------------------------
@@ -852,6 +999,17 @@ pub fn conflict_ledger_lines_with_survival(graph: &ProspectGraph, survival: Opti
     } else {
         for arch in &archetypes {
             out.push(ledger_archetype_line(graph, diag.as_ref(), survival, arch));
+        }
+    }
+    out.push(String::new());
+    out.push("**Governing decision rules, warrants & boundary rulings**".to_string());
+    out.push(String::new());
+    let gov_rules = synthesize_governing_rules(graph, diag.as_ref());
+    if gov_rules.is_empty() {
+        out.push("- No governing border, warrant, or boundary scenario rules recorded yet.".to_string());
+    } else {
+        for r in gov_rules {
+            out.push(format!("- {r}"));
         }
     }
     out
