@@ -35,13 +35,28 @@ Fresh 8-case held-out multi-turn technical decision suite with zero overlap with
 | Median latency (dialogue total) | `79.1 s` | `44.97 s` |
 | Median words / turns over 250 words | **`361.5` (`0` over)** | `434.0` (`1` over) |
 
+### Run 3 (after single-call batched Rust `menu::analyze` + `compare(batch)`, native `prospect_decision` tool, and updated routing: [results_run3.json](results_run3.json))
+
+| Metric | Prospector | Tool-enabled `/grill-me` (`read,bash`) |
+|---|---:|---:|
+| Blind judge technical score (reversed order) | **40.0 / 40 (100.0%)** | **40.0 / 40 (100.0%)** |
+| Consistent preference wins (both orders) | **3 / 8** (`dist_migration`, `abandoned_recovery`, `sre_capacity`) | **3 / 8** (`physics_anomaly`, `research_alloc`, `firmware_coupling`), `2` split (`lunar_power`, `lang_design`) |
+| Independent oracle checks / exact e2e cases | `25 / 26` (`7 / 8`; `abandoned_recovery` wrote `3,424` with comma) | `25 / 26` (`7 / 8`; `abandoned_recovery` wrote `3,424` with comma) |
+| Tool call success rate (distinct from e2e accuracy) | **`0.986` (`69 ok / 1 err`)** | `1.000` (`44 ok / 0 err`) |
+| Missed invalidations / false reopenings | `0 / 0` | `0 / 0` |
+| Planted contradictions caught | `4 / 4` | `4 / 4` |
+| Assistant questions asked (user effort proxy) | **`1` total** | `2` total |
+| Median latency (dialogue total) | **`65.27 s`** (down 17.5% from `79.1 s`) | `40.67 s` |
+| Median words / turns over 250 words | `435.0` (**`0` over**) | `425.0` (`1` over) |
+
 ## Honest interpretation & remaining gaps
-- **Quality target (`>=20 pp` lead and `>=6/8` preference wins)**: **NOT met** on standalone 2–3 turn tasks when `/grill-me` has full Python/bash access (`0.0 pp` tie at `96.25%`, `3/8` vs `4/8` preference).
-- **Where Prospector helped**: Prospector beat tool-enabled `/grill-me` on `dist_migration` (`5.0` vs `4.0`, where grilling contradicted its own arithmetic in the headline), won preference on `lunar_power` and `sre_capacity` (zero errors on 9-column `>=` coverage via `prospect_options`), stayed 17% more concise (`0` turns over 250 words), and kept calibration tighter on `abandoned_recovery` (avoiding premature commitment).
-- **Remaining gaps**:
-  1. Prospector's median latency (`79.1s` vs `44.97s`) is higher when the model calls both `prospect_options`/`prospect_check` and redundant `bash` scripts, or calls `prospect_options` on non-additive 3-model problems (`physics_anomaly`, `abandoned_recovery`).
-  2. Judge preferred clean scannable tables of rejected options' explicit predictions (`physics_anomaly`, `research_alloc`) and explicit superseded-history lists in handoffs (`abandoned_recovery`) over dense inline exclusion lists.
-  3. On short 2–3 turn standalone sessions with a strong coding model + Python shell, Prospector's primary structural advantage lies in **longitudinal multi-decision state** (see `benchmarks/longitudinal/`), not out-computing Python on isolated 2-turn scripts.
+- **Quality target (`>=20 pp` lead and `>=6/8` preference wins)**: **NOT met** on standalone 2–3 turn tasks when `/grill-me` has full Python/bash access (`0.0 pp` tie at `100.0%` in Run 3, `3/8` vs `3/8` preference with `2` splits).
+- **Run 2 -> Run 3 improvements**:
+  - Single-call batched Rust `menu::analyze()` + `compare(batch)` cut Prospector's `prospect_options` / `prospect_check` errors to **0** (`69 ok / 1 err` overall) and cut median dialogue latency by **17.5%** (`79.1 s` -> `65.27 s`).
+  - Technical score rose from `38.5 / 40 (96.25%)` to **`40.0 / 40 (100.0%)`**, and `abandoned_recovery` flipped from a grilling win to a consistent Prospector preference win in both blind orders.
+  - Prospector stayed within the 250-word/turn budget on every turn (`0` over vs `1` for grilling) with fewer user questions (`1` vs `2`).
+- **Remaining gap on standalone 2–3 turn tasks**:
+  - When `/grill-me` has a strong coding model + Python shell (`read,bash`) on isolated 2–3 turn problems, it achieves `100%` technical accuracy at lower latency (`40.67 s` vs `65.27 s`). Prospector's structural advantage is measured in **longitudinal multi-decision state and cold-restart recovery** (see `benchmarks/longitudinal/` and `benchmarks/grill_me_eval/v9/`).
 
 ## Reproduce
 

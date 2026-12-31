@@ -126,7 +126,7 @@ def run_pi_turn(
     env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
 
     pi_exe = shutil.which("pi.cmd") or shutil.which("pi") or "pi"
-    tools_arg = "read,bash,prospect_check,prospect_options" if arm == "prospector" else "read,bash"
+    tools_arg = "read,bash,prospect_check,prospect_options,prospect_decision" if arm == "prospector" else "read,bash"
     cmd = [
         pi_exe,
         "--mode", "json",
