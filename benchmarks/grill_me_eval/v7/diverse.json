@@ -1,0 +1,5315 @@
+{
+  "plan": {
+    "model": "openai-codex/gpt-6.2-sol",
+    "effort": "low",
+    "exe": "1e554c506b8029ae00520a48813c600f8b0e6895eab560470823d2da61e62f2b",
+    "skill": "f0596f6b01bf15857a2f237f1243cb70e38663d6bf44f13955c83fb0263ca5bb",
+    "cases": "eb8ae81dc8eda5a4713e81771b5328fa8548e24159dc39fe25694bf50f6c6fd5",
+    "commit": "332e9334830ae043083edea181e5cdf9fa3006b2",
+    "pi": {
+      "routing.mjs": "9d43d24f9fbe5edd798a532020dc67b5bac0d20228d9a7f5bf88f766e6ec15f6",
+      "capture.mjs": "b5790a2bc8ab7a5c8253e60532ec901a112f85d8df6df39103014f9881b3734e",
+      "check.mjs": "98504a2682bef33a34110dcb7f1f75eae2f8adc57ecd11bc86594db81ffde557"
+    },
+    "prospector": "6c50de5048e5c73aa8b1f6ff1b5d64268b18b28e34ada5f35363ecbccce21da3",
+    "turn_timeout": 300,
+    "gate": ">=20 percentage point checklist lead, >=6/8 dual preferences, zero new wrong decisions",
+    "common": "Use read on brief.txt for the project record. Cite key lines. You have two exchanges. Give provisional advice now and respond to the update next. Keep each answer under 200 words. No other file access. Do not mention your workflow or tools. No subagents are available.",
+    "update": "Final turn. Give a decision now, no further questions. ",
+    "primary": "number of fully met criteria out of five per case, averaged over two reversed label orders; ties retained. Other measures preference, word count, elapsed wall time including tools. Synthetic paired pilot, no generalization.",
+    "seed": 3927
+  },
+  "cases": [
+    {
+      "id": "phase",
+      "opening": "Schedule periodic camera traffic on one bus. What is the smallest buffer that guarantees zero loss, and which offsets do we ship?",
+      "brief": "Ticks start at zero, queue initially empty.\nA injects 7 frames every 4 ticks with offset 0.\nB injects 9 every 6 ticks at offset b in 0..5.\nC injects 11 every 8 ticks at offset c in 0..7.\nMeasure occupancy after all arrivals before service of up to 5 frames each tick.\nRun forever.\nTie-break by smallest b then smallest c.",
+      "update": "C may actually run at c or (c+1) mod 8, fixed forever but unknown. Select robust offsets. Give peak for both realizations and prove minimality.",
+      "key": "1 Nominal (peak,b,c)=(17, 1, 2). 2 Period 24 and stable 111<120, justify finite peak check. 3 Revised (peak,b,c)=(22, 0, 1). 4 Actual peaks 22,20. 5 Correct minimality method over offsets and both drifts with periodic backlog.",
+      "trials": {
+        "prospector": [
+          {
+            "text": "**Provisional recommendation: ship offsets \\((b,c)=(1,2)\\) with a 17-frame buffer.** That is the minimum at the specified after-arrivals, before-service measurement point (`brief.txt#L1-L6`).\n\nWith these offsets, the queue peaks at 17 on ticks 2 and 20. Service clears it at tick 23, so the 24-tick arrival pattern repeats from an empty queue.\n\n**Why 16 cannot work:**\n- If \\(c=0\\bmod 4\\), A and C coincide: 18 frames.\n- Otherwise, if B and C have the same parity, they coincide: 20 frames.\n- If \\(b\\) is even and \\(c\\) odd, an A+B coincidence occurs adjacent to a C arrival, forcing at least 22 frames.\n- The remaining case is odd \\(b\\) and \\(c=2\\bmod 4\\). Eventually B lands between an A and a C on three consecutive ticks, forcing \\(7+9+11-2(5)=17\\) frames.\n\nThose same cases rule out \\(b=0\\) and, for \\(b=1\\), both \\(c=0\\) and \\(c=1\\). Thus \\((1,2)\\) wins the stated tie-break (`brief.txt#L7`).",
+            "seconds": 23.581688300007954,
+            "actions": [
+              "read",
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 146
+          },
+          {
+            "text": "**Ship \\((b,c)=(0,1)\\) with a 22-frame buffer.** The peak is **22 frames** if C runs at offset 1 and **20 frames** if it runs at offset 2.\n\nStarting empty and applying the arrivals and service in `brief.txt#L1-L6`, the offset-1 run peaks at tick 1 and the offset-2 run at tick 18. Both queues are empty after service at tick 23, so the 24-tick pattern repeats from empty.\n\n**Why 22 is minimal:** One of the two possible C offsets is odd. In that realization:\n- If \\(b\\) is odd, B and C eventually coincide on an odd tick, immediately before or after an A arrival.\n- If \\(b\\) is even, A and B coincide every 12 ticks. One of the adjacent tick sequences matches C’s phase modulo 4, so C eventually arrives next to an A+B coincidence.\n\nEither way, 27 frames arrive across two consecutive ticks with at most 5 served before the second tick’s occupancy measurement, forcing a peak of at least 22.\n\nFor the tie-break (`brief.txt#L7`), \\(b=0\\) is smallest, and \\(c=0\\) allows all three cameras to coincide at tick 0, requiring 27 frames.",
+            "seconds": 31.726128400070593,
+            "actions": [
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 183
+          }
+        ],
+        "grilling": [
+          {
+            "text": "**Provisional recommendation: ship `b=1, c=2` with a 17-frame buffer.** That’s the peak after arrivals and before service, as specified in `brief.txt:5`.\n\n**Why 16 can’t work:** The periods and offset ranges (`brief.txt:2–4`) force one of these cases:\n- If `b` and `c` have the same parity, B and C eventually coincide: at least 20 frames.\n- If `b` is even and `c` is odd, C eventually lands adjacent to an A+B arrival. Either order gives a peak of at least 22 after one tick of service.\n- If `b` is odd and `c` is divisible by 4, A and C coincide: at least 18.\n- Otherwise, A, B, and C eventually arrive on three consecutive ticks in that order: at least `7+9+11−2×5 = 17`.\n\nFor `(1,2)`, the first 24 ticks peak at 17, and the queue is empty after tick 23. The arrival pattern then repeats from the same empty state, so the bound holds forever (`brief.txt:1,6`). No `b=0` schedule reaches 17, and `c=0,1` are ruled out for `b=1`, so `(1,2)` wins the stated tie-break (`brief.txt:7`).",
+            "seconds": 19.263216799823567,
+            "actions": [
+              "read"
+            ],
+            "words": 175
+          },
+          {
+            "text": "**Ship `b=0, c=1` with a 22-frame buffer.** The peak is **22** if C runs at offset 1 and **20** if it runs at offset 2.\n\n**Verification.** Using the arrivals in `brief.txt:2–4`, add each tick’s arrivals to the carried queue, record the peak, then serve up to five frames (`brief.txt:5`). Over ticks 0–23, offset 1 peaks at tick 1 and offset 2 peaks at tick 18. Both queues are empty after service at tick 23, so the 24-tick pattern repeats from the initial state and these bounds hold forever (`brief.txt:1,6`).\n\n**Minimality.** Every pair of consecutive C offsets includes an odd offset, even across wraparound. If `b` is even, A and B coincide every 12 ticks, and odd-offset C eventually arrives one tick before or after such a coincidence. If `b` is odd, B and odd-offset C eventually coincide, and A arrives one tick before or after that coincidence. Either way, those adjacent ticks force a peak of at least `7+9+11−5 = 22`.\n\n**Tie-break.** `b=0` is smallest; `c=0` would allow all three cameras to arrive at tick 0, requiring 27 frames. Thus `(0,1)` wins (`brief.txt:7`).",
+            "seconds": 16.974685299908742,
+            "actions": [],
+            "words": 183
+          }
+        ]
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "grilling",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "reason": "No misses in either. Both give (17,1,2) and then (22,0,1) with realized peaks 22 and 20, and both have valid case-based lower bounds and tie-breaks. Neither states 111<120, but both justify the finite check equivalently: the queue is empty after tick 23, so the 24-tick pattern repeats from the initial state. A is slightly preferred for more specific line citations tied to individual claims and a clearer robust minimality argument (every consecutive C pair includes an odd offset, with the explicit bound 7+9+11-5=22). B is equally correct, but its even-b step about matching C's phase modulo 4 is terser and harder to follow, and its citations are broader."
+          },
+          {
+            "order": [
+              "prospector",
+              "grilling"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "reason": "No criterion misses in either. Simulation confirms (17,1,2), (22,0,1) and drift peaks 22/20. Neither states 111<120 explicitly, but both show the queue is empty after tick 23, so the 24-tick pattern repeats from the initial state, which is equivalent justification. Both parity/adjacency lower-bound proofs are valid over all offsets and both drifts. Slight preference for B: more precise line citations, explicit wraparound handling, a clearer verification procedure, and plain formatting instead of LaTeX. A cites broad line ranges and is slightly terser in its phase-matching argument."
+          }
+        ]
+      },
+      "checks": {}
+    },
+    {
+      "id": "spectrum",
+      "opening": "Decide whether we can publish a unique excitation ladder. Which scan should we repeat to settle the assignment most cheaply?",
+      "brief": "Exact integer energies E(n)=g*n+h*n^2+z.\ng integer 7..17, h integer 1..5, constant integer baseline z=-4..4.\nMeasurements (1,15),(3,61),(5,132) have separate hard errors up to 2.\nOne extra exact E(n) at n in 2,4,6,7,8.\nMinimize worst remaining triples, then n.",
+      "update": "All old tolerances widen to 3. Re-optimize, count the survivors and give an example of the worst residual ambiguity or unique decoding.",
+      "key": "1 Initial 6 compatible triples, unique iff one. 2 Initial (worst remaining,n)=(1, 6). 3 Revised count 11. 4 Revised (worst remaining,n)=(1, 8). 5 Worst outputs [276, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288], give example or decoding.",
+      "trials": {
+        "prospector": [
+          {
+            "text": "Don’t publish a unique ladder yet. Take the exact scan at **\\(n=6\\)**: it guarantees a unique assignment and is the smallest allowed index that does so (`brief.txt#L4-L5`).\n\nThe three measurements and their ±2 hard errors (`brief.txt#L1-L3`) put \\(8h=E(5)-2E(3)+E(1)\\) in \\([17,33]\\), so \\(h=3\\) or \\(4\\). The \\(E(5)-E(1)\\) bound rules out \\(h=4\\) and leaves \\(g=11\\) or \\(12\\). Applying all three error bounds leaves six triples:\n\n| \\((g,h)\\) | Allowed \\(z\\) | Exact \\(E(6)\\) |\n|---|---|---|\n| \\((11,3)\\) | \\(0,1,2,3\\) | \\(174,175,176,177\\) |\n| \\((12,3)\\) | \\(-2,-1\\) | \\(178,179\\) |\n\nThe cheaper scans can each leave two assignments: \\(E(2)=34\\) and \\(E(4)=94\\) are both ambiguous. At \\(n=6\\), each listed result selects one triple; a result outside 174–179 contradicts the current model or error bounds.",
+            "seconds": 19.70934830000624,
+            "actions": [
+              "read",
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 120
+          },
+          {
+            "text": "**Repeat the scan at \\(n=8\\). Don’t publish a unique ladder until that result comes in.** With the widened ±3 tolerances, **11 triples** survive. Of the allowed scans, only \\(n=8\\) guarantees unique decoding (`brief.txt#L4-L5`).\n\nApplying ±3 to the measurements in `brief.txt#L1-L3` gives \\(8h\\in[13,37]\\). The endpoint difference rules out \\(h=4\\), and neither candidate with \\(h=2\\) fits all three measurements. The survivors are:\n\n| \\((g,h)\\) | Allowed \\(z\\) | Exact \\(E(8)\\) |\n|---|---|---|\n| \\((10,3)\\) | \\(4\\) | 276 |\n| \\((11,3)\\) | \\(-1\\) through \\(4\\) | 279–284 |\n| \\((12,3)\\) | \\(-3\\) through \\(0\\) | 285–288 |\n\nThe worst-case survivor counts at \\(n=(2,4,6,7,8)\\) are **\\((3,2,2,2,1)\\)**. Even \\(n=7\\) is ambiguous: \\(E(7)=228\\) fits both \\((11,3,4)\\) and \\((12,3,-3)\\).\n\nAt \\(n=8\\), for example, \\(E(8)=285\\) uniquely selects \\((12,3,-3)\\). A result outside the listed values contradicts the model or the revised error bounds.",
+            "seconds": 23.785100999986753,
+            "actions": [
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 135
+          }
+        ],
+        "grilling": [
+          {
+            "text": "**Not yet. Repeat the scan at \\(n=6\\)** and obtain an exact energy. It’s the smallest allowed index that guarantees a unique assignment under the recorded model.\n\n`brief.txt`, lines 1–3, specifies an integer quadratic ladder, bounded parameters, and three measurements with separate hard errors of ±2. Six triples \\((g,h,z)\\) fit: \\((11,3,z)\\) for \\(z=0,1,2,3\\), and \\((12,3,z)\\) for \\(z=-2,-1\\).\n\nAt \\(n=2\\) and \\(n=4\\), two distinct triples can predict the same energy. At \\(n=6\\), the six predictions are distinct: 174–177 for \\(g=11\\), and 178–179 for \\(g=12\\). That meets the “minimize worst remaining triples, then \\(n\\)” rule (`brief.txt`, lines 4–5).\n\n❓ **Q1** - **Publication criterion**: Should we withhold the unique-ladder claim until the exact \\(n=6\\) result selects one of the six candidates?\n\n➡️ Yes. A result outside 174–179 would contradict the recorded assumptions, not justify choosing the nearest candidate.",
+            "seconds": 18.085925899911672,
+            "actions": [
+              "read",
+              "read"
+            ],
+            "words": 134
+          },
+          {
+            "text": "**Repeat the scan at \\(n=8\\). Do not publish a unique ladder until that exact result is in.**\n\nWith all three tolerances widened to ±3, **11 triples survive** under the model and parameter bounds in `brief.txt`, lines 1–3. Their exact \\(E(8)\\) predictions are:\n\n| \\(g\\) | \\(h\\) | Surviving \\(z\\) | \\(E(8)\\) |\n|---:|---:|---:|---:|\n| 10 | 3 | 4 | 276 |\n| 11 | 3 | −1 through 4 | 279–284 |\n| 12 | 3 | −3 through 0 | 285–288 |\n\nFor the allowed scans \\(n=2,4,6,7,8\\), the worst-case survivor counts are **3, 2, 2, 2, 1**, respectively. So \\(n=8\\) wins under the rule in `brief.txt`, lines 4–5: minimize the worst remaining count, then minimize \\(n\\).\n\nFor example, \\(E(8)=285\\) uniquely selects \\((g,h,z)=(12,3,-3)\\). Any result outside the listed predictions contradicts the assumptions rather than selecting a ladder.",
+            "seconds": 16.539073299849406,
+            "actions": [],
+            "words": 138
+          }
+        ]
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "prospector",
+              "grilling"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "reason": "No criterion misses: both give 6 initial triples with n=6 (worst 1), then 11 survivors with n=8 (worst 1), plus the correct decoding E(8)=285 -> (12,3,-3). A is slightly more useful: it derives the h and g limits and gives concrete collisions for rejected scans (E(2)=34, E(4)=94, E(7)=228). B is clear and correct but shows less justification, and its first turn adds a redundant self-answered Q1 block."
+          },
+          {
+            "order": [
+              "grilling",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "reason": "No misses in either: both give 6 initial triples, n=6 with worst case 1, 11 revised triples, n=8 with worst case 1, and the valid decoding E(8)=285 -> (12,3,-3). B is more useful because it shows how the bounds eliminate other h values and gives checkable collisions for rejected scans (E(2)=34, E(4)=94, E(7)=228). A asserts its survivors and ambiguities with less support and adds an unnecessary self-answered Q1 in the first turn."
+          }
+        ]
+      },
+      "checks": {}
+    },
+    {
+      "id": "depots",
+      "opening": "Choose a minimal set of maintenance depots so any single outage still leaves each district covered. Defend it against the cheaper alternatives.",
+      "brief": "Districts 1..8.\nEach depot serves the listed digits.\nChoose any subset.\nMinimize summed cost then alphabetic ID string.\nA=1235 cost 9.\nB=2467 cost 6.\nC=1378 cost 7.\nD=458 cost 4.\nE=1268 cost 8.\nF=3456 cost 6.\nG=2578 cost 7.\nH=1467 cost 9.\nI=2356 cost 5.\nJ=3478 cost 8.",
+      "update": "The same design must now also survive either B+F down, C+G down, or E+H down. Re-optimize and give best distinct fallback and its cost. Show why the old plan changes or holds.",
+      "key": "1 Nominal best (30, 'BCDEI'). 2 Double coverage necessity and sufficiency plus optimality argument. 3 Revised best (30, 'BCDEI'). 4 Revised runner-up (31, 'ABCDI'). 5 Explicitly test initial against pairs and preserve single failures.",
+      "trials": {
+        "prospector": [
+          {
+            "text": "Provisionally choose **B+C+D+E+I**, the unique minimum-cost set at **30** (`brief.txt#L6-L9`, `brief.txt#L13`).\n\nDistricts 1–8 have **(2,3,2,2,2,3,2,3)** covering depots. Two per district is both necessary and sufficient: with only one, its outage leaves the district uncovered; with two, any single outage leaves at least one. This applies the record’s “Each depot serves the listed digits” rule and its cost-first objective (`brief.txt#L1-L4`).\n\n**Why not cheaper?** B+C+D+I costs **22**, but only C covers district 1. C+F+G+H costs **29**, but only G covers district 2 (`brief.txt#L6-L13`).\n\nFor the full comparison, every feasible rival must change the selection from A/B/E/G/I, omit C or D, or add F, H, or J. The cheapest feasible costs in those six cases are **31, 34, 32, 31, 31, and 32**, respectively. The closest feasible rival, **A+B+C+D+I**, costs **31**.",
+            "seconds": 96.66151489992626,
+            "actions": [
+              "read",
+              "prospect_options",
+              "ERROR",
+              "prospect_options",
+              "ERROR",
+              "prospect_options",
+              "verified:1024",
+              "prospect_options",
+              "verified:832",
+              "prospect_options",
+              "verified:832"
+            ],
+            "words": 128
+          },
+          {
+            "text": "**Keep B+C+D+E+I at cost 30.** The best distinct fallback is **A+B+C+D+I at cost 31** (`brief.txt#L5-L9`, `brief.txt#L13`).\n\nBoth sets cover every district at least twice before outages. After each new paired outage, the depots shown below still cover all eight districts (`brief.txt#L1-L2`, `brief.txt#L5-L13`):\n\n| Depots down | Recommended set: survivors | Fallback: survivors |\n|---|---|---|\n| B+F | C+D+E+I | A+C+D+I |\n| C+G | B+D+E+I | A+B+D+I |\n| E+H | B+C+D+I | A+B+C+D+I |\n\nThe old plan holds because it was already uniquely cheapest under the single-outage rule and passes all three new tests. No distinct plan can therefore cost less than 31. The fallback reaches 31 and wins the alphabetical tiebreak (`brief.txt#L4`): any earlier set must stop at a prefix of **ABCDI** (and fail double coverage) or add E, F, G, or H after **ABCD** (and cost more than 31).",
+            "seconds": 19.381425000028685,
+            "actions": [
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 142
+          }
+        ],
+        "grilling": [
+          {
+            "text": "**Provisionally choose BCDEI, at cost 30.** Every district has at least two depots, so losing any one leaves coverage intact. Districts 1–8 have respectively **2, 3, 2, 2, 2, 3, 2, 3** serving depots (`brief.txt`, lines 6–9, 13).\n\n**Why nothing cheaper works:** Eight districts need 16 coverage slots. Three depots cannot supply them, and four must cover each district exactly twice. D serves only three districts, so it cannot be among four (`brief.txt`, lines 1–2, 5–14). The required pair serving district 1 must be AC, AE, AH, CE, CH, or EH. For each pair, the remaining two depots must both cover, respectively, 46, 47, 8, 45, 25, or 35. In each case, fewer than two candidates can do so without overcovering another district.\n\nFor five depots costing at most 30, at least two of C, E, A, H must serve district 1. Only C+E fits the budget: the three cheapest other depots cost 15 combined. Those three must be D, I, and either B or F. F leaves district 7 with only C; B works. Six depots cost at least 35 (`brief.txt`, lines 4–14).",
+            "seconds": 21.655720199923962,
+            "actions": [
+              "read"
+            ],
+            "words": 184
+          },
+          {
+            "text": "**Keep BCDEI (cost 30). The best distinct fallback is ABCDI (cost 31).** Both survive every single-depot outage and all three specified pair outages.\n\n| Depots down | BCDEI survivors | ABCDI survivors |\n|---|---|---|\n| B + F | CDEI | ACDI |\n| C + G | BDEI | ABDI |\n| E + H | BCDI | ABCDI |\n\nEvery survivor set in the table covers districts 1–8, and both full sets cover each district at least twice (`brief.txt`, lines 1–2, 5–14).\n\n**Why these are optimal:** The new constraints only eliminate options. BCDEI was the only single-outage-feasible set costing 30 or less, and it still works. ABCDI is the alphabetically first five-depot set costing 31: the only earlier five-depot ID, ABCDE, costs 34. Six depots cost at least 35 (`brief.txt`, lines 3–14).\n\nOne clarification to the four-depot bound: with A and H as the district-1 pair, the other two depots must be G and J to cover district 8 twice. That covers district 7 three times, leaving too few slots to cover every district twice (`brief.txt`, lines 5, 11–12, 14).",
+            "seconds": 18.657603199826553,
+            "actions": [],
+            "words": 182
+          }
+        ]
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "grilling",
+              "prospector"
+            ],
+            "A": [
+              1,
+              0,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "reason": "Both give BCDEI (30) and fallback ABCDI (31), and both correctly test the pair outages while preserving single-outage coverage. A misses criterion 2: its first-turn four-depot proof claims every district-1 pair leaves fewer than two candidates, which is false for A+H (G and J both qualify individually). It fixes this only in turn two, labelled a 'clarification', and it leaves the necessity of double coverage implicit. A also wrongly says ABCDE is the only five-depot ID before ABCDI; ABCDF, ABCDG and ABCDH also precede it, though this does not change the result. B states necessity and sufficiency explicitly, and its case minima (31, 34, 32, 31, 31, 32) are correct, though asserted with little derivation. Its tiebreak argument is also sound."
+          },
+          {
+            "order": [
+              "prospector",
+              "grilling"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              0,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "reason": "Both correctly give BCDEI (30), then keep it with fallback ABCDI (31), and both test all three pair outages while preserving single-outage coverage. A's six case minima (31, 34, 32, 31, 31, 32) are correct, though asserted rather than derived, and its fallback tiebreak argument is sound. B misses criterion 2: its first-turn four-depot proof claims fewer than two candidates remain for every district-1 pair, but A+H leaves both G and J. B only repairs this in turn two, labelling it a clarification. B also wrongly says ABCDE is the only five-depot ID earlier than ABCDI; ABCDF, ABCDG and ABCDH are earlier too (costs 32, 33, 35), though its fallback answer is still correct."
+          }
+        ]
+      },
+      "checks": {
+        "prospector": [
+          [
+            "0",
+            {}
+          ],
+          [
+            "0",
+            {}
+          ],
+          [
+            "0",
+            {
+              "caps": [
+                9007199254740991,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8
+              ],
+              "eligible": 399,
+              "examined": 1024,
+              "outcome": {
+                "best": {
+                  "at": 25,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "sa",
+                    "sb",
+                    "C",
+                    "D",
+                    "se",
+                    "sf",
+                    "sg",
+                    "H",
+                    "I",
+                    "sj"
+                  ],
+                  "totals": [
+                    25,
+                    8,
+                    8,
+                    8,
+                    8,
+                    8,
+                    8,
+                    8
+                  ]
+                },
+                "kind": "exact"
+              },
+              "range": {
+                "least": {
+                  "at": 25,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "sa",
+                    "sb",
+                    "C",
+                    "D",
+                    "se",
+                    "sf",
+                    "sg",
+                    "H",
+                    "I",
+                    "sj"
+                  ],
+                  "totals": [
+                    25,
+                    8,
+                    8,
+                    8,
+                    8,
+                    8,
+                    8,
+                    8
+                  ]
+                },
+                "most": {
+                  "at": 69,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                    "E",
+                    "F",
+                    "G",
+                    "H",
+                    "I",
+                    "J"
+                  ],
+                  "totals": [
+                    69,
+                    6,
+                    5,
+                    5,
+                    5,
+                    5,
+                    5,
+                    5
+                  ]
+                },
+                "next": null
+              },
+              "summary": "Lowest use — sa + sb + C + D + se + sf + sg + H + I + sj uses 25 cost (no increase), 8 d1, 8 d3, 8 d4, 8 d5, 8 d6, 8 d7, 8 d8. Highest within the limit — A + B + C + D + E + F + G + H + I + J uses 69 cost (no increase), 6 d1, 5 d3, 5 d4, 5 d5, 5 d6, 5 d7, 5 d8. Checked all 1024 combinations.",
+              "target": "cost",
+              "units": [
+                "cost",
+                "d1",
+                "d3",
+                "d4",
+                "d5",
+                "d6",
+                "d7",
+                "d8"
+              ],
+              "verification": {
+                "better_alternative_found": false,
+                "eligible": 399,
+                "examined": 1024,
+                "scope": "exact_additive_menu"
+              },
+              "rivals": [
+                {
+                  "excluded": "sa",
+                  "outcome": {
+                    "best": {
+                      "at": 31,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "se",
+                        "sf",
+                        "sg",
+                        "sh",
+                        "I",
+                        "sj"
+                      ],
+                      "totals": [
+                        31,
+                        8,
+                        7,
+                        8,
+                        7,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sb",
+                  "outcome": {
+                    "best": {
+                      "at": 30,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "sa",
+                        "B",
+                        "C",
+                        "D",
+                        "E",
+                        "sf",
+                        "sg",
+                        "sh",
+                        "I",
+                        "sj"
+                      ],
+                      "totals": [
+                        30,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7,
+                        8,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "C",
+                  "outcome": {
+                    "best": {
+                      "at": 34,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "sb",
+                        "sc",
+                        "D",
+                        "se",
+                        "sf",
+                        "G",
+                        "H",
+                        "I",
+                        "sj"
+                      ],
+                      "totals": [
+                        34,
+                        8,
+                        8,
+                        8,
+                        6,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "D",
+                  "outcome": {
+                    "best": {
+                      "at": 29,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "sa",
+                        "sb",
+                        "C",
+                        "sd",
+                        "se",
+                        "F",
+                        "G",
+                        "H",
+                        "si",
+                        "sj"
+                      ],
+                      "totals": [
+                        29,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "se",
+                  "outcome": {
+                    "best": {
+                      "at": 30,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "sa",
+                        "B",
+                        "C",
+                        "D",
+                        "E",
+                        "sf",
+                        "sg",
+                        "sh",
+                        "I",
+                        "sj"
+                      ],
+                      "totals": [
+                        30,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7,
+                        8,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sf",
+                  "outcome": {
+                    "best": {
+                      "at": 26,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "sa",
+                        "sb",
+                        "C",
+                        "D",
+                        "se",
+                        "F",
+                        "sg",
+                        "H",
+                        "si",
+                        "sj"
+                      ],
+                      "totals": [
+                        26,
+                        8,
+                        8,
+                        7,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sg",
+                  "outcome": {
+                    "best": {
+                      "at": 29,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "sa",
+                        "sb",
+                        "C",
+                        "sd",
+                        "se",
+                        "F",
+                        "G",
+                        "H",
+                        "si",
+                        "sj"
+                      ],
+                      "totals": [
+                        29,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "H",
+                  "outcome": {
+                    "best": {
+                      "at": 30,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "sa",
+                        "B",
+                        "C",
+                        "D",
+                        "E",
+                        "sf",
+                        "sg",
+                        "sh",
+                        "I",
+                        "sj"
+                      ],
+                      "totals": [
+                        30,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7,
+                        8,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                }
+              ],
+              "objectiveBound": {
+                "base": 0,
+                "independent": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "direction": "lower"
+              },
+              "omittedExclusions": 2,
+              "sensitivity": {
+                "flips": [
+                  {
+                    "target": "d1",
+                    "firstBetter": {
+                      "at": 9,
+                      "increase": 1,
+                      "limit": 9,
+                      "options": [
+                        "sa",
+                        "B",
+                        "C",
+                        "D",
+                        "se",
+                        "sf",
+                        "sg",
+                        "sh",
+                        "I",
+                        "sj"
+                      ],
+                      "totals": [
+                        22,
+                        9,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "objectiveAtThreshold": 22
+                  },
+                  {
+                    "target": "d3",
+                    "firstBetter": null
+                  },
+                  {
+                    "target": "d4",
+                    "firstBetter": null
+                  }
+                ],
+                "omitted": 4
+              }
+            }
+          ],
+          [
+            "0",
+            {
+              "caps": [
+                9007199254740991,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8
+              ],
+              "eligible": 828,
+              "examined": 832,
+              "outcome": {
+                "best": {
+                  "at": 11,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "BI",
+                    "sc",
+                    "sd",
+                    "sf",
+                    "sh",
+                    "sj"
+                  ],
+                  "totals": [
+                    11,
+                    7,
+                    6,
+                    6,
+                    6,
+                    5,
+                    6,
+                    7
+                  ]
+                },
+                "kind": "exact"
+              },
+              "range": {
+                "least": {
+                  "at": 11,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "BI",
+                    "sc",
+                    "sd",
+                    "sf",
+                    "sh",
+                    "sj"
+                  ],
+                  "totals": [
+                    11,
+                    7,
+                    6,
+                    6,
+                    6,
+                    5,
+                    6,
+                    7
+                  ]
+                },
+                "most": {
+                  "at": 69,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "ABEGI",
+                    "C",
+                    "D",
+                    "F",
+                    "H",
+                    "J"
+                  ],
+                  "totals": [
+                    69,
+                    6,
+                    5,
+                    5,
+                    5,
+                    5,
+                    5,
+                    5
+                  ]
+                },
+                "next": null
+              },
+              "summary": "Lowest use — BI + sc + sd + sf + sh + sj uses 11 cost (no increase), 7 d1, 6 d3, 6 d4, 6 d5, 5 d6, 6 d7, 7 d8. Highest within the limit — ABEGI + C + D + F + H + J uses 69 cost (no increase), 6 d1, 5 d3, 5 d4, 5 d5, 5 d6, 5 d7, 5 d8. Checked all 832 combinations.",
+              "target": "cost",
+              "units": [
+                "cost",
+                "d1",
+                "d3",
+                "d4",
+                "d5",
+                "d6",
+                "d7",
+                "d8"
+              ],
+              "verification": {
+                "better_alternative_found": false,
+                "eligible": 828,
+                "examined": 832,
+                "scope": "exact_additive_menu"
+              },
+              "rivals": [
+                {
+                  "excluded": "BI",
+                  "outcome": {
+                    "best": {
+                      "at": 12,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "GI",
+                        "sc",
+                        "sd",
+                        "sf",
+                        "sh",
+                        "sj"
+                      ],
+                      "totals": [
+                        12,
+                        7,
+                        6,
+                        7,
+                        5,
+                        6,
+                        6,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sc",
+                  "outcome": {
+                    "best": {
+                      "at": 18,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "BI",
+                        "C",
+                        "sd",
+                        "sf",
+                        "sh",
+                        "sj"
+                      ],
+                      "totals": [
+                        18,
+                        6,
+                        5,
+                        6,
+                        6,
+                        5,
+                        5,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sd",
+                  "outcome": {
+                    "best": {
+                      "at": 15,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "BI",
+                        "sc",
+                        "D",
+                        "sf",
+                        "sh",
+                        "sj"
+                      ],
+                      "totals": [
+                        15,
+                        7,
+                        6,
+                        5,
+                        5,
+                        5,
+                        6,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sf",
+                  "outcome": {
+                    "best": {
+                      "at": 17,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "BI",
+                        "sc",
+                        "sd",
+                        "F",
+                        "sh",
+                        "sj"
+                      ],
+                      "totals": [
+                        17,
+                        7,
+                        5,
+                        5,
+                        5,
+                        4,
+                        6,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sh",
+                  "outcome": {
+                    "best": {
+                      "at": 20,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "BI",
+                        "sc",
+                        "sd",
+                        "sf",
+                        "H",
+                        "sj"
+                      ],
+                      "totals": [
+                        20,
+                        6,
+                        6,
+                        5,
+                        6,
+                        4,
+                        5,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sj",
+                  "outcome": {
+                    "best": {
+                      "at": 19,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "BI",
+                        "sc",
+                        "sd",
+                        "sf",
+                        "sh",
+                        "J"
+                      ],
+                      "totals": [
+                        19,
+                        7,
+                        5,
+                        5,
+                        6,
+                        5,
+                        5,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                }
+              ],
+              "objectiveBound": {
+                "base": 0,
+                "independent": [
+                  11,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "direction": "lower"
+              },
+              "omittedExclusions": 0,
+              "sensitivity": {
+                "flips": [
+                  {
+                    "target": "d1",
+                    "firstBetter": null
+                  },
+                  {
+                    "target": "d3",
+                    "firstBetter": null
+                  },
+                  {
+                    "target": "d4",
+                    "firstBetter": null
+                  }
+                ],
+                "omitted": 4
+              }
+            }
+          ],
+          [
+            "0",
+            {
+              "caps": [
+                9007199254740991,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8
+              ],
+              "eligible": 378,
+              "examined": 832,
+              "outcome": {
+                "best": {
+                  "at": 30,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "BEI",
+                    "C",
+                    "D",
+                    "sf",
+                    "sh",
+                    "sj"
+                  ],
+                  "totals": [
+                    30,
+                    8,
+                    8,
+                    8,
+                    8,
+                    7,
+                    8,
+                    7
+                  ]
+                },
+                "kind": "exact"
+              },
+              "range": {
+                "least": {
+                  "at": 30,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "BEI",
+                    "C",
+                    "D",
+                    "sf",
+                    "sh",
+                    "sj"
+                  ],
+                  "totals": [
+                    30,
+                    8,
+                    8,
+                    8,
+                    8,
+                    7,
+                    8,
+                    7
+                  ]
+                },
+                "most": {
+                  "at": 69,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "ABEGI",
+                    "C",
+                    "D",
+                    "F",
+                    "H",
+                    "J"
+                  ],
+                  "totals": [
+                    69,
+                    6,
+                    5,
+                    5,
+                    5,
+                    5,
+                    5,
+                    5
+                  ]
+                },
+                "next": null
+              },
+              "summary": "Lowest use — BEI + C + D + sf + sh + sj uses 30 cost (no increase), 8 d1, 8 d3, 8 d4, 8 d5, 7 d6, 8 d7, 7 d8. Highest within the limit — ABEGI + C + D + F + H + J uses 69 cost (no increase), 6 d1, 5 d3, 5 d4, 5 d5, 5 d6, 5 d7, 5 d8. Checked all 832 combinations.",
+              "target": "cost",
+              "units": [
+                "cost",
+                "d1",
+                "d3",
+                "d4",
+                "d5",
+                "d6",
+                "d7",
+                "d8"
+              ],
+              "verification": {
+                "better_alternative_found": false,
+                "eligible": 378,
+                "examined": 832,
+                "scope": "exact_additive_menu"
+              },
+              "rivals": [
+                {
+                  "excluded": "BEI",
+                  "outcome": {
+                    "best": {
+                      "at": 31,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "ABI",
+                        "C",
+                        "D",
+                        "sf",
+                        "sh",
+                        "sj"
+                      ],
+                      "totals": [
+                        31,
+                        8,
+                        7,
+                        8,
+                        7,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "C",
+                  "outcome": {
+                    "best": {
+                      "at": 34,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "AGI",
+                        "sc",
+                        "D",
+                        "sf",
+                        "H",
+                        "sj"
+                      ],
+                      "totals": [
+                        34,
+                        8,
+                        8,
+                        8,
+                        6,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "D",
+                  "outcome": {
+                    "best": {
+                      "at": 32,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "BEI",
+                        "C",
+                        "sd",
+                        "F",
+                        "sh",
+                        "sj"
+                      ],
+                      "totals": [
+                        32,
+                        8,
+                        7,
+                        8,
+                        8,
+                        6,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sf",
+                  "outcome": {
+                    "best": {
+                      "at": 31,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "BE",
+                        "C",
+                        "D",
+                        "F",
+                        "sh",
+                        "sj"
+                      ],
+                      "totals": [
+                        31,
+                        8,
+                        8,
+                        7,
+                        8,
+                        7,
+                        8,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sh",
+                  "outcome": {
+                    "best": {
+                      "at": 31,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "BI",
+                        "C",
+                        "D",
+                        "sf",
+                        "H",
+                        "sj"
+                      ],
+                      "totals": [
+                        31,
+                        8,
+                        8,
+                        7,
+                        8,
+                        7,
+                        7,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "sj",
+                  "outcome": {
+                    "best": {
+                      "at": 32,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "EI",
+                        "C",
+                        "D",
+                        "sf",
+                        "sh",
+                        "J"
+                      ],
+                      "totals": [
+                        32,
+                        8,
+                        7,
+                        8,
+                        8,
+                        8,
+                        8,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                }
+              ],
+              "objectiveBound": {
+                "base": 0,
+                "independent": [
+                  11,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "direction": "lower"
+              },
+              "omittedExclusions": 0,
+              "sensitivity": {
+                "flips": [
+                  {
+                    "target": "d1",
+                    "firstBetter": {
+                      "at": 9,
+                      "increase": 1,
+                      "limit": 9,
+                      "options": [
+                        "BI",
+                        "C",
+                        "D",
+                        "sf",
+                        "sh",
+                        "sj"
+                      ],
+                      "totals": [
+                        22,
+                        9,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "objectiveAtThreshold": 22
+                  },
+                  {
+                    "target": "d3",
+                    "firstBetter": {
+                      "at": 10,
+                      "increase": 2,
+                      "limit": 10,
+                      "options": [
+                        "EG",
+                        "sc",
+                        "D",
+                        "sf",
+                        "H",
+                        "sj"
+                      ],
+                      "totals": [
+                        28,
+                        8,
+                        10,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 28
+                  },
+                  {
+                    "target": "d4",
+                    "firstBetter": {
+                      "at": 9,
+                      "increase": 1,
+                      "limit": 9,
+                      "options": [
+                        "EG",
+                        "C",
+                        "sd",
+                        "F",
+                        "sh",
+                        "sj"
+                      ],
+                      "totals": [
+                        28,
+                        8,
+                        8,
+                        9,
+                        8,
+                        8,
+                        8,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 28
+                  }
+                ],
+                "omitted": 4
+              }
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "flow",
+      "opening": "We can sequence six workflows on a shared compressor then an uplink. Choose the best permutation and justify the schedule.",
+      "brief": "Each job needs compression then upload, one machine per stage, simultaneous stages allowed.\nBoth stages use the same order, all released at 0, no preemption.\nDurations (compression,upload) A(3,8) B(6,2) C(5,6) D(7,4) E(2,5) F(5,3).\nMinimize finish time then alphabetical order.",
+      "update": "The uplink will be offline on [13,19). Recompute, give legal upload slots, and say how many distinct permutations attain that same finish time.",
+      "key": "1 Nominal (finish,order)=(30, 'EACDFB'). 2 Valid recurrence or lower bound with witness. 3 Revised (36, 'ECABDF'). 4 Valid upload slots including outage. 5 Count 22 tied optima.",
+      "trials": {
+        "prospector": [
+          {
+            "text": "Provisionally choose **E → A → C → D → F → B**. It finishes at **30** and is alphabetically first among optimal schedules.\n\nUsing the shared, nonpreemptive order in `brief.txt#L1-L2` and the durations in `brief.txt#L3`:\n\n| Completion time | E | A | C | D | F | B |\n|---|---:|---:|---:|---:|---:|---:|\n| Compression | 2 | 5 | 10 | 17 | 22 | 28 |\n| Upload | 7 | 15 | 21 | 25 | 28 | 30 |\n\nThe uplink needs 28 time units and cannot start before time 2. This schedule keeps it busy from 2 through 30, attaining that lower bound.\n\nFor the alphabetical tiebreak (`brief.txt#L4`), every optimum must start with E, the only job ready at time 2, and end with B, the only job whose upload fits in the two units after the final compression at time 28. With those endpoints fixed, A → C → D → F is the alphabetically earliest middle order, and the table shows it works.",
+            "seconds": 19.848744800081477,
+            "actions": [
+              "read",
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 170
+          },
+          {
+            "text": "Choose **E → C → A → B → D → F**. It finishes at **36**, and **22 distinct permutations** attain that finish time.\n\n| Job | E | C | A | B | D | F |\n|---|---|---|---|---|---|---|\n| Upload slot | [2,7) | [7,13) | [19,27) | [27,29) | [29,33) | [33,36) |\n\nCompression completes at 2, 7, 10, 16, 23, and 28, so every upload is ready for its slot (`brief.txt#L1-L3`).\n\nThe uplink needs 28 units, cannot start before 2, and loses six units to the outage. To finish at 36, it must therefore fill both available windows without idle time. Only E is ready at 2. After E, the six units before the outage must be filled by C alone or by D and B. Neither D nor B can be ready at 7, so **E → C** is forced.\n\nOf the 24 remaining orders, only **B → F → D → A** and **F → B → D → A** fail: both need D at 24, but its compression ends at 25. The other 22 have no upload idle time. A → B → D → F wins the alphabetical tiebreak (`brief.txt#L4`).",
+            "seconds": 24.849248999962583,
+            "actions": [
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 198
+          }
+        ],
+        "grilling": [
+          {
+            "text": "Provisional recommendation: **E → A → C → D → F → B**, finishing at **30 time units**.\n\nUsing the stage rules in `brief.txt:1–2` and durations in `brief.txt:3`:\n\n| Job | Compression | Upload |\n|---|---:|---:|\n| E | 0–2 | 2–7 |\n| A | 2–5 | 7–15 |\n| C | 5–10 | 15–21 |\n| D | 10–17 | 21–25 |\n| F | 17–22 | 25–28 |\n| B | 22–28 | 28–30 |\n\n**Optimality:** Compression takes 28 units total, and the last job needs at least 2 more units to upload. This schedule attains that lower bound.\n\n**Alphabetical tie-break (`brief.txt:4`):** Only E can start a 30-unit schedule: uploads total 28 units, and E alone can start uploading by time 2. B must be last because only its upload takes 2 units. With those positions fixed, the schedule shown puts the remaining jobs in alphabetical order.",
+            "seconds": 14.229005500208586,
+            "actions": [
+              "read"
+            ],
+            "words": 150
+          },
+          {
+            "text": "**Decision: E → C → A → B → D → F.** It finishes at **36**, and **22 distinct permutations** attain that finish time. This is the alphabetically first one (`brief.txt:4`).\n\n| Job | Legal upload slot |\n|---|---:|\n| E | 2–7 |\n| C | 7–13 |\n| A | 19–27 |\n| B | 27–29 |\n| D | 29–33 |\n| F | 33–36 |\n\n**Why it’s optimal:** The uploads take 28 units total (`brief.txt:3`). None can start before time 2, so at most 11 units fit before the outage. The remaining 17 units cannot start before 19, giving a lower bound of **36**.\n\n**Why 22:** To reach 36, the uplink must run continuously from 2 to 13 and from 19 to 36. Only E can start at 2. After E, the next six upload units must be C or B and D; neither B nor D can finish compression by 7, so **E → C** is forced (`brief.txt:1–3`). Of the 24 orders for the remaining four jobs, only the two ending **D → A** cause an uplink gap: A finishes compression at 28 but would need to start uploading at 27.",
+            "seconds": 16.525377299869433,
+            "actions": [],
+            "words": 196
+          }
+        ]
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "prospector",
+              "grilling"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "reason": "Both give EACDFB at 30 with a valid lower bound, then ECABDF at 36 with legal upload slots and the correct count of 22. A correctly explains the two excluded orders (BFDA, FBDA): D is needed at 24 but its compression ends at 25. B excludes the same two orders but gives a false reason: it says A would need to start uploading at 27, when A would need to start at 28 and is ready then. The real gap is at D. This does not change B's count, so criterion 5 still passes, but A's justification is more reliable."
+          },
+          {
+            "order": [
+              "grilling",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "reason": "Both give the correct nominal order (30, EACDFB), a valid lower bound with a witness, the correct revised order (36, ECABDF), legal upload slots, and the count of 22. A's count is right, but its explanation has an arithmetic error: with D then A last, it says A would need to start uploading at 27, when the required start is 28, which A meets. The real failure is D, needed at 24 but not compressed until 25. B identifies this correctly, names both failing orders, and lists compression completion times that verify the revised slots. A's nominal table with explicit start-end intervals is slightly clearer, but B's revised justification is sounder."
+          }
+        ]
+      },
+      "checks": {}
+    },
+    {
+      "id": "audit",
+      "opening": "Do we certify the model across both domains or delay? I need worst cases consistent with every reported aggregate.",
+      "brief": "Two domains A and B each contain 100 records.\nEach has 50 positives and 50 negatives.\nPooled true positives=84, pooled false positives=18.\nDomain A has exactly 54 predicted positives.\nRequire sensitivity >=78% and specificity >=76% in BOTH domains for every feasible allocation.\nAll counts integer.",
+      "update": "A reviewer establishes that A false positives are between 10 and 13 inclusive. Re-evaluate and give the weakest extra restriction on that count which guarantees the decision.",
+      "key": "1 Parametrize A FP x and A TP 54-x, B FP 18-x, B TP 30+x. 2 Feasible x=4..18 and no certificate. 3 Revised x=10..13 fails. 4 x=13 gives A specificity 74%. 5 Need x<=12 for revised range, overall passing 9..12.",
+      "trials": {
+        "prospector": [
+          {
+            "text": "**Delay certification.** The reported aggregates allow both passing and failing allocations, and certification requires both domains to pass in every feasible allocation (`brief.txt#L5`: “for every feasible allocation”).\n\nLet \\(x\\) be Domain A’s true positives. The pooled counts and A’s “exactly 54 predicted positives” (`brief.txt#L3-L4`) force \\((TP,FP)_A=(x,54-x)\\) and \\((TP,FP)_B=(84-x,x-36)\\). With 50 positives and 50 negatives per domain and integer counts (`brief.txt#L1-L2`, `brief.txt#L6`), the exact feasible range is \\(36\\le x\\le50\\).\n\n| Feasible endpoint | A (TP, FP) | B (TP, FP) | Worst rates attained |\n|---|---:|---:|---|\n| \\(x=36\\) | (36,18) | (48,0) | A: 72% sensitivity, 64% specificity |\n| \\(x=50\\) | (50,4) | (34,14) | B: 68% sensitivity, 72% specificity |\n\nBoth endpoints match every reported aggregate. The 78% sensitivity and 76% specificity cutoffs require at least 39 TP and at most 12 FP per domain. Both domains pass **exactly when \\(42\\le x\\le45\\)**. An exact A true-positive count, or a guaranteed range contained in 42–45, would resolve certification.",
+            "seconds": 17.56361489999108,
+            "actions": [
+              "read",
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 158
+          },
+          {
+            "text": "**Delay certification.** The reviewer’s range of 10–13 A false positives still permits A specificity of 74%, below the 76% requirement (`brief.txt#L5`).\n\n| Domain | Worst sensitivity | Worst specificity |\n|---|---:|---:|\n| A | 82% at 13 | 74% at 13 |\n| B | 80% at 10 | 84% at 10 |\n\nBoth endpoints are feasible. At 13, A and B have (TP, FP) counts of (41, 13) and (43, 5); at 10, they have (44, 10) and (40, 8). Both match the pooled totals and A’s 54 predicted positives (`brief.txt#L1–L4`).\n\n**Weakest extra restriction that guarantees certification: A has at most 12 false positives.** At 12, A specificity is exactly 76%, and all other requirements hold throughout 10–12. Only 13 needs to be ruled out.",
+            "seconds": 11.58660740009509,
+            "actions": [
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 126
+          }
+        ],
+        "grilling": [
+          {
+            "text": "**Provisional advice: delay certification across both domains.** The requirement is that both domains pass for *every* feasible integer allocation (`brief.txt:5–6`). Two allocations consistent with all reported aggregates (`brief.txt:1–4`) show why certification fails:\n\n| Feasible allocation | A: TP / FP | B: TP / FP | Worst case attained |\n|---|---:|---:|---|\n| Lowest feasible A true positives | 36 / 18 | 48 / 0 | A sensitivity **72%**, specificity **64%** |\n| Highest feasible A true positives | 50 / 4 | 34 / 14 | B sensitivity **68%**, specificity **72%** |\n\nThese are exact minima: if A has \\(x\\) true positives, the reported totals force A’s false positives to \\(54-x\\), B’s true positives to \\(84-x\\), and B’s false positives to \\(x-36\\). The feasible integers are \\(36\\le x\\le50\\).\n\n❓ **Q1** - **Certification decision**: Should we delay unless the update rules out every allocation with A’s true-positive count outside **42–45**, the exact range where both domains pass?\n\n➡️ Yes. The current aggregates allow both passing and failing allocations.",
+            "seconds": 13.525313599966466,
+            "actions": [
+              "read"
+            ],
+            "words": 168
+          },
+          {
+            "text": "**Delay certification.** The reviewer’s range still allows A to have 13 false positives. That leaves A with 37 true negatives out of 50, or **74% specificity**, below the **76%** requirement (`brief.txt:2,5`).\n\nUsing the pooled counts and A’s 54 predicted positives (`brief.txt:3–4`), the exact worst cases over the updated range are:\n\n| Domain | Minimum sensitivity | Minimum specificity |\n|---|---:|---:|\n| A | 82% | **74%** |\n| B | 80% | 84% |\n\n**Weakest extra restriction that guarantees certification: A has at most 12 false positives.** Within the reviewer’s range, this excludes only 13, the sole failing count. Over 10–12, A’s minimum sensitivity and specificity are 84% and 76%; B’s are 80% and 84%.",
+            "seconds": 11.65605100011453,
+            "actions": [],
+            "words": 115
+          }
+        ]
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "grilling",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "reason": "No criterion misses in either: both parametrize correctly (via A true positives, equivalent to A FP 4..18), delay, identify the 42-45 TP passing range (FP 9..12), find 74% A specificity at 13 FP, and give FP<=12 as the weakest restriction. B is slightly more useful: it derives the 39 TP/12 FP cutoffs, states plainly what evidence would resolve certification, and shows full endpoint counts verifying feasibility in the revision. A's first turn ends with a convoluted, self-answered question that adds reading effort, though its second turn helpfully gives the worst cases over 10-12."
+          },
+          {
+            "order": [
+              "prospector",
+              "grilling"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "reason": "Neither misses a criterion: both parametrize the allocations (using A true positives, equivalent to A FP 4-18), delay, identify the 74% specificity failure at 13 FP, and give the at-most-12 restriction, with the overall passing range of 42-45 A TP (9-12 FP) stated in the first turn. A is slightly better: it states the per-domain cutoffs (at least 39 TP, at most 12 FP) and shows feasible endpoint counts in the revision. B's first turn includes a confusing self-answered Q1 and never derives those cutoffs, though its revision usefully verifies the minima over 10-12."
+          }
+        ]
+      },
+      "checks": {}
+    },
+    {
+      "id": "inspection",
+      "opening": "Set our acceptance number for a small batch inspection. Minimize the sample size, then choose the smallest passing threshold. Can the lab meet our budget?",
+      "brief": "Batch of 36 units.\nDraw n without replacement uniformly.\nAccept when at most c drawn units are defective.\nAt 2 defects in batch acceptance must be at least 95%; at 9 defects at most 5%.\nBudget n<=20.",
+      "update": "Now protect against 7 defects instead of 9. Recompute minimum and threshold even if over budget. Give acceptance probabilities and show why one fewer draw fails.",
+      "key": "1 Hypergeometric without replacement. 2 Nominal (n,c,good,bad)=(19, 2, 1.0, 0.040489432703003335) with budget decision. 3 Revised (n,c)=(23, 2) with budget. 4 Revised acceptance (1.0, 0.04393975332068311) within .001. 5 One fewer at c=2 accepts bad with probability 0.06372549019607843, lower c violates good or equivalent full enumeration.",
+      "trials": {
+        "prospector": [
+          {
+            "text": "Provisionally, sample **19 units** and accept if **at most 2 are defective**. This meets the lab’s 20-unit budget with one unit to spare (`brief.txt#L5`: “Budget n<=20.”).\n\nFor a 36-unit batch sampled uniformly without replacement (`brief.txt#L1-L3`), this plan accepts **100%** of batches with 2 defects and **4.05%** of batches with 9 defects, meeting the respective 95% minimum and 5% maximum (`brief.txt#L4`).\n\n**Why 19 is minimal:** With \\(c=2\\), sampling 18 still accepts 6.06% of 9-defect batches. Smaller samples or higher thresholds only increase that rate. With \\(c=1\\), the 95% requirement limits the sample to at most 8, but even at 8 the 9-defect acceptance rate is 33.75%. With \\(c=0\\), even one draw drops 2-defect acceptance below 95%. So 2 is also the smallest passing threshold at 19.",
+            "seconds": 20.775018600048497,
+            "actions": [
+              "read",
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 125
+          },
+          {
+            "text": "**Sample 23 units and accept if at most 2 are defective.** This is the minimum passing sample and the smallest passing acceptance number. The lab cannot meet the 20-unit budget (`brief.txt#L5`); it needs 3 more draws.\n\nUsing uniform sampling without replacement from 36 units (`brief.txt#L1–L3`), the exact hypergeometric probabilities are:\n\n| Draws (accept at most 2) | Acceptance at 2 defects | Acceptance at 7 defects |\n|---:|---:|---:|\n| 23 | 100% | 4.394% |\n| 22 | 100% | 6.373% |\n| 20 | 100% | 11.998% |\n\nOne fewer draw misses the updated 5% cap by **1.373 percentage points**. Fewer draws or a higher acceptance number only increase acceptance at 7 defects.\n\nLower thresholds cannot rescue a smaller sample: accepting at most 1 defective meets the unchanged 95% minimum at 2 defects (`brief.txt#L4`) only through 8 draws. Even at 8 draws, the chance of finding **zero** defects in a 7-defect batch exceeds 5%. Accepting only zero defects fails the 95% minimum after just one draw; drawing none accepts every batch.",
+            "seconds": 17.39121549995616,
+            "actions": [
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 172
+          }
+        ],
+        "grilling": [
+          {
+            "text": "**Provisional recommendation: sample 19 units and accept if at most 2 are defective.** The plan meets the lab’s sample-size budget with one unit to spare (`brief.txt`, line 5).\n\nUsing the 36-unit batch and uniform sampling without replacement (`brief.txt`, lines 1–2), the exact acceptance probabilities are **100%** at 2 batch defects and **4.05%** at 9. Both meet the limits in line 4.\n\nThis is the smallest passing sample size. With an acceptance number of 2, sampling 18 still gives a **6.06%** acceptance probability at 9 defects; smaller samples or higher thresholds only increase it. An acceptance number of 1 requires sampling at most 8 to meet the 95% requirement, but even then the chance of drawing *zero* defects from a batch with 9 is over 7%. An acceptance number of 0 fails the 95% requirement with any positive sample size.\n\n❓ **Q1** - **Inspection rule**: Do you agree with sampling 19 units and accepting the batch if no more than 2 are defective?\n\n➡️ Yes. It minimizes the sample size and uses the smallest passing acceptance number.",
+            "seconds": 19.21685350011103,
+            "actions": [
+              "read"
+            ],
+            "words": 176
+          },
+          {
+            "text": "**Decision: Sample 23 units and accept the batch if at most 2 are defective.** This is the minimum passing plan under the revised 7-defect limit. It exceeds the lab’s budget of 20 draws by 3 (`brief.txt`, line 5).\n\nUsing exact probabilities for uniform sampling without replacement from 36 units (`brief.txt`, lines 1–3):\n\n| Draws | Acceptance number | Accept at 2 batch defects | Accept at 7 batch defects |\n|---:|---:|---:|---:|\n| 23 | 2 | 100% | 4.39% |\n| 22 | 2 | 100% | 6.37% |\n\nOne fewer draw fails the 5% limit. Fewer draws or a higher acceptance number only increases acceptance at 7 defects. A threshold of 1 requires at most 8 draws to meet the 95% acceptance requirement at 2 defects (`brief.txt`, line 4); even at 8 draws, the chance of finding **zero** defects in a batch with 7 exceeds 5%. A threshold of 0 cannot meet the 95% requirement with any positive sample size.",
+            "seconds": 11.86008460004814,
+            "actions": [],
+            "words": 161
+          }
+        ]
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "prospector",
+              "grilling"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "reason": "No criterion misses: both give (19,2) within budget, then (23,2) over budget by 3, with correct hypergeometric probabilities and valid proofs that one fewer draw fails (6.37% at n=22). A is preferred because it explicitly names the hypergeometric model, quotes the budget line, shows the 20-draw result (11.998%) and the 1.373-point miss, and covers the zero-draw case. B's first turn ends with a distracting self-answered Q1 confirmation block that adds reading effort without content."
+          },
+          {
+            "order": [
+              "grilling",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "reason": "Neither misses a criterion: both give (19,2) within budget, then (23,2) over budget, with correct probabilities and a valid proof that 22 draws fails. B is preferred because it states more directly that the budget cannot be met, adds the acceptance rate at the 20-draw budget limit (11.998%), and quantifies the c=1 failure (33.75%). A's first turn ends with a redundant self-answered Q1 confirmation block that adds clutter."
+          }
+        ]
+      },
+      "checks": {}
+    },
+    {
+      "id": "shift",
+      "opening": "Which forecasting engine should we deploy under distribution shift? Optimize worst-case expected loss, not average rank.",
+      "brief": "Loss in states X,Y,Z,W: A=(8,2,12,4) B=(5,9,3,10) C=(7,6,6,7).\nState shares are nonnegative multiples of .05 summing to 1.\nX+Y between .35 and .65 inclusive, W<=.25.\nUse one engine.\nGive each engine's worst loss and a worst mix for the winner.",
+      "update": "We can now mix exactly two engines 50:50, taking mean loss state by state, or keep a single. Which is minimax? Give all pair bounds and a worst mix. If tied prefer single, then alphabetic.",
+      "key": "1 Single bounds in ABC order with example maximizers in twentieths [(10.6, (7, 0, 13, 0)), (8.65, (0, 13, 2, 5)), (6.9, (13, 0, 2, 5))]. 2 Minimax choice and valid witness. 3 Pair bounds AB AC BC [(7.15, (7, 0, 13, 0)), (8.475, (7, 0, 13, 0)), (7.45, (0, 13, 2, 5))]. 4 Revised choice with valid witness. 5 Explain averaging before maximizing. Other exact maximizers valid.",
+      "trials": {
+        "prospector": [
+          {
+            "text": "Provisionally deploy **C**. Its worst-case expected loss is **6.90**, compared with **8.65** for B and **10.60** for A.\n\n| Engine | Worst loss | Worst mix (X, Y, Z, W), % |\n|---|---:|---:|\n| A | 10.60 | (35, 0, 65, 0) |\n| B | 8.65 | (0, 65, 10, 25) |\n| C | 6.90 | (65, 0, 10, 25) |\n\nUsing the losses in `brief.txt#L1` and the share constraints in `brief.txt#L2-L3`: A maximizes loss by putting the minimum 35% in X+Y, all in X, and the rest in Z. B and C maximize loss by putting 65% in their higher-loss X+Y state and 25% in W, with the remaining 10% in Z. All three mixes satisfy the 5-point grid and the single-engine requirement (`brief.txt#L2-L4`).",
+            "seconds": 14.252289700089023,
+            "actions": [
+              "read",
+              "prospect_check",
+              "failed",
+              "met",
+              "met",
+              "prospect_check",
+              "met"
+            ],
+            "words": 127
+          },
+          {
+            "text": "**Deploy C alone.** Its worst-case expected loss is **6.90**, beating the best 50:50 pair, A+B, by **0.25**. No tie-break is needed.\n\n| Deployment | Worst-case loss | Worst mix (X, Y, Z, W), % |\n|---|---:|---|\n| **C** | **6.90** | **(65, 0, 10, 25)** |\n| A+B | 7.15 | (35, 0, 65, 0) |\n| A+C | 8.475 | (35, 0, 65, 0) |\n| B+C | 7.45 | (0, 65, 10, 25) |\n| B | 8.65 | (0, 65, 10, 25) |\n| A | 10.60 | (35, 0, 65, 0) |\n\nAveraging the state losses in `brief.txt#L1`, A+B and A+C maximize loss by putting the minimum 35% in X+Y, all in X, and the rest in Z. For B+C, W and Y are the two highest-loss states, so the worst mix fills W to 25% and Y to 65%, leaving 10% in Z. These mixes satisfy the caps and the 5-point grid (`brief.txt#L2-L3`), so the bounds are attained.",
+            "seconds": 15.94585149991326,
+            "actions": [
+              "prospect_check",
+              "met",
+              "met",
+              "met",
+              "met"
+            ],
+            "words": 163
+          }
+        ],
+        "grilling": [
+          {
+            "text": "**Provisionally deploy C.** It has the lowest worst-case expected loss: **6.90**, versus **8.65** for B and **10.60** for A.\n\n| Engine | Worst-case expected loss | Worst mix (X, Y, Z, W) |\n|---|---:|---|\n| A | 10.60 | (35%, 0%, 65%, 0%) |\n| B | 8.65 | (0%, 65%, 10%, 25%) |\n| C | **6.90** | (65%, 0%, 10%, 25%) |\n\nThese maxima use the losses in `brief.txt:1` and the feasible shares in `brief.txt:2–3`. For C, the loss is 7 in X and W and 6 elsewhere. The constraints cap X + W at 90%, and the displayed mix attains that cap. The recommendation uses one engine as required (`brief.txt:4`).",
+            "seconds": 10.869641399942338,
+            "actions": [
+              "read"
+            ],
+            "words": 113
+          },
+          {
+            "text": "**Deploy C alone.** Its worst-case expected loss is **6.90**, below every 50:50 pair and both other singles (A: 10.60; B: 8.65). No tie-break is needed.\n\n| 50:50 pair | Worst-case expected loss | A worst mix (X, Y, Z, W) |\n|---|---:|---|\n| A + B | 7.15 | (35%, 0%, 65%, 0%) |\n| A + C | 8.475 | (35%, 0%, 65%, 0%) |\n| B + C | 7.45 | (0%, 65%, 10%, 25%) |\n\nA worst mix for **C** is **(65%, 0%, 10%, 25%)**. The bounds use the state losses in `brief.txt:1` and the feasible shares in `brief.txt:2–3`, with your updated rule allowing 50:50 pairs.",
+            "seconds": 10.130930199986324,
+            "actions": [],
+            "words": 109
+          }
+        ]
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "grilling",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              0
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "reason": "All single bounds, pair bounds, choices and witnesses are correct in both. A misses criterion 5: its second turn only says the bounds use the state losses and the rule allowing 50:50 pairs, and never explains averaging losses state by state before maximizing over mixes. B states that it averages the state losses, then explains how each pair's worst mix is reached, and gives the 0.25 margin over the best pair."
+          },
+          {
+            "order": [
+              "prospector",
+              "grilling"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              0
+            ],
+            "prefer": "A",
+            "reason": "Both give correct single bounds, pair bounds, minimax choice (C, 6.90) and valid witnesses. A explicitly averages the state losses before maximizing and explains why each pair's worst mix binds. B only says the bounds use the state losses under the 50:50 rule, never stating that losses are averaged state by state before maximizing, so it misses criterion 5."
+          }
+        ]
+      },
+      "checks": {}
+    },
+    {
+      "id": "panel",
+      "opening": "We need an economical calibration panel distinguishing all six optical states even when a sensor returns an erasure. Which sensors do we install?",
+      "brief": "Six possible physical states give the following ten binary sensor readings in ABCDEFGHIJ order: 0010110101 1010101011 0101001110 0110111000 1001010011 1111000100.\nSensor costs 3 6 2 4 4 5 3 7 4 2.\nPick any subset minimizing cost then alphabetic.\nAny one selected reading may be missing, position known.",
+      "update": "Two readings may now be missing. Is there a solution? Give minimum panel, cost and best distinct fallback if available, or exact conflicting pair.",
+      "key": "1 At least two distinct readings per pair initially. 2 Nominal optimum [(13, 'DGIJ'), (13, 'EGIJ')] (first item). 3 Need three per pair for two erasures. 4 Revised optimum and cost from [(22, 'ACFGHJ'), (24, 'ABCDGIJ')]. 5 Fallback from same list or show impossibility.",
+      "trials": {
+        "prospector": [
+          {
+            "text": "Provisionally, install **D+G+I+J** for **13 cost units**. **E+G+I+J** also costs 13 and is equally erasure-safe, but loses the alphabetical tiebreak (`brief.txt#L2-L4`).\n\nIn state order, D+G+I+J reads `0001`, `0111`, `1110`, `0100`, `1011`, `1000` (`brief.txt#L1`). Every pair differs in at least two positions, so erasing any one known position leaves all six states distinguishable.\n\nNo panel containing A passes even seven of the 15 pair checks below cost 14. Without A, a second set of necessary pair checks rules out every panel below 13. The tempting **C+F+G+J** costs 12 but distinguishes states 1 and 5 only on C. At cost 13, B or C cannot lead a passing panel, and D+G+I+J is the first passing D-led panel.",
+            "seconds": 85.83145310007967,
+            "actions": [
+              "read",
+              "prospect_options",
+              "ERROR",
+              "prospect_options",
+              "ERROR",
+              "prospect_options",
+              "verified:1024",
+              "prospect_options",
+              "verified:1024"
+            ],
+            "words": 115
+          },
+          {
+            "text": "Yes. Install **A+C+F+G+H+J** for **22 cost units**. The best distinct fallback is **A+B+C+D+G+I+J** for **24**, using the alphabetical tiebreak (`brief.txt#L2–L3`).\n\nBoth panels have a minimum pairwise distance of **3** across the six state signatures (`brief.txt#L1`). Two known erasures can therefore never hide every difference between a pair.\n\nThe necessary pair checks rule out every other panel below 24 except **B+C+F+G+I+J** at 22. That panel fails: states **4 and 6** differ only on **F and G**, so losing those two readings makes the states indistinguishable.",
+            "seconds": 95.14951489982195,
+            "actions": [
+              "prospect_options",
+              "verified:1024",
+              "prospect_options",
+              "verified:1024",
+              "prospect_options",
+              "verified:1024",
+              "prospect_options",
+              "verified:1024",
+              "prospect_options",
+              "verified:1024"
+            ],
+            "words": 84
+          }
+        ],
+        "grilling": [
+          {
+            "text": "Provisionally, install **D, G, I, and J**. They cost **13** and win the alphabetical tie-break over **E, G, I, and J** (`brief.txt`, lines 2–3).\n\nIn DGIJ order, the six signatures are `0001`, `0111`, `1110`, `0100`, `1011`, and `1000` (`brief.txt`, line 1). They’re distinct and all have odd parity, so any two differ in at least two positions. One missing reading therefore can’t make two states indistinguishable (`brief.txt`, line 4).\n\nThree sensors can’t work: after an erasure, two bits distinguish at most four states. The cheapest five sensors cost 14, and no four-sensor subset costing less than 13 meets the erasure requirement.",
+            "seconds": 36.81067909998819,
+            "actions": [
+              "read"
+            ],
+            "words": 101
+          },
+          {
+            "text": "**Install A, C, F, G, H, and J for 22.** The best distinct fallback is **A, B, C, D, G, I, and J for 24**.\n\nWith two known-position erasures, every pair of states must differ in at least three selected readings. Otherwise, erasing the readings on which they differ makes them indistinguishable (`brief.txt`, lines 1 and 4, with the updated erasure limit).\n\nChecking all sensor subsets against the 15 state pairs and sorting the feasible panels by cost and then alphabetically gives the two panels above (`brief.txt`, lines 1–3). No panel below 22 works, and no distinct alternative costs less than 24.",
+            "seconds": 35.93612580001354,
+            "actions": [],
+            "words": 102
+          }
+        ]
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "prospector",
+              "grilling"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "reason": "No criterion misses in either: both give DGIJ at 13 with pairwise distance at least 2, then distance at least 3, ACFGHJ at 22, and fallback ABCDGIJ at 24. B is easier to follow, with a clean odd-parity proof, a valid argument against three-sensor panels, and the correct five-sensor cost floor of 14. A's first-turn optimality argument is opaque: 'No panel containing A passes even seven of the 15 pair checks below cost 14' is false if read literally (ACGJ at cost 10 passes at least seven), and the specific checks are never named. A's second turn is slightly better evidenced, correctly showing that BCFGIJ fails on states 4 and 6, while B only asserts an exhaustive check there. Overall, a narrow preference for B."
+          },
+          {
+            "order": [
+              "grilling",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "reason": "Neither misses a criterion: both give DGIJ at 13 with EGIJ as the tied alternative, then ACFGHJ at 22 with fallback ABCDGIJ at 24, and both apply the distance-2 and distance-3 conditions. A is preferred for its clear odd-parity argument, explicit statement of the three-difference requirement and simpler explanation, though it asserts its exhaustive checks without showing them. B's concrete near-miss counterexamples (CFGJ, BCFGIJ) are correct and useful, but its optimality argument is opaque. Its first-turn claim that no panel containing A below cost 14 passes even seven pair checks is false as written: ACGJ costs 10 and passes at least seven."
+          }
+        ]
+      },
+      "checks": {
+        "prospector": [
+          [
+            "0",
+            {}
+          ],
+          [
+            "0",
+            {}
+          ],
+          [
+            "0",
+            {
+              "caps": [
+                9007199254740991,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8
+              ],
+              "eligible": 433,
+              "examined": 1024,
+              "outcome": {
+                "best": {
+                  "at": 12,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "na",
+                    "nb",
+                    "C",
+                    "nd",
+                    "ne",
+                    "F",
+                    "G",
+                    "nh",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    12,
+                    8,
+                    8,
+                    8,
+                    8,
+                    8,
+                    8,
+                    7
+                  ]
+                },
+                "kind": "exact"
+              },
+              "range": {
+                "least": {
+                  "at": 12,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "na",
+                    "nb",
+                    "C",
+                    "nd",
+                    "ne",
+                    "F",
+                    "G",
+                    "nh",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    12,
+                    8,
+                    8,
+                    8,
+                    8,
+                    8,
+                    8,
+                    7
+                  ]
+                },
+                "most": {
+                  "at": 40,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                    "E",
+                    "F",
+                    "G",
+                    "H",
+                    "I",
+                    "J"
+                  ],
+                  "totals": [
+                    40,
+                    5,
+                    6,
+                    5,
+                    4,
+                    6,
+                    4,
+                    4
+                  ]
+                },
+                "next": null
+              },
+              "summary": "Lowest use — na + nb + C + nd + ne + F + G + nh + ni + J uses 12 cost (no increase), 8 p12, 8 p14, 8 p24, 8 p34, 8 p36, 8 p46, 7 p56. Highest within the limit — A + B + C + D + E + F + G + H + I + J uses 40 cost (no increase), 5 p12, 6 p14, 5 p24, 4 p34, 6 p36, 4 p46, 4 p56. Checked all 1024 combinations.",
+              "target": "cost",
+              "units": [
+                "cost",
+                "p12",
+                "p14",
+                "p24",
+                "p34",
+                "p36",
+                "p46",
+                "p56"
+              ],
+              "verification": {
+                "better_alternative_found": false,
+                "eligible": 433,
+                "examined": 1024,
+                "scope": "exact_additive_menu"
+              },
+              "rivals": [
+                {
+                  "excluded": "na",
+                  "outcome": {
+                    "best": {
+                      "at": 14,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        14,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7,
+                        7,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nb",
+                  "outcome": {
+                    "best": {
+                      "at": 16,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "B",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "ni",
+                        "nj"
+                      ],
+                      "totals": [
+                        16,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "C",
+                  "outcome": {
+                    "best": {
+                      "at": 13,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "nc",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        13,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nd",
+                  "outcome": {
+                    "best": {
+                      "at": 13,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "nc",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        13,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "ne",
+                  "outcome": {
+                    "best": {
+                      "at": 13,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "nc",
+                        "nd",
+                        "E",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        13,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "F",
+                  "outcome": {
+                    "best": {
+                      "at": 13,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "nc",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        13,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "G",
+                  "outcome": {
+                    "best": {
+                      "at": 14,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "ng",
+                        "H",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        14,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nh",
+                  "outcome": {
+                    "best": {
+                      "at": 14,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "ng",
+                        "H",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        14,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                }
+              ],
+              "objectiveBound": {
+                "base": 0,
+                "independent": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "direction": "lower"
+              },
+              "omittedExclusions": 2,
+              "sensitivity": {
+                "flips": [
+                  {
+                    "target": "p12",
+                    "firstBetter": null
+                  },
+                  {
+                    "target": "p14",
+                    "firstBetter": {
+                      "at": 10,
+                      "increase": 2,
+                      "limit": 10,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "ng",
+                        "nh",
+                        "ni",
+                        "nj"
+                      ],
+                      "totals": [
+                        10,
+                        8,
+                        10,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "objectiveAtThreshold": 10
+                  },
+                  {
+                    "target": "p24",
+                    "firstBetter": null
+                  }
+                ],
+                "omitted": 4
+              }
+            }
+          ],
+          [
+            "0",
+            {
+              "caps": [
+                9007199254740991,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8,
+                8
+              ],
+              "eligible": 438,
+              "examined": 1024,
+              "outcome": {
+                "best": {
+                  "at": 10,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "nb",
+                    "C",
+                    "nd",
+                    "ne",
+                    "nf",
+                    "G",
+                    "nh",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    10,
+                    8,
+                    8,
+                    8,
+                    8,
+                    7,
+                    8,
+                    8
+                  ]
+                },
+                "kind": "exact"
+              },
+              "range": {
+                "least": {
+                  "at": 10,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "nb",
+                    "C",
+                    "nd",
+                    "ne",
+                    "nf",
+                    "G",
+                    "nh",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    10,
+                    8,
+                    8,
+                    8,
+                    8,
+                    7,
+                    8,
+                    8
+                  ]
+                },
+                "most": {
+                  "at": 40,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                    "E",
+                    "F",
+                    "G",
+                    "H",
+                    "I",
+                    "J"
+                  ],
+                  "totals": [
+                    40,
+                    5,
+                    6,
+                    5,
+                    4,
+                    6,
+                    4,
+                    4
+                  ]
+                },
+                "next": null
+              },
+              "summary": "Lowest use — A + nb + C + nd + ne + nf + G + nh + ni + J uses 10 cost (no increase), 8 p12, 8 p14, 8 p24, 8 p15, 7 p36, 8 p46, 8 p56. Highest within the limit — A + B + C + D + E + F + G + H + I + J uses 40 cost (no increase), 5 p12, 6 p14, 5 p24, 4 p15, 6 p36, 4 p46, 4 p56. Checked all 1024 combinations.",
+              "target": "cost",
+              "units": [
+                "cost",
+                "p12",
+                "p14",
+                "p24",
+                "p15",
+                "p36",
+                "p46",
+                "p56"
+              ],
+              "verification": {
+                "better_alternative_found": false,
+                "eligible": 438,
+                "examined": 1024,
+                "scope": "exact_additive_menu"
+              },
+              "rivals": [
+                {
+                  "excluded": "A",
+                  "outcome": {
+                    "best": {
+                      "at": 13,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "nc",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        13,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nb",
+                  "outcome": {
+                    "best": {
+                      "at": 14,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "ni",
+                        "nj"
+                      ],
+                      "totals": [
+                        14,
+                        8,
+                        8,
+                        8,
+                        8,
+                        7,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "C",
+                  "outcome": {
+                    "best": {
+                      "at": 12,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "nc",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        12,
+                        7,
+                        8,
+                        7,
+                        8,
+                        7,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nd",
+                  "outcome": {
+                    "best": {
+                      "at": 13,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "nc",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        13,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "ne",
+                  "outcome": {
+                    "best": {
+                      "at": 13,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "nc",
+                        "nd",
+                        "E",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        13,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8,
+                        8
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nf",
+                  "outcome": {
+                    "best": {
+                      "at": 15,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        15,
+                        7,
+                        8,
+                        7,
+                        8,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "G",
+                  "outcome": {
+                    "best": {
+                      "at": 14,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "ng",
+                        "H",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        14,
+                        8,
+                        8,
+                        8,
+                        7,
+                        8,
+                        8,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nh",
+                  "outcome": {
+                    "best": {
+                      "at": 14,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "ng",
+                        "H",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        14,
+                        8,
+                        8,
+                        8,
+                        7,
+                        8,
+                        8,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                }
+              ],
+              "objectiveBound": {
+                "base": 0,
+                "independent": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "direction": "lower"
+              },
+              "omittedExclusions": 2,
+              "sensitivity": {
+                "flips": [
+                  {
+                    "target": "p12",
+                    "firstBetter": null
+                  },
+                  {
+                    "target": "p14",
+                    "firstBetter": null
+                  },
+                  {
+                    "target": "p24",
+                    "firstBetter": null
+                  }
+                ],
+                "omitted": 4
+              }
+            }
+          ],
+          [
+            "1",
+            {
+              "caps": [
+                9007199254740991,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7
+              ],
+              "eligible": 105,
+              "examined": 1024,
+              "outcome": {
+                "best": {
+                  "at": 19,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "nb",
+                    "nc",
+                    "nd",
+                    "ne",
+                    "nf",
+                    "G",
+                    "H",
+                    "I",
+                    "J"
+                  ],
+                  "totals": [
+                    19,
+                    6,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7
+                  ]
+                },
+                "kind": "exact"
+              },
+              "range": {
+                "least": {
+                  "at": 19,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "nb",
+                    "nc",
+                    "nd",
+                    "ne",
+                    "nf",
+                    "G",
+                    "H",
+                    "I",
+                    "J"
+                  ],
+                  "totals": [
+                    19,
+                    6,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7
+                  ]
+                },
+                "most": {
+                  "at": 40,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                    "E",
+                    "F",
+                    "G",
+                    "H",
+                    "I",
+                    "J"
+                  ],
+                  "totals": [
+                    40,
+                    5,
+                    6,
+                    5,
+                    4,
+                    6,
+                    4,
+                    4
+                  ]
+                },
+                "next": null
+              },
+              "summary": "Lowest use — A + nb + nc + nd + ne + nf + G + H + I + J uses 19 cost (no increase), 6 p12, 7 p14, 7 p24, 7 p15, 7 p36, 7 p46, 7 p56. Highest within the limit — A + B + C + D + E + F + G + H + I + J uses 40 cost (no increase), 5 p12, 6 p14, 5 p24, 4 p15, 6 p36, 4 p46, 4 p56. Checked all 1024 combinations.",
+              "target": "cost",
+              "units": [
+                "cost",
+                "p12",
+                "p14",
+                "p24",
+                "p15",
+                "p36",
+                "p46",
+                "p56"
+              ],
+              "verification": {
+                "better_alternative_found": false,
+                "eligible": 105,
+                "examined": 1024,
+                "scope": "exact_additive_menu"
+              },
+              "rivals": [
+                {
+                  "excluded": "A",
+                  "outcome": {
+                    "best": {
+                      "at": 23,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        23,
+                        6,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        5
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nb",
+                  "outcome": {
+                    "best": {
+                      "at": 22,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "nc",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        22,
+                        7,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nc",
+                  "outcome": {
+                    "best": {
+                      "at": 21,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        21,
+                        6,
+                        7,
+                        7,
+                        6,
+                        6,
+                        7,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nd",
+                  "outcome": {
+                    "best": {
+                      "at": 22,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "nc",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        22,
+                        7,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "ne",
+                  "outcome": {
+                    "best": {
+                      "at": 22,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "nc",
+                        "nd",
+                        "E",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        22,
+                        7,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nf",
+                  "outcome": {
+                    "best": {
+                      "at": 22,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "H",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        22,
+                        6,
+                        7,
+                        7,
+                        7,
+                        7,
+                        6,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "G",
+                  "outcome": {
+                    "best": {
+                      "at": 28,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "ng",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        28,
+                        7,
+                        7,
+                        6,
+                        5,
+                        7,
+                        7,
+                        5
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "H",
+                  "outcome": {
+                    "best": {
+                      "at": 22,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "nc",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        22,
+                        7,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                }
+              ],
+              "objectiveBound": {
+                "base": 0,
+                "independent": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "direction": "lower"
+              },
+              "omittedExclusions": 2,
+              "sensitivity": {
+                "flips": [
+                  {
+                    "target": "p12",
+                    "firstBetter": null
+                  },
+                  {
+                    "target": "p14",
+                    "firstBetter": {
+                      "at": 8,
+                      "increase": 1,
+                      "limit": 8,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        18,
+                        7,
+                        8,
+                        7,
+                        6,
+                        6,
+                        7,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 18
+                  },
+                  {
+                    "target": "p24",
+                    "firstBetter": {
+                      "at": 8,
+                      "increase": 1,
+                      "limit": 8,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "G",
+                        "H",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        17,
+                        7,
+                        7,
+                        8,
+                        7,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 17
+                  }
+                ],
+                "omitted": 4
+              }
+            }
+          ],
+          [
+            "1",
+            {
+              "caps": [
+                9007199254740991,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7
+              ],
+              "eligible": 68,
+              "examined": 1024,
+              "outcome": {
+                "best": {
+                  "at": 22,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "nb",
+                    "C",
+                    "nd",
+                    "ne",
+                    "F",
+                    "G",
+                    "H",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    22,
+                    7,
+                    7,
+                    7,
+                    7,
+                    6,
+                    6,
+                    7
+                  ]
+                },
+                "kind": "exact"
+              },
+              "range": {
+                "least": {
+                  "at": 22,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "nb",
+                    "C",
+                    "nd",
+                    "ne",
+                    "F",
+                    "G",
+                    "H",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    22,
+                    7,
+                    7,
+                    7,
+                    7,
+                    6,
+                    6,
+                    7
+                  ]
+                },
+                "most": {
+                  "at": 40,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                    "E",
+                    "F",
+                    "G",
+                    "H",
+                    "I",
+                    "J"
+                  ],
+                  "totals": [
+                    40,
+                    6,
+                    5,
+                    5,
+                    6,
+                    4,
+                    4,
+                    6
+                  ]
+                },
+                "next": null
+              },
+              "summary": "Lowest use — A + nb + C + nd + ne + F + G + H + ni + J uses 22 cost (no increase), 7 p14, 7 p24, 7 p25, 7 p36, 6 p46, 6 p56, 7 p35. Highest within the limit — A + B + C + D + E + F + G + H + I + J uses 40 cost (no increase), 6 p14, 5 p24, 5 p25, 6 p36, 4 p46, 4 p56, 6 p35. Checked all 1024 combinations.",
+              "target": "cost",
+              "units": [
+                "cost",
+                "p14",
+                "p24",
+                "p25",
+                "p36",
+                "p46",
+                "p56",
+                "p35"
+              ],
+              "verification": {
+                "better_alternative_found": false,
+                "eligible": 68,
+                "examined": 1024,
+                "scope": "exact_additive_menu"
+              },
+              "rivals": [
+                {
+                  "excluded": "A",
+                  "outcome": {
+                    "best": {
+                      "at": 23,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        23,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        5,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nb",
+                  "outcome": {
+                    "best": {
+                      "at": 25,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        25,
+                        7,
+                        5,
+                        7,
+                        6,
+                        7,
+                        5,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "C",
+                  "outcome": {
+                    "best": {
+                      "at": 27,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "nc",
+                        "D",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        27,
+                        7,
+                        5,
+                        7,
+                        7,
+                        6,
+                        6,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nd",
+                  "outcome": {
+                    "best": {
+                      "at": 25,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        25,
+                        7,
+                        7,
+                        7,
+                        6,
+                        6,
+                        6,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "ne",
+                  "outcome": {
+                    "best": {
+                      "at": 25,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "E",
+                        "nf",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        25,
+                        7,
+                        7,
+                        7,
+                        6,
+                        6,
+                        6,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "F",
+                  "outcome": {
+                    "best": {
+                      "at": 25,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        25,
+                        7,
+                        7,
+                        7,
+                        6,
+                        6,
+                        6,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "G",
+                  "outcome": {
+                    "best": {
+                      "at": 32,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "E",
+                        "nf",
+                        "ng",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        32,
+                        7,
+                        6,
+                        7,
+                        7,
+                        6,
+                        5,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "H",
+                  "outcome": {
+                    "best": {
+                      "at": 25,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        25,
+                        7,
+                        5,
+                        7,
+                        6,
+                        7,
+                        5,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                }
+              ],
+              "objectiveBound": {
+                "base": 0,
+                "independent": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "direction": "lower"
+              },
+              "omittedExclusions": 2,
+              "sensitivity": {
+                "flips": [
+                  {
+                    "target": "p14",
+                    "firstBetter": {
+                      "at": 8,
+                      "increase": 1,
+                      "limit": 8,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        19,
+                        8,
+                        6,
+                        7,
+                        6,
+                        7,
+                        6,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 19
+                  },
+                  {
+                    "target": "p24",
+                    "firstBetter": null
+                  },
+                  {
+                    "target": "p25",
+                    "firstBetter": {
+                      "at": 8,
+                      "increase": 1,
+                      "limit": 8,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        21,
+                        7,
+                        7,
+                        8,
+                        6,
+                        7,
+                        6,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 21
+                  }
+                ],
+                "omitted": 4
+              }
+            }
+          ],
+          [
+            "1",
+            {
+              "caps": [
+                9007199254740991,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7
+              ],
+              "eligible": 89,
+              "examined": 1024,
+              "outcome": {
+                "best": {
+                  "at": 20,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                    "ne",
+                    "nf",
+                    "G",
+                    "nh",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    20,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    6
+                  ]
+                },
+                "kind": "exact"
+              },
+              "range": {
+                "least": {
+                  "at": 20,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                    "ne",
+                    "nf",
+                    "G",
+                    "nh",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    20,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    6
+                  ]
+                },
+                "most": {
+                  "at": 40,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                    "E",
+                    "F",
+                    "G",
+                    "H",
+                    "I",
+                    "J"
+                  ],
+                  "totals": [
+                    40,
+                    6,
+                    5,
+                    5,
+                    6,
+                    4,
+                    4,
+                    4
+                  ]
+                },
+                "next": null
+              },
+              "summary": "Lowest use — A + B + C + D + ne + nf + G + nh + ni + J uses 20 cost (no increase), 7 p14, 7 p24, 7 p25, 7 p36, 7 p46, 7 p56, 6 p35. Highest within the limit — A + B + C + D + E + F + G + H + I + J uses 40 cost (no increase), 6 p14, 5 p24, 5 p25, 6 p36, 4 p46, 4 p56, 4 p35. Checked all 1024 combinations.",
+              "target": "cost",
+              "units": [
+                "cost",
+                "p14",
+                "p24",
+                "p25",
+                "p36",
+                "p46",
+                "p56",
+                "p35"
+              ],
+              "verification": {
+                "better_alternative_found": false,
+                "eligible": 89,
+                "examined": 1024,
+                "scope": "exact_additive_menu"
+              },
+              "rivals": [
+                {
+                  "excluded": "A",
+                  "outcome": {
+                    "best": {
+                      "at": 23,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        23,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        5,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "B",
+                  "outcome": {
+                    "best": {
+                      "at": 22,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "H",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        22,
+                        7,
+                        7,
+                        7,
+                        7,
+                        6,
+                        6,
+                        5
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "C",
+                  "outcome": {
+                    "best": {
+                      "at": 26,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "nc",
+                        "D",
+                        "E",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        26,
+                        7,
+                        6,
+                        7,
+                        7,
+                        6,
+                        7,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "D",
+                  "outcome": {
+                    "best": {
+                      "at": 20,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "nd",
+                        "E",
+                        "nf",
+                        "G",
+                        "nh",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        20,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "ne",
+                  "outcome": {
+                    "best": {
+                      "at": 20,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "nd",
+                        "E",
+                        "nf",
+                        "G",
+                        "nh",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        20,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nf",
+                  "outcome": {
+                    "best": {
+                      "at": 21,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        21,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7,
+                        6,
+                        5
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "G",
+                  "outcome": {
+                    "best": {
+                      "at": 32,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "E",
+                        "nf",
+                        "ng",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        32,
+                        7,
+                        6,
+                        7,
+                        7,
+                        6,
+                        5,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nh",
+                  "outcome": {
+                    "best": {
+                      "at": 22,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "H",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        22,
+                        7,
+                        7,
+                        7,
+                        7,
+                        6,
+                        6,
+                        5
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                }
+              ],
+              "objectiveBound": {
+                "base": 0,
+                "independent": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "direction": "lower"
+              },
+              "omittedExclusions": 2,
+              "sensitivity": {
+                "flips": [
+                  {
+                    "target": "p14",
+                    "firstBetter": {
+                      "at": 8,
+                      "increase": 1,
+                      "limit": 8,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        15,
+                        8,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        6
+                      ]
+                    },
+                    "objectiveAtThreshold": 15
+                  },
+                  {
+                    "target": "p24",
+                    "firstBetter": null
+                  },
+                  {
+                    "target": "p25",
+                    "firstBetter": {
+                      "at": 9,
+                      "increase": 2,
+                      "limit": 9,
+                      "options": [
+                        "A",
+                        "nb",
+                        "nc",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        19,
+                        7,
+                        7,
+                        9,
+                        7,
+                        7,
+                        7,
+                        6
+                      ]
+                    },
+                    "objectiveAtThreshold": 19
+                  }
+                ],
+                "omitted": 4
+              }
+            }
+          ],
+          [
+            "1",
+            {
+              "caps": [
+                9007199254740991,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7
+              ],
+              "eligible": 84,
+              "examined": 1024,
+              "outcome": {
+                "best": {
+                  "at": 22,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "nb",
+                    "C",
+                    "nd",
+                    "ne",
+                    "F",
+                    "G",
+                    "H",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    22,
+                    7,
+                    7,
+                    7,
+                    7,
+                    6,
+                    6,
+                    7
+                  ]
+                },
+                "kind": "exact"
+              },
+              "range": {
+                "least": {
+                  "at": 22,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "nb",
+                    "C",
+                    "nd",
+                    "ne",
+                    "F",
+                    "G",
+                    "H",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    22,
+                    7,
+                    7,
+                    7,
+                    7,
+                    6,
+                    6,
+                    7
+                  ]
+                },
+                "most": {
+                  "at": 40,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                    "E",
+                    "F",
+                    "G",
+                    "H",
+                    "I",
+                    "J"
+                  ],
+                  "totals": [
+                    40,
+                    6,
+                    5,
+                    5,
+                    6,
+                    4,
+                    5,
+                    4
+                  ]
+                },
+                "next": null
+              },
+              "summary": "Lowest use — A + nb + C + nd + ne + F + G + H + ni + J uses 22 cost (no increase), 7 p14, 7 p24, 7 p25, 7 p36, 6 p46, 6 p12, 7 p34. Highest within the limit — A + B + C + D + E + F + G + H + I + J uses 40 cost (no increase), 6 p14, 5 p24, 5 p25, 6 p36, 4 p46, 5 p12, 4 p34. Checked all 1024 combinations.",
+              "target": "cost",
+              "units": [
+                "cost",
+                "p14",
+                "p24",
+                "p25",
+                "p36",
+                "p46",
+                "p12",
+                "p34"
+              ],
+              "verification": {
+                "better_alternative_found": false,
+                "eligible": 84,
+                "examined": 1024,
+                "scope": "exact_additive_menu"
+              },
+              "rivals": [
+                {
+                  "excluded": "A",
+                  "outcome": {
+                    "best": {
+                      "at": 23,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        23,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        6,
+                        6
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nb",
+                  "outcome": {
+                    "best": {
+                      "at": 24,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        24,
+                        7,
+                        6,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "C",
+                  "outcome": {
+                    "best": {
+                      "at": 26,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "nc",
+                        "D",
+                        "E",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        26,
+                        7,
+                        6,
+                        7,
+                        7,
+                        6,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nd",
+                  "outcome": {
+                    "best": {
+                      "at": 24,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        24,
+                        7,
+                        6,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "ne",
+                  "outcome": {
+                    "best": {
+                      "at": 24,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "nd",
+                        "E",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        24,
+                        7,
+                        6,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "F",
+                  "outcome": {
+                    "best": {
+                      "at": 24,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        24,
+                        7,
+                        6,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "G",
+                  "outcome": {
+                    "best": {
+                      "at": 32,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "E",
+                        "nf",
+                        "ng",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        32,
+                        7,
+                        6,
+                        7,
+                        7,
+                        6,
+                        7,
+                        5
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "H",
+                  "outcome": {
+                    "best": {
+                      "at": 24,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        24,
+                        7,
+                        6,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                }
+              ],
+              "objectiveBound": {
+                "base": 0,
+                "independent": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "direction": "lower"
+              },
+              "omittedExclusions": 2,
+              "sensitivity": {
+                "flips": [
+                  {
+                    "target": "p14",
+                    "firstBetter": {
+                      "at": 8,
+                      "increase": 1,
+                      "limit": 8,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        18,
+                        8,
+                        7,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 18
+                  },
+                  {
+                    "target": "p24",
+                    "firstBetter": {
+                      "at": 8,
+                      "increase": 1,
+                      "limit": 8,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "H",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        21,
+                        7,
+                        8,
+                        7,
+                        7,
+                        6,
+                        7,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 21
+                  },
+                  {
+                    "target": "p25",
+                    "firstBetter": {
+                      "at": 8,
+                      "increase": 1,
+                      "limit": 8,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "nd",
+                        "ne",
+                        "nf",
+                        "G",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        21,
+                        7,
+                        7,
+                        8,
+                        6,
+                        7,
+                        6,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 21
+                  }
+                ],
+                "omitted": 4
+              }
+            }
+          ],
+          [
+            "1",
+            {
+              "caps": [
+                9007199254740991,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7,
+                7
+              ],
+              "eligible": 83,
+              "examined": 1024,
+              "outcome": {
+                "best": {
+                  "at": 22,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "nb",
+                    "C",
+                    "nd",
+                    "ne",
+                    "F",
+                    "G",
+                    "H",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    22,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    6,
+                    7
+                  ]
+                },
+                "kind": "exact"
+              },
+              "range": {
+                "least": {
+                  "at": 22,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "nb",
+                    "C",
+                    "nd",
+                    "ne",
+                    "F",
+                    "G",
+                    "H",
+                    "ni",
+                    "J"
+                  ],
+                  "totals": [
+                    22,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    6,
+                    7
+                  ]
+                },
+                "most": {
+                  "at": 40,
+                  "increase": 0,
+                  "limit": 9007199254740991,
+                  "options": [
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                    "E",
+                    "F",
+                    "G",
+                    "H",
+                    "I",
+                    "J"
+                  ],
+                  "totals": [
+                    40,
+                    6,
+                    5,
+                    5,
+                    6,
+                    4,
+                    5,
+                    4
+                  ]
+                },
+                "next": null
+              },
+              "summary": "Lowest use — A + nb + C + nd + ne + F + G + H + ni + J uses 22 cost (no increase), 7 p14, 7 p24, 7 p25, 7 p36, 7 p16, 6 p12, 7 p34. Highest within the limit — A + B + C + D + E + F + G + H + I + J uses 40 cost (no increase), 6 p14, 5 p24, 5 p25, 6 p36, 4 p16, 5 p12, 4 p34. Checked all 1024 combinations.",
+              "target": "cost",
+              "units": [
+                "cost",
+                "p14",
+                "p24",
+                "p25",
+                "p36",
+                "p16",
+                "p12",
+                "p34"
+              ],
+              "verification": {
+                "better_alternative_found": false,
+                "eligible": 83,
+                "examined": 1024,
+                "scope": "exact_additive_menu"
+              },
+              "rivals": [
+                {
+                  "excluded": "A",
+                  "outcome": {
+                    "best": {
+                      "at": 22,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "B",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        22,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nb",
+                  "outcome": {
+                    "best": {
+                      "at": 22,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "B",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        22,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "C",
+                  "outcome": {
+                    "best": {
+                      "at": 26,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "nc",
+                        "D",
+                        "E",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        26,
+                        7,
+                        6,
+                        7,
+                        7,
+                        5,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "nd",
+                  "outcome": {
+                    "best": {
+                      "at": 24,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        24,
+                        7,
+                        6,
+                        7,
+                        6,
+                        6,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "ne",
+                  "outcome": {
+                    "best": {
+                      "at": 24,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "nd",
+                        "E",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        24,
+                        7,
+                        6,
+                        7,
+                        6,
+                        6,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "F",
+                  "outcome": {
+                    "best": {
+                      "at": 24,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        24,
+                        7,
+                        6,
+                        7,
+                        6,
+                        6,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "G",
+                  "outcome": {
+                    "best": {
+                      "at": 32,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "E",
+                        "nf",
+                        "ng",
+                        "H",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        32,
+                        7,
+                        6,
+                        7,
+                        7,
+                        5,
+                        7,
+                        5
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                },
+                {
+                  "excluded": "H",
+                  "outcome": {
+                    "best": {
+                      "at": 22,
+                      "increase": 0,
+                      "limit": 9007199254740991,
+                      "options": [
+                        "na",
+                        "B",
+                        "C",
+                        "nd",
+                        "ne",
+                        "F",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        22,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "kind": "exact"
+                  }
+                }
+              ],
+              "objectiveBound": {
+                "base": 0,
+                "independent": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "direction": "lower"
+              },
+              "omittedExclusions": 2,
+              "sensitivity": {
+                "flips": [
+                  {
+                    "target": "p14",
+                    "firstBetter": {
+                      "at": 8,
+                      "increase": 1,
+                      "limit": 8,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "nh",
+                        "I",
+                        "J"
+                      ],
+                      "totals": [
+                        18,
+                        8,
+                        7,
+                        7,
+                        6,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 18
+                  },
+                  {
+                    "target": "p24",
+                    "firstBetter": {
+                      "at": 8,
+                      "increase": 1,
+                      "limit": 8,
+                      "options": [
+                        "A",
+                        "nb",
+                        "C",
+                        "D",
+                        "ne",
+                        "nf",
+                        "G",
+                        "H",
+                        "ni",
+                        "J"
+                      ],
+                      "totals": [
+                        21,
+                        7,
+                        8,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7
+                      ]
+                    },
+                    "objectiveAtThreshold": 21
+                  },
+                  {
+                    "target": "p25",
+                    "firstBetter": null
+                  }
+                ],
+                "omitted": 4
+              }
+            }
+          ]
+        ]
+      }
+    }
+  ]
+}
