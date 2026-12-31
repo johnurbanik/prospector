@@ -49,6 +49,19 @@ Fresh 8-case held-out multi-turn technical decision suite with zero overlap with
 | Median latency (dialogue total) | **`65.27 s`** (down 17.5% from `79.1 s`) | `40.67 s` |
 | Median words / turns over 250 words | `435.0` (**`0` over**) | `425.0` (`1` over) |
 
+### Run 4 (after inline schema cheat-sheet, parallel read guidance, and richer `impact`/`audit`: [results_run4.json](results_run4.json))
+
+| Metric | Prospector | Tool-enabled `/grill-me` (`read,bash`) |
+|---|---:|---:|
+| Blind judge technical score (reversed order) | `39.0 / 40 (97.5%)` | **`40.0 / 40 (100.0%)`** |
+| Consistent preference wins (both orders) | `2 / 8` (`physics_anomaly`, `abandoned_recovery`) | **`6 / 8`**, `0` splits |
+| Tool call success rate (distinct from e2e) | `0.922` (`59 ok / 5 err`) | `1.000` (`43 ok / 0 err`) |
+| Missed invalidations / false reopenings | `0 / 0` | `0 / 0` |
+| Planted contradictions caught | `4 / 4` | `4 / 4` |
+| Assistant questions asked (user effort proxy) | **`0` total** | `1` total |
+| Median latency (dialogue total) | **`59.41 s`** (down 25% from `79.1 s`; `lang_design` `43.7 s` < `45.2 s`) | `39.75 s` |
+| Median words / turns over 250 words | `418.5` (**`0` over**) | `416.0` (`1` over) |
+
 ## Honest interpretation & remaining gaps
 - **Quality target (`>=20 pp` lead and `>=6/8` preference wins)**: **NOT met** on standalone 2–3 turn tasks when `/grill-me` has full Python/bash access (`0.0 pp` tie at `100.0%` in Run 3, `3/8` vs `3/8` preference with `2` splits).
 - **Run 2 -> Run 3 improvements**:

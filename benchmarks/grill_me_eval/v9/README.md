@@ -48,14 +48,27 @@ Fresh 8-case held-out 4-turn longitudinal engineering benchmark (zero overlap wi
 | Questions asked (user effort proxy) | **`0` total** | `3` total |
 | Median latency / median words (`>260` turns) | `155.08 s` / **`609.0`** (`0` over) | `90.03 s` / `622.5` (`0` over) |
 
+### Run 4 (after inline schema cheat-sheet, input normalization, richer `impact` IDs, reverse `dependents` in `audit`, and eliminating redundant doc reads: [results_run4.json](results_run4.json))
+
+| Metric | Prospector | Tool-enabled `/grill-me` (`read,bash`) |
+|---|---:|---:|
+| Blind judge technical score (reversed order) | **`37.5 / 40 (93.75%)`** (`+6.25 pp`) | `35.0 / 40 (87.5%)` |
+| Consistent preference wins (both blind orders) | **`7 / 8`** (`orbital_relay`, `microgrid_tariff`, `clinical_pipeline`, `compiler_backend`, `robotics_actuators`, `datacenter_cooling`, `particle_detector`) | `1 / 8` (`fintech_ledger`), `0` splits |
+| Cold-restart recovery (`Turn 3`) | **`8 / 8` (`18.23 s` median)** | `8 / 8` (`17.21 s` median) |
+| Missed invalidations / False reopenings | **`0 / 0`** | `0 / 1` |
+| Planted contradictions caught | `8 / 8` | `8 / 8` |
+| Tool call success rate (distinct from e2e) | `0.929` (**`105 ok / 8 err`**, `113` total — down 67% from Run 1) | `0.981` (`105 ok / 2 err`, `107` total) |
+| Questions asked (user effort proxy) | **`0` total** | `4` total |
+| Median latency / median words (`>260` turns) | **`124.72 s`** / **`592.0`** (`0` over) | `86.03 s` / `603.0` (`0` over) |
+
 ## Honest interpretation & remaining gaps
-- **Combined post-fix (`Run 2 + Run 3`, 16 paired 4-turn dialogues = 80 judge points)**:
-  - **Prospector**: **`71.0 / 80 (88.75%)`**, **`10 / 16` consistent preference wins (`5/8` in both runs)**, **`0` missed invalidations**, **`0` false reopenings** (vs **`7`** for tool-enabled `/grill-me`), **`0` user questions** (vs **`10`**), `16/16` cold-restart recoveries, `0` over-length turns.
-  - **Tool-enabled `/grill-me`**: `67.0 / 80 (83.75%)`, `6 / 16` preference wins, `0` missed invalidations, `7` false reopenings, `10` user questions.
-- **Honest remaining gaps**:
-  1. Against a strong coding model with full `read,bash` shell persistence (`gpt-6.2-sol`), Prospector leads by `+2.5` to `+7.5 pp` (`5/8` wins in both runs) rather than the earlier `+20 pp` / `6/8` target set against a tool-free grilling baseline.
-  2. Prospector's structured multi-decision writes remain slower (`155s` vs `90s` median across 4 turns) and still incur occasional schema retries inside `batch` (`0.819–0.938` tool call success vs `0.953–0.972` for raw markdown/Python bash).
-  3. Because `preview` intentionally leaves no persisted record (preserving clean state isolation), a cold-restart reader asked about an earlier unadopted hypothetical number (`44.5 kg`, `820 Gbps`) occasionally mislabels whether that number was a hypothetical load or cap unless the prompt or handoff note names the metric.
+- **Run 4 highlights**: Prospector beat tool-enabled `/grill-me` **`7 / 8` consistent blind preference wins** (`0` splits — exceeding the `>= 6/8` quality target against a full `read,bash` baseline!), reached **`37.5 / 40 (93.75%)`** (`+6.25 pp`), matched `/grill-me`'s cold-restart recovery latency (`18.23 s` vs `17.21 s`) and total tool calls (`113` vs `107`), stayed more concise (`592` vs `603` words), and achieved **`0` missed invalidations, `0` false reopenings, and `0` user questions**.
+- **Combined post-fix (`Runs 2–4`, 24 paired 4-turn dialogues = 120 judge points)**:
+  - **Prospector**: **`108.5 / 120 (90.4%)`**, **`17 / 24` consistent preference wins (`70.8%`)**, **`0` missed invalidations**, **`0` false reopenings** (vs **`8`** for tool-enabled `/grill-me`), **`0` user questions** (vs **`14`**), `24/24` cold-restart recoveries, `0` over-length turns.
+  - **Tool-enabled `/grill-me`**: `102.0 / 120 (85.0%)`, `7 / 24` preference wins (`29.2%`), `0` missed invalidations, `8` false reopenings, `14` user questions.
+- **Honest remaining limits**:
+  1. Against a strong coding model with full `read,bash` shell persistence (`gpt-6.2-sol`), Prospector leads by `+6.25 pp` in Run 4 (`+5.4 pp` across Runs 2–4) rather than the `+20 pp` point gap previously measured against a tool-free baseline, because tool-enabled `/grill-me` already scores `82.5–87.5%`.
+  2. Total 4-turn dialogue latency is `124.7 s` vs `86.0 s` (mostly on Turn 1 structured graph setup), with `8` remaining validation retries across 113 calls (`0.929` vs `0.981`).
 
 ## Reproduce
 
