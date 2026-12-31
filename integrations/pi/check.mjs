@@ -345,8 +345,118 @@ function normalizeFacts(facts) {
     }
     if (f.as_of === null || f.as_of === "") delete f.as_of;
     if (f.supersedes === null || f.supersedes === "") delete f.supersedes;
+    if (f.value != null && (!f.unit || !String(f.unit).trim())) {
+      f.unit = "1";
+    }
+    // Mirror Studio's owner-supplied provenance defaulting without relaxing
+    // observed measurement requirements.
+    const kind = f.kind || "supplied";
+    if (kind === "supplied" || f.auxiliary === true) {
+      if (!f.source || !String(f.source).trim()) f.source = "Owner update";
+      if (!f.quote || !String(f.quote).trim()) f.quote = String(f.text || f.id || "");
+    }
     return f;
   });
+}
+
+function collectExprFactRefs(node, out) {
+  if (!node || typeof node !== "object") return;
+  if (typeof node.fact === "string") out.add(node.fact);
+  for (const val of Object.values(node)) {
+    if (Array.isArray(val)) val.forEach(item => collectExprFactRefs(item, out));
+    else if (val && typeof val === "object") collectExprFactRefs(val, out);
+  }
+}
+
+function collectStepFactRefs(op) {
+  const refs = new Set();
+  const patch = op.patch;
+  if (!patch || typeof patch !== "object") return refs;
+  for (const s of patch.sources || []) if (typeof s === "string") refs.add(s);
+  for (const f of patch.facts || []) {
+    if (typeof f?.supersedes === "string") refs.add(f.supersedes);
+    for (const c of f?.conflicts_with || []) if (typeof c === "string") refs.add(c);
+  }
+  for (const c of patch.checks || []) {
+    if (c?.rule) collectExprFactRefs(c.rule, refs);
+  }
+  for (const cl of patch.claims || []) {
+    for (const fid of cl?.facts || []) if (typeof fid === "string") refs.add(fid);
+  }
+  return refs;
+}
+
+// Reorder initial contiguous decide ops topologically by depends_on, and hoist
+// any facts defined in later decide steps that are referenced earlier in the batch.
+function prepareBatchOps(ops) {
+  const out = ops.map(op => structuredClone(op));
+  // 1. Topological sort of leading contiguous `decide` creations (only when fresh).
+  let leadEnd = 0;
+  while (leadEnd < out.length && out[leadEnd].action === "decide" && typeof out[leadEnd].decision_id === "string") {
+    leadEnd++;
+  }
+  if (leadEnd > 1) {
+    const leading = out.slice(0, leadEnd);
+    const idSet = new Set(leading.map(o => o.decision_id));
+    if (idSet.size === leading.length) {
+      const placed = new Set();
+      const sorted = [];
+      const remaining = [...leading];
+      let progress = true;
+      while (remaining.length && progress) {
+        progress = false;
+        for (let i = 0; i < remaining.length; i++) {
+          const deps = (remaining[i].patch?.depends_on || []).filter(d => idSet.has(d));
+          if (deps.every(d => placed.has(d))) {
+            const [item] = remaining.splice(i, 1);
+            placed.add(item.decision_id);
+            sorted.push(item);
+            progress = true;
+            i--;
+          }
+        }
+      }
+      if (!remaining.length) {
+        for (let i = 0; i < leadEnd; i++) out[i] = sorted[i];
+      }
+    }
+  }
+  // 2. Hoist forward-referenced facts defined in later decide steps so earlier
+  //    checks, conflicts_with, and supersedes references resolve on the first try.
+  const definedSoFar = new Set();
+  for (let i = 0; i < out.length; i++) {
+    const step = out[i];
+    if (step.action !== "decide" || !step.patch || typeof step.patch !== "object") {
+      for (const f of step.patch?.facts || []) if (f?.id) definedSoFar.add(f.id);
+      continue;
+    }
+    const localDefined = new Set((step.patch.facts || []).map(f => f?.id).filter(Boolean));
+    for (const id of localDefined) definedSoFar.add(id);
+    // Iteratively pull in transitive conflicts_with/supersedes targets defined later.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const refs = collectStepFactRefs(step);
+      for (const ref of refs) {
+        if (definedSoFar.has(ref)) continue;
+        for (let j = i + 1; j < out.length; j++) {
+          const later = out[j];
+          if (later.action !== "decide" || !Array.isArray(later.patch?.facts)) continue;
+          const idx = later.patch.facts.findIndex(f => f?.id === ref);
+          if (idx === -1) continue;
+          const [hoisted] = later.patch.facts.splice(idx, 1);
+          step.patch.facts = step.patch.facts || [];
+          step.patch.facts.push(hoisted);
+          later.patch.sources = later.patch.sources || [];
+          if (!later.patch.sources.includes(ref)) later.patch.sources.push(ref);
+          definedSoFar.add(ref);
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  return out;
 }
 
 function normalizeDecisionBody(action, rawBody) {
@@ -439,7 +549,7 @@ export const decisionTool = {
       if (!ops || !ops.length) {
         throw Error("Batch requires a non-empty operations array.");
       }
-      const normalizedOps = ops.map((raw, i) => {
+      const normalizedOps = prepareBatchOps(ops.map((raw, i) => {
         if (!raw || typeof raw !== "object" || typeof raw.action !== "string" || raw.action === "batch") {
           throw Error(`Batch step ${i} must be an object with a valid non-batch action.`);
         }
@@ -456,7 +566,7 @@ export const decisionTool = {
         delete opBody.operation_id;
         delete opBody.response_format;
         return { action: opAction, ...opBody };
-      });
+      }));
       const batchReq = {
         operation_id: baseBody.operation_id || randomUUID(),
         ...(baseBody.workspace_id ? { workspace_id: baseBody.workspace_id } : {}),

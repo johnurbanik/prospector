@@ -202,6 +202,17 @@ test("prospect_decision manages linked workspaces, dated conflicts, impact and a
       const afterFail = await decisionTool.execute("d6", { action: "audit", workspace_id: batched.details.workspace_id });
       assert.equal(afterFail.details.revision, batched.details.revision);
       assert.equal(afterFail.details.facts.some(f => f.id === "never_saved"), false);
+      // Forward-referenced facts, out-of-order depends_on, and supplied owner updates resolve in one batch call.
+      const reordered = await decisionTool.execute("d7", {
+        action: "batch",
+        operations: [
+          { action: "decide", decision_id: "child_first", patch: { objective: "Child listed before parent", recommendation: "Use child.", depends_on: ["parent_second"], checks: [{ id: "ok", label: "Fits", rule: { kind: "compare", left: { fact: "later_need" }, op: "le", right: { fact: "later_cap" } } }] } },
+          { action: "decide", decision_id: "parent_second", patch: { objective: "Parent listed second", recommendation: "Use parent.", facts: [{ id: "later_need", text: "Need 10 W", value: 10, unit: "W", kind: "supplied", quality: "exact" }, { id: "later_cap", text: "Cap 20 W", value: 20, unit: "W", kind: "supplied", quality: "hard_bound" }] } },
+          { action: "correct", decision_id: "parent_second", patch: { facts: [{ id: "later_need", text: "Owner raised need to 25 W", value: 25, unit: "W", kind: "supplied", quality: "exact" }] } },
+        ],
+      });
+      assert.equal(reordered.details.audit.counts.decisions, 2);
+      assert.equal(reordered.details.steps[2].impact.reopened.includes("child_first"), true);
     } finally {
       if (prev === undefined) delete process.env.PROSPECTOR_WORKSPACES;
       else process.env.PROSPECTOR_WORKSPACES = prev;
