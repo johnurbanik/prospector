@@ -276,6 +276,40 @@ impl Store {
         stored.state = state;
         stored.commit(&dir, receipt)
     }
+
+    pub(crate) fn save_batch(
+        &self,
+        id: &str,
+        expected: u64,
+        state: Session,
+        token: &str,
+        request: &Value,
+    ) -> Result<Saved, StoreError> {
+        if !valid_id(id) || state.decisions.workspace_id != id {
+            return Err(StoreError::InvalidId);
+        }
+        let receipt = Receipt::new(token, request)?;
+        let root = Directory::open(self.root())?;
+        let dir = root.child(id, false)?;
+        let _lock = dir.lock()?;
+        let (mut stored, _) = read_state(&dir, id)?;
+        if stored.contains(&receipt)? {
+            return Ok(Saved {
+                state: stored.state,
+                replayed: true,
+            });
+        }
+        if stored.state.revision != expected {
+            return Err(StoreError::Stale {
+                current_revision: stored.state.revision,
+            });
+        }
+        if state.revision <= expected {
+            return Err(StoreError::Corrupt);
+        }
+        stored.state = state;
+        stored.commit(&dir, receipt)
+    }
 }
 
 fn create_dir(path: &Path, recursive: bool) -> Result<(), StoreError> {

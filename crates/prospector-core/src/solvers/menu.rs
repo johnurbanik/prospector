@@ -566,12 +566,59 @@ pub struct MenuObjectiveBound {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuEliminationCount {
+    pub column: String,
+    #[serde(rename = "eliminatedBetter")]
+    pub eliminated_better: u64,
+    #[serde(rename = "uniquelyEliminatedBetter")]
+    pub uniquely_eliminated_better: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuFunnel {
+    pub examined: u64,
+    #[serde(rename = "lockValid")]
+    pub lock_valid: u64,
+    #[serde(rename = "pairValid")]
+    pub pair_valid: u64,
+    pub feasible: u64,
+    #[serde(rename = "strictlyBetterInfeasible")]
+    pub strictly_better_infeasible: u64,
+    #[serde(rename = "eliminatedBy", default, skip_serializing_if = "Vec::is_empty")]
+    pub eliminated_by: Vec<MenuEliminationCount>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuTieSummary {
+    pub count: u64,
+    pub witnesses: Vec<MenuPlan>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuRunnerUp {
+    pub objective: u64,
+    pub gap: u64,
+    pub count: u64,
+    pub witnesses: Vec<MenuPlan>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct MenuSensitivityFlip {
     pub target: String,
     #[serde(rename = "firstBetter", skip_serializing_if = "Option::is_none")]
     pub first_better: Option<Option<MenuPlan>>,
     #[serde(rename = "objectiveAtThreshold", skip_serializing_if = "Option::is_none")]
     pub objective_at_threshold: Option<u64>,
+    #[serde(rename = "lastNonImprovingCap", skip_serializing_if = "Option::is_none")]
+    pub last_non_improving_cap: Option<u64>,
+    #[serde(rename = "admittedBetterCount", skip_serializing_if = "Option::is_none")]
+    pub admitted_better_count: Option<u64>,
+    #[serde(rename = "tiedWitnesses", default, skip_serializing_if = "Vec::is_empty")]
+    pub tied_witnesses: Vec<MenuPlan>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unchecked: bool,
 }
@@ -591,6 +638,11 @@ pub struct MenuSensitivity {
 pub struct MenuAnalysis {
     #[serde(flatten)]
     pub report: MenuReport,
+    pub funnel: MenuFunnel,
+    #[serde(rename = "optimalTies", skip_serializing_if = "Option::is_none")]
+    pub optimal_ties: Option<MenuTieSummary>,
+    #[serde(rename = "runnerUp", skip_serializing_if = "Option::is_none")]
+    pub runner_up: Option<MenuRunnerUp>,
     pub rivals: Vec<MenuRival>,
     #[serde(rename = "objectiveBound")]
     pub objective_bound: MenuObjectiveBound,
@@ -650,10 +702,178 @@ fn strict_improvement_spec(spec: &MenuSpec, winner: &MenuPlan) -> Result<Option<
     Ok(Some(better))
 }
 
-/// Run the full menu comparison, per-option exclusion rivals, independent
-/// group bound, and reoptimized single-constraint sensitivity flips in one pass.
+/// Single zero-allocation census computing exact filter funnel counts
+/// (examined -> lockValid -> pairValid -> feasible), binding-constraint
+/// eliminations, all tied optimal witnesses, and distinct-objective runner-up ties.
+fn proof_census(
+    menu: &Menu<'_>,
+    winner: Option<&MenuPlan>,
+) -> Result<(MenuFunnel, Option<MenuTieSummary>, Option<MenuRunnerUp>), String> {
+    const MAX_OPT_WITNESSES: usize = 16;
+    const MAX_RUNNER_WITNESSES: usize = 8;
+
+    let width = menu.spec.units.len();
+    let n_groups = menu.spec.groups.len();
+    let maximize = menu.spec.maximize_within_limit;
+    let target = menu.target;
+    let feasible_win = winner.filter(|w| w.increase == 0);
+
+    let mut selected = vec![0usize; n_groups];
+    let mut totals = vec![0u64; width];
+
+    let mut lock_valid = 0u64;
+    let mut pair_valid = 0u64;
+    let mut feasible = 0u64;
+    let mut strictly_better_infeasible = 0u64;
+    let mut eliminated_better = vec![0u64; width];
+    let mut uniquely_eliminated_better = vec![0u64; width];
+
+    let mut opt_count = 0u64;
+    let mut opt_witnesses: Vec<MenuPlan> = Vec::new();
+    let mut runner_obj: Option<u64> = None;
+    let mut runner_count = 0u64;
+    let mut runner_witnesses: Vec<MenuPlan> = Vec::new();
+
+    for mut index in 0..menu.count {
+        totals.copy_from_slice(&menu.spec.fixed);
+        let mut start = menu.options.len();
+        for (g_idx, group) in menu.spec.groups.iter().enumerate().rev() {
+            let size = group.0.len();
+            start -= size;
+            let slot = start + index as usize % size;
+            index /= size as u64;
+            selected[g_idx] = slot;
+            for (total, cost) in totals.iter_mut().zip(menu.options[slot].1) {
+                *total = amount(total.checked_add(*cost).ok_or("Cost overflow.")?)?;
+            }
+        }
+        if !menu.locked.iter().all(|&(g, slot)| selected[g] == slot) {
+            continue;
+        }
+        lock_valid += 1;
+        if menu
+            .banned
+            .iter()
+            .any(|&[(g1, s1), (g2, s2)]| selected[g1] == s1 && selected[g2] == s2)
+        {
+            continue;
+        }
+        pair_valid += 1;
+
+        let mut breach_count = 0usize;
+        let mut only_breach = 0usize;
+        for c in 0..width {
+            if totals[c] > menu.spec.caps[c] {
+                breach_count += 1;
+                only_breach = c;
+            }
+        }
+        if breach_count == 0 {
+            feasible += 1;
+            if let Some(win) = feasible_win {
+                let obj = totals[target];
+                if obj == win.at {
+                    opt_count += 1;
+                    if opt_witnesses.len() < MAX_OPT_WITNESSES {
+                        opt_witnesses.push(menu.plan(&Candidate {
+                            selected: selected.clone(),
+                            totals: totals.clone(),
+                        }));
+                    }
+                } else {
+                    let is_strictly_worse = if maximize { obj < win.at } else { obj > win.at };
+                    if is_strictly_worse {
+                        let better_than_runner = match runner_obj {
+                            None => true,
+                            Some(cur) if maximize => obj > cur,
+                            Some(cur) => obj < cur,
+                        };
+                        if better_than_runner {
+                            runner_obj = Some(obj);
+                            runner_count = 1;
+                            runner_witnesses.clear();
+                            runner_witnesses.push(menu.plan(&Candidate {
+                                selected: selected.clone(),
+                                totals: totals.clone(),
+                            }));
+                        } else if runner_obj == Some(obj) {
+                            runner_count += 1;
+                            if runner_witnesses.len() < MAX_RUNNER_WITNESSES {
+                                runner_witnesses.push(menu.plan(&Candidate {
+                                    selected: selected.clone(),
+                                    totals: totals.clone(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(win) = feasible_win {
+            let obj = totals[target];
+            let strictly_better = if maximize {
+                obj > win.at && obj <= menu.spec.caps[target]
+            } else {
+                obj < win.at
+            };
+            if strictly_better {
+                strictly_better_infeasible += 1;
+                for c in 0..width {
+                    if totals[c] > menu.spec.caps[c] {
+                        eliminated_better[c] += 1;
+                    }
+                }
+                if breach_count == 1 {
+                    uniquely_eliminated_better[only_breach] += 1;
+                }
+            }
+        }
+    }
+
+    let eliminated_by: Vec<MenuEliminationCount> = (0..width)
+        .filter(|&c| menu.spec.caps[c] < MAX_INTEGER && eliminated_better[c] > 0)
+        .map(|c| MenuEliminationCount {
+            column: menu.spec.units[c].clone(),
+            eliminated_better: eliminated_better[c],
+            uniquely_eliminated_better: uniquely_eliminated_better[c],
+        })
+        .collect();
+
+    let funnel = MenuFunnel {
+        examined: menu.count,
+        lock_valid,
+        pair_valid,
+        feasible,
+        strictly_better_infeasible,
+        eliminated_by,
+    };
+    let optimal_ties = feasible_win.map(|_| {
+        opt_witnesses.sort_by(|a, b| a.options.cmp(&b.options));
+        MenuTieSummary {
+            count: opt_count,
+            truncated: opt_count as usize > opt_witnesses.len(),
+            witnesses: opt_witnesses,
+        }
+    });
+    let runner_up = feasible_win.and_then(|win| {
+        let obj = runner_obj?;
+        runner_witnesses.sort_by(|a, b| a.options.cmp(&b.options));
+        Some(MenuRunnerUp {
+            objective: obj,
+            gap: obj.abs_diff(win.at),
+            count: runner_count,
+            truncated: runner_count as usize > runner_witnesses.len(),
+            witnesses: runner_witnesses,
+        })
+    });
+    Ok((funnel, optimal_ties, runner_up))
+}
+
+/// Run the full menu comparison, proof-grade filter funnel, optimal & runner-up
+/// tie census, per-option exclusion rivals, independent group bound, and
+/// reoptimized single-constraint sensitivity flips in one pass.
 pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
     let report = compare(spec)?;
+    let menu = Menu::prepare(spec)?;
     let target_idx = column(spec, &spec.target)?;
     let independent: Vec<u64> = spec
         .groups
@@ -681,6 +901,7 @@ pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
         MenuOutcome::Exact { best } => best.as_ref(),
         _ => None,
     };
+    let (funnel, optimal_ties, runner_up) = proof_census(&menu, winner)?;
 
     let mut rivals = Vec::new();
     if let Some(win) = winner {
@@ -748,6 +969,9 @@ pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
                             target: unit.clone(),
                             first_better: None,
                             objective_at_threshold: None,
+                            last_non_improving_cap: None,
+                            admitted_better_count: None,
+                            tied_witnesses: Vec::new(),
                             unchecked: true,
                         }),
                         Ok(res) => {
@@ -760,6 +984,9 @@ pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
                                     target: unit.clone(),
                                     first_better: Some(None),
                                     objective_at_threshold: None,
+                                    last_non_improving_cap: None,
+                                    admitted_better_count: Some(0),
+                                    tied_witnesses: Vec::new(),
                                     unchecked: false,
                                 });
                                 continue;
@@ -783,6 +1010,34 @@ pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
                                     });
                                     if let Some(p) = plan.filter(|_| improves) {
                                         let obj_at = p.at;
+                                        let mut admitted_better = 0u64;
+                                        let mut tied_witnesses = Vec::new();
+                                        if let Ok(rm) = Menu::prepare(&reopt)
+                                            && let Ok(rrows) = rm.eligible()
+                                        {
+                                            for row in &rrows {
+                                                let obj = row.totals[target_idx];
+                                                if obj > reopt.caps[target_idx] {
+                                                    continue;
+                                                }
+                                                let is_better = if spec.maximize_within_limit {
+                                                    obj > win.at
+                                                } else {
+                                                    obj < win.at
+                                                };
+                                                if is_better {
+                                                    admitted_better += 1;
+                                                    if obj == obj_at && tied_witnesses.len() < 8 {
+                                                        let mut w = rm.plan(row);
+                                                        w.at = best_plan.at;
+                                                        w.limit = best_plan.limit;
+                                                        w.increase = best_plan.increase;
+                                                        tied_witnesses.push(w);
+                                                    }
+                                                }
+                                            }
+                                            tied_witnesses.sort_by(|a, b| a.options.cmp(&b.options));
+                                        }
                                         let merged = MenuPlan {
                                             options: p.options,
                                             totals: p.totals,
@@ -794,6 +1049,9 @@ pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
                                             target: unit.clone(),
                                             first_better: Some(Some(merged)),
                                             objective_at_threshold: Some(obj_at),
+                                            last_non_improving_cap: best_plan.at.checked_sub(1),
+                                            admitted_better_count: Some(admitted_better),
+                                            tied_witnesses,
                                             unchecked: false,
                                         });
                                     } else {
@@ -801,6 +1059,9 @@ pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
                                             target: unit.clone(),
                                             first_better: None,
                                             objective_at_threshold: None,
+                                            last_non_improving_cap: None,
+                                            admitted_better_count: None,
+                                            tied_witnesses: Vec::new(),
                                             unchecked: true,
                                         });
                                     }
@@ -809,6 +1070,9 @@ pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
                                     target: unit.clone(),
                                     first_better: None,
                                     objective_at_threshold: None,
+                                    last_non_improving_cap: None,
+                                    admitted_better_count: None,
+                                    tied_witnesses: Vec::new(),
                                     unchecked: true,
                                 }),
                             }
@@ -826,6 +1090,9 @@ pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
 
     Ok(MenuAnalysis {
         report,
+        funnel,
+        optimal_ties,
+        runner_up,
         rivals,
         objective_bound,
         omitted_exclusions: 0,
@@ -1726,5 +1993,59 @@ locked = []
         assert_eq!(better.options, ["B", "Y"]);
         assert_eq!(better.increase, 2);
         assert_eq!(cost_flip.objective_at_threshold, Some(19));
+        assert_eq!(cost_flip.last_non_improving_cap, Some(9));
+        assert_eq!(cost_flip.admitted_better_count, Some(1));
+        assert_eq!(cost_flip.tied_witnesses.len(), 1);
+        // Proof-grade census funnel & eliminations
+        assert_eq!(a.funnel.examined, 6);
+        assert_eq!(a.funnel.lock_valid, 6);
+        assert_eq!(a.funnel.pair_valid, 5);
+        assert_eq!(a.funnel.feasible, 2); // A+X (11) and A+Y (14)
+        assert_eq!(a.funnel.strictly_better_infeasible, 1); // B+Y (19, blocked by cost=10>8)
+        let opt_ties = a.optimal_ties.as_ref().unwrap();
+        assert_eq!(opt_ties.count, 1);
+        assert_eq!(opt_ties.witnesses[0].options, ["A", "Y"]);
+        let ru = a.runner_up.as_ref().unwrap();
+        assert_eq!(ru.objective, 11);
+        assert_eq!(ru.gap, 3);
+        assert_eq!(ru.count, 1);
+        assert_eq!(ru.witnesses[0].options, ["A", "X"]);
+    }
+
+    #[test]
+    fn analyze_surfaces_all_optimal_ties_runner_up_ties_and_tied_threshold_witnesses() {
+        let m = MenuSpec {
+            status: MenuStatus::Model,
+            evidence: MenuEvidence::ExactAdditive,
+            units: names(&["cost", "cap"]),
+            caps: vec![MAX_INTEGER, 5],
+            fixed: vec![0, 0],
+            target: "cost".into(),
+            maximize_within_limit: false,
+            groups: vec![MenuGroup(BTreeMap::from([
+                ("A1".into(), vec![4, 5]),
+                ("A2".into(), vec![4, 5]),
+                ("A3".into(), vec![6, 5]),
+                ("A4".into(), vec![6, 5]),
+                ("B1".into(), vec![2, 6]),
+                ("B2".into(), vec![2, 6]),
+            ]))],
+            banned: vec![],
+            locked: vec![],
+            condition: None,
+            support: vec![],
+        };
+        let a = analyze(&m).unwrap();
+        assert_eq!(a.funnel.examined, 6);
+        assert_eq!(a.funnel.feasible, 4);
+        assert_eq!(a.optimal_ties.as_ref().unwrap().count, 2);
+        assert_eq!(a.optimal_ties.as_ref().unwrap().witnesses.len(), 2);
+        assert_eq!(a.runner_up.as_ref().unwrap().objective, 6);
+        assert_eq!(a.runner_up.as_ref().unwrap().count, 2);
+        assert_eq!(a.runner_up.as_ref().unwrap().witnesses.len(), 2);
+        let flip = &a.sensitivity.flips[0];
+        assert_eq!(flip.last_non_improving_cap, Some(5));
+        assert_eq!(flip.admitted_better_count, Some(2));
+        assert_eq!(flip.tied_witnesses.len(), 2);
     }
 }

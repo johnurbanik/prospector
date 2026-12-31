@@ -92,6 +92,7 @@ struct Request {
     menu: Option<menu::MenuSpec>,
     analyze: bool,
     batch: Vec<BatchRule>,
+    operations: Vec<Value>,
     joint: Option<joint::JointRequest>,
     rule: Option<calculation::Rule>,
     facts: Vec<Fact>,
@@ -118,7 +119,7 @@ struct Request {
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <decide|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <decide|batch|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
         );
         return ExitCode::SUCCESS;
     }
@@ -254,6 +255,7 @@ fn impact_summary(
 ) -> Value {
     use prospector_core::decisions::Status;
     let mut reopened = Vec::new();
+    let mut newly_reopened = Vec::new();
     let mut affected_decisions = Vec::new();
     let mut needs_review = Vec::new();
     let mut refreshed_only = Vec::new();
@@ -271,12 +273,16 @@ fn impact_summary(
             Some(prev) => {
                 let was_stale = prev.stale || prev.status == Status::NeedsReview;
                 let now_stale = cur.stale || cur.status == Status::NeedsReview;
-                if cur.revision != prev.revision {
+                let changed = cur.revision != prev.revision;
+                if changed {
                     affected_decisions.push(cur.id.clone());
                 }
-                if !was_stale && now_stale {
+                if changed && now_stale {
                     reopened.push(cur.id.clone());
-                } else if cur.revision != prev.revision {
+                    if !was_stale {
+                        newly_reopened.push(cur.id.clone());
+                    }
+                } else if changed {
                     refreshed_only.push(cur.id.clone());
                 } else {
                     unaffected_decisions.push(cur.id.clone());
@@ -300,6 +306,7 @@ fn impact_summary(
     let unaffected_count = unaffected_decisions.len();
     json!({
         "reopened": reopened,
+        "newly_reopened": newly_reopened,
         "affected_decisions": affected_decisions,
         "needs_review": needs_review,
         "refreshed_only": refreshed_only,
@@ -596,6 +603,8 @@ fn validate_action(req: &Request) -> Result<()> {
         || (req.policy.is_some() && op != "policy")
         || (req.experiment.is_some() && op != "experiment")
         || (req.observation.is_some() && op != "import_result")
+        || (!req.operations.is_empty() && op != "batch")
+        || (op == "batch" && req.operations.is_empty())
         || (!req.files.is_empty() && op != "investigate")
         || (req.inspect.is_some() && op != "inspect")
         || (req.job_id.is_some() && !matches!(op, "approve" | "cancel" | "import_result"))
@@ -753,6 +762,9 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
             return handoff::compile(&state, &req);
         }
         return view_inner(&state, req.decision_id.as_deref(), temporary, false, limit, turn_mode);
+    }
+    if req.action == "batch" {
+        return execute_batch(&store, &mut req, &body, temporary, fresh);
     }
     if req.action != "preview" {
         Store::id_for(&req.operation_id)?;
@@ -1092,6 +1104,288 @@ fn merge_proposal(patch: &mut Patch, current: &Decision) {
             }
         }
     }
+}
+
+fn execute_batch(
+    store: &Store,
+    req: &mut Request,
+    body: &Value,
+    temporary: bool,
+    fresh: bool,
+) -> Result<Value> {
+    if !temporary {
+        Store::id_for(&req.operation_id)?;
+        if let Some(replayed) = replay(store, req, body, fresh)? {
+            return Ok(json!({
+                "workspace_id": replayed.decisions.workspace_id,
+                "revision": replayed.revision,
+                "replayed": true,
+                "steps": [],
+                "audit": audit(&replayed)?,
+            }));
+        }
+    }
+    let initial = if fresh {
+        let graph = req
+            .graph
+            .take()
+            .unwrap_or_else(|| seed_session_graph(None, "general", ""));
+        Session::new(graph, "")
+    } else {
+        let s = open(req, store)?;
+        if req.revision.is_some() {
+            check_revision(req, &s)?;
+        }
+        s
+    };
+    let base_rev = initial.revision;
+    let ws_id = initial.decisions.workspace_id.clone();
+    let mut working = initial;
+    let mut wrote = false;
+    let mut steps = Vec::with_capacity(req.operations.len());
+
+    for (idx, raw_op) in req.operations.iter().enumerate() {
+        let mut op: Request = serde_json::from_value(raw_op.clone()).map_err(|err| {
+            Error::from(format!(
+                "Batch failed at step {idx}: {err}. Zero changes were persisted."
+            ))
+        })?;
+        if op.action == "batch" {
+            return Err(format!(
+                "Batch failed at step {idx}: nested batch is not allowed. Zero changes were persisted."
+            )
+            .into());
+        }
+        let op_action = op.action.clone();
+        let dec_id = op
+            .decision_id
+            .clone()
+            .unwrap_or_else(|| working.decisions.focus.clone());
+        let fail = |e: Error| -> Error {
+            let msg = e
+                .0
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| e.0.to_string());
+            Error::from(format!(
+                "Batch failed at step {idx} ({op_action} {dec_id}): {msg}. Zero changes were persisted."
+            ))
+        };
+        validate_action(&op).map_err(&fail)?;
+
+        match op_action.as_str() {
+            "audit" => {
+                let a = audit(&working).map_err(&fail)?;
+                steps.push(json!({
+                    "step": idx,
+                    "action": "audit",
+                    "revision": working.revision,
+                    "counts": a["counts"],
+                }));
+            }
+            "get" => {
+                let d = working
+                    .decisions
+                    .decision(&dec_id)
+                    .ok_or_else(|| fail("Unknown decision.".into()))?;
+                steps.push(json!({
+                    "step": idx,
+                    "action": "get",
+                    "decision_id": dec_id,
+                    "revision": working.revision,
+                    "status": d.status,
+                    "stale": d.stale,
+                    "results": d.results.iter().map(|r| json!({"id": r.id, "status": r.evaluation.status, "summary": r.evaluation.summary})).collect::<Vec<_>>(),
+                }));
+            }
+            "investigate" => {
+                let d = working
+                    .decisions
+                    .decision(&dec_id)
+                    .ok_or_else(|| fail("Unknown decision.".into()))?;
+                let res = lookup::search(
+                    &working,
+                    d,
+                    investigate::analyze(&working.decisions, d),
+                    &op.files,
+                )
+                .map_err(&fail)?;
+                steps.push(json!({
+                    "step": idx,
+                    "action": "investigate",
+                    "decision_id": dec_id,
+                    "revision": working.revision,
+                    "stop": res["stop"],
+                    "stop_reason": res["stop_reason"],
+                    "investigation": res["investigation"],
+                }));
+            }
+            "preview" => {
+                let patch = op
+                    .patch
+                    .take()
+                    .ok_or_else(|| fail("Supply a patch.".into()))?;
+                let next = working
+                    .project(&dec_id, "preview", &patch, op.intent)
+                    .map_err(|e| fail(e.into()))?;
+                let impact = impact_summary(&working.decisions, &next.decisions);
+                let answer = next
+                    .decisions
+                    .preview_answer(&working.decisions, &dec_id, op.max_words.unwrap_or(220))
+                    .map_err(|e| fail(e.into()))?;
+                let d = next
+                    .decisions
+                    .decision(&dec_id)
+                    .ok_or_else(|| fail("Missing decision.".into()))?;
+                let preview = Preview {
+                    workspace_id: working.decisions.workspace_id.clone(),
+                    base_revision: working.revision,
+                    decision_id: dec_id.clone(),
+                    patch,
+                    intent: op.intent,
+                };
+                steps.push(json!({
+                    "step": idx,
+                    "action": "preview",
+                    "decision_id": dec_id,
+                    "revision": working.revision,
+                    "status": d.status,
+                    "stale": d.stale,
+                    "results": d.results.iter().map(|r| json!({"id": r.id, "status": r.evaluation.status, "summary": r.evaluation.summary})).collect::<Vec<_>>(),
+                    "impact": impact,
+                    "preview": preview,
+                    "answer": answer,
+                }));
+            }
+            "decide" | "create" | "correct" | "withdraw" | "commit" | "prioritize" | "adopt"
+            | "undo" | "focus" => {
+                let mut patch = match op_action.as_str() {
+                    "adopt" => {
+                        let preview = op
+                            .preview
+                            .take()
+                            .ok_or_else(|| fail("Supply the original preview.".into()))?;
+                        if preview.decision_id != dec_id || preview.base_revision != working.revision
+                        {
+                            return Err(fail(
+                                StoreError::Stale {
+                                    current_revision: working.revision,
+                                }
+                                .into(),
+                            ));
+                        }
+                        if op.patch.is_some() {
+                            return Err(fail("Adopt the preview without a second patch.".into()));
+                        }
+                        op.intent = preview.intent;
+                        let mut p = preview.patch;
+                        for f in &mut p.facts {
+                            if f.source == "Owner proposal" {
+                                f.source = "Adopted scenario input".into();
+                            }
+                        }
+                        p
+                    }
+                    "focus" | "undo" => {
+                        if op.patch.is_some() {
+                            return Err(fail("This operation does not accept a patch.".into()));
+                        }
+                        Patch::default()
+                    }
+                    "create" => op.patch.take().unwrap_or_default(),
+                    _ => op
+                        .patch
+                        .take()
+                        .ok_or_else(|| fail("Supply a patch.".into()))?,
+                };
+                let is_new = working.decisions.decision(&dec_id).is_none();
+                if is_new && patch.objective.is_none() && !op.text.trim().is_empty() {
+                    patch.objective = Some(op.text.trim().chars().take(320).collect());
+                }
+                let before_history = working.decisions.clone();
+                let mut next = working
+                    .project(&dec_id, &op_action, &patch, op.intent)
+                    .map_err(|e| fail(e.into()))?;
+                if next.goal.is_empty()
+                    && let Some(d) = next.decisions.decision(&dec_id)
+                {
+                    next.goal = d.objective.clone();
+                    if next.graph.vision_statement.is_empty() {
+                        next.graph.vision_statement = next.goal.clone();
+                    }
+                }
+                research::invalidate(&mut next).map_err(&fail)?;
+                next.revision = working
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| fail("Revision overflow.".into()))?;
+                let impact = (!before_history.decisions.is_empty())
+                    .then(|| impact_summary(&before_history, &next.decisions));
+                let focus_id = next.decisions.focus.clone();
+                let d = next
+                    .decisions
+                    .decision(&focus_id)
+                    .ok_or_else(|| fail("Missing decision.".into()))?;
+                let answer = next
+                    .decisions
+                    .answer(&focus_id, op.max_words.unwrap_or(220))
+                    .map_err(|e| fail(e.into()))?;
+                steps.push(json!({
+                    "step": idx,
+                    "action": op_action,
+                    "decision_id": focus_id,
+                    "revision": next.revision,
+                    "status": d.status,
+                    "stale": d.stale,
+                    "results": d.results.iter().map(|r| json!({"id": r.id, "status": r.evaluation.status, "summary": r.evaluation.summary})).collect::<Vec<_>>(),
+                    "impact": impact,
+                    "answer": answer,
+                }));
+                working = next;
+                wrote = true;
+            }
+            _ => {
+                return Err(fail(
+                    format!("Action '{op_action}' is not supported inside batch.").into(),
+                ));
+            }
+        }
+    }
+
+    if !wrote {
+        return Ok(json!({
+            "workspace_id": working.decisions.workspace_id,
+            "revision": working.revision,
+            "replayed": false,
+            "steps": steps,
+            "audit": audit(&working)?,
+        }));
+    }
+    if temporary {
+        working.decisions.workspace_id = "temporary".into();
+        let a = audit(&working)?;
+        return Ok(json!({
+            "workspace_id": "temporary",
+            "revision": working.revision,
+            "replayed": false,
+            "steps": steps,
+            "audit": a,
+            "inline": working,
+        }));
+    }
+    let saved = if fresh {
+        store.create(working, &req.operation_id, body)?
+    } else {
+        store.save_batch(&ws_id, base_rev, working, &req.operation_id, body)?
+    };
+    Ok(json!({
+        "workspace_id": saved.state.decisions.workspace_id,
+        "revision": saved.state.revision,
+        "replayed": saved.replayed,
+        "steps": steps,
+        "audit": audit(&saved.state)?,
+    }))
 }
 
 fn compare(mut req: Request) -> Result<Value> {

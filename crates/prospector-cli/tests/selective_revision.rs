@@ -540,3 +540,112 @@ fn initial_commit_and_auxiliary_metadata_facts_never_falsely_reopen_or_dirty_chi
     assert_eq!(loaded["decision"]["status"], "committed");
     assert_eq!(loaded["decision"]["stale"], false);
 }
+
+#[test]
+fn native_batch_is_atomic_rolls_back_on_error_and_marks_reinvalidated_open_nodes_reopened() {
+    let ws = Local::new();
+    // 1. Atomic fresh batch creates 3 linked decisions, commits 1, previews hypothetical, adds auxiliary fact.
+    let created = ws.call(
+        "batch",
+        json!({
+            "operation_id": "batch-init-1",
+            "operations": [
+                {
+                    "action": "decide",
+                    "decision_id": "consensus",
+                    "patch": {
+                        "objective": "Multi-region consensus SLA",
+                        "recommendation": "Hold pending joint p99 trace.",
+                        "facts": [
+                            {"id": "p99_est", "text": "Unverified p99", "kind": "assumption", "quality": "unknown", "unit": "ms", "source": "Design", "quote": "unproven"},
+                            {"id": "sla_cap", "text": "SLA cap", "kind": "supplied", "quality": "hard_bound", "value": 180, "unit": "ms", "source": "SLA", "quote": "180 ms"}
+                        ],
+                        "checks": [{
+                            "id": "sla_ok",
+                            "label": "Joint p99 SLA",
+                            "rule": {"kind": "compare", "left": {"fact": "p99_est"}, "op": "le", "right": {"fact": "sla_cap"}}
+                        }]
+                    }
+                },
+                {
+                    "action": "decide",
+                    "decision_id": "fx_oracle",
+                    "patch": {"objective": "FX oracle lookup", "recommendation": "Use local cache.", "depends_on": ["consensus"]}
+                },
+                {
+                    "action": "decide",
+                    "decision_id": "hsm",
+                    "patch": {"objective": "HSM signing", "recommendation": "Use FIPS HSM."}
+                },
+                {
+                    "action": "commit",
+                    "decision_id": "hsm",
+                    "patch": {"commitment": "Use FIPS HSM."}
+                },
+                {
+                    "action": "preview",
+                    "decision_id": "consensus",
+                    "patch": {"facts": [{"id": "p99_est", "text": "Hypothetical 195 ms", "kind": "supplied", "quality": "exact", "value": 195, "unit": "ms", "source": "Owner proposal", "quote": "195 ms"}]}
+                },
+                {
+                    "action": "correct",
+                    "decision_id": "hsm",
+                    "patch": {"facts": [{"id": "csv_fmt", "text": "CSV column order", "kind": "observed", "quality": "exact", "source": "Ops", "quote": "reordered", "auxiliary": true}]}
+                }
+            ]
+        }),
+    );
+    let ws_id = created["workspace_id"].as_str().unwrap().to_owned();
+    assert_eq!(created["revision"], 5); // 5 mutating ops (preview does not advance revision)
+    assert_eq!(created["steps"].as_array().unwrap().len(), 6);
+    assert_eq!(created["audit"]["counts"]["decisions"], 3);
+    assert_eq!(created["audit"]["counts"]["committed"], 1);
+    assert_eq!(created["steps"][5]["impact"]["reopened"], json!([]));
+    assert_eq!(created["steps"][5]["impact"]["survived_commitments"], json!(["hsm"]));
+
+    // 2. Atomic rollback: a failing step 1 must NOT persist step 0!
+    ws.run(
+        "batch",
+        json!({
+            "workspace_id": ws_id,
+            "revision": 5,
+            "operation_id": "batch-fail-atomic",
+            "operations": [
+                {"action": "correct", "decision_id": "hsm", "patch": {"facts": [{"id": "tmp_aux", "text": "Temp", "kind": "observed", "quality": "exact", "source": "Ops", "quote": "tmp", "auxiliary": true}]}},
+                {"action": "commit", "decision_id": "nonexistent_node", "patch": {"commitment": "Boom"}}
+            ]
+        }),
+        false,
+    );
+    let after_fail = ws.call("audit", json!({"workspace_id": ws_id}));
+    assert_eq!(after_fail["revision"], 5);
+    assert!(!after_fail["facts"].as_array().unwrap().iter().any(|f| f["id"] == "tmp_aux"));
+
+    // 3. Re-invalidating an already-open/unresolved decision MUST report it in `reopened` (never `refreshed_only`).
+    let broken = ws.call(
+        "batch",
+        json!({
+            "workspace_id": ws_id,
+            "revision": 5,
+            "operation_id": "batch-break-consensus",
+            "operations": [
+                {
+                    "action": "correct",
+                    "decision_id": "consensus",
+                    "patch": {"facts": [{"id": "p99_est", "text": "WAN hop 197 ms", "kind": "observed", "quality": "exact", "value": 197, "unit": "ms", "source": "Trace", "quote": "197 ms"}]}
+                }
+            ]
+        }),
+    );
+    let imp = &broken["steps"][0]["impact"];
+    assert_eq!(imp["reopened"], json!(["consensus", "fx_oracle"]));
+    assert_eq!(imp["refreshed_only"], json!([]));
+    assert_eq!(imp["survived_commitments"], json!(["hsm"]));
+    assert_eq!(imp["unaffected_decisions"], json!(["hsm"]));
+
+    // 4. Portable round-trip replays the batched multi-revision history bit-for-bit.
+    let doc = ws.call("compile", json!({"workspace_id": ws_id, "target": "portable"}));
+    let copy = Local::new();
+    let loaded = copy.call("import", json!({"operation_id": "batch-portable", "legacy": doc["document"]}));
+    assert_eq!(loaded["revision"], 6);
+}

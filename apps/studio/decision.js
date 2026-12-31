@@ -521,7 +521,7 @@ function activeConflictsFor(fact, allFacts = state?.facts || []) {
 function impactLine(imp) {
   if (!imp) return '';
   const parts = [];
-  if (imp.reopened?.length) parts.push(`${imp.reopened.length} reopened`);
+  if (imp.reopened?.length) parts.push(`${imp.reopened.length} reopened (${imp.reopened.slice(0, 4).join(', ')}${imp.reopened.length > 4 ? '…' : ''})`);
   if (imp.needs_review?.length) parts.push(`${imp.needs_review.length} commitment${imp.needs_review.length === 1 ? '' : 's'} need review`);
   if (imp.survived_commitments_count) parts.push(`${imp.survived_commitments_count} commitment${imp.survived_commitments_count === 1 ? '' : 's'} survived`);
   if (imp.unaffected_count) parts.push(`${imp.unaffected_count} unaffected`);
@@ -604,6 +604,7 @@ function menuReport(d, expanded = false) {
   return html`<details class="result"${expanded ? " open" : ""}><summary>Compare designs · ${report.examined} examined</summary>
     ${d.stale ? html`<p class="flag">Previous comparison. Review the changed evidence first.</p>` : ''}
     <p>${report.summary}</p>
+    ${report.funnel ? html`<p class="muted">Filter funnel · ${report.funnel.examined} examined → ${report.funnel.pairValid} pair-valid → ${report.funnel.feasible} feasible${report.optimalTies?.count > 1 ? ` · ${report.optimalTies.count} tied optimal` : ''}${report.runnerUp ? ` · runner-up ${report.runnerUp.objective} (gap ${report.runnerUp.gap}, ${report.runnerUp.count} tied)` : ''}</p>` : ''}
     ${report.verification ? html`<p class="ok">Independently checked all ${report.verification.examined} combinations against the supplied model. Input accuracy still needs review.</p>` : ''}
     ${d.menu?.locked?.length ? html`<p>Locked choices · ${d.menu.locked.join(', ')}</p>` : ''}
     ${plans.map(([label, plan]) => html`<div class="entry"><b>${label}</b>
