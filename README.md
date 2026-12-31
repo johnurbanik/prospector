@@ -51,7 +51,24 @@ In a dedicated Pi chat, [enable background conversation notes](integrations/pi/R
 - [Action selection](docs/REASONING.md) can preserve an unresolved owner choice even when the first step is clear.
 - [Revisions](docs/DECISIONS.md#revise-a-decision) keep earlier evidence and flag commitments that need another look.
 
-Prospector is a single local Rust binary with an embedded browser interface. The classic graph commands, domain packs and collaborative board remain available. Review the [evaluation protocol](benchmarks/grill_me_eval/v3/README.md) for the comparison with `/grill-me`. The public regression cases do not establish a winner.
+Prospector is a single local Rust binary with an embedded browser interface. The classic graph commands, domain packs and collaborative board remain available.
+
+## How does Prospector compare with `/grill-me`?
+
+Prospector’s clearest advantage was finding the best design under several interacting limits. For example, a polar lab had just **9 feasible designs out of 49,152** after a part was withdrawn. Prospector found the lightest one, the runner-up and the smallest useful increase to each budget.
+
+| Two-turn decisions | Prospector | `/grill-me` | Judge preferred Prospector in both orders |
+|---|---:|---:|---:|
+| 8 designs with competing budgets and incompatible parts | 40/40 | 10.5/40 | 8 of 8 |
+| 8 other problems including scheduling, spectroscopy and forecasting | 40/40 | 38/40 | 6 of 8 |
+
+Each decision had five technical checks. An AI judge scored anonymous answers twice with the order reversed. Scores average those two readings. Independent enumeration also checked all 16 initial and revised design results. Counting only unambiguous optimal design choices, Prospector got 16 of 16 and `/grill-me` got 8.
+
+We deliberately targeted weaknesses from earlier trials. Both workflows used the same model and local briefs in Pi. Prospector had its Rust decision tools. Neither workflow could use a shell, external calculator or subagents. The gap was much smaller on other tasks, including a [previous mixed trial](benchmarks/grill_me_eval/v6/README.md) that tied at 38/40. These tests don’t measure real interviews, long-term revisions or what a coding assistant could do with its own solver.
+
+[Try the prompts without spoilers](benchmarks/grill_me_eval/v7/questions.md) · [Inspect transcripts, scoring and limitations](benchmarks/grill_me_eval/v7/README.md)
+
+To reproduce the scores locally with Python 3.11 or later, run `python -B benchmarks/grill_me_eval/v7/verify.py` from the repository root.
 
 ## Repository Structure
 
