@@ -1159,6 +1159,26 @@ pub fn apply_limit(
 }
 
 impl Session {
+    /// Apply one decision step in place on a scratch session (used by atomic
+    /// `batch` to avoid O(N^2) full-session cloning).
+    pub fn project_in_place(
+        &mut self,
+        id: &str,
+        action: &str,
+        patch: &Patch,
+        intent: Intent,
+    ) -> Result<(), String> {
+        let revision = self.revision.checked_add(1).ok_or("Revision overflow.")?;
+        self.decisions
+            .apply(&mut self.graph, id, revision, action, patch, intent)?;
+        if let Some(first) = self.decisions.changes.first()
+            && let Some(root) = self.decisions.decision(&first.decision_id)
+        {
+            self.goal.clone_from(&root.objective);
+        }
+        Ok(())
+    }
+
     /// Pure projection. Callers publish the scratch session using the original
     /// revision as a compare-and-swap token, or simply drop it after preview.
     pub fn project(
@@ -1169,14 +1189,7 @@ impl Session {
         intent: Intent,
     ) -> Result<Self, String> {
         let mut next = self.clone();
-        let revision = self.revision.checked_add(1).ok_or("Revision overflow.")?;
-        next.decisions
-            .apply(&mut next.graph, id, revision, action, patch, intent)?;
-        if let Some(first) = next.decisions.changes.first()
-            && let Some(root) = next.decisions.decision(&first.decision_id)
-        {
-            next.goal.clone_from(&root.objective);
-        }
+        next.project_in_place(id, action, patch, intent)?;
         Ok(next)
     }
 }

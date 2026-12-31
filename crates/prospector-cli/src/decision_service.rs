@@ -318,6 +318,83 @@ fn impact_summary(
     })
 }
 
+/// Zero-clone O(N) impact summary computed directly from the append-only
+/// decision version stacks at `revision` (used inside native `batch`).
+fn impact_at_revision(history: &prospector_core::decisions::History, revision: u64) -> Value {
+    use prospector_core::decisions::Status;
+    let mut reopened = Vec::new();
+    let mut newly_reopened = Vec::new();
+    let mut affected_decisions = Vec::new();
+    let mut needs_review = Vec::new();
+    let mut refreshed_only = Vec::new();
+    let mut survived_commitments = Vec::new();
+    let mut unaffected_decisions = Vec::new();
+
+    for versions in history.decisions.values() {
+        let Some(cur) = versions.last() else {
+            continue;
+        };
+        if cur.archived {
+            continue;
+        }
+        if cur.revision == revision {
+            let prev = versions.len().checked_sub(2).and_then(|i| versions.get(i));
+            match prev {
+                None => {
+                    affected_decisions.push(cur.id.clone());
+                    if cur.status == Status::Committed {
+                        survived_commitments.push(cur.id.clone());
+                    }
+                }
+                Some(prev) => {
+                    let was_stale = prev.stale || prev.status == Status::NeedsReview;
+                    let now_stale = cur.stale || cur.status == Status::NeedsReview;
+                    affected_decisions.push(cur.id.clone());
+                    if now_stale {
+                        reopened.push(cur.id.clone());
+                        if !was_stale {
+                            newly_reopened.push(cur.id.clone());
+                        }
+                    } else {
+                        refreshed_only.push(cur.id.clone());
+                    }
+                    if prev.status == Status::Committed {
+                        if cur.status == Status::NeedsReview {
+                            needs_review.push(cur.id.clone());
+                        } else if cur.status == Status::Committed {
+                            survived_commitments.push(cur.id.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            unaffected_decisions.push(cur.id.clone());
+            if cur.status == Status::Committed {
+                survived_commitments.push(cur.id.clone());
+            }
+        }
+    }
+    let contradictions = history
+        .all_active_contradictions()
+        .into_iter()
+        .map(|(a, b)| json!([a, b]))
+        .collect::<Vec<_>>();
+    let survived_commitments_count = survived_commitments.len();
+    let unaffected_count = unaffected_decisions.len();
+    json!({
+        "reopened": reopened,
+        "newly_reopened": newly_reopened,
+        "affected_decisions": affected_decisions,
+        "needs_review": needs_review,
+        "refreshed_only": refreshed_only,
+        "survived_commitments": survived_commitments,
+        "unaffected_decisions": unaffected_decisions,
+        "survived_commitments_count": survived_commitments_count,
+        "unaffected_count": unaffected_count,
+        "active_contradictions": contradictions,
+    })
+}
+
 fn audit(state: &Session) -> Result<Value> {
     use prospector_core::decisions::Status;
     let h = &state.decisions;
@@ -1138,6 +1215,7 @@ fn execute_batch(
         }
         s
     };
+    let large_batch = req.operations.len() > 24;
     let base_rev = initial.revision;
     let ws_id = initial.decisions.workspace_id.clone();
     let mut working = initial;
@@ -1299,50 +1377,55 @@ fn execute_batch(
                         .take()
                         .ok_or_else(|| fail("Supply a patch.".into()))?,
                 };
+                let had_decisions = !working.decisions.decisions.is_empty();
                 let is_new = working.decisions.decision(&dec_id).is_none();
                 if is_new && patch.objective.is_none() && !op.text.trim().is_empty() {
                     patch.objective = Some(op.text.trim().chars().take(320).collect());
                 }
-                let before_history = working.decisions.clone();
-                let mut next = working
-                    .project(&dec_id, &op_action, &patch, op.intent)
+                working
+                    .project_in_place(&dec_id, &op_action, &patch, op.intent)
                     .map_err(|e| fail(e.into()))?;
-                if next.goal.is_empty()
-                    && let Some(d) = next.decisions.decision(&dec_id)
+                if working.goal.is_empty()
+                    && let Some(d) = working.decisions.decision(&dec_id)
                 {
-                    next.goal = d.objective.clone();
-                    if next.graph.vision_statement.is_empty() {
-                        next.graph.vision_statement = next.goal.clone();
+                    working.goal = d.objective.clone();
+                    if working.graph.vision_statement.is_empty() {
+                        working.graph.vision_statement = working.goal.clone();
                     }
                 }
-                research::invalidate(&mut next).map_err(&fail)?;
-                next.revision = working
+                research::invalidate(&mut working).map_err(&fail)?;
+                working.revision = working
                     .revision
                     .checked_add(1)
                     .ok_or_else(|| fail("Revision overflow.".into()))?;
-                let impact = (!before_history.decisions.is_empty())
-                    .then(|| impact_summary(&before_history, &next.decisions));
-                let focus_id = next.decisions.focus.clone();
-                let d = next
+                let impact = (had_decisions && !large_batch)
+                    .then(|| impact_at_revision(&working.decisions, working.revision));
+                let focus_id = working.decisions.focus.clone();
+                let d = working
                     .decisions
                     .decision(&focus_id)
                     .ok_or_else(|| fail("Missing decision.".into()))?;
-                let answer = next
-                    .decisions
-                    .answer(&focus_id, op.max_words.unwrap_or(220))
-                    .map_err(|e| fail(e.into()))?;
+                let answer = if large_batch {
+                    None
+                } else {
+                    Some(
+                        working
+                            .decisions
+                            .answer(&focus_id, op.max_words.unwrap_or(220))
+                            .map_err(|e| fail(e.into()))?,
+                    )
+                };
                 steps.push(json!({
                     "step": idx,
                     "action": op_action,
                     "decision_id": focus_id,
-                    "revision": next.revision,
+                    "revision": working.revision,
                     "status": d.status,
                     "stale": d.stale,
                     "results": d.results.iter().map(|r| json!({"id": r.id, "status": r.evaluation.status, "summary": r.evaluation.summary})).collect::<Vec<_>>(),
                     "impact": impact,
                     "answer": answer,
                 }));
-                working = next;
                 wrote = true;
             }
             _ => {
