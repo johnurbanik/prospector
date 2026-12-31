@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { autoModel, translate, checkTool, menuInput, optionsTool } from "./check.mjs";
+import { autoModel, translate, checkTool, decisionTool, menuInput, optionsTool } from "./check.mjs";
 
 test("rejects excess data and malformed inputs without executing expressions", () => {
   for (const s of ["2;3", "x + 4 = 5", "1==2==3", "1..1=2", "2e3=4", "3(1)=3",
@@ -125,4 +125,57 @@ test("lower-bound coverage constraints (>=) solve 9-column depot set-cover in on
     assert.deepEqual(details.translationAudit.lowerBoundedColumns, ["d1","d2","d3","d4","d5","d6","d7","d8"]);
     assert.equal(details.translationAudit.winnerHeadroom.d1.kind, "min");
     assert.equal(details.translationAudit.winnerHeadroom.d1.actual >= 2, true);
+  });
+
+test("prospect_decision manages linked workspaces, dated conflicts, impact and audit offline",
+  { skip: !process.env.PROSPECTOR_BIN }, async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const prev = process.env.PROSPECTOR_WORKSPACES;
+    process.env.PROSPECTOR_WORKSPACES = mkdtempSync(join(tmpdir(), "pi-decision-"));
+    try {
+      const created = await decisionTool.execute("d1", {
+        action: "decide",
+        response_format: "turn",
+        patch: {
+          objective: "Verify radiator margin",
+          recommendation: "Use baseline radiator",
+          facts: [
+            { id: "rad_spec", text: "Vendor spec", value: 180, unit: "W", quality: "exact", source: "Datasheet", quote: "180 W", as_of: "2026-01-15", conflicts_with: ["rad_bench"] },
+            { id: "rad_bench", text: "Bench test", value: 145, unit: "W", quality: "exact", source: "Bench 44", quote: "145 W", as_of: "2026-06-03", conflicts_with: ["rad_spec"] },
+            { id: "load", text: "Heat load", value: 160, unit: "W", quality: "hard_bound", source: "Thermal", quote: "160 W" },
+          ],
+          checks: [{ id: "rad_ok", label: "Radiator fits", rule: { kind: "compare", left: { fact: "load" }, op: "le", right: { fact: "rad_spec" } } }],
+          claims: [{ id: "margin", text: "Radiator covers load", facts: ["rad_spec"], checks: ["rad_ok"] }],
+        },
+      });
+      const ws = created.details.workspace_id;
+      assert.match(ws, /^[0-9a-f]{32}$/);
+      const audited = await decisionTool.execute("d2", { action: "audit", workspace_id: ws });
+      assert.equal(audited.details.counts.active_contradictions, 1);
+      const listed = await decisionTool.execute("d3", { action: "list" });
+      assert.equal(listed.details.workspaces.some(w => w.id === ws), true);
+      // Batch multi-decision creation + commitment + preview + auxiliary fact in one call.
+      const batched = await decisionTool.execute("d4", {
+        action: "batch",
+        operations: [
+          { action: "decide", decision_id: "power", patch: { objective: "Power bus", recommendation: "620 W bus", facts: [{ id: "sup", text: "Supply", value: 620, unit: "W", quality: "exact", source: "Spec", quote: "620 W" }, { id: "load", text: "Load", value: 600, unit: "W", quality: "exact", source: "Spec", quote: "600 W" }], checks: [{ id: "p_ok", label: "Power fits", rule: { kind: "compare", left: { fact: "load" }, op: "le", right: { fact: "sup" } } }] } },
+          { action: "decide", decision_id: "rf", patch: { objective: "RF link", recommendation: "Ka-band", depends_on: ["power"] } },
+          { action: "commit", decision_id: "power", patch: { commitment: "620 W bus" } },
+          { action: "preview", decision_id: "power", patch: { facts: [{ id: "sup", text: "Hypothetical 558 W", value: 558, unit: "W", kind: "supplied", quality: "exact", source: "Owner proposal", quote: "558 W" }] } },
+          { action: "correct", decision_id: "power", patch: { facts: [{ id: "hdr", text: "Telemetry header 16 B", value: 16, unit: "B", kind: "observed", quality: "exact", source: "Log", quote: "16 B", auxiliary: true }] } },
+        ],
+      });
+      assert.equal(batched.details.steps.length, 5);
+      assert.equal(batched.details.steps[3].results[0].status, "failed");
+      assert.deepEqual(batched.details.steps[4].impact.reopened, []);
+      assert.equal(batched.details.audit.counts.committed, 1);
+      assert.equal(batched.details.audit.counts.stale, 0);
+      assert.equal(batched.details.audit.facts.find(f => f.id === "sup").value, 620);
+      assert.equal(batched.details.audit.facts.find(f => f.id === "hdr").auxiliary, true);
+    } finally {
+      if (prev === undefined) delete process.env.PROSPECTOR_WORKSPACES;
+      else process.env.PROSPECTOR_WORKSPACES = prev;
+    }
   });

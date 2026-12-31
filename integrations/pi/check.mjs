@@ -1,6 +1,7 @@
 // Translate small arithmetic comparisons to the same read-only Rust kernel as MCP.
 // No shell, dynamic evaluation, file access or workspace input from the model.
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 const ops = { "<=": "le", "<": "lt", ">=": "ge", ">": "gt", "=": "eq", "==": "eq" };
 const binary = { "+": "add", "-": "sub", "*": "mul", "/": "div" };
@@ -208,75 +209,37 @@ function decodeOutcome(outcome, meta) {
 }
 
 const strings = { type: "array", items: { type: "string" } };
-// Ask the same verified minimizer what one resource must cost to strictly
-// beat the incumbent. Other caps, bans, base amounts and locks stay active.
-function strictImprovement(menu, winner) {
-  const j = menu.units.indexOf(menu.target);
-  const next = winner.totals[j] + (menu.maximize_within_limit ? 1 : -1);
-  if (next < 0 || next > menu.caps[j]) return null;
-  if (!menu.maximize_within_limit) {
-    return { ...menu, caps: menu.caps.map((c, i) => i === j ? next : c) };
-  }
-  // A minimum reward becomes a maximum shortfall from per-group maxima.
-  // Keep the original reward column so its upper limit still applies.
-  const peaks = menu.groups.map(group => Math.max(...Object.values(group).map(v => v[j])));
-  const ceiling = peaks.reduce((a, b) => a + b, menu.fixed[j]);
-  if (!Number.isSafeInteger(ceiling)) return undefined;
-  if (ceiling < next) return null;
-  let label = "shortfall";
-  while (menu.units.includes(label)) label += "1";
-  return { ...menu, maximize_within_limit: false,
-    units: [...menu.units, label], caps: [...menu.caps, ceiling - next], fixed: [...menu.fixed, 0],
-    groups: menu.groups.map((g, i) => Object.fromEntries(Object.entries(g).map(
-      ([id, values]) => [id, [...values, peaks[i] - values[j]]]))) };
-}
 
-async function sensitivity(menu, winner, meta, signal) {
-  if (!winner || winner.increase) return { skipped: "No feasible winner." };
-  const better = strictImprovement(menu, winner);
-  if (better === null) return { impossible: "No strict improvement within the objective bounds." };
-  if (!better) return { skipped: "Cannot represent a lower bound in the available columns or precision." };
-  const targets = menu.units.filter((u, i) => u !== menu.target && menu.caps[i] < Number.MAX_SAFE_INTEGER);
-  const flips = [];
-  for (const target of targets) {
-    if (signal?.aborted) throw Error("Cancelled");
-    try {
-      const { result } = await local("compare", {menu: {...better, target}}, signal);
-      const best = result.outcome.best;
-      if (!best) {
-        flips.push({ target, direction: meta.lowerBounds[menu.units.indexOf(target)] !== null ? "lower_bound_relaxation" : "cap_increase", firstBetter: null });
-        continue;
+function decodeSensitivity(sensitivity, meta) {
+  if (!sensitivity || !Array.isArray(sensitivity.flips)) return sensitivity;
+  return {
+    ...sensitivity,
+    flips: sensitivity.flips.map(entry => {
+      if (entry.unchecked || !Object.hasOwn(entry, "firstBetter")) return entry;
+      const j = meta.units.indexOf(entry.target);
+      const isLower = j !== -1 && meta.lowerBounds[j] !== null;
+      if (entry.firstBetter === null) {
+        return {
+          target: entry.target,
+          ...(isLower ? { direction: "lower_bound_relaxation" } : {}),
+          firstBetter: null,
+        };
       }
-      // A minimum relaxation can admit several designs. Rank them again by
-      // the original objective instead of returning an arbitrary threshold tie.
-      const j = menu.units.indexOf(target);
-      const caps = menu.caps.map((cap, i) => i === j ? best.at : cap);
-      const { result: ranked } = await local("compare", {menu: {...menu, caps}}, signal);
-      const plan = ranked.outcome.best;
-      const improves = plan && (menu.maximize_within_limit ? plan.at > winner.at : plan.at < winner.at);
-      if (!improves || plan.increase || plan.totals[j] !== best.at) {
-        flips.push({ target, unchecked: true });
-        continue;
-      }
-      const isLower = meta.lowerBounds[j] !== null;
-      const decoded = decodePlan({ ...best, options: plan.options, totals: plan.totals }, meta);
-      flips.push({
-        target,
-        ...(isLower ? { relaxedMinTo: meta.lowerBounds[j] - best.increase, decrease: best.increase } : {}),
+      const decoded = decodePlan(entry.firstBetter, meta);
+      return {
+        target: entry.target,
+        ...(isLower ? { relaxedMinTo: meta.lowerBounds[j] - decoded.increase, decrease: decoded.increase } : {}),
         firstBetter: decoded,
-        objectiveAtThreshold: plan.at,
-      });
-    } catch {
-      flips.push({ target, unchecked: true });
-    }
-  }
-  return { flips, omitted: Math.max(0, targets.length - flips.length) };
+        objectiveAtThreshold: entry.objectiveAtThreshold,
+      };
+    }),
+  };
 }
 
 export const optionsTool = {
   name: "prospect_options",
   label: "Verify all combinations",
-  description: 'Find the best, alternatives and minimum single-constraint relaxations for a strict improvement. One option per additive group. Supports upper caps (time=9 or time<=9), minimum coverage bounds (d1>=2), and uncapped columns (cost=*). Example {"columns":"cost=* time=9","target":"cost","rows":["chip A 4 6","chip B 7 3","bus X 2 4","bus Y 3 2"],"banned":["B X"]}. Lowest target wins unless maximize is true. Include explicit zero-cost skips if optional. Use common integer scales.',
+  description: 'Find the best, alternatives and minimum single-constraint relaxations for a strict improvement in one verified Rust pass. One option per additive group. Supports upper caps (time=9 or time<=9), minimum coverage bounds (d1>=2), and uncapped columns (cost=*). Example {"columns":"cost=* time=9","target":"cost","rows":["chip A 4 6","chip B 7 3","bus X 2 4","bus Y 3 2"],"banned":["B X"]}. Lowest target wins unless maximize is true. Include explicit zero-cost skips if optional. Use common integer scales.',
   parameters: { type: "object", additionalProperties: false, required: ["columns","target","rows"],
     properties: {
       columns: {type:"string", description:"Column names and inclusive bounds, separated by spaces. Use name=cap (<=), name>=min (>=), or name=* for uncapped."},
@@ -289,34 +252,18 @@ export const optionsTool = {
     } },
   async execute(_id, fields, signal) {
     const { menu, meta } = parseMenuWithMeta(fields);
-    const { result } = await local("compare", {menu}, signal);
-    const rawWinner = result.outcome.best;
-    const rivals = [];
-    // Excluding each winning choice in turn covers every distinct alternative.
-    // Keep the number of extra Rust calls bounded and disclose partial coverage.
-    const changes = rawWinner?.options.filter(id => !menu.locked.includes(id) &&
-      menu.groups.some(group => Object.hasOwn(group, id) && Object.keys(group).length > 1)) || [];
-    for (const id of changes) {
-      if (signal?.aborted) throw Error("Cancelled");
-      const reduced = { ...menu, groups: menu.groups.map(g =>
-        Object.fromEntries(Object.entries(g).filter(([name]) => name !== id))),
-        banned: menu.banned.filter(pair => !pair.includes(id)) };
-      try {
-        const { result: other } = await local("compare", {menu: reduced}, signal);
-        rivals.push({ excluded: id, outcome: decodeOutcome(other.outcome, meta) });
-      } catch {
-        rivals.push({ excluded: id, unchecked: true });
-      }
-    }
-    // Give the reader a short bound they can check even without the solver.
-    const index = menu.units.indexOf(menu.target);
-    const extreme = menu.maximize_within_limit ? Math.max : Math.min;
-    const independent = menu.groups.map(group => extreme(...Object.values(group).map(v => v[index])));
-    const objectiveBound = { base: menu.fixed[index], independent, direction: menu.maximize_within_limit ? "upper" : "lower" };
+    const { result } = await local("compare", { menu, analyze: true }, signal);
+    const decodedOutcome = decodeOutcome(result.outcome, meta);
+    const decodedWinner = decodedOutcome?.best;
+    const rivals = (result.rivals || []).map(r =>
+      r.unchecked ? { excluded: r.excluded, unchecked: true } : { excluded: r.excluded, outcome: decodeOutcome(r.outcome, meta) }
+    );
     const decodedResult = {
       ...result,
       caps: meta.rawCaps,
-      outcome: decodeOutcome(result.outcome, meta),
+      outcome: decodedOutcome,
+      rivals,
+      sensitivity: decodeSensitivity(result.sensitivity, meta),
       ...(result.range ? {
         range: {
           least: decodePlan(result.range.least, meta),
@@ -325,7 +272,6 @@ export const optionsTool = {
         }
       } : {}),
     };
-    const decodedWinner = decodedResult.outcome.best;
     // Pre-solve & post-solve translation audit + incumbent tightening headroom per constraint.
     const winnerHeadroom = decodedWinner && !decodedWinner.increase ? Object.fromEntries(
       meta.units.flatMap((u, c) => {
@@ -350,23 +296,138 @@ export const optionsTool = {
       lowerBoundedColumns: meta.units.filter((_, c) => meta.lowerBounds[c] !== null),
       winnerHeadroom,
     };
-    const details = {
-      ...decodedResult,
-      rivals,
-      objectiveBound,
-      translationAudit,
-      omittedExclusions: 0,
-      sensitivity: await sensitivity(menu, rawWinner, meta, signal),
-    };
-    const scope = "Only listed inputs. Verify translationAudit (groups, options, caps, lowerBoundedColumns, bans, locks) against the brief before relying on the answer. winnerHeadroom gives exact slack to every binding constraint (zero slack means any tightening breaks the winner). If no exclusions are omitted or unchecked, every alternative misses at least one winning option, so the best feasible exclusion is the fallback. Each sensitivity flip relaxes only its named bound, then reoptimizes the original objective there. A null firstBetter means that bound alone cannot admit a strictly better plan.";
+    const details = { ...decodedResult, translationAudit };
+    const scope = "Only listed inputs. Verify translationAudit (groups, options, caps, lowerBoundedColumns, bans, locks) against the brief before relying on the answer. winnerHeadroom gives exact slack to every binding constraint (zero slack means any tightening breaks the winner). Every alternative misses at least one winning option, so the best feasible exclusion is the fallback. Each sensitivity flip relaxes only its named bound, then reoptimizes the original objective there. A null firstBetter means that bound alone cannot admit a strictly better plan.";
     return { content: [{ type: "text", text: JSON.stringify({scope,...details}) }], details };
   }
+};
+
+const WRITE_ACTIONS = new Set([
+  "decide", "correct", "withdraw", "commit", "adopt", "undo", "prioritize",
+  "import", "policy", "experiment", "approve", "cancel", "settings", "bulk", "create",
+]);
+
+const DECISION_ACTIONS = [
+  "batch", "decide", "correct", "withdraw", "commit", "preview", "adopt", "undo", "prioritize",
+  "get", "list", "audit", "investigate", "inspect", "compile", "import",
+  "policy", "experiment", "approve", "cancel", "settings", "model", "compare", "create", "bulk",
+];
+
+export const decisionTool = {
+  name: "prospect_decision",
+  label: "Manage Prospector workspace",
+  description: "Persistent local decision engine for multi-decision dependency graphs, dated provenance & contradiction tracking (as_of, supersedes, conflicts_with, auxiliary), selective invalidation (impact), hypothetical previews (preview/adopt), undo (restores prior values and committed statuses when retracting an erroneous recent update), approval-gated experiments, cold-restart recovery (list + audit returns all decisions, facts, dates, contradictions, and checks in 2 calls), and portable handoffs (compile/import). Use action='batch' with an operations array to run multiple linked decide/commit/preview/correct/undo steps in ONE call with automatic workspace_id & revision threading and a final audit summary.",
+  parameters: {
+    type: "object",
+    additionalProperties: true,
+    required: ["action"],
+    properties: {
+      action: { type: "string", enum: DECISION_ACTIONS, description: "Decision engine action to run (use 'batch' for multi-step setup or updates in one call)." },
+      operations: {
+        type: "array",
+        description: "For action='batch': ordered list of decision actions ({action, decision_id?, patch?, ...}). Threads workspace_id and revision automatically and returns per-step results plus final audit.",
+        items: { type: "object", additionalProperties: true },
+      },
+      workspace_id: { type: "string", description: "Workspace ID from an earlier receipt or list." },
+      decision_id: { type: "string", description: "Target decision ID within the workspace (default: focus or main)." },
+      revision: { type: "integer", description: "Latest workspace revision for compare-and-swap writes." },
+      operation_id: { type: "string", description: "Unique idempotency key for writes (auto-generated if omitted)." },
+      response_format: { type: "string", enum: ["turn", "full"], description: "Use 'turn' for compact fast write responses." },
+      patch: { type: "object", description: "Structured decision patch (objective, recommendation, facts, checks, claims, advice_claims, depends_on, contingencies, owners, commitment, withdraw, priority, menu, next_test)." },
+      preview: { type: "object", description: "Unchanged preview payload returned by preview for adopt." },
+      target: { type: "string", enum: ["short", "explanation", "agent", "portable"], description: "Compile output format." },
+      files: { type: "array", items: { type: "string" }, description: "Relative file paths for investigate." },
+      payload: { type: "object", description: "Optional extra fields merged with top-level arguments." },
+    },
+  },
+  async execute(_id, fields, signal) {
+    const { action, payload, operations, ...rest } = fields || {};
+    if (!DECISION_ACTIONS.includes(action)) {
+      throw Error("Unsupported prospect_decision action: " + String(action));
+    }
+    const baseBody = { ...(payload && typeof payload === "object" ? payload : {}), ...rest };
+    if (action === "batch") {
+      const ops = Array.isArray(operations) ? operations : Array.isArray(baseBody.operations) ? baseBody.operations : null;
+      if (!ops || !ops.length) {
+        throw Error("Batch requires a non-empty operations array.");
+      }
+      let wsId = baseBody.workspace_id;
+      let rev = baseBody.revision;
+      if (wsId && rev == null) {
+        const current = await local("audit", { workspace_id: wsId }, signal);
+        rev = current.revision;
+      }
+      const steps = [];
+      for (let i = 0; i < ops.length; i++) {
+        const raw = ops[i];
+        if (!raw || typeof raw !== "object" || typeof raw.action !== "string" || raw.action === "batch") {
+          throw Error(`Batch step ${i} must be an object with a valid non-batch action.`);
+        }
+        if (!DECISION_ACTIONS.includes(raw.action)) {
+          throw Error(`Batch step ${i} has unsupported action: ${raw.action}`);
+        }
+        const { action: opAction, payload: opPayload, ...opRest } = raw;
+        const opBody = { ...(opPayload && typeof opPayload === "object" ? opPayload : {}), ...opRest };
+        if (opAction === "compare" && typeof opBody.text === "string") {
+          throw Error(`Batch step ${i}: compare needs a structured rule and facts, or a menu.`);
+        }
+        if (wsId && !opBody.workspace_id && opAction !== "list" && opAction !== "model" && opAction !== "compare" && opAction !== "import") {
+          opBody.workspace_id = wsId;
+        }
+        if (rev != null && opBody.revision == null && (WRITE_ACTIONS.has(opAction) || opAction === "preview")) {
+          if (opBody.workspace_id) opBody.revision = rev;
+        }
+        if (WRITE_ACTIONS.has(opAction) && !opBody.operation_id) {
+          opBody.operation_id = randomUUID();
+        }
+        if (WRITE_ACTIONS.has(opAction) && !opBody.response_format) {
+          opBody.response_format = "turn";
+        }
+        let data;
+        try {
+          data = await local(opAction, opBody, signal);
+        } catch (err) {
+          throw Error(`Batch failed at step ${i} (${opAction}${opBody.decision_id ? " " + opBody.decision_id : ""}): ${err.message}. Prior completed state: workspace_id=${wsId || "none"}, revision=${rev ?? 0}.`);
+        }
+        if (data.workspace_id && opAction !== "preview") {
+          wsId = data.workspace_id;
+        }
+        if (typeof data.revision === "number" && opAction !== "preview") {
+          rev = data.revision;
+        }
+        steps.push({
+          step: i,
+          action: opAction,
+          decision_id: opBody.decision_id || data.focus,
+          revision: data.revision,
+          status: data.decision?.status,
+          stale: data.decision?.stale,
+          results: data.decision?.results?.map(r => ({ id: r.id, status: r.status, summary: r.summary })),
+          ...(data.impact ? { impact: data.impact } : {}),
+          ...(opAction === "preview" && data.preview ? { preview: data.preview } : {}),
+          ...(data.answer ? { answer: data.answer } : {}),
+        });
+      }
+      const audit = wsId ? await local("audit", { workspace_id: wsId }, signal) : null;
+      const out = { workspace_id: wsId, revision: rev, steps, ...(audit ? { audit } : {}) };
+      return { content: [{ type: "text", text: JSON.stringify(out) }], details: out };
+    }
+    const body = baseBody;
+    if (action === "compare" && typeof body.text === "string") {
+      throw Error("Compare needs a structured rule and facts, or a menu. Use prospect_check for numeric inequalities or model with text only.");
+    }
+    if (WRITE_ACTIONS.has(action) && !body.operation_id) {
+      body.operation_id = randomUUID();
+    }
+    const data = await local(action, body, signal);
+    return { content: [{ type: "text", text: JSON.stringify(data) }], details: data };
+  },
 };
 
 export const checkTool = {
   name: "prospect_check",
   label: "Check arithmetic",
-  description: "Check numeric comparisons locally, including alternative cases, negative numbers, labels and boundaries. " + syntax,
+  description: "Check numeric comparisons locally in one verified Rust pass, including alternative cases, negative numbers, labels and boundaries. " + syntax,
   parameters: { type: "object", additionalProperties: false,
     properties: { lines: { type: "string", description: "Numeric comparisons separated by newlines or semicolons. Optional 'label:' prefix. Operators + - * / ( ) <= >= < > = and unary minus." } },
     required: ["lines"] },
@@ -374,15 +435,29 @@ export const checkTool = {
     if (typeof lines !== "string") throw Error(syntax);
     const rows = lines.split(/[\n;]/).map(s => s.trim()).filter(Boolean);
     if (!rows.length) throw Error("Supply at least one comparison.");
-    const results = [];
-    for (const line of rows) {
-      if (signal?.aborted) throw Error("Cancelled");
+    const results = new Array(rows.length);
+    const batch = [];
+    const batchMap = [];
+    for (let idx = 0; idx < rows.length; idx++) {
+      const line = rows[idx];
       try {
         const { rule, facts, label } = translate(line);
-        const { result } = await local("compare", { rule, facts }, signal);
-        results.push({ ...(label ? { label } : {}), line, status: result.status, summary: result.summary, ...result.detail });
+        batch.push({ rule, facts });
+        batchMap.push({ idx, line, label });
       } catch (error) {
-        results.push({ line, status: "unchecked", repair: error.message });
+        results[idx] = { line, status: "unchecked", repair: error.message };
+      }
+    }
+    if (batch.length) {
+      const { results: evals } = await local("compare", { batch }, signal);
+      for (let k = 0; k < batchMap.length; k++) {
+        const { idx, line, label } = batchMap[k];
+        const res = evals[k];
+        if (!res || res.error) {
+          results[idx] = { ...(label ? { label } : {}), line, status: "unchecked", repair: res?.error || "Check failed" };
+        } else {
+          results[idx] = { ...(label ? { label } : {}), line, status: res.status, summary: res.summary, ...res.detail };
+        }
       }
     }
     const scope = "Arithmetic for proposed numbers only. Verify units, sources, rounding and omitted cases separately. Repair unchecked lines once.";

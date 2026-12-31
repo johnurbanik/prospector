@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { autoModel, checkTool, optionsTool } from "./check.mjs";
+import { autoModel, checkTool, decisionTool, optionsTool } from "./check.mjs";
 import { route, guidance, citeRead } from "./routing.mjs";
 
 const journal = "prospector.capture.v1";
@@ -144,6 +144,7 @@ function open(pi, ctx, save) {
 export function install(pi, save = decide) {
   pi.registerTool?.(checkTool);
   pi.registerTool?.(optionsTool);
+  pi.registerTool?.(decisionTool);
   let chat, active = false, previous = [], plan;
   pi.on("session_start", (_, ctx) => { chat = open(pi, ctx, save); });
   pi.on("before_agent_start", event => {
@@ -162,7 +163,7 @@ export function install(pi, save = decide) {
     return { systemPrompt };
   });
   pi.on("tool_call", event => {
-    if (active && event.toolName === "mcp__prospector__prospect_decision" &&
+    if (active && (event.toolName === "mcp__prospector__prospect_decision" || event.toolName === "prospect_decision") &&
         event.input.action === "compare" && typeof event.input.text === "string") {
       return { block: true, reason: "Compare needs a structured rule and facts, or a menu. Use prospect_check if available for numeric inequalities. For a complete capacity sentence use model with text only." };
     }
