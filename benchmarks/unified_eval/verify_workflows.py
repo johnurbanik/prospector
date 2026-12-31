@@ -166,6 +166,7 @@ def main() -> int:
             "inspectSets": [["R0_on", "R1_on", "R2_off"], ["R0_on", "R1_off", "R2_on"]],
         })
         assert opt["winnerMargins"]["cost"]["total"] == 22
+        assert opt["dualCertificate"]["lpBound"] is not None
         assert opt["inspectedSets"][0]["feasible"] is True
         assert opt["inspectedSets"][1]["feasible"] is False
         assert opt["inspectedSets"][1]["margins"]["z2"]["slack"] == -1
@@ -177,6 +178,7 @@ def main() -> int:
         })
         assert inf_opt["funnel"]["feasible"] == 0
         assert inf_opt["infeasibleDiagnosis"]["minJointRelaxation"] is not None
+        assert abs(inf_opt["dualCertificate"]["farkasL1LowerBound"] - (7.0 / 12.0)) < 1e-3, inf_opt["dualCertificate"]
 
         # 1c. prospect_models: rival model discrimination + stopping certificate
         md = mcp.call_tool("prospect_models", {
@@ -196,7 +198,7 @@ def main() -> int:
         assert md["recommended_experiment"] == "E1"
         assert md["stopping_rule"]["settled"] is False
 
-        # 1d. prospect_schedule: STNU Dynamic Controllability + squeezed contingency
+        # 1d. prospect_schedule: STNU Dynamic Controllability + squeezed contingency + conflict_certificate
         stnu_ok = mcp.call_tool("prospect_schedule", {
             "links": [
                 {"id": "fab", "source_event": "order", "target_event": "arrive", "lower": 10.0, "upper": 24.0, "kind": "contingent"},
@@ -212,10 +214,74 @@ def main() -> int:
         })
         assert stnu_bad["dynamically_controllable"] is False
         assert len(stnu_bad["squeezed_contingencies"]) == 1
+        assert stnu_bad["conflict_certificate"]["total_weight"] < 0.0
 
-        # 1e. prospect_check: lines + tail_bounds
+        # 1e. prospect_check: lines + tail_bounds + dsm dual_certificate + dynamics + outranking
         chk_lines = mcp.call_tool("prospect_check", {"lines": "ok: 148 - (92 + 40) >= 15; tight: 148 - (92 + 45) >= 15"})
         assert [r["status"] for r in chk_lines["results"]] == ["met", "failed"]
+        chk_dsm = mcp.call_tool("prospect_check", {
+            "dsm": {
+                "nodes": ["a", "b", "c"],
+                "edges": [
+                    {"from": "a", "to": "b", "weight": 4.0, "label": "e_ab"},
+                    {"from": "b", "to": "c", "weight": 3.0, "label": "e_bc"},
+                    {"from": "c", "to": "a", "weight": 1.5, "label": "e_ca"},
+                ],
+            }
+        })
+        assert chk_dsm["tear_sets"][0]["dual_certificate"]["tight"] is True
+        assert abs(chk_dsm["tear_sets"][0]["dual_certificate"]["lower_bound"] - 1.5) < 1e-4
+
+        chk_dyn = mcp.call_tool("prospect_check", {
+            "dynamics": {
+                "resources": [
+                    {"id": "vp", "initial": 0.0, "min": 0.0},
+                    {"id": "ore", "initial": 4.0, "min": 0.0},
+                    {"id": "ingot", "initial": 0.0, "min": 0.0},
+                ],
+                "actions": [
+                    {"id": "smelt", "requires_min": {"ore": 2.0}, "delta": {"ore": -2.0, "ingot": 3.0}},
+                    {"id": "salvage", "requires_min": {"ingot": 2.0}, "delta": {"ingot": -2.0, "ore": 3.0, "vp": 4.0}},
+                ],
+                "objective_resource": "vp",
+                "horizon": 6,
+            }
+        })
+        assert chk_dyn["feasible"] is True
+        assert chk_dyn["exploit_loop_certificate"]["objective_gain_per_step"] > 1.5
+
+        chk_out = mcp.call_tool("prospect_check", {
+            "outranking": {
+                "criteria": [
+                    {"id": "food", "ordinal_rank": 1, "higher_is_better": True, "indifference_q": 0.5, "preference_p": 1.5, "veto_v": 4.0},
+                    {"id": "switches", "ordinal_rank": 2, "higher_is_better": False, "indifference_q": 0.0, "preference_p": 1.0, "veto_v": 3.0},
+                ],
+                "alternatives": {
+                    "kyoto_base": {"food": 9.0, "switches": 1.0},
+                    "bus_tour": {"food": 6.5, "switches": 5.0},
+                },
+            }
+        })
+        assert chk_out["pareto_kernel"] == ["kyoto_base"]
+
+        doms = mcp.call_tool("prospect_domains", {})
+        dom_ids = {d["id"] for d in doms["domains"]}
+        assert {"travel-planning", "game-mechanics", "habit-coaching"}.issubset(dom_ids), dom_ids
+
+        # Zero-subprocess host-facts elicitation session
+        host_sess = mcp.call_tool("prospect_session_init", {
+            "goal": "Plan a 7-day anniversary vacation in autumn",
+            "domain_id": "travel-planning",
+            "facts": {
+                "dimensions": ["base_and_pacing_topology :: Single Kyoto Hub | Kyoto+Kanazawa Split | 5-City Rail Sprint"],
+                "caps_or_borders": ["hotel_switches <= 2 switches HARD"],
+                "unspoken_warrants": ["Evening rain won't ruin street-food plans ; spike: pair outdoor markets with covered shotengai arcades"],
+            },
+        })
+        assert host_sess["session_id"].startswith("sess-")
+        assert len(host_sess["crux_checklist"]) >= 3
+        host_fin = mcp.call_tool("prospect_session_finalize", {"session_id": host_sess["session_id"], "format": "itinerary"})
+        assert "Travel Itinerary & Contingency Playbook" in host_fin["output"]
         chk_tail = mcp.call_tool("prospect_check", {
             "tail_bounds": {
                 "stages": [
