@@ -27,11 +27,13 @@ Reproducible end-to-end longitudinal benchmark exercising the compiled `prospect
 | Cold-restart exact recovery & provenance | yes | **yes** |
 | Workspace `audit` / explicit research stopping rule | **no / no** | **yes / yes** |
 | Median op latency / p95 op latency | 74.4 ms / 302.0 ms | **28.2 ms / 55.0 ms** |
-| Cold-restart portable roundtrip | 766.2 ms | **141.6 ms** |
+| Phase 1 build (`100` decisions / `300` deps / `41` commits) | ~14,000 ms (serial) | **5,483 ms** (serial) / **1,676.8 ms** (single atomic `batch`, 3.3x faster) |
+| Cold-restart portable roundtrip | 766.2 ms | **141.6–243.5 ms** (`cold_get`: **24.0 ms**) |
 
 ## Reproduce
 
 ```sh
 python -B benchmarks/longitudinal/lunar_observatory.py path/to/prospector --scale small --assert-pass
 python -B benchmarks/longitudinal/lunar_observatory.py path/to/prospector --scale full --assert-pass
+python -B benchmarks/longitudinal/lunar_observatory.py path/to/prospector --scale full --batch --assert-pass
 ```

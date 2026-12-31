@@ -357,7 +357,13 @@ def snapshot_decisions(view: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {d["id"]: d for d in view["decisions"]}
 
 
-def run_benchmark(binary: str, scale: str, *, use_turn_format: bool = True) -> dict[str, Any]:
+def run_benchmark(
+    binary: str,
+    scale: str,
+    *,
+    use_turn_format: bool = True,
+    use_batch: bool = False,
+) -> dict[str, Any]:
     graph = build_planted_graph(scale)
     tmp = Path(tempfile.mkdtemp(prefix=f"prospector-lunar-{scale}-"))
     ws_dir_1 = tmp / "ws_primary"
@@ -381,6 +387,7 @@ def run_benchmark(binary: str, scale: str, *, use_turn_format: bool = True) -> d
         radiator_root = graph["radiator_root"]
 
         shared_defined: set[str] = set()
+        batch_ops: list[dict[str, Any]] = []
 
         for node in graph["nodes"]:
             did = node["id"]
@@ -601,32 +608,52 @@ def run_benchmark(binary: str, scale: str, *, use_turn_format: bool = True) -> d
                 patch["claims"] = claims
                 patch["advice_claims"] = advice_claims
 
-            req: dict[str, Any] = {
-                "operation_id": client.next_op(f"create-{did}"),
-                "decision_id": did,
-                "response_format": resp_fmt,
-                "patch": patch,
-            }
-            if ws_id is not None:
-                req["workspace_id"] = ws_id
-                req["revision"] = rev
-            _, res, _ = client.call("decide", req)
+            if use_batch:
+                batch_ops.append({"action": "decide", "decision_id": did, "patch": patch})
+                if node["committed"]:
+                    batch_ops.append({
+                        "action": "commit",
+                        "decision_id": did,
+                        "patch": {"commitment": f"Approved baseline {did}"},
+                    })
+            else:
+                req: dict[str, Any] = {
+                    "operation_id": client.next_op(f"create-{did}"),
+                    "decision_id": did,
+                    "response_format": resp_fmt,
+                    "patch": patch,
+                }
+                if ws_id is not None:
+                    req["workspace_id"] = ws_id
+                    req["revision"] = rev
+                _, res, _ = client.call("decide", req)
+                ws_id = res["workspace_id"]
+                rev = res["revision"]
+
+                if node["committed"]:
+                    _, res, _ = client.call(
+                        "commit",
+                        {
+                            "workspace_id": ws_id,
+                            "revision": rev,
+                            "decision_id": did,
+                            "operation_id": client.next_op(f"commit-{did}"),
+                            "response_format": resp_fmt,
+                            "patch": {"commitment": f"Approved baseline {did}"},
+                        },
+                    )
+                    rev = res["revision"]
+
+        if use_batch:
+            _, res, _ = client.call(
+                "batch",
+                {
+                    "operation_id": client.next_op("batch-build"),
+                    "operations": batch_ops,
+                },
+            )
             ws_id = res["workspace_id"]
             rev = res["revision"]
-
-            if node["committed"]:
-                _, res, _ = client.call(
-                    "commit",
-                    {
-                        "workspace_id": ws_id,
-                        "revision": rev,
-                        "decision_id": did,
-                        "operation_id": client.next_op(f"commit-{did}"),
-                        "response_format": resp_fmt,
-                        "patch": {"commitment": f"Approved baseline {did}"},
-                    },
-                )
-                rev = res["revision"]
 
         build_ms = (time.perf_counter() - t_build_start) * 1000.0
 
@@ -1144,12 +1171,17 @@ def main() -> None:
     )
     parser.add_argument("--out", type=Path, help="Optional JSON output path")
     parser.add_argument(
+        "--batch",
+        action="store_true",
+        help="Build Phase 1 via a single atomic native `prospector decision batch` call",
+    )
+    parser.add_argument(
         "--assert-pass",
         action="store_true",
         help="Exit nonzero if any longitudinal invariant fails",
     )
     args = parser.parse_args()
-    report = run_benchmark(args.binary, args.scale)
+    report = run_benchmark(args.binary, args.scale, use_batch=args.batch)
     text = json.dumps(report, indent=2)
     print(text)
     if args.out:
