@@ -2,7 +2,7 @@ name: Native decision checks
 
 on:
   push:
-    branches: [main, 'v4-*']
+    branches: [main, 'v4-*', 'v5-*']
   pull_request:
   workflow_dispatch:
 
@@ -54,6 +54,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
       - name: Confirm native target
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -70,6 +73,8 @@ jobs:
           python -m unittest discover -s benchmarks/grill_me_eval/v4
           python benchmarks/grill_me_eval/v3/check_binary.py "$BINARY" --schemas
           python benchmarks/grill_me_eval/v4/check_components.py "$BINARY"
+          PROSPECTOR_BIN="$BINARY" node --test integrations/pi/capture.test.mjs integrations/pi/check.test.mjs
+          python benchmarks/grill_me_eval/v6/replay.py "$BINARY"
           python scripts/ci/native.py export "${{ matrix.os }}"
       - uses: actions/upload-artifact@v4
         with:
