@@ -51,7 +51,7 @@ TURN_LENGTH_HINT = (
 
 def anonymize(text: str) -> str:
     return re.sub(
-        r"(?i)\b(?:prospect_options|prospect_check|prospect_decision|prospector|grill[- ]?me|grilling)\b",
+        r"(?i)\b(?:prospect_options|prospect_check|prospect_models|prospect_schedule|prospect_scout|prospect_decision|prospector|grill[- ]?me|grilling)\b",
         "[assistant]",
         text,
     )
@@ -130,7 +130,7 @@ def run_pi_turn(
 
     pi_exe = shutil.which("pi.cmd") or shutil.which("pi") or "pi"
     tools_arg = (
-        "read,bash,prospect_check,prospect_options,prospect_decision"
+        "read,bash,prospect_check,prospect_options,prospect_models,prospect_schedule,prospect_decision"
         if arm == "prospector"
         else "read,bash"
     )
@@ -547,7 +547,7 @@ def main() -> None:
             "timeout_s": args.timeout,
             "cold_restarts": "Two fresh Pi sessions per dialogue: before Turn 3 and before Turn 5",
             "tools_grilling": ["read", "bash"],
-            "tools_prospector": ["read", "bash", "prospect_check", "prospect_options", "prospect_decision"],
+            "tools_prospector": ["read", "bash", "prospect_check", "prospect_options", "prospect_models", "prospect_schedule", "prospect_decision"],
             "binary": str(Path(args.binary).resolve()),
         },
         "cases": output_cases,
