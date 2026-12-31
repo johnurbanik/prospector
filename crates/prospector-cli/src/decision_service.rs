@@ -122,6 +122,7 @@ struct Request {
     schedules: Option<Vec<prospector_core::solvers::stnu::StnuCandidate>>,
     scout: Option<Value>,
     soka_align: Option<Value>,
+    dsm: Option<prospector_core::solvers::dsm::Dsm>,
 }
 
 pub(crate) fn command(args: &[String]) -> ExitCode {
@@ -802,7 +803,8 @@ fn validate_action(req: &Request) -> Result<()> {
             || req.schedule.is_some()
             || req.schedules.is_some()
             || req.scout.is_some()
-            || req.soka_align.is_some())
+            || req.soka_align.is_some()
+            || req.dsm.is_some())
             && op != "compare")
         || (req.graph.is_some() && !matches!(op, "create" | "decide" | "compare"))
         || (req.target.is_some() && op != "compile")
@@ -907,6 +909,7 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
         || req.schedules.is_some()
         || req.scout.is_some()
         || req.soka_align.is_some()
+        || req.dsm.is_some()
         || req.joint.is_some()
         || req.rule.is_some()
         || !req.owners.is_empty()
@@ -1677,6 +1680,10 @@ fn compare(mut req: Request) -> Result<Value> {
     }
     if let Some(scout_args) = req.scout.take() {
         let out = crate::mcp::run_scout_search(&scout_args)?;
+        return Ok(json!({ "result": out }));
+    }
+    if let Some(dsm) = req.dsm.take() {
+        let out = dsm.analyze();
         return Ok(json!({ "result": out }));
     }
     if let Some(soka_args) = req.soka_align.take() {

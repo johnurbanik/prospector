@@ -321,11 +321,31 @@ impl McpServer {
                 Err(e) => return Ok(tool_result(e.0, true)),
             }
         }
+        if let Some(dsm_val) = args.get("dsm") {
+            let dsm: prospector_core::solvers::dsm::Dsm = serde_json::from_value(dsm_val.clone())
+                .map_err(|e| (-32602, format!("invalid dsm: {e}")))?;
+            let out = dsm.analyze();
+            return Self::tool_ok(serde_json::to_value(out).map_err(|e| (-32603, e.to_string()))?);
+        }
         let graph = match graph_arg(args) {
             Ok(g) => g,
             Err(e) => return Err((-32602, e)),
         };
-        let diagnostics = WorkspaceSolver::new().analyze(&graph);
+        let mut solver_opts = prospector_core::workspace_solver::WorkspaceSolverOptions {
+            max_relaxation_size: 6,
+            max_alternative_relaxations: 8,
+            max_conflicts: 8,
+        };
+        if let Some(n) = args.get("max_relaxation_size").and_then(Value::as_u64) {
+            solver_opts.max_relaxation_size = (n as usize).clamp(1, 16);
+        }
+        if let Some(n) = args.get("max_alternative_relaxations").and_then(Value::as_u64) {
+            solver_opts.max_alternative_relaxations = (n as usize).clamp(1, 32);
+        }
+        if let Some(n) = args.get("max_conflicts").and_then(Value::as_u64) {
+            solver_opts.max_conflicts = (n as usize).clamp(1, 32);
+        }
+        let diagnostics = WorkspaceSolver::with_options(solver_opts).analyze(&graph);
         let mut value = serde_json::to_value(&diagnostics).map_err(|e| (-32603, e.to_string()))?;
         if let Value::Object(map) = &mut value {
             map.insert("graph".to_string(), serde_json::to_value(&graph).unwrap_or(Value::Null));
@@ -608,21 +628,125 @@ fn parse_bundle_size_arg(args: &Value) -> Result<Option<usize>, (i64, String)> {
     }
 }
 
+fn normalize_graph_shorthand(mut v: Value) -> Value {
+    if let Value::Object(ref mut map) = v {
+        if !map.contains_key("id") {
+            map.insert("id".into(), json!("check-graph"));
+        }
+        if !map.contains_key("title") {
+            map.insert("title".into(), json!("Check Graph"));
+        }
+        if !map.contains_key("morphology") {
+            map.insert("morphology".into(), Value::Null);
+        }
+        if let Some(Value::Object(morph)) = map.get_mut("morphology") {
+            if !morph.contains_key("id") {
+                morph.insert("id".into(), json!("morph-1"));
+            }
+            if !morph.contains_key("name") {
+                morph.insert("name".into(), json!("Morphology"));
+            }
+        }
+        if let Some(Value::Array(top_args)) = map.remove("arguments") {
+            let mut normalized_args = Vec::with_capacity(top_args.len());
+            for mut a in top_args {
+                if let Value::Object(ref mut amap) = a {
+                    let fallback_claim = amap
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("claim")
+                        .to_string();
+                    if !amap.contains_key("claim") {
+                        amap.insert("claim".into(), json!(fallback_claim));
+                    }
+                    if let Some(Value::Array(atks)) = amap.remove("attacks") {
+                        let entry = amap
+                            .entry("rebutters")
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Value::Array(rebs) = entry {
+                            rebs.extend(atks);
+                        }
+                    }
+                }
+                normalized_args.push(a);
+            }
+            let modules = map
+                .entry("modules")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Value::Array(marr) = modules {
+                marr.push(json!({
+                    "id": "__arguments__",
+                    "name": "Arguments",
+                    "purpose": "Top-level argumentation framework",
+                    "arguments": normalized_args,
+                }));
+            }
+        }
+        if let Some(Value::Array(marr)) = map.get_mut("modules") {
+            for m in marr.iter_mut() {
+                if let Value::Object(mmap) = m {
+                    let mid = mmap
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("module")
+                        .to_string();
+                    if !mmap.contains_key("name") {
+                        mmap.insert("name".into(), json!(mid));
+                    }
+                    if !mmap.contains_key("purpose") {
+                        mmap.insert("purpose".into(), json!("Module"));
+                    }
+                    if let Some(Value::Array(aarr)) = mmap.get_mut("arguments") {
+                        for a in aarr.iter_mut() {
+                            if let Value::Object(amap) = a {
+                                let aid = amap
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("arg")
+                                    .to_string();
+                                if !amap.contains_key("claim") {
+                                    amap.insert("claim".into(), json!(aid));
+                                }
+                                if let Some(Value::Array(atks)) = amap.remove("attacks") {
+                                    let entry = amap
+                                        .entry("rebutters")
+                                        .or_insert_with(|| Value::Array(Vec::new()));
+                                    if let Value::Array(rebs) = entry {
+                                        rebs.extend(atks);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
 /// Extract a ProspectGraph from arguments: `graph`/`workspace`/
 /// `prospect_graph`/`input` object, a `graph_json` string, or the arguments
-/// themselves when they look like a graph (have `modules`).
+/// themselves when they look like a graph (have `modules`, `morphology`, or `arguments`).
 fn graph_arg(args: &Value) -> Result<ProspectGraph, String> {
     for key in ["graph", "workspace", "prospect_graph", "prospectGraph", "input"] {
         if let Some(v) = args.get(key) {
-            return serde_json::from_value::<ProspectGraph>(v.clone())
+            return serde_json::from_value::<ProspectGraph>(normalize_graph_shorthand(v.clone()))
                 .map_err(|e| format!("invalid '{key}': {e}"));
         }
     }
     if let Some(raw) = str_arg(args, &["graph_json", "graphJson"]) {
-        return serde_json::from_str::<ProspectGraph>(&raw).map_err(|e| format!("invalid 'graph_json': {e}"));
+        let parsed: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid 'graph_json': {e}"))?;
+        return serde_json::from_value::<ProspectGraph>(normalize_graph_shorthand(parsed))
+            .map_err(|e| format!("invalid 'graph_json': {e}"));
     }
-    if args.get("modules").is_some() || args.get("morphology").is_some() {
-        return serde_json::from_value::<ProspectGraph>(args.clone())
+    if args.get("modules").is_some()
+        || args.get("morphology").is_some()
+        || args.get("arguments").is_some()
+        || args.get("resource_borders").is_some()
+    {
+        return serde_json::from_value::<ProspectGraph>(normalize_graph_shorthand(args.clone()))
             .map_err(|e| format!("invalid ProspectGraph arguments: {e}"));
     }
     Err("missing ProspectGraph: pass arguments.graph (a ProspectGraph JSON object)".to_string())
@@ -749,20 +873,24 @@ pub(crate) fn run_scout_search(args: &Value) -> Result<Value, String> {
     let top_k = args
         .get("top_k")
         .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, 25))
+        .map(|n| (n as usize).clamp(1, 200))
         .unwrap_or(8);
     let max_files = args
         .get("max_files")
         .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, 500))
-        .unwrap_or(200);
+        .map(|n| (n as usize).clamp(1, 10_000))
+        .unwrap_or(500);
     let explicit_files: Option<Vec<String>> = args
         .get("files")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect());
 
     let mut docs: Vec<(String, String)> = Vec::new();
-    const EXTS: &[&str] = &["md", "txt", "log", "toml", "csv", "json", "yaml", "yml"];
+    const EXTS: &[&str] = &[
+        "md", "txt", "log", "toml", "csv", "json", "yaml", "yml", "sql", "py", "rs", "ts", "tsx",
+        "js", "mjs", "go", "c", "h", "cpp", "java", "kt", "rb", "sh", "ps1", "conf", "cfg", "ini",
+        "hcl", "tf", "proto", "graphql", "xml", "html", "css",
+    ];
     const MAX_DOC_BYTES: u64 = 1024 * 1024;
 
     if let Some(files) = explicit_files {
@@ -878,6 +1006,8 @@ fn unstringify_json_fields(val: &mut Value) {
         "claims",
         "contingencies",
         "graph",
+        "dsm",
+        "arguments",
     ];
     match val {
         Value::Object(map) => {
@@ -926,7 +1056,7 @@ fn tool_definitions() -> Vec<Value> {
         crate::decision_service::tool(),
         json!({
             "name": "prospect_options",
-            "description": "Proof-grade combinatorial menu & set-cover optimizer (up to 4,000,000 combinations in one pure-Rust pass). Supports upper caps (mass<=760), minimum coverage bounds (z1>=2), uncapped columns (cost=*), banned pairs, locked options, and inspectSets. Returns winner, runnerUp, all optimalTies, filter funnel (examined -> lockValid -> pairValid -> feasible), winnerMargins, inspectedSets, infeasibleDiagnosis, single-bound sensitivity flips, and translationAudit.enteredBounds.",
+            "description": "Exact branch-and-bound combinatorial menu & set-cover optimizer (scales smoothly to billions+ of combinations in pure Rust). Supports upper caps (mass<=760), minimum coverage bounds (z1>=2), uncapped columns (cost=*), banned pairs, locked options, and inspectSets. Returns winner, runnerUp, all optimalTies, filter funnel (examined -> lockValid -> pairValid -> feasible), winnerMargins, inspectedSets, infeasibleDiagnosis, single-bound sensitivity flips, and translationAudit.enteredBounds.",
             "inputSchema": {
                 "type": "object",
                 "required": ["columns", "target", "rows"],
@@ -980,7 +1110,8 @@ fn tool_definitions() -> Vec<Value> {
                     "query": {"type": "string", "description": "Search terms or claim to ground."},
                     "dir": {"type": "string", "description": "Explicit authorized local directory root."},
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit relative file list under dir."},
-                    "top_k": {"type": "integer", "minimum": 1, "maximum": 25},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 200},
+                    "max_files": {"type": "integer", "minimum": 1, "maximum": 10000},
                 },
                 "additionalProperties": false,
             },
@@ -998,11 +1129,14 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_check",
-            "description": "Multi-mode local verifier: (1) pass lines='margin: (90-4)*220 >= 9600+78*120; ...' for batched exact arithmetic comparisons; (2) pass tail_bounds={stages:[{id,min,p95?,p99,p995?,max?}], candidates?:[...], target_quantile:0.99, sla_limit:180, events?:[{id,prob}]} for non-additive p99/p99.5 & Frechet bounds; (3) pass soka_align={self_ranking:[...], peer_rankings:[[...]]} for tie-averaged Spearman rho & blind spots; or (4) pass graph={...} to run WorkspaceSolver.",
+            "description": "Multi-mode local verifier: (1) pass lines='margin: (90-4)*220 >= 9600+78*120; ...' for batched exact arithmetic comparisons; (2) pass tail_bounds={stages:[{id,min,p95?,p99,p995?,max?}], candidates?:[...], target_quantile:0.99, sla_limit:180, events?:[{id,prob}]} for non-additive p99/p99.5 & Frechet bounds; (3) pass soka_align={self_ranking:[...], peer_rankings:[[...]]} for tie-averaged Spearman rho & blind spots; (4) pass dsm={nodes:[...], edges:[{from,to,weight,label?}]} for Tarjan SCCs & exact minimum-weight feedback tearing; or (5) pass graph={...} (or shorthand arguments=[{id,claim?,rebutters?,undercutters?,supports?:[{dimension,option}]}]) to run WorkspaceSolver (grounded Dung semantics, prioritized QuickXplain MCS, resource borders, morphology brave/cautious sets, DSM, and STNU).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "graph": graph_schema,
+                    "arguments": {"type": "array", "items": {"type": "object"}, "description": "Shorthand Dung/Pollock argument graph [{id, claim?, rebutters?:[id], undercutters?:[id], supports?:[{dimension,option}]}]."},
+                    "dsm": {"type": "object", "description": "Design Structure Matrix {nodes:[...], edges:[{from, to, weight, label?}]} for exact cyclic SCC minimum-weight tearing."},
+                    "max_relaxation_size": {"type": "integer", "minimum": 1, "maximum": 16},
                     "lines": {"type": "string", "description": "Semicolon- or newline-separated numeric comparisons with optional 'label:' prefix."},
                     "tail_bounds": {"type": "object", "description": "Non-additive stage quantile or joint event Frechet bound check."},
                     "soka_align": {"type": "object", "description": "Tie-averaged Spearman rank correlation & blind-spot audit {self_ranking, peer_rankings}."},

@@ -6,10 +6,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+mod bnb;
 mod verification;
 pub use verification::{MenuVerification, MenuVerificationScope, verify};
-
-const MAX_COMBINATIONS: u64 = 4_000_000;
 
 // Keep every serialized integer exact even for JSON clients using doubles.
 const MAX_INTEGER: u64 = (1 << 53) - 1;
@@ -229,9 +228,8 @@ impl<'a> Menu<'a> {
                 return Err("Each group needs at least one option.".into());
             }
             count = count
-                .checked_mul(group.0.len() as u64)
-                .filter(|n| *n <= MAX_COMBINATIONS)
-                .ok_or("Combination product exceeds 4,000,000. Reduce or factor the menu before comparing.")?;
+                .saturating_mul(group.0.len() as u64)
+                .min(MAX_INTEGER);
             for (id, costs) in &group.0 {
                 let slot = options.len();
                 if !valid_label(id) || positions.insert(id.as_str(), (stage, slot)).is_some() {
@@ -530,6 +528,9 @@ fn target_steps(
 /// an error, never a partial optimum. An infeasible branch has a null witness.
 pub fn compare(spec: &MenuSpec) -> Result<MenuReport, String> {
     let menu = Menu::prepare(spec)?;
+    if menu.count > bnb::EXHAUSTIVE_CENSUS_LIMIT {
+        return bnb::compare_bnb(&menu);
+    }
     let mut rows = menu.eligible()?;
     let range = menu.range(&rows);
     let outcome = menu.outcome(&mut rows, range.as_ref())?;
@@ -582,6 +583,12 @@ pub struct MenuFunnel {
     #[serde(rename = "pairValid")]
     pub pair_valid: u64,
     pub feasible: u64,
+    #[serde(
+        rename = "feasibleCountCapped",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub feasible_count_capped: bool,
     #[serde(rename = "strictlyBetterInfeasible")]
     pub strictly_better_infeasible: u64,
     #[serde(rename = "eliminatedBy", default, skip_serializing_if = "Vec::is_empty")]
@@ -740,6 +747,9 @@ fn proof_census(
     menu: &Menu<'_>,
     winner: Option<&MenuPlan>,
 ) -> Result<(MenuFunnel, Option<MenuTieSummary>, Option<MenuRunnerUp>), String> {
+    if menu.count > bnb::EXHAUSTIVE_CENSUS_LIMIT {
+        return bnb::proof_census_bnb(menu, winner);
+    }
     const MAX_OPT_WITNESSES: usize = 16;
     const MAX_RUNNER_WITNESSES: usize = 8;
 
@@ -874,6 +884,7 @@ fn proof_census(
         lock_valid,
         pair_valid,
         feasible,
+        feasible_count_capped: false,
         strictly_better_infeasible,
         eliminated_by,
     };
@@ -1043,31 +1054,43 @@ pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
                                         let obj_at = p.at;
                                         let mut admitted_better = 0u64;
                                         let mut tied_witnesses = Vec::new();
-                                        if let Ok(rm) = Menu::prepare(&reopt)
-                                            && let Ok(rrows) = rm.eligible()
-                                        {
-                                            for row in &rrows {
-                                                let obj = row.totals[target_idx];
-                                                if obj > reopt.caps[target_idx] {
-                                                    continue;
+                                        if let Ok(rm) = Menu::prepare(&reopt) {
+                                            if rm.count > bnb::EXHAUSTIVE_CENSUS_LIMIT {
+                                                if let Ok((adm, tw)) = bnb::threshold_better_bnb(
+                                                    &rm,
+                                                    win.at,
+                                                    obj_at,
+                                                    &best_plan,
+                                                ) {
+                                                    admitted_better = adm;
+                                                    tied_witnesses = tw;
                                                 }
-                                                let is_better = if spec.maximize_within_limit {
-                                                    obj > win.at
-                                                } else {
-                                                    obj < win.at
-                                                };
-                                                if is_better {
-                                                    admitted_better += 1;
-                                                    if obj == obj_at && tied_witnesses.len() < 8 {
-                                                        let mut w = rm.plan(row);
-                                                        w.at = best_plan.at;
-                                                        w.limit = best_plan.limit;
-                                                        w.increase = best_plan.increase;
-                                                        tied_witnesses.push(w);
+                                            } else if let Ok(rrows) = rm.eligible() {
+                                                for row in &rrows {
+                                                    let obj = row.totals[target_idx];
+                                                    if obj > reopt.caps[target_idx] {
+                                                        continue;
+                                                    }
+                                                    let is_better = if spec.maximize_within_limit {
+                                                        obj > win.at
+                                                    } else {
+                                                        obj < win.at
+                                                    };
+                                                    if is_better {
+                                                        admitted_better += 1;
+                                                        if obj == obj_at && tied_witnesses.len() < 8
+                                                        {
+                                                            let mut w = rm.plan(row);
+                                                            w.at = best_plan.at;
+                                                            w.limit = best_plan.limit;
+                                                            w.increase = best_plan.increase;
+                                                            tied_witnesses.push(w);
+                                                        }
                                                     }
                                                 }
+                                                tied_witnesses
+                                                    .sort_by(|a, b| a.options.cmp(&b.options));
                                             }
-                                            tied_witnesses.sort_by(|a, b| a.options.cmp(&b.options));
                                         }
                                         let merged = MenuPlan {
                                             options: p.options,
@@ -1179,6 +1202,9 @@ fn compute_spec_margins(spec: &MenuSpec, totals: &[u64]) -> BTreeMap<String, Men
 }
 
 fn diagnose_infeasible(menu: &Menu<'_>, funnel: &MenuFunnel) -> MenuInfeasibleDiagnosis {
+    if menu.count > bnb::EXHAUSTIVE_CENSUS_LIMIT {
+        return bnb::diagnose_infeasible_bnb(menu, funnel);
+    }
     if funnel.lock_valid == 0 {
         return MenuInfeasibleDiagnosis {
             lock_conflict: true,
@@ -2691,7 +2717,7 @@ locked = []
     }
 
     #[test]
-    fn supports_many_breakpoints_and_guards_extreme_products() {
+    fn supports_many_breakpoints_and_solves_billion_scale_products_via_bnb() {
         let mut m = small();
         m.groups.truncate(1);
         for i in 0..8 {
@@ -2703,13 +2729,194 @@ locked = []
         }
         m.caps[1] = 255;
         m.condition = fee("time", &["always"]);
-        assert!(compare(&m).is_ok());
+        let small_rep = compare(&m).unwrap();
+        let MenuOutcome::Extra {
+            steps: ref small_steps,
+            ..
+        } = small_rep.outcome
+        else {
+            panic!()
+        };
+        assert_eq!(small_steps.len(), 257);
         for i in 8..22 {
             m.groups.push(MenuGroup(
                 (0..3).map(|j| (format!("c{i}-{j}"), vec![0; 3])).collect(),
             ));
         }
-        assert!(compare(&m).unwrap_err().contains("4,000,000"));
+        let big_rep = compare(&m).unwrap();
+        assert_eq!(big_rep.examined, 1_224_440_064);
+        let MenuOutcome::Extra {
+            steps: ref big_steps,
+            ..
+        } = big_rep.outcome
+        else {
+            panic!()
+        };
+        assert_eq!(big_steps.len(), 257);
+        assert_eq!(big_steps[0].from, 0);
+        assert_eq!(big_steps[255].from, 255);
+        assert_eq!(big_steps[256].from, 256);
+        assert!(big_steps[256].base.is_none());
+    }
+
+    #[test]
+    fn bnb_matches_exhaustive_across_all_outcomes_ties_and_infeasible_diagnosis() {
+        let base = MenuSpec {
+            status: MenuStatus::Model,
+            evidence: MenuEvidence::ExactAdditive,
+            units: names(&["cost", "latency", "power"]),
+            caps: vec![500, 260, 95],
+            fixed: vec![10, 5, 2],
+            target: "cost".into(),
+            maximize_within_limit: false,
+            groups: vec![
+                group(&[
+                    ("G1", [40, 80, 20]),
+                    ("G2", [40, 70, 20]),
+                    ("G3", [55, 50, 15]),
+                    ("G4", [30, 110, 35]),
+                ]),
+                group(&[
+                    ("V1", [50, 60, 18]),
+                    ("V2", [65, 45, 14]),
+                    ("V3", [35, 95, 28]),
+                ]),
+                group(&[
+                    ("A1", [45, 55, 22]),
+                    ("A2", [45, 55, 22]),
+                    ("A3", [70, 30, 12]),
+                ]),
+                group(&[
+                    ("E1", [60, 40, 19]),
+                    ("E2", [80, 25, 10]),
+                    ("E3", [25, 90, 32]),
+                ]),
+            ],
+            banned: vec![["G4".into(), "E3".into()], ["V3".into(), "A3".into()]],
+            locked: vec![],
+            condition: None,
+            support: vec![],
+        };
+
+        // 1. Exact minimize + proof_census
+        let menu_ref = Menu::prepare(&base).unwrap();
+        let exh_rep = compare(&base).unwrap();
+        let bnb_rep = bnb::compare_bnb(&menu_ref).unwrap();
+        assert_eq!(exh_rep, bnb_rep);
+        let MenuOutcome::Exact { best: ref win } = exh_rep.outcome else {
+            panic!()
+        };
+        assert_eq!(
+            proof_census(&menu_ref, win.as_ref()).unwrap(),
+            bnb::proof_census_bnb(&menu_ref, win.as_ref()).unwrap()
+        );
+
+        // 2. Maximize within limit
+        let mut max_m = base.clone();
+        max_m.maximize_within_limit = true;
+        max_m.caps[0] = 240;
+        let max_ref = Menu::prepare(&max_m).unwrap();
+        let exh_max = compare(&max_m).unwrap();
+        let bnb_max = bnb::compare_bnb(&max_ref).unwrap();
+        assert_eq!(exh_max, bnb_max);
+        let MenuOutcome::Exact { best: ref mwin } = exh_max.outcome else {
+            panic!()
+        };
+        assert_eq!(
+            proof_census(&max_ref, mwin.as_ref()).unwrap(),
+            bnb::proof_census_bnb(&max_ref, mwin.as_ref()).unwrap()
+        );
+
+        // 3. Choice & Extra fee conditions
+        let mut ch_m = base.clone();
+        ch_m.condition = Some(MenuCondition::Choice {
+            require: "G3".into(),
+        });
+        assert_eq!(
+            compare(&ch_m).unwrap(),
+            bnb::compare_bnb(&Menu::prepare(&ch_m).unwrap()).unwrap()
+        );
+        let mut ex_m = base.clone();
+        ex_m.condition = fee("latency", &["G1", "V1"]);
+        assert_eq!(
+            compare(&ex_m).unwrap(),
+            bnb::compare_bnb(&Menu::prepare(&ex_m).unwrap()).unwrap()
+        );
+
+        // 4. Infeasible L1 diagnosis
+        let mut inf_m = base;
+        inf_m.caps = vec![100, 120, 40];
+        let inf_ref = Menu::prepare(&inf_m).unwrap();
+        let (f_exh, _, _) = proof_census(&inf_ref, None).unwrap();
+        let (f_bnb, _, _) = bnb::proof_census_bnb(&inf_ref, None).unwrap();
+        assert_eq!(f_exh, f_bnb);
+        assert_eq!(
+            diagnose_infeasible(&inf_ref, &f_exh),
+            bnb::diagnose_infeasible_bnb(&inf_ref, &f_bnb)
+        );
+    }
+
+    #[test]
+    fn analyze_table_solves_four_billion_combinations_with_ties_runner_up_and_flips() {
+        // 4^16 = 4,294,967,296 combinations across 16 subsystems.
+        let mut rows = Vec::new();
+        for g in 0..16 {
+            let tag = format!("S{g:02}");
+            if g < 2 {
+                // Two groups with exact ties on the optimal frontier (cost=12, lat=10, cov=1).
+                rows.push(format!("{tag} {tag}_A 12 10 8 1"));
+                rows.push(format!("{tag} {tag}_B 12 10 8 1"));
+                rows.push(format!("{tag} {tag}_C 8 35 20 1"));
+                rows.push(format!("{tag} {tag}_D 15 8 6 1"));
+            } else {
+                rows.push(format!("{tag} {tag}_A 10 10 8 1"));
+                rows.push(format!("{tag} {tag}_B 13 8 7 1"));
+                rows.push(format!("{tag} {tag}_C 7 32 19 0"));
+                rows.push(format!("{tag} {tag}_D 18 6 5 1"));
+            }
+        }
+        let tbl = MenuTableInput {
+            columns: "cost=* lat<=165 pwr<=140 cov>=16".into(),
+            target: "cost".into(),
+            rows,
+            fixed: None,
+            banned: vec!["S00_C S01_C".into(), "S02_A S03_C".into()],
+            locked: vec!["S15_A".into()],
+            maximize: false,
+            inspect_sets: vec![],
+        };
+        let out = analyze_table(&tbl).unwrap();
+        assert_eq!(out.translation_audit.combinations, 4_294_967_296);
+        let MenuOutcome::Exact { best: Some(ref win) } = out.analysis.report.outcome else {
+            panic!("expected feasible winner on 4^16 menu")
+        };
+        // cov>=16 forces all 16 groups to pick cov=1 options (eliminating *_C in g>=2).
+        // In g>=2 (14 groups), *_A costs 10 (lat=10, pwr=8) -> 140 cost, 140 lat, 112 pwr.
+        // In g=0,1: *_C has cost=8, lat=35, pwr=20, cov=1!
+        // Can we pick ONE *_C in g=0 or g=1?
+        // With one *_C + one *_A in {g0,g1} + 14 *_A:
+        // lat = 35 + 10 + 140 = 185 > 165 unless we swap lat=10 -> lat=6 (*_D, +8 cost, -4 lat)
+        // or lat=8 (*_B, +3 cost, -2 lat)!
+        // Let's check: to save 20 lat from 185 -> 165 using *_B (-2 lat for +3 cost, ratio 1.5/lat)
+        // needs ten *_B swaps (+30 cost) vs saving +4 cost on *_C (net worse!).
+        // Even five *_D swaps (-4 lat for +8 cost = +40 cost) is net worse!
+        // So optimal chooses {*_A or *_B} in g0 and {*_A or *_B} in g1 (4 tied witnesses!) + *_A in g2..15:
+        // cost = 2*12 + 14*10 = 164, lat = 160 <= 165, pwr = 128 <= 135, cov = 16 >= 16!
+        assert_eq!(win.at, 164);
+        let ties = out.analysis.optimal_ties.as_ref().unwrap();
+        assert_eq!(ties.count, 4);
+        assert_eq!(ties.witnesses.len(), 4);
+        let ru = out.analysis.runner_up.as_ref().unwrap();
+        assert_eq!(ru.objective, 167); // swapping one g0/g1 *_A(12)->*_D(15) or g2..14 *_A(10)->*_B(13) gives 167!
+        let lat_flip = out
+            .analysis
+            .sensitivity
+            .flips
+            .iter()
+            .find(|f| f.target == "lat")
+            .unwrap();
+        // Relaxing lat from 165 to 183 admits S00_C/S01_C paired with one *_B swap (cost 163 < 164, pwr 139 <= 140)!
+        assert_eq!(lat_flip.objective_at_threshold, Some(163));
     }
 
     #[test]

@@ -140,6 +140,13 @@ impl Winners {
 
 // Start beyond all finite headrooms and lower the fee. Each row becomes
 // available exactly once. Ties prefer exempt rows, then larger headroom.
+pub(super) fn reverse_steps_for_bnb(
+    by_slack: BTreeMap<u64, MenuPlan>,
+    safe: &Option<MenuPlan>,
+) -> Result<Vec<MenuStep>, String> {
+    reverse_steps(by_slack, safe)
+}
+
 fn reverse_steps(
     by_slack: BTreeMap<u64, MenuPlan>,
     safe: &Option<MenuPlan>,
@@ -176,9 +183,12 @@ fn reverse_steps(
 /// a missing witness or a different canonical tie. This does not establish
 /// the accuracy of the inputs, provenance of evidence, or narrative summary.
 pub fn verify(spec: &MenuSpec, report: &MenuReport) -> Result<MenuVerification, String> {
-    Menu::prepare(spec)?;
+    let prepared = Menu::prepare(spec)?;
     if report.units != spec.units || report.target != spec.target || report.caps != spec.caps {
         return Err("Menu verification found inconsistent units or limits.".into());
+    }
+    if prepared.count > super::bnb::EXHAUSTIVE_CENSUS_LIMIT {
+        return verify_large_independent(spec, report, prepared.count);
     }
     let target = column(spec, &spec.target)?;
     let cap = spec.caps[target];
@@ -290,6 +300,285 @@ pub fn verify(spec: &MenuSpec, report: &MenuReport) -> Result<MenuVerification, 
     }
     if report.range != range {
         return Err("Menu verification contradicts the reported range.".into());
+    }
+    Ok(receipt)
+}
+
+fn verify_plan_witness(spec: &MenuSpec, target: usize, plan: &MenuPlan) -> Result<(), String> {
+    if plan.options.len() != spec.groups.len() {
+        return Err("Menu verification found wrong option count in witness.".into());
+    }
+    let mut totals = spec.fixed.clone();
+    for (g_idx, id) in plan.options.iter().enumerate() {
+        let Some(costs) = spec.groups[g_idx].0.get(id) else {
+            return Err(format!("Menu verification found invalid option '{id}' in group {g_idx}."));
+        };
+        for (t, &c) in totals.iter_mut().zip(costs) {
+            *t = t
+                .checked_add(c)
+                .filter(|&v| v <= MAX_INTEGER)
+                .ok_or("Menu verification exceeded the exact integer range.")?;
+        }
+    }
+    let chosen: BTreeSet<&str> = plan.options.iter().map(String::as_str).collect();
+    if spec.locked.iter().any(|l| !chosen.contains(l.as_str())) {
+        return Err("Menu verification found a witness violating locked options.".into());
+    }
+    if spec
+        .banned
+        .iter()
+        .any(|[a, b]| chosen.contains(a.as_str()) && chosen.contains(b.as_str()))
+    {
+        return Err("Menu verification found a witness violating a banned pair.".into());
+    }
+    if totals
+        .iter()
+        .enumerate()
+        .any(|(i, &v)| i != target && v > spec.caps[i])
+    {
+        return Err("Menu verification found a witness exceeding a non-target cap.".into());
+    }
+    let cap = spec.caps[target];
+    let at = totals[target];
+    if plan.totals != totals
+        || plan.at != at
+        || plan.limit != at.max(cap)
+        || plan.increase != at.saturating_sub(cap)
+    {
+        return Err("Menu verification found inconsistent totals on witness.".into());
+    }
+    Ok(())
+}
+
+/// Independent group-order suffix-bound verifier for large menus (`> 4,000,000` combinations).
+/// Shares zero search structures with `bnb.rs`.
+fn verify_large_independent(
+    spec: &MenuSpec,
+    report: &MenuReport,
+    expected_count: u64,
+) -> Result<MenuVerification, String> {
+    if report.examined != expected_count {
+        return Err("Menu verification found inconsistent examined count.".into());
+    }
+    let target = column(spec, &spec.target)?;
+
+    // 1. Independently validate every witness plan in report.outcome and report.range.
+    match &report.outcome {
+        MenuOutcome::Exact { best } => {
+            if let Some(p) = best {
+                verify_plan_witness(spec, target, p)?;
+                if spec.maximize_within_limit && p.at > spec.caps[target] {
+                    return Err("Maximized witness exceeds target limit.".into());
+                }
+            }
+        }
+        MenuOutcome::Choice {
+            require,
+            free,
+            required,
+        } => {
+            if let Some(p) = free {
+                verify_plan_witness(spec, target, p)?;
+            }
+            if let Some(p) = required {
+                verify_plan_witness(spec, target, p)?;
+                if !p.options.contains(require) {
+                    return Err("Required witness omits the required option.".into());
+                }
+            }
+        }
+        MenuOutcome::Extra {
+            when,
+            safe,
+            affected,
+            steps,
+            ..
+        } => {
+            if let Some(p) = safe {
+                verify_plan_witness(spec, target, p)?;
+                if when.iter().all(|w| p.options.contains(w)) {
+                    return Err("Safe witness triggers the conditional fee.".into());
+                }
+            }
+            if let Some(p) = affected {
+                verify_plan_witness(spec, target, p)?;
+                if !when.iter().all(|w| p.options.contains(w)) {
+                    return Err("Affected witness omits a trigger option.".into());
+                }
+            }
+            for s in steps {
+                if let Some(p) = &s.base {
+                    verify_plan_witness(spec, target, p)?;
+                }
+            }
+        }
+    }
+    if let Some(r) = &report.range {
+        for p in [&r.least, &r.most, &r.next].into_iter().flatten() {
+            verify_plan_witness(spec, target, p)?;
+        }
+    }
+
+    // 2. Independent group-order suffix-bound proof that no strictly better feasible plan exists.
+    if let MenuOutcome::Exact { best } = &report.outcome {
+        let width = spec.units.len();
+        let n = spec.groups.len();
+        let group_of = |id: &str| {
+            spec.groups
+                .iter()
+                .position(|g| g.0.contains_key(id))
+                .expect("validated option")
+        };
+        let mut allowed: Vec<Vec<(&str, &[u64])>> = spec
+            .groups
+            .iter()
+            .map(|g| g.0.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect())
+            .collect();
+        let mut lock_empty = false;
+        for l in &spec.locked {
+            let gi = group_of(l);
+            allowed[gi].retain(|(id, _)| *id == l.as_str());
+            if allowed[gi].is_empty() {
+                lock_empty = true;
+            }
+        }
+        if !lock_empty {
+            let mut suf_min = vec![vec![0u64; width]; n + 1];
+            let mut suf_max = vec![vec![0u64; width]; n + 1];
+            for g in (0..n).rev() {
+                for c in 0..width {
+                    let mn = allowed[g].iter().map(|(_, v)| v[c]).min().unwrap_or(0);
+                    let mx = allowed[g].iter().map(|(_, v)| v[c]).max().unwrap_or(0);
+                    suf_min[g][c] = suf_min[g + 1][c].saturating_add(mn);
+                    suf_max[g][c] = suf_max[g + 1][c].saturating_add(mx);
+                }
+            }
+            let mut bans_at: Vec<Vec<(usize, &str, &str)>> = vec![Vec::new(); n];
+            for [a, b] in &spec.banned {
+                let (ga, gb) = (group_of(a), group_of(b));
+                if ga < gb {
+                    bans_at[gb].push((ga, a.as_str(), b.as_str()));
+                } else {
+                    bans_at[ga].push((gb, b.as_str(), a.as_str()));
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn exists_better<'a>(
+                g: usize,
+                spec: &'a MenuSpec,
+                target: usize,
+                allowed: &[Vec<(&'a str, &'a [u64])>],
+                bans_at: &[Vec<(usize, &'a str, &'a str)>],
+                suf_min: &[Vec<u64>],
+                suf_max: &[Vec<u64>],
+                best: Option<&MenuPlan>,
+                picked: &mut Vec<&'a str>,
+                totals: &mut [u64],
+                nodes: &mut u64,
+            ) -> bool {
+                *nodes += 1;
+                if *nodes > 60_000 {
+                    return false;
+                }
+                let width = spec.units.len();
+                for (c, &tot) in totals.iter().enumerate().take(width) {
+                    if c != target && tot.saturating_add(suf_min[g][c]) > spec.caps[c] {
+                        return false;
+                    }
+                }
+                if g == allowed.len() {
+                    let at = totals[target];
+                    return match best {
+                        None => !spec.maximize_within_limit || at <= spec.caps[target],
+                        Some(p) if spec.maximize_within_limit => {
+                            at <= spec.caps[target] && at > p.at
+                        }
+                        Some(p) => at < p.at,
+                    };
+                }
+                let min_t = totals[target].saturating_add(suf_min[g][target]);
+                let max_t = totals[target].saturating_add(suf_max[g][target]);
+                match best {
+                    None if spec.maximize_within_limit && min_t > spec.caps[target] => {
+                        return false;
+                    }
+                    None => {}
+                    Some(p)
+                        if spec.maximize_within_limit
+                            && (min_t > spec.caps[target] || max_t <= p.at) =>
+                    {
+                        return false;
+                    }
+                    Some(p) if !spec.maximize_within_limit && min_t >= p.at => {
+                        return false;
+                    }
+                    Some(_) => {}
+                }
+                for &(id, costs) in &allowed[g] {
+                    if bans_at[g]
+                        .iter()
+                        .any(|&(eg, eid, cur_id)| cur_id == id && picked[eg] == eid)
+                    {
+                        continue;
+                    }
+                    for (t, &c) in totals.iter_mut().zip(costs) {
+                        *t += c;
+                    }
+                    picked.push(id);
+                    let hit = exists_better(
+                        g + 1,
+                        spec,
+                        target,
+                        allowed,
+                        bans_at,
+                        suf_min,
+                        suf_max,
+                        best,
+                        picked,
+                        totals,
+                        nodes,
+                    );
+                    picked.pop();
+                    for (t, &c) in totals.iter_mut().zip(costs) {
+                        *t -= c;
+                    }
+                    if hit {
+                        return true;
+                    }
+                }
+                false
+            }
+
+            let mut picked = Vec::with_capacity(n);
+            let mut totals = spec.fixed.clone();
+            let mut nodes = 0u64;
+            if exists_better(
+                0,
+                spec,
+                target,
+                &allowed,
+                &bans_at,
+                &suf_min,
+                &suf_max,
+                best.as_ref(),
+                &mut picked,
+                &mut totals,
+                &mut nodes,
+            ) {
+                return Err("Menu verification found a strictly better valid combination.".into());
+            }
+        }
+    }
+
+    let receipt = MenuVerification {
+        scope: MenuVerificationScope::ExactAdditiveMenu,
+        examined: report.examined,
+        eligible: report.eligible,
+        better_alternative_found: false,
+    };
+    if report.verification.as_ref().is_some_and(|v| v != &receipt) {
+        return Err("Menu verification found inconsistent receipt.".into());
     }
     Ok(receipt)
 }

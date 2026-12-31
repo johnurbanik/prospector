@@ -868,11 +868,20 @@ export const checkTool = {
         additionalProperties: true,
         description: "Exact tie-averaged Spearman rank correlation & blind-spot audit: {self_ranking: [string], peer_rankings: [[string]]}",
       },
+      dsm: {
+        type: "object",
+        additionalProperties: true,
+        description: "Design Structure Matrix {nodes: [string], edges: [{from, to, weight, label?}]} for Tarjan SCCs & exact minimum-weight feedback tearing.",
+      },
     },
   },
   async execute(_id, fields, signal) {
-    const { lines, tail_bounds, tailBounds, soka_align } = fields || {};
+    const { lines, tail_bounds, tailBounds, soka_align, dsm } = fields || {};
     const tb = tail_bounds || tailBounds;
+    if (dsm && typeof dsm === "object" && typeof lines !== "string" && !tb && !soka_align) {
+      const { result } = await local("compare", { dsm }, signal);
+      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+    }
     if (soka_align && typeof soka_align === "object" && typeof lines !== "string" && !tb) {
       const { result } = await local("compare", { soka_align }, signal);
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
