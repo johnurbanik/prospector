@@ -36,6 +36,12 @@ pub struct Fact {
     pub quote: String,
     pub source: String,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts_with: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -415,5 +421,77 @@ impl History {
     }
     pub fn fact(&self, id: &str) -> Option<&Fact> {
         self.evidence.get(id)?.last().filter(|f| !f.withdrawn)
+    }
+
+    pub fn is_superseded(&self, id: &str) -> bool {
+        self.facts()
+            .any(|f| !f.withdrawn && f.supersedes.as_deref() == Some(id))
+    }
+
+    /// Active, non-withdrawn, non-superseded facts contradicting `id`.
+    pub fn active_conflicts(&self, id: &str) -> Vec<String> {
+        let Some(fact) = self.fact(id) else {
+            return Vec::new();
+        };
+        if self.is_superseded(id) {
+            return Vec::new();
+        }
+        let mut peers = std::collections::BTreeSet::new();
+        for peer in &fact.conflicts_with {
+            if self.fact(peer).is_some() && !self.is_superseded(peer) {
+                peers.insert(peer.clone());
+            }
+        }
+        for other in self.facts() {
+            if !other.withdrawn
+                && other.id != id
+                && !self.is_superseded(&other.id)
+                && other.conflicts_with.iter().any(|p| p == id)
+            {
+                peers.insert(other.id.clone());
+            }
+        }
+        peers.into_iter().collect()
+    }
+
+    /// Canonical list of all active contradicting fact pairs `(a, b)` with `a < b`.
+    pub fn all_active_contradictions(&self) -> Vec<(String, String)> {
+        let mut pairs = std::collections::BTreeSet::new();
+        for fact in self.facts() {
+            if fact.withdrawn || self.is_superseded(&fact.id) {
+                continue;
+            }
+            for peer in self.active_conflicts(&fact.id) {
+                let pair = if fact.id < peer {
+                    (fact.id.clone(), peer)
+                } else {
+                    (peer, fact.id.clone())
+                };
+                pairs.insert(pair);
+            }
+        }
+        pairs.into_iter().collect()
+    }
+
+    /// Count of transitive downstream live decisions depending on `id`.
+    pub fn downstream_count(&self, id: &str) -> usize {
+        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for d in self.current() {
+            for parent in &d.depends_on {
+                children.entry(parent.as_str()).or_default().push(d.id.as_str());
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if let Some(nexts) = children.get(cur) {
+                for &nxt in nexts {
+                    if nxt != id && seen.insert(nxt) {
+                        stack.push(nxt);
+                    }
+                }
+            }
+        }
+        seen.len()
     }
 }

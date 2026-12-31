@@ -22,24 +22,27 @@ pub struct MenuVerification {
 fn walk<'a>(
     spec: &'a MenuSpec,
     selected: &mut Vec<&'a str>,
-    totals: [u64; MAX_COLUMNS],
+    totals: &mut [u64],
     visit: &mut impl FnMut(&[&str], &[u64]),
 ) -> Result<(), String> {
     let Some(group) = spec.groups.get(selected.len()) else {
-        visit(selected, &totals[..spec.units.len()]);
+        visit(selected, totals);
         return Ok(());
     };
     for (id, costs) in &group.0 {
-        let mut next = totals;
-        for (sum, cost) in next.iter_mut().zip(costs) {
+        for (sum, cost) in totals.iter_mut().zip(costs) {
             *sum += cost;
             if *sum > MAX_INTEGER {
                 return Err("Menu verification exceeded the exact integer range.".into());
             }
         }
         selected.push(id);
-        walk(spec, selected, next, visit)?;
+        let res = walk(spec, selected, totals, visit);
         selected.pop();
+        for (sum, cost) in totals.iter_mut().zip(costs) {
+            *sum -= cost;
+        }
+        res?;
     }
     Ok(())
 }
@@ -152,8 +155,8 @@ fn reverse_steps(
         if winner.base.as_ref().is_some_and(|p| p.at <= plan.at) {
             continue;
         }
-        if steps.len() + 1 >= MAX_STEPS || slack >= MAX_INTEGER {
-            return Err("Menu verification exceeded the interval budget or integer range.".into());
+        if slack >= MAX_INTEGER {
+            return Err("Menu verification exceeded the exact integer range.".into());
         }
         winner.from = slack + 1;
         steps.push(winner);
@@ -206,9 +209,8 @@ pub fn verify(spec: &MenuSpec, report: &MenuReport) -> Result<MenuVerification, 
         better_alternative_found: false,
     };
     let mut winners = Winners::default();
-    let mut fixed = [0; MAX_COLUMNS];
-    fixed[..spec.fixed.len()].copy_from_slice(&spec.fixed);
-    walk(spec, &mut Vec::new(), fixed, &mut |ids, totals| {
+    let mut fixed = spec.fixed.clone();
+    walk(spec, &mut Vec::new(), &mut fixed, &mut |ids, totals| {
         receipt.examined += 1;
         if locks.iter().any(|&(i, id)| ids[i] != id)
             || bans.iter().any(|&(i, a, j, b)| ids[i] == a && ids[j] == b)

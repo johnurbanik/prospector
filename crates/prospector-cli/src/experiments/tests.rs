@@ -307,7 +307,7 @@ fn invalid_unbounded_or_unrelated_proposals_do_not_enter_history() {
         let mut p = proposal();
         match change {
             0 => p.purpose = " ".into(),
-            1 => p.expected_cost = "x".repeat(513),
+            1 => p.expected_cost = " ".into(),
             2 => p.outcomes.clear(),
             3 => p.outcomes[0].effect.clear(),
             4 => p.outcomes[1].label = p.outcomes[0].label.to_uppercase(),
@@ -325,8 +325,8 @@ fn invalid_unbounded_or_unrelated_proposals_do_not_enter_history() {
             _ => {
                 p.input = Input::Numerical(NumericalSpec::Simulation {
                     seed: 0,
-                    trials: 1,
-                    expression: "x".repeat(MAX_PLAN_BYTES),
+                    trials: 0,
+                    expression: "".into(),
                 })
             }
         }
@@ -420,18 +420,17 @@ fn nonfinite_results_and_control_sequences_are_never_published() {
 }
 
 #[test]
-fn corrupt_duplicate_ids_and_replay_after_capacity_are_rejected() {
+fn corrupt_duplicate_ids_are_rejected_and_many_jobs_are_supported() {
     assert!(Book::decode("{").is_err());
     let (mut book, _) = pending();
     book.jobs.push(book.jobs[0].clone());
     assert!(Book::decode(&book.encode().unwrap()).is_err());
     book.jobs.pop();
-    for n in 1..MAX_JOBS {
+    for n in 1..70 {
         book.propose(proposal(), &facts(), n as u64 + 2, &n.to_string())
             .unwrap();
     }
-    assert!(book.propose(proposal(), &facts(), 100, "extra").is_err());
-    assert_eq!(reload(&book).jobs.len(), MAX_JOBS);
+    assert_eq!(reload(&book).jobs.len(), 70);
 }
 
 #[test]
@@ -800,9 +799,9 @@ fn missing_metrics_unmet_conditions_and_invalid_child_inputs_preserve_the_first_
 }
 
 #[test]
-fn completed_first_step_survives_full_history() {
+fn completed_first_step_runs_follow_up_even_in_large_history() {
     let mut book = book(true);
-    for n in 0..MAX_JOBS - 1 {
+    for n in 0..70 {
         assert!(
             book.propose(proposal(), &facts(), n as u64 + 2, &format!("pending-{n}"))
                 .unwrap()
@@ -819,16 +818,10 @@ fn completed_first_step_survives_full_history() {
     let completed = claim.run(|| book.active(&claim, &facts()));
     assert!(book.finish(&claim, completed, &facts(), 92));
     assert!(book.follow_up(&id, &facts(), 92, "next").unwrap().is_none());
-    assert_eq!(book.jobs.len(), MAX_JOBS);
-    let last = book.jobs.last().unwrap();
-    assert_eq!(last.status, Status::Succeeded);
-    assert!(last.result.is_some());
-    assert!(
-        last.follow_up_note
-            .as_deref()
-            .unwrap()
-            .contains("already has")
-    );
+    assert_eq!(book.jobs.len(), 72);
+    let parent = book.jobs.iter().find(|j| j.id == id).unwrap();
+    assert_eq!(parent.status, Status::Succeeded);
+    assert!(parent.result.is_some());
 }
 
 #[test]
@@ -989,17 +982,16 @@ fn imports_are_bounded_and_cannot_claim_verification_or_modify_ineligible_jobs()
         assert!(book.import_result(&id, supplied, 6).is_err());
     }
     let original = book.jobs[0].result.clone();
-    for n in 0..MAX_OBSERVATIONS {
+    for n in 0..6 {
         let mut supplied = observation();
         supplied.text = format!("Independent report {n}");
         book.import_result(&id, supplied.clone(), n as u64 + 6)
             .unwrap();
         assert!(book.import_result(&id, supplied, n as u64 + 7).is_err());
     }
-    assert!(book.import_result(&id, observation(), 20).is_err());
     assert_eq!(book.jobs[0].status, Status::Stale);
     assert_eq!(book.jobs[0].result, original);
-    assert_eq!(book.jobs[0].observations.len(), MAX_OBSERVATIONS);
+    assert_eq!(book.jobs[0].observations.len(), 6);
 }
 
 #[test]

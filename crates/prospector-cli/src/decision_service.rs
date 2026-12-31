@@ -108,7 +108,7 @@ struct Request {
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <decide|model|investigate|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <decide|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
         );
         return ExitCode::SUCCESS;
     }
@@ -158,6 +158,17 @@ fn view(
     replayed: bool,
     limit: Option<usize>,
 ) -> Result<Value> {
+    view_inner(state, selected, temporary, replayed, limit, false)
+}
+
+fn view_inner(
+    state: &Session,
+    selected: Option<&str>,
+    temporary: bool,
+    replayed: bool,
+    limit: Option<usize>,
+    turn_mode: bool,
+) -> Result<Value> {
     let history = &state.decisions;
     let focus = selected.unwrap_or(&history.focus);
     let decision = history.decision(focus).ok_or("Unknown decision.")?;
@@ -177,18 +188,35 @@ fn view(
             item["limitations"] = json!(job.method().limitations());
         }
     }
-    let mut out = json!({
-        "version":history.version,"workspace_id":history.workspace_id,"revision":state.revision,"focus":focus,
-        "decision":decision,"answer":answer,"verification_note":decision.verification_note(),
-        "commit_options":prospector_core::decisions::ChoiceChange::available(&state.graph,focus),
-        "leading_check": history.ordered_checks(focus).first().map(|r|&r.id),
-        "resource_borders":state.graph.resource_borders,
-        "versions":history.decisions,"evidence":history.evidence,
-        "decisions":history.current().collect::<Vec<_>>(),
-        "facts":history.facts().collect::<Vec<_>>(),
-        "changes":history.changes,"replayed":replayed,"undo":history.undo_target(),
-        "experiments":experiment_view
-    });
+    let mut out = if turn_mode {
+        let relevant_facts = history
+            .facts()
+            .filter(|f| decision.sources.contains(&f.id))
+            .collect::<Vec<_>>();
+        let last_change = history.changes.last().into_iter().collect::<Vec<_>>();
+        json!({
+            "version":history.version,"workspace_id":history.workspace_id,"revision":state.revision,"focus":focus,
+            "decision":decision,"answer":answer,"verification_note":decision.verification_note(),
+            "commit_options":prospector_core::decisions::ChoiceChange::available(&state.graph,focus),
+            "leading_check": history.ordered_checks(focus).first().map(|r|&r.id),
+            "facts":relevant_facts,
+            "changes":last_change,"replayed":replayed,
+            "experiments":experiment_view
+        })
+    } else {
+        json!({
+            "version":history.version,"workspace_id":history.workspace_id,"revision":state.revision,"focus":focus,
+            "decision":decision,"answer":answer,"verification_note":decision.verification_note(),
+            "commit_options":prospector_core::decisions::ChoiceChange::available(&state.graph,focus),
+            "leading_check": history.ordered_checks(focus).first().map(|r|&r.id),
+            "resource_borders":state.graph.resource_borders,
+            "versions":history.decisions,"evidence":history.evidence,
+            "decisions":history.current().collect::<Vec<_>>(),
+            "facts":history.facts().collect::<Vec<_>>(),
+            "changes":history.changes,"replayed":replayed,"undo":history.undo_target(),
+            "experiments":experiment_view
+        })
+    };
     if !decision.advice_claims.is_empty() {
         out["advice_support"] = json!({
             "claims":decision.advice_claims,
@@ -196,7 +224,8 @@ fn view(
             "checks":decision.checks.iter().filter(|c|decision.advice_check(&c.id)).map(|c| &c.id).collect::<Vec<_>>()
         });
     }
-    if let Some(plan) = probe(history, decision) {
+    let analysis = investigate::analyze(history, decision);
+    if let Some(plan) = analysis.plan {
         out["investigation"] = plan;
     }
     if temporary {
@@ -205,21 +234,165 @@ fn view(
     Ok(out)
 }
 
-fn probe(history: &prospector_core::decisions::History, d: &Decision) -> Option<Value> {
-    if d.checks.is_empty() && d.claims.is_empty() {
-        return None;
+fn impact_summary(
+    before: &prospector_core::decisions::History,
+    after: &prospector_core::decisions::History,
+) -> Value {
+    use prospector_core::decisions::Status;
+    let mut reopened = Vec::new();
+    let mut needs_review = Vec::new();
+    let mut refreshed_only = Vec::new();
+    let mut survived_commitments_count = 0usize;
+    let mut unaffected_count = 0usize;
+
+    for cur in after.current() {
+        match before.decision(&cur.id) {
+            None => {
+                if cur.status == Status::Committed {
+                    survived_commitments_count += 1;
+                }
+            }
+            Some(prev) => {
+                let was_stale = prev.stale || prev.status == Status::NeedsReview;
+                let now_stale = cur.stale || cur.status == Status::NeedsReview;
+                if !was_stale && now_stale {
+                    reopened.push(cur.id.clone());
+                } else if cur.revision != prev.revision {
+                    refreshed_only.push(cur.id.clone());
+                } else {
+                    unaffected_count += 1;
+                }
+                if prev.status == Status::Committed {
+                    if cur.status == Status::NeedsReview {
+                        needs_review.push(cur.id.clone());
+                    } else if cur.status == Status::Committed {
+                        survived_commitments_count += 1;
+                    }
+                }
+            }
+        }
     }
-    let facts = d
-        .sources
-        .iter()
-        .filter_map(|id| history.evidence.get(id)?.last().cloned())
+    let contradictions = after
+        .all_active_contradictions()
+        .into_iter()
+        .map(|(a, b)| json!([a, b]))
         .collect::<Vec<_>>();
-    investigate::plan(d, &facts)
+    json!({
+        "reopened": reopened,
+        "needs_review": needs_review,
+        "refreshed_only": refreshed_only,
+        "survived_commitments_count": survived_commitments_count,
+        "unaffected_count": unaffected_count,
+        "active_contradictions": contradictions,
+    })
+}
+
+fn audit(state: &Session) -> Result<Value> {
+    use prospector_core::decisions::Status;
+    let h = &state.decisions;
+    let decisions: Vec<_> = h.current().collect();
+    let mut dependency_count = 0usize;
+    let mut committed = 0usize;
+    let mut open = 0usize;
+    let mut needs_review = Vec::new();
+    let mut stale = Vec::new();
+    let mut leverage: Vec<(usize, String, String)> = Vec::new();
+
+    for d in &decisions {
+        dependency_count += d.depends_on.len();
+        match d.status {
+            Status::Committed => committed += 1,
+            Status::Open => open += 1,
+            Status::NeedsReview => needs_review.push(json!({
+                "id": d.id,
+                "objective": d.objective,
+                "commitment": d.commitment,
+                "revision": d.revision,
+            })),
+        }
+        if d.stale {
+            stale.push(d.id.clone());
+        }
+        let down = h.downstream_count(&d.id);
+        if down > 0 {
+            leverage.push((down, d.id.clone(), d.objective.clone()));
+        }
+    }
+    leverage.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    leverage.truncate(10);
+
+    let contradictions = h
+        .all_active_contradictions()
+        .into_iter()
+        .map(|(a, b)| {
+            let fa = h.fact(&a);
+            let fb = h.fact(&b);
+            let affected: Vec<_> = decisions
+                .iter()
+                .filter(|d| d.sources.contains(&a) || d.sources.contains(&b))
+                .map(|d| d.id.clone())
+                .collect();
+            json!({
+                "fact_a": a,
+                "source_a": fa.map(|f| &f.source),
+                "as_of_a": fa.and_then(|f| f.as_of.as_ref()),
+                "fact_b": b,
+                "source_b": fb.map(|f| &f.source),
+                "as_of_b": fb.and_then(|f| f.as_of.as_ref()),
+                "affected_decisions": affected,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let book = research::book(state)?;
+    let stale_experiments: Vec<_> = book
+        .jobs
+        .iter()
+        .filter(|j| j.status == crate::experiments::Status::Stale)
+        .map(|j| {
+            json!({
+                "id": j.id,
+                "decision_id": j.decision_id,
+                "purpose": j.proposal.purpose,
+                "reason": j.reason,
+            })
+        })
+        .collect();
+
+    let total_facts = h.facts().count();
+    let withdrawn_facts = h.facts().filter(|f| f.withdrawn).count();
+
+    Ok(json!({
+        "version": h.version,
+        "workspace_id": h.workspace_id,
+        "revision": state.revision,
+        "focus": h.focus,
+        "counts": {
+            "decisions": decisions.len(),
+            "dependencies": dependency_count,
+            "committed": committed,
+            "needs_review": needs_review.len(),
+            "stale": stale.len(),
+            "open": open,
+            "facts": total_facts,
+            "withdrawn": withdrawn_facts,
+            "active_contradictions": contradictions.len(),
+            "stale_experiments": stale_experiments.len(),
+        },
+        "needs_review": needs_review,
+        "stale": stale,
+        "contradictions": contradictions,
+        "stale_experiments": stale_experiments,
+        "most_depended": leverage
+            .into_iter()
+            .map(|(down, id, objective)| json!({"id": id, "downstream_count": down, "objective": objective}))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 fn model(text: &str) -> Result<Value> {
-    if text.trim().is_empty() || text.len() > 32 * 1024 {
-        return Err("Supply a message of 1 to 32768 bytes.".into());
+    if text.trim().is_empty() {
+        return Err("Supply a nonempty message.".into());
     }
     let Some(patch) =
         auto_model::infer(text).or_else(|| crate::decision_provider::table_model(text))
@@ -360,9 +533,9 @@ pub(crate) fn dispatch(mut body: Value) -> Result<Value> {
         .as_object_mut()
         .and_then(|v| v.remove("response_format"));
     match format {
-        None => execute(body),
-        Some(v) if v == "full" => execute(body),
-        Some(v) if v == "turn" => execute(body).map(protocol::turn),
+        None => execute(body, false),
+        Some(v) if v == "full" => execute(body, false),
+        Some(v) if v == "turn" => execute(body, true).map(protocol::turn),
         _ => Err("Choose turn or full for response_format.".into()),
     }
 }
@@ -387,7 +560,7 @@ fn malformed_models_get_specific_repairs_without_coercion() {
     );
 }
 
-fn execute(body: Value) -> Result<Value> {
+fn execute(body: Value, turn_mode: bool) -> Result<Value> {
     let mut req: Request = serde_json::from_value(body.clone()).map_err(|err| {
         // Give the caller a repair it can apply without dropping the checks.
         // Never guess provenance or silently reinterpret an exclusion.
@@ -437,8 +610,8 @@ fn execute(body: Value) -> Result<Value> {
     {
         return Err("Use compare for a one-off model. Put saved changes inside patch.".into());
     }
-    if req.max_words.is_some_and(|w| !(1..=10_000).contains(&w)) {
-        return Err("max_words must be between 1 and 10000.".into());
+    if req.max_words.is_some_and(|w| w == 0) {
+        return Err("max_words must be at least 1.".into());
     }
     if req.max_words.is_none() {
         req.max_words = requested_length(&req.text)
@@ -455,16 +628,24 @@ fn execute(body: Value) -> Result<Value> {
     let limit = req.max_words;
     if matches!(
         req.action.as_str(),
-        "get" | "discard" | "compile" | "inspect" | "investigate" | "canvas"
+        "get" | "discard" | "compile" | "inspect" | "investigate" | "audit" | "canvas"
     ) {
         let state = open(&mut req, &store)?;
         if req.revision.is_some() {
             check_revision(&req, &state)?;
         }
+        if req.action == "audit" {
+            return audit(&state);
+        }
         if req.action == "investigate" {
             let focus = req.decision_id.as_deref().unwrap_or(&state.decisions.focus);
             let d = state.decisions.decision(focus).ok_or("Unknown decision.")?;
-            return lookup::search(&state, d, probe(&state.decisions, d), &req.files);
+            return lookup::search(
+                &state,
+                d,
+                investigate::analyze(&state.decisions, d),
+                &req.files,
+            );
         }
         if req.action == "inspect" {
             return research::inspect(&state, req.inspect.ok_or("Supply inspect details.")?);
@@ -478,7 +659,7 @@ fn execute(body: Value) -> Result<Value> {
         if req.action == "compile" {
             return handoff::compile(&state, &req);
         }
-        return view(&state, req.decision_id.as_deref(), temporary, false, limit);
+        return view_inner(&state, req.decision_id.as_deref(), temporary, false, limit, turn_mode);
     }
     if req.action != "preview" {
         Store::id_for(&req.operation_id)?;
@@ -495,7 +676,7 @@ fn execute(body: Value) -> Result<Value> {
             if req.job_id.is_some() {
                 return research::job_view(&state, &req, true);
             }
-            return view(&state, requested, false, true, limit);
+            return view_inner(&state, requested, false, true, limit, turn_mode);
         }
     }
     if req.action == "import" {
@@ -569,14 +750,8 @@ fn execute(body: Value) -> Result<Value> {
         return canvas::view(&saved.state, Some(&id), saved.replayed);
     }
     if req.action == "bulk" {
-        if req.notes.is_empty()
-            || req.notes.len() > 128
-            || req
-                .notes
-                .iter()
-                .any(|s| s.trim().is_empty() || s.len() > 16384)
-        {
-            return Err("Supply 1 to 128 nonempty notes, at most 16 KiB each.".into());
+        if req.notes.is_empty() || req.notes.iter().any(|s| s.trim().is_empty()) {
+            return Err("Supply one or more nonempty notes.".into());
         }
         let mut notes = Vec::new();
         let mut serial = 1;
@@ -743,13 +918,17 @@ fn execute(body: Value) -> Result<Value> {
             next.graph.vision_statement = next.goal.clone();
         }
     }
+    let impact = (!fresh).then(|| impact_summary(&state.decisions, &next.decisions));
     if req.action == "preview" {
-        let mut out = view(&next, None, false, false, limit)?;
+        let mut out = view_inner(&next, None, false, false, limit, turn_mode)?;
         out["answer"] = json!(next.decisions.preview_answer(
             &state.decisions,
             &id,
             limit.unwrap_or(220)
         )?);
+        if let Some(summary) = impact {
+            out["impact"] = summary;
+        }
         out["preview"] = json!(Preview {
             workspace_id: state.decisions.workspace_id.clone(),
             base_revision: state.revision,
@@ -773,9 +952,15 @@ fn execute(body: Value) -> Result<Value> {
         && let Some(claim) = claim
     {
         let finished = research::publish(&store, &saved.state.decisions.workspace_id, claim)?;
-        return view(&finished, Some(&id), false, false, limit);
+        return view_inner(&finished, Some(&id), false, false, limit, turn_mode);
     }
-    view(&saved.state, None, temporary, saved.replayed, limit)
+    let mut out = view_inner(&saved.state, None, temporary, saved.replayed, limit, turn_mode)?;
+    if !saved.replayed
+        && let Some(summary) = impact
+    {
+        out["impact"] = summary;
+    }
+    Ok(out)
 }
 
 fn requested_length(text: &str) -> Option<usize> {

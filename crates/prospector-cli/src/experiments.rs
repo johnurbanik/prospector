@@ -15,10 +15,7 @@ use std::time::{Duration, Instant};
 mod archive;
 pub(crate) use archive::Report;
 
-const MAX_JOBS: usize = 64;
-const MAX_BOOK_BYTES: usize = 24 * 1024 * 1024;
-const MAX_PLAN_BYTES: usize = 64 * 1024;
-const MAX_OBSERVATIONS: usize = 4;
+const MAX_BOOK_BYTES: usize = 64 * 1024 * 1024;
 const OFF: &str = "Experiments are disabled for this workspace";
 const SETTINGS_CHANGED: &str = "Experiment settings changed. Review a fresh proposal";
 const FACTS_CHANGED: &str = "A linked fact changed or is no longer available";
@@ -196,15 +193,11 @@ fn fingerprint(value: impl Serialize) -> Result<String, String> {
 
 impl Proposal {
     fn assumptions(&self, facts: &Facts) -> Result<Facts, String> {
-        if !text(&self.purpose, 2048)
-            || !text(&self.expected_cost, 512)
-            || !(2..=16).contains(&self.outcomes.len())
-            || self.fact_refs.len() > 64
-            || !serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= MAX_PLAN_BYTES)
+        if !text(&self.purpose, 16384)
+            || !text(&self.expected_cost, 4096)
+            || self.outcomes.len() < 2
         {
-            return Err(
-                "Give a purpose, expected cost and 2–16 outcomes in a proposal up to 64 KiB".into(),
-            );
+            return Err("Give a purpose, expected cost and at least 2 outcomes.".into());
         }
         let mut labels = BTreeSet::new();
         let mut effects = BTreeSet::new();
@@ -404,12 +397,7 @@ impl Book {
         }
         let book: Self = serde_json::from_str(raw).map_err(|_| "Invalid experiment history")?;
         let mut ids = BTreeSet::new();
-        if book.jobs.len() > MAX_JOBS
-            || book
-                .jobs
-                .iter()
-                .any(|job| !ids.insert(&job.id) || job.observations.len() > MAX_OBSERVATIONS)
-        {
+        if book.jobs.iter().any(|job| !ids.insert(&job.id)) {
             return Err("Invalid experiment list".into());
         }
         Ok(book)
@@ -437,11 +425,9 @@ impl Book {
             if !known
                 || !(1..=revision).contains(&report.revision)
                 || !text(&report.id, 128)
-                || !text(&report.purpose, 2048)
-                || !text(&report.expected_cost, 512)
-                || !(2..=16).contains(&report.outcomes.len())
-                || report.observations.len() > MAX_OBSERVATIONS
-                || report.fact_refs.len() > 64
+                || !text(&report.purpose, 16384)
+                || !text(&report.expected_cost, 4096)
+                || report.outcomes.len() < 2
             {
                 return Err("Invalid historical experiment reference.".into());
             }
@@ -574,9 +560,6 @@ impl Book {
         let id = self.fresh_operation(token)?;
         if !self.settings.require_approval {
             self.require_slot()?;
-        }
-        if self.jobs.len() >= MAX_JOBS {
-            return Err(format!("This workspace already has {MAX_JOBS} experiments"));
         }
         let mut assumptions = proposal.assumptions(facts)?;
         let snapshot_id = proposal.snapshot(&self.settings)?;
@@ -724,13 +707,12 @@ impl Book {
                 "Supply a concise observation, source, scope and a brief source excerpt".into(),
             );
         }
-        if job.observations.len() >= MAX_OBSERVATIONS
-            || job
-                .observations
-                .iter()
-                .any(|o| o.observation == observation)
+        if job
+            .observations
+            .iter()
+            .any(|o| o.observation == observation)
         {
-            return Err("A job accepts up to four distinct imported observations".into());
+            return Err("Duplicate imported observation".into());
         }
         job.observations.push(ImportedObservation {
             revision,

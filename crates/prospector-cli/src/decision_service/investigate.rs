@@ -1,9 +1,17 @@
 //! Read-only research suggestions for an evaluated decision. Outcomes are
 //! conditional on the other checks retaining their current verdicts.
 use prospector_core::calculation::{Rule, Status};
-use prospector_core::decisions::{ClaimStatus, Decision, Fact, Kind};
+use prospector_core::decisions::{ClaimStatus, Decision, Fact, History, Kind};
+use prospector_core::menu::MenuOutcome;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) struct Analysis {
+    pub plan: Option<Value>,
+    pub stop: bool,
+    pub stop_reason: Option<String>,
+    pub downstream_impact: usize,
+}
 
 // Core emits claim results in prerequisite order. Only count open dependents:
 // resolving another input cannot repair an already contradicted prediction.
@@ -20,6 +28,133 @@ fn affected<'a>(d: &'a Decision, check: Option<&str>, fact: Option<&str>) -> BTr
         }
     }
     ids
+}
+
+/// Evaluate contradictions, unresolved advice-supporting evidence, downstream
+/// leverage, and an explicit stopping rule when further research cannot change
+/// the winning choice.
+pub(super) fn analyze(history: &History, decision: &Decision) -> Analysis {
+    let downstream_impact = history.downstream_count(&decision.id);
+    if decision.archived {
+        return Analysis {
+            plan: None,
+            stop: false,
+            stop_reason: None,
+            downstream_impact,
+        };
+    }
+
+    // 1. Prioritize active unreconciled contradictions on decision sources.
+    let mut conflict_candidates = Vec::new();
+    for sid in &decision.sources {
+        let peers = history.active_conflicts(sid);
+        if peers.is_empty() {
+            continue;
+        }
+        let fact_a = history.fact(sid);
+        let peer_id = &peers[0];
+        let fact_b = history.fact(peer_id);
+        let label_a = fact_a.map_or_else(
+            || sid.clone(),
+            |f| match &f.as_of {
+                Some(date) => format!("{sid} ({}, as_of {date})", f.source),
+                None => format!("{sid} ({})", f.source),
+            },
+        );
+        let label_b = fact_b.map_or_else(
+            || peer_id.clone(),
+            |f| match &f.as_of {
+                Some(date) => format!("{peer_id} ({}, as_of {date})", f.source),
+                None => format!("{peer_id} ({})", f.source),
+            },
+        );
+        let support = decision.advice_support();
+        let mut claims = affected(decision, None, Some(sid));
+        claims.retain(|id| support.contains(id));
+        conflict_candidates.push((
+            claims.len(),
+            json!({
+                "decision_id": decision.id,
+                "kind": "reconcile_conflict",
+                "fact_ids": [sid, peer_id],
+                "check_ids": [],
+                "claim_ids": claims,
+                "downstream_impact": downstream_impact,
+                "question": format!("Reconcile conflicting sources {label_a} vs {label_b}."),
+                "rationale": format!("Active contradicting evidence blocks reliance on '{sid}'. Withdraw or supersede the outdated source."),
+                "outcomes": [
+                    {"label": format!("prefer_{sid}"), "consequence": format!("Withdraw or supersede '{peer_id}' and keep '{sid}'.")},
+                    {"label": format!("prefer_{peer_id}"), "consequence": format!("Withdraw or supersede '{sid}' and recompute with '{peer_id}'.")}
+                ]
+            }),
+        ));
+    }
+    if let Some((_, proposal)) = conflict_candidates.into_iter().max_by_key(|(n, _)| *n) {
+        return Analysis {
+            plan: Some(proposal),
+            stop: false,
+            stop_reason: None,
+            downstream_impact,
+        };
+    }
+
+    // 2. Check menu stopping rule: if an Extra fee cannot change the winner, stop.
+    if let Some(report) = &decision.comparison
+        && matches!(
+            report.outcome,
+            MenuOutcome::Extra {
+                changes_answer: false,
+                ..
+            }
+        )
+    {
+        return Analysis {
+            plan: None,
+            stop: true,
+            stop_reason: Some(
+                "Further measurement cannot change the winning option under the verified menu."
+                    .into(),
+            ),
+            downstream_impact,
+        };
+    }
+
+    // 3. Fall back to check / qualitative gap ranking.
+    let facts = decision
+        .sources
+        .iter()
+        .filter_map(|id| history.evidence.get(id)?.last().cloned())
+        .collect::<Vec<_>>();
+    let mut best = plan(decision, &facts);
+    if let Some(obj) = best.as_mut().and_then(Value::as_object_mut) {
+        obj.insert("downstream_impact".into(), json!(downstream_impact));
+        return Analysis {
+            plan: best,
+            stop: false,
+            stop_reason: None,
+            downstream_impact,
+        };
+    }
+
+    // 4. Explicit stopping rule when all advice-supporting checks & claims are settled.
+    let has_failed_advice = decision.results.iter().any(|r| {
+        decision.advice_check(&r.id)
+            && matches!(r.evaluation.status, Status::Failed | Status::Unsupported)
+    });
+    let settled = !decision.stale
+        && decision.open_advice_claim().is_none()
+        && !has_failed_advice
+        && (!decision.checks.is_empty()
+            || !decision.claims.is_empty()
+            || decision.comparison.is_some());
+    Analysis {
+        plan: None,
+        stop: settled,
+        stop_reason: settled.then(|| {
+            "All advice-supporting checks and evidence are settled; further research cannot change the current choice.".into()
+        }),
+        downstream_impact,
+    }
 }
 
 /// Prefer an explicit change of advice, then the number of open claims
@@ -100,8 +235,8 @@ pub(super) fn plan(decision: &Decision, facts: &[Fact]) -> Option<Value> {
             "This requirement is unresolved. The effect on the recommendation is not fully mapped."
         };
         let outcomes = [Status::Met, alternate].map(|status| {
-            let consequence = branch(status).map_or_else(
-                || match status {
+            let consequence = branch(status).map_or(
+                match status {
                     Status::Met => "This requirement is met. Recheck remaining requirements.",
                     Status::Failed => {
                         "This requirement fails. Review any proposal that requires it."

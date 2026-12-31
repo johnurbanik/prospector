@@ -87,17 +87,12 @@ fn distinct(ids: &[String]) -> bool {
 
 impl Decision {
     pub(super) fn validate_claims(&self) -> Result<(), String> {
-        if self.claims.len() > 64 {
-            return Err("Use at most 64 claims per decision.".into());
-        }
         let mut ids = BTreeSet::new();
         for c in &self.claims {
             validate_id(&c.id)?;
             if !ids.insert(&c.id)
                 || c.text.trim().is_empty()
-                || c.text.len() > 2048
-                || c.reverse_if.len() > 2048
-                || !(1..=128).contains(&(c.facts.len() + c.checks.len() + c.depends_on.len()))
+                || (c.facts.is_empty() && c.checks.is_empty() && c.depends_on.is_empty())
                 || !distinct(&c.facts)
                 || !distinct(&c.checks)
                 || !distinct(&c.depends_on)
@@ -143,8 +138,8 @@ impl Decision {
             .iter()
             .find(|c| c.id == report.claim_id)
             .ok_or("Choose an existing prediction before recording its outcome.")?;
-        if report.text.trim().is_empty() || report.text.len() > 4096 {
-            return Err("Describe the observed outcome in at most 4096 bytes.".into());
+        if report.text.trim().is_empty() {
+            return Err("Describe the observed outcome.".into());
         }
         self.outcomes.push(OutcomeRecord {
             revision,
@@ -280,6 +275,13 @@ impl Decision {
                     reasons.push(format!("{id} lacks active evidence."));
                     continue;
                 };
+                let conflicts = history.active_conflicts(id);
+                if !conflicts.is_empty() {
+                    reasons.push(format!(
+                        "{id} conflicts with active evidence {}.",
+                        conflicts.join(", ")
+                    ));
+                }
                 if !matches!(fact.kind, Kind::Observed | Kind::Supplied) {
                     reasons.push(format!("{id} is unverified."));
                 } else if fact.revision > start {
@@ -300,6 +302,17 @@ impl Decision {
                     .iter()
                     .find(|r| r.id == *id)
                     .ok_or("Unknown claim check.")?;
+                for fid in check.inputs.keys() {
+                    if !claim.facts.contains(fid) {
+                        let conflicts = history.active_conflicts(fid);
+                        if !conflicts.is_empty() {
+                            reasons.push(format!(
+                                "{fid} conflicts with active evidence {}.",
+                                conflicts.join(", ")
+                            ));
+                        }
+                    }
+                }
                 if check.evaluation.status != Verdict::Met {
                     contradicted |= check.evaluation.status == Verdict::Failed;
                     reasons.push(format!("{id} is {}.", check.evaluation.status.as_str()));

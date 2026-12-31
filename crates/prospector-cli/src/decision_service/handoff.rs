@@ -322,9 +322,22 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
                         )
                     })
                     .unwrap_or_default();
+                let dated = f
+                    .as_of
+                    .as_deref()
+                    .map(|d| format!(" · as_of {d}"))
+                    .unwrap_or_default();
+                let conflict_note = {
+                    let peers = h.active_conflicts(&f.id);
+                    if peers.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [CONFLICTS WITH: {}]", peers.join(", "))
+                    }
+                };
                 paragraphs.push(format!(
-                    "{} · revision {} · {:?} {}{}\n{}\n{} “{}” {}",
-                    f.id, f.revision, f.kind, f.quality, value, f.text, f.source, f.quote, f.scope
+                    "{} · revision {} · {:?} {}{}{}{}\n{}\n{} “{}” {}",
+                    f.id, f.revision, f.kind, f.quality, value, dated, conflict_note, f.text, f.source, f.quote, f.scope
                 ));
             }
             for job in &jobs {

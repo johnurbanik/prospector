@@ -339,7 +339,6 @@ fn next_version<T>(versions: &mut BTreeMap<String, Vec<T>>, id: &str) -> Result<
 fn validate_version(id: &str, d: &Decision, change: &Change, h: &History) -> Result<(), String> {
     if d.id != id
         || d.revision != change.revision
-        || d.checks.len() > 64
         || (d.menu.is_some() && d.joint.is_some())
         || (d.commitment.is_none() != (d.status == Status::Open))
         || d.commitment.as_ref().is_some_and(|s| s.trim().is_empty())

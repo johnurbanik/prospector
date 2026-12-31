@@ -81,6 +81,28 @@ fn unique<'a>(ids: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_as_of(date: &str) -> Result<(), String> {
+    let bytes = date.as_bytes();
+    let valid_prefix = bytes.len() >= 10
+        && bytes.len() <= 32
+        && bytes.iter().all(|b| b.is_ascii() && !b.is_ascii_control())
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && (bytes.len() == 10 || matches!(bytes[10], b'T' | b' '));
+    if !valid_prefix {
+        return Err("Use an ISO-8601 date for as_of (e.g. 2026-06-03).".into());
+    }
+    let month: u8 = date[5..7].parse().unwrap_or(0);
+    let day: u8 = date[8..10].parse().unwrap_or(0);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err("Use a valid calendar date for as_of (YYYY-MM-DD).".into());
+    }
+    Ok(())
+}
+
 impl Fact {
     pub fn validate(&self) -> Result<(), String> {
         validate_id(&self.id)?;
@@ -89,12 +111,23 @@ impl Fact {
                 "Use withdraw to retract evidence. The workspace assigns revisions.".into(),
             );
         }
-        if self.text.trim().is_empty()
-            || self.text.len() > 16384
-            || self.quote.len() > 16384
-            || self.source.len() > 2048
-            || self.scope.len() > 4096
-        {
+        if let Some(date) = &self.as_of {
+            validate_as_of(date)?;
+        }
+        if let Some(target) = &self.supersedes {
+            validate_id(target)?;
+            if target == &self.id {
+                return Err(format!("Evidence '{}' cannot supersede itself.", self.id));
+            }
+        }
+        unique(&self.conflicts_with)?;
+        if self.conflicts_with.iter().any(|peer| peer == &self.id) {
+            return Err(format!(
+                "Evidence '{}' cannot conflict with itself.",
+                self.id
+            ));
+        }
+        if self.text.trim().is_empty() {
             return Err(format!("Give '{}' a concise claim and source.", self.id));
         }
         if matches!(self.kind, Kind::Supplied | Kind::Observed)
@@ -141,8 +174,8 @@ pub fn validate_contingencies<'a>(
         return Ok(());
     }
     let ids: BTreeSet<_> = checks.into_iter().collect();
-    if branches.len() > 64 || ids.is_empty() {
-        return Err("Provide checks and at most 64 conditional recommendations.");
+    if ids.is_empty() {
+        return Err("Provide checks for conditional recommendations.");
     }
     for (i, branch) in branches.iter().enumerate() {
         if branch.when.len() != ids.len()
@@ -154,8 +187,8 @@ pub fn validate_contingencies<'a>(
             );
         }
         for text in [&branch.recommendation, &branch.next_test] {
-            if text.trim().is_empty() || text.len() > 4096 {
-                return Err("Each outcome needs a recommendation and next test under 4 KiB.");
+            if text.trim().is_empty() {
+                return Err("Each outcome needs a nonempty recommendation and next test.");
             }
         }
     }
@@ -223,27 +256,6 @@ impl Patch {
             return Err(format!(
                 "Invalid or empty patch for {action}. Only an explicit commit may replace a commitment."
             ));
-        }
-        if self.facts.len() + self.withdraw.len() > 128
-            || self.checks.as_ref().is_some_and(|c| c.len() > 64)
-        {
-            return Err("Change at most 128 facts and 64 checks at once.".into());
-        }
-        for text in [
-            &self.commitment,
-            &self.priority,
-            &self.objective,
-            &self.scope,
-            &self.rationale,
-            &self.recommendation,
-            &self.next_test,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if text.len() > 16384 {
-                return Err("Keep individual decision fields under 16 KiB.".into());
-            }
         }
         unique(self.facts.iter().map(|f| &f.id).chain(&self.withdraw))?;
         for fact in &self.facts {
@@ -347,7 +359,8 @@ impl Decision {
         graph_change: bool,
         history: &History,
     ) -> bool {
-        prior.advice_uses_changes(changed)
+        let effective = history.effective_changes(changed);
+        prior.advice_uses_changes(&effective)
             || self.advice_claims != prior.advice_claims
             || self.priority != prior.priority
             || self.depends_on != prior.depends_on
@@ -364,11 +377,11 @@ impl Decision {
             // Decision links refer to the whole parent, even when the
             // child's local prediction is outside the advice scope.
             || (!self.advice_claims.is_empty()
-                && !changed.is_empty()
+                && !effective.is_empty()
                 && !self.depends_on.is_empty()
                 && {
-                    let impacted = history.impacted(&self.id, changed, false);
-                    self.depends_on.iter().any(|p| impacted.contains(p))
+                    let reopened = history.reopened_from_changes(&effective, false);
+                    self.depends_on.iter().any(|p| reopened.contains(p))
                 })
     }
 
@@ -510,6 +523,22 @@ impl Decision {
                     "No evidence named '{id}'. Record it as unresolved if needed."
                 ));
             }
+            if let Some(fact) = history.fact(id) {
+                for peer in &fact.conflicts_with {
+                    if !history.evidence.contains_key(peer) {
+                        return Err(format!(
+                            "Conflicting evidence '{peer}' referenced by '{id}' does not exist."
+                        ));
+                    }
+                }
+                if let Some(target) = &fact.supersedes
+                    && !history.evidence.contains_key(target)
+                {
+                    return Err(format!(
+                        "Superseded evidence '{target}' referenced by '{id}' does not exist."
+                    ));
+                }
+            }
         }
         let mut stack = self.depends_on.iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
@@ -573,6 +602,15 @@ impl History {
                 if &fact == old {
                     continue;
                 }
+                if let (Some(old_date), Some(new_date)) = (&old.as_of, &fact.as_of)
+                    && new_date < old_date
+                    && fact.supersedes.is_none()
+                {
+                    return Err(format!(
+                        "Refusing to overwrite newer dated evidence '{}' (as_of {old_date}) with older source (as_of {new_date}). Record it as a conflicting fact with conflicts_with or set supersedes to reconcile.",
+                        fact.id
+                    ));
+                }
             }
             fact.revision = revision;
             changed.push(fact.id.clone());
@@ -581,11 +619,40 @@ impl History {
         Ok(changed)
     }
 
-    fn impacted(&self, id: &str, changed: &[String], graph_change: bool) -> BTreeSet<String> {
-        let mut queue = vec![id];
+    fn effective_changes(&self, changed: &[String]) -> Vec<String> {
+        let mut all: BTreeSet<String> = changed.iter().cloned().collect();
+        for key in changed {
+            if let Some(versions) = self.evidence.get(key)
+                && let Some(latest) = versions.last()
+            {
+                for peer in &latest.conflicts_with {
+                    all.insert(peer.clone());
+                }
+                if let Some(target) = &latest.supersedes {
+                    all.insert(target.clone());
+                }
+            }
+        }
+        for fact in self.facts() {
+            if !fact.withdrawn
+                && (fact.conflicts_with.iter().any(|p| all.contains(p))
+                    || fact
+                        .supersedes
+                        .as_ref()
+                        .is_some_and(|t| all.contains(t)))
+            {
+                all.insert(fact.id.clone());
+            }
+        }
+        all.into_iter().collect()
+    }
+
+    fn reopened_from_changes(&self, changed: &[String], graph_change: bool) -> BTreeSet<String> {
+        let effective = self.effective_changes(changed);
+        let mut queue: Vec<&str> = Vec::new();
         let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for d in self.current() {
-            if d.sources.iter().any(|item| changed.contains(item))
+            if d.advice_uses_changes(&effective)
                 || (graph_change
                     && (d.joint.is_some()
                         || self
@@ -604,7 +671,7 @@ impl History {
             if result.insert(current.to_owned())
                 && let Some(children) = edges.get(current)
             {
-                queue.extend(children)
+                queue.extend(children);
             }
         }
         result
@@ -714,20 +781,67 @@ impl History {
     ) -> Result<Vec<String>, String> {
         let id = decision.id.clone();
         let revision = decision.revision;
-        // Changing only the leading check does not invalidate later work.
-        let unchanged = !graph_change
-            && changed.is_empty()
-            && self.decision(&id).is_some_and(|d| {
-                let mut prior = d.clone();
-                prior.primary_check.clone_from(&decision.primary_check);
-                prior.revision = revision;
-                prior == decision
-            });
-        let impacted = if unchanged {
-            BTreeSet::from([id.clone()])
-        } else {
-            self.impacted(&id, changed, graph_change)
-        };
+        let effective = self.effective_changes(changed);
+        // Changing only the leading check, or modifying only an auxiliary
+        // non-advice claim on the focused decision, must not cascade reopenings
+        // to downstream dependent decisions.
+        let focus_reopens = self.decision(&id).is_some_and(|prior| {
+            let primary_only = !graph_change && changed.is_empty() && {
+                let mut comparable = prior.clone();
+                comparable.primary_check.clone_from(&decision.primary_check);
+                comparable.revision = revision;
+                comparable == decision
+            };
+            !primary_only
+                && (decision.invalidates(prior, &effective, graph_change, self)
+                    || decision.stale
+                    || decision.status == Status::NeedsReview
+                    || decision.commitment != prior.commitment
+                    || decision.recommendation != prior.recommendation
+                    || decision.active_condition != prior.active_condition)
+        });
+
+        let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut reopened_seeds: Vec<String> = Vec::new();
+        let mut refreshed: BTreeSet<String> = BTreeSet::new();
+        if focus_reopens {
+            reopened_seeds.push(id.clone());
+        }
+        for d in self.current() {
+            for parent in &d.depends_on {
+                edges.entry(parent.clone()).or_default().push(d.id.clone());
+            }
+            if d.id == id {
+                continue;
+            }
+            if graph_change
+                && (d.joint.is_some()
+                    || self
+                        .changes
+                        .first()
+                        .is_some_and(|c| c.kind == "import" && c.decision_id == d.id))
+            {
+                reopened_seeds.push(d.id.clone());
+            } else if d.sources.iter().any(|item| effective.contains(item)) {
+                if d.advice_uses_changes(&effective) {
+                    reopened_seeds.push(d.id.clone());
+                } else {
+                    refreshed.insert(d.id.clone());
+                }
+            }
+        }
+        let mut reopened: BTreeSet<String> = BTreeSet::new();
+        while let Some(current) = reopened_seeds.pop() {
+            if reopened.insert(current.clone())
+                && let Some(children) = edges.get(&current)
+            {
+                reopened_seeds.extend(children.iter().cloned());
+            }
+        }
+        let mut impacted: BTreeSet<String> = BTreeSet::from([id.clone()]);
+        impacted.extend(reopened.iter().cloned());
+        impacted.extend(refreshed.iter().cloned());
+
         self.decisions.entry(id.clone()).or_default().push(decision);
         for key in &impacted {
             if key == &id {
@@ -738,17 +852,15 @@ impl History {
                 .ok_or("Missing affected decision.")?
                 .clone();
             d.revision = revision;
+            let should_reopen = reopened.contains(key);
             // A lock or limit changes the feasible set. Check dependent
             // joint comparisons again and retire the old explanation.
-            let joint = if graph_change && changed.is_empty() {
+            let joint = if graph_change && changed.is_empty() && should_reopen {
                 d.joint.take()
             } else {
                 None
             };
-            if graph_change
-                || d.depends_on.iter().any(|p| impacted.contains(p))
-                || d.advice_uses_changes(changed)
-            {
+            if should_reopen {
                 d.outdated();
             }
             if joint.is_some() {

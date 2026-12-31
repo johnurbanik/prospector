@@ -197,9 +197,6 @@ fn fact(facts: &mut Vec<Fact>, text: &str, id: String, value: f64, unit: &str) -
 
 pub(super) fn infer(text: &str) -> Option<Patch> {
     let text = text.trim();
-    if text.len() > 4096 {
-        return None;
-    }
     let tokens = text
         .trim_end_matches('?')
         .split_whitespace()
@@ -231,9 +228,6 @@ pub(super) fn infer(text: &str) -> Option<Patch> {
     let mut facts = Vec::new();
     let mut terms = Vec::new();
     loop {
-        if terms.len() >= 16 {
-            return None;
-        }
         terms.push(words.term(terms.len() + 1, &mut facts, text)?);
         if !words.eat(&["plus", "+", "and"]) {
             break;

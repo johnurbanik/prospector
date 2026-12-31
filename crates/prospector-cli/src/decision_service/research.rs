@@ -32,8 +32,8 @@ pub(super) fn inspect(state: &Session, request: Inspect) -> Result<Value> {
         .as_deref()
         .ok_or("Select a project root in this workspace first.")?;
     let Inspect { file, first, last } = request;
-    if first == 0 || last < first || last - first >= 100 {
-        return Err("Choose 1 to 100 whole lines starting at line 1 or later.".into());
+    if first == 0 || last < first {
+        return Err("Choose a valid line range starting at line 1 or later.".into());
     }
     let text = crate::container_runner::inspect_source(Path::new(root), &file)?;
     let rows = text
@@ -42,8 +42,8 @@ pub(super) fn inspect(state: &Session, request: Inspect) -> Result<Value> {
         .take(last - first + 1)
         .collect::<Vec<_>>();
     let quote = rows.join("\n");
-    if rows.len() != last - first + 1 || quote.trim().is_empty() || quote.len() > 16384 {
-        return Err("Choose a nonempty excerpt of up to 16 KiB inside this file.".into());
+    if rows.len() != last - first + 1 || quote.trim().is_empty() {
+        return Err("Choose a nonempty excerpt inside this file.".into());
     }
     let digest = format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
     Ok(

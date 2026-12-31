@@ -529,6 +529,19 @@ impl History {
         if let Some(note) = d.claim_warning() {
             parts.insert(0, note);
         }
+        let mut conflicts = Vec::new();
+        for sid in &d.sources {
+            let peers = self.active_conflicts(sid);
+            if !peers.is_empty() {
+                conflicts.push(format!("{sid} conflicts with {}", peers.join(", ")));
+            }
+        }
+        if !conflicts.is_empty() {
+            parts.insert(
+                0,
+                format!("Unreconciled evidence conflict — {}.", conflicts.join("; ")),
+            );
+        }
         if parts.iter().all(|s| s.is_empty()) {
             parts.push(d.objective.clone())
         }

@@ -231,3 +231,173 @@ fn a_local_auxiliary_fact_can_still_change_a_parent_decision() {
     assert_eq!(edited["decision"]["status"], "needs_review");
     assert_eq!(edited["decision"]["recommendation"], "");
 }
+
+#[test]
+fn auxiliary_scoped_edit_does_not_falsely_reopen_committed_children() {
+    let ws = Local::new();
+    let parent = lock(&ws, request());
+    let child = ws.edit(
+        &parent,
+        "decide",
+        json!({
+            "decision_id": "child",
+            "patch": {
+                "objective": "Deploy downstream service.",
+                "recommendation": "Use standard ingress.",
+                "depends_on": ["main"],
+                "facts": [amount("child_need", 10), amount("child_cap", 20)],
+                "checks": [{
+                    "id": "child-fit",
+                    "label": "Child fits",
+                    "rule": {"kind": "compare", "left": {"fact": "child_need"}, "op": "le", "right": {"fact": "child_cap"}}
+                }]
+            }
+        }),
+    );
+    let child_locked = ws.edit(
+        &child,
+        "commit",
+        json!({"decision_id": "child", "patch": {"commitment": "Use standard ingress."}}),
+    );
+    // Correcting `large` only affects `main`'s auxiliary claim `upgrade`, NOT `launch`.
+    let edited = ws.edit(
+        &child_locked,
+        "correct",
+        json!({"decision_id": "main", "patch": {"facts": [amount("large", 80)]}}),
+    );
+    let child_after = edited["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "child")
+        .unwrap();
+    assert_eq!(child_after["status"], "committed");
+    assert_eq!(child_after["stale"], false);
+    assert_eq!(child_after["recommendation"], "Use standard ingress.");
+    assert_eq!(edited["impact"]["reopened"], json!([]));
+    assert_eq!(edited["impact"]["needs_review"], json!([]));
+    assert_eq!(edited["impact"]["survived_commitments_count"], 2);
+
+    // Portable round-trip must replay identically without false reopenings.
+    let doc = ws.call(
+        "compile",
+        json!({"workspace_id": edited["workspace_id"], "target": "portable"}),
+    );
+    let copy = Local::new();
+    let loaded = copy.call(
+        "import",
+        json!({"operation_id": "copy-scoped", "legacy": doc["document"]}),
+    );
+    let child_replayed = loaded["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "child")
+        .unwrap();
+    assert_eq!(child_replayed["status"], "committed");
+    assert_eq!(child_replayed["stale"], false);
+}
+
+#[test]
+fn conflicting_dated_sources_block_reliance_guard_stale_overwrites_and_stop_once_settled() {
+    let ws = Local::new();
+    let first = ws.call(
+        "decide",
+        json!({
+            "operation_id": "conflict-start",
+            "patch": {
+                "objective": "Verify radiator capacity.",
+                "recommendation": "Use baseline radiator.",
+                "facts": [
+                    {
+                        "id": "rad_spec",
+                        "text": "Vendor radiator spec",
+                        "value": 180,
+                        "unit": "W",
+                        "quality": "exact",
+                        "source": "Vendor Datasheet",
+                        "quote": "180 W",
+                        "as_of": "2026-01-15",
+                        "conflicts_with": ["rad_test"]
+                    },
+                    {
+                        "id": "rad_test",
+                        "text": "Cryo bench measurement",
+                        "value": 145,
+                        "unit": "W",
+                        "quality": "exact",
+                        "source": "Cryo Run 44",
+                        "quote": "145 W",
+                        "as_of": "2026-06-03",
+                        "conflicts_with": ["rad_spec"]
+                    },
+                    {"id": "load", "text": "Heat load", "value": 160, "unit": "W", "quality": "hard_bound", "source": "Thermal Model", "quote": "160 W"}
+                ],
+                "checks": [{
+                    "id": "rad_ok",
+                    "label": "Radiator margin",
+                    "rule": {"kind": "compare", "left": {"fact": "load"}, "op": "le", "right": {"fact": "rad_spec"}}
+                }],
+                "claims": [{
+                    "id": "margin",
+                    "text": "Radiator covers full load.",
+                    "facts": ["rad_spec"],
+                    "checks": ["rad_ok"]
+                }]
+            }
+        }),
+    );
+    assert_eq!(result(&first["decision"], "margin")["status"], "unresolved");
+    assert!(first["answer"].as_str().unwrap().contains("conflict"));
+
+    // Investigate must prioritize reconciling the active contradiction.
+    let inv = ws.call("investigate", json!({"workspace_id": first["workspace_id"]}));
+    assert_eq!(inv["stop"], false);
+    assert_eq!(inv["investigation"]["kind"], "reconcile_conflict");
+
+    // Audit exposes the active contradiction concisely.
+    let aud = ws.call("audit", json!({"workspace_id": first["workspace_id"]}));
+    assert_eq!(aud["counts"]["active_contradictions"], 1);
+
+    // Stale date overwrite (2025-11-01 overwriting 2026-06-03 without supersedes) must fail.
+    ws.run(
+        "correct",
+        json!({
+            "workspace_id": first["workspace_id"],
+            "revision": first["revision"],
+            "operation_id": "stale-overwrite",
+            "patch": {
+                "facts": [{
+                    "id": "rad_test",
+                    "text": "Old draft",
+                    "value": 210,
+                    "unit": "W",
+                    "quality": "exact",
+                    "source": "Old Memo",
+                    "quote": "210 W",
+                    "as_of": "2025-11-01"
+                }]
+            }
+        }),
+        false,
+    );
+
+    // Withdrawing the outdated conflicting source reconciles the conflict and settles advice.
+    let reconciled = ws.edit(
+        &first,
+        "decide",
+        json!({
+            "patch": {
+                "withdraw": ["rad_test"],
+                "recommendation": "Proceed with verified 180 W radiator."
+            }
+        }),
+    );
+    assert_eq!(result(&reconciled["decision"], "margin")["status"], "supported");
+    let inv_after = ws.call(
+        "investigate",
+        json!({"workspace_id": reconciled["workspace_id"]}),
+    );
+    assert_eq!(inv_after["stop"], true);
+    assert!(inv_after["stop_reason"].as_str().unwrap().contains("settled"));
+}

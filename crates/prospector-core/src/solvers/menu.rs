@@ -9,11 +9,7 @@ use std::fmt;
 mod verification;
 pub use verification::{MenuVerification, MenuVerificationScope, verify};
 
-const MAX_COLUMNS: usize = 8;
-const MAX_GROUPS: usize = 16;
-const MAX_OPTIONS: usize = u64::BITS as usize;
-const MAX_COMBINATIONS: u64 = 65_536;
-const MAX_STEPS: usize = 128;
+const MAX_COMBINATIONS: u64 = 4_000_000;
 
 // Keep every serialized integer exact even for JSON clients using doubles.
 const MAX_INTEGER: u64 = (1 << 53) - 1;
@@ -59,8 +55,8 @@ impl<'de> Deserialize<'de> for MenuGroup {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut group = BTreeMap::new();
                 while let Some((id, costs)) = map.next_entry()? {
-                    if group.len() == MAX_OPTIONS || group.insert(id, costs).is_some() {
-                        return Err(de::Error::custom("too many options or duplicate option ID"));
+                    if group.insert(id, costs).is_some() {
+                        return Err(de::Error::custom("duplicate option ID"));
                     }
                 }
                 Ok(MenuGroup(group))
@@ -185,15 +181,15 @@ struct Menu<'a> {
     target: usize,
     count: u64,
     options: Vec<(&'a str, &'a [u64])>,
-    banned: Vec<u64>,
-    locked: u64,
-    trigger: u64,
+    banned: Vec<[(usize, usize); 2]>,
+    locked: Vec<(usize, usize)>,
+    trigger: Vec<(usize, usize)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Candidate {
-    selected: u64,
-    totals: [u64; MAX_COLUMNS],
+    selected: Vec<usize>,
+    totals: Vec<u64>,
 }
 
 impl<'a> Menu<'a> {
@@ -206,48 +202,39 @@ impl<'a> Menu<'a> {
         if spec.maximize_within_limit && spec.condition.is_some() {
             return Err("Maximizing within a limit requires known costs and settled choices. Resolve the condition first.".into());
         }
-        if spec.support.len() > 16
-            || spec
-                .support
-                .iter()
-                .any(|s| s.len() > 1024 || s.trim().is_empty())
-        {
-            return Err(
-                "Provide up to 16 nonempty supporting quotes of at most 1024 bytes.".into(),
-            );
+        if spec.support.iter().any(|s| s.trim().is_empty()) {
+            return Err("Supporting quotes must be nonempty.".into());
         }
         let width = spec.units.len();
-        if !(1..=MAX_COLUMNS).contains(&width)
+        if width == 0
             || spec.caps.len() != width
             || spec.fixed.len() != width
             || spec.units.iter().any(|s| !valid_label(s))
             || spec.units.iter().collect::<BTreeSet<_>>().len() != width
         {
-            return Err("Use 1–8 distinct units with a cap and fixed cost for each.".into());
+            return Err("Use distinct units with a cap and fixed cost for each.".into());
         }
         let target = column(spec, &spec.target)?;
         for &value in spec.caps.iter().chain(&spec.fixed) {
             amount(value)?;
         }
-        if !(1..=MAX_GROUPS).contains(&spec.groups.len()) || spec.banned.len() > 256 {
-            return Err("Use 1–16 groups and at most 256 forbidden pairs.".into());
+        if spec.groups.is_empty() {
+            return Err("Provide at least one group.".into());
         }
         let mut count = 1_u64;
         let mut options = Vec::new();
         let mut positions = BTreeMap::new();
         for (stage, group) in spec.groups.iter().enumerate() {
-            if group.0.is_empty() || group.0.len() > MAX_OPTIONS - options.len() {
-                return Err(
-                    "Each group needs an option. The menu allows at most 64 in total.".into(),
-                );
+            if group.0.is_empty() {
+                return Err("Each group needs at least one option.".into());
             }
             count = count
                 .checked_mul(group.0.len() as u64)
                 .filter(|n| *n <= MAX_COMBINATIONS)
-                .ok_or("More than 65,536 combinations. Reduce the menu before comparing.")?;
+                .ok_or("Combination product exceeds 4,000,000. Reduce or factor the menu before comparing.")?;
             for (id, costs) in &group.0 {
-                let bit = 1_u64 << options.len();
-                if !valid_label(id) || positions.insert(id.as_str(), (stage, bit)).is_some() {
+                let slot = options.len();
+                if !valid_label(id) || positions.insert(id.as_str(), (stage, slot)).is_some() {
                     return Err("Use unique, nonempty option IDs of at most 64 bytes.".into());
                 }
                 if costs.len() != width {
@@ -259,14 +246,14 @@ impl<'a> Menu<'a> {
                 options.push((id.as_str(), costs.as_slice()));
             }
         }
-        let mask = |ids: &[String]| -> Result<u64, String> {
+        let locate = |ids: &[String]| -> Result<Vec<(usize, usize)>, String> {
             if ids.len() > spec.groups.len() {
                 return Err("Reference at most one option per group in each rule.".into());
             }
             let mut seen = BTreeSet::new();
-            let mut selected = 0;
+            let mut selected = Vec::with_capacity(ids.len());
             for id in ids {
-                let &(stage, bit) = positions
+                let &(stage, slot) = positions
                     .get(id.as_str())
                     .ok_or("A rule references an unknown option.")?;
                 if !seen.insert(stage) {
@@ -274,35 +261,40 @@ impl<'a> Menu<'a> {
                         "A rule repeats a group. Reference at most one option per group.".into(),
                     );
                 }
-                selected |= bit;
+                selected.push((stage, slot));
             }
+            selected.sort_unstable();
             Ok(selected)
         };
-        let locked = mask(&spec.locked)?;
-        let mut banned = BTreeSet::new();
+        let locked = locate(&spec.locked)?;
+        let mut banned_set = BTreeSet::new();
         for pair in &spec.banned {
-            if !banned.insert(mask(pair)?) {
+            let entries = locate(pair)?;
+            let [a, b] = entries.as_slice() else {
+                return Err("Each forbidden pair must name two distinct groups.".into());
+            };
+            if !banned_set.insert([*a, *b]) {
                 return Err("List each forbidden pair only once.".into());
             }
         }
         let trigger = match &spec.condition {
-            None => 0,
+            None => Vec::new(),
             Some(MenuCondition::Choice { require }) => {
-                let bit = mask(std::slice::from_ref(require))?;
-                if locked & bit != 0 {
+                let entries = locate(std::slice::from_ref(require))?;
+                if locked.contains(&entries[0]) {
                     return Err(
                         "The proposed requirement is already locked. Resolve this contradiction."
                             .into(),
                     );
                 }
-                bit
+                entries
             }
             Some(MenuCondition::Extra { unit, when }) => {
                 column(spec, unit)?;
                 if when.is_empty() {
                     return Err("Name the options that together incur the extra amount.".into());
                 }
-                mask(when)?
+                locate(when)?
             }
         };
         Ok(Self {
@@ -310,7 +302,7 @@ impl<'a> Menu<'a> {
             target,
             count,
             options,
-            banned: banned.into_iter().collect(),
+            banned: banned_set.into_iter().collect(),
             locked,
             trigger,
         })
@@ -319,35 +311,36 @@ impl<'a> Menu<'a> {
     fn eligible(&self) -> Result<Vec<Candidate>, String> {
         let mut rows = Vec::new();
         let width = self.spec.units.len();
-        // Decode a mixed-radix index in group order. Sorting the option IDs in
-        // each group makes equal minima deterministic across JSON encoders.
+        let n_groups = self.spec.groups.len();
+        let mut selected = vec![0usize; n_groups];
+        let mut totals = vec![0u64; width];
+        // Decode a mixed-radix index in group order. Reuse scratch buffers so
+        // rejected combinations perform zero heap allocations while supporting
+        // arbitrary column, group and option counts.
         for mut index in 0..self.count {
-            let mut row = Candidate {
-                selected: 0,
-                totals: [0; MAX_COLUMNS],
-            };
-            row.totals[..width].copy_from_slice(&self.spec.fixed);
+            totals.copy_from_slice(&self.spec.fixed);
             let mut start = self.options.len();
-            for group in self.spec.groups.iter().rev() {
+            for (g_idx, group) in self.spec.groups.iter().enumerate().rev() {
                 let size = group.0.len();
                 start -= size;
                 let slot = start + index as usize % size;
                 index /= size as u64;
-                row.selected |= 1_u64 << slot;
-                for (total, cost) in row.totals.iter_mut().zip(self.options[slot].1) {
+                selected[g_idx] = slot;
+                for (total, cost) in totals.iter_mut().zip(self.options[slot].1) {
                     *total = amount(total.checked_add(*cost).ok_or("Cost overflow.")?)?;
                 }
             }
-            if row.selected & self.locked == self.locked
-                && !self.banned.iter().any(|pair| row.selected & pair == *pair)
-                && self
-                    .spec
-                    .caps
+            if self.locked.iter().all(|&(g, slot)| selected[g] == slot)
+                && !self
+                    .banned
                     .iter()
-                    .enumerate()
-                    .all(|(i, cap)| i == self.target || row.totals[i] <= *cap)
+                    .any(|&[(g1, s1), (g2, s2)]| selected[g1] == s1 && selected[g2] == s2)
+                && (0..width).all(|i| i == self.target || totals[i] <= self.spec.caps[i])
             {
-                rows.push(row);
+                rows.push(Candidate {
+                    selected: selected.clone(),
+                    totals: totals.clone(),
+                });
             }
         }
         Ok(rows)
@@ -356,16 +349,14 @@ impl<'a> Menu<'a> {
     fn plan(&self, row: &Candidate) -> MenuPlan {
         let at = row.totals[self.target];
         let cap = self.spec.caps[self.target];
-        let options = self
-            .options
+        let options = row
+            .selected
             .iter()
-            .enumerate()
-            .filter(|(i, _)| row.selected & (1_u64 << i) != 0)
-            .map(|(_, (id, _))| (*id).to_owned())
+            .map(|&slot| self.options[slot].0.to_owned())
             .collect();
         MenuPlan {
             options,
-            totals: row.totals[..self.spec.units.len()].to_vec(),
+            totals: row.totals.clone(),
             at,
             limit: cap.max(at),
             increase: at.saturating_sub(cap),
@@ -373,7 +364,9 @@ impl<'a> Menu<'a> {
     }
 
     fn triggered(&self, row: &Candidate) -> bool {
-        row.selected & self.trigger == self.trigger
+        self.trigger
+            .iter()
+            .all(|&(g, slot)| row.selected[g] == slot)
     }
 }
 
@@ -484,11 +477,6 @@ impl Menu<'_> {
                 base: Some(self.plan(row)),
             });
             let Some(end) = through else { return Ok(steps) };
-            if steps.len() >= MAX_STEPS {
-                return Err(
-                    "More than 128 optimal ranges. Reduce the menu before comparing.".into(),
-                );
-            }
             from = amount(end.checked_add(1).ok_or("Threshold overflow.")?)?;
         }
         steps.push(MenuStep {
@@ -1391,11 +1379,11 @@ locked = []
         assert_eq!((report.examined, report.eligible), (64, 1));
         assert_eq!(report.outcome, MenuOutcome::Exact { best: Some(b) });
         m.groups[0].0.insert("extra".into(), vec![0; 3]);
-        assert!(compare(&m).is_err());
+        assert!(compare(&m).is_ok());
     }
 
     #[test]
-    fn refuses_excessive_products_and_excessive_breakpoints() {
+    fn supports_many_breakpoints_and_guards_extreme_products() {
         let mut m = small();
         m.groups.truncate(1);
         for i in 0..8 {
@@ -1407,12 +1395,12 @@ locked = []
         }
         m.caps[1] = 255;
         m.condition = fee("time", &["always"]);
-        assert!(compare(&m).unwrap_err().contains("128 optimal ranges"));
-        for i in 8..14 {
+        assert!(compare(&m).is_ok());
+        for i in 8..22 {
             m.groups.push(MenuGroup(
                 (0..3).map(|j| (format!("c{i}-{j}"), vec![0; 3])).collect(),
             ));
         }
-        assert!(compare(&m).unwrap_err().contains("65,536"));
+        assert!(compare(&m).unwrap_err().contains("4,000,000"));
     }
 }
