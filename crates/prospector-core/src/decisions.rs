@@ -25,6 +25,10 @@ pub enum Kind {
     Derived,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Only the relevant evidence is retained. Each revision includes its own
 /// attribution, so a correction cannot make an old claim look newly verified.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -36,6 +40,8 @@ pub struct Fact {
     pub quote: String,
     pub source: String,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auxiliary: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

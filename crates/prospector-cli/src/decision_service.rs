@@ -67,6 +67,14 @@ impl From<StoreError> for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchRule {
+    rule: calculation::Rule,
+    #[serde(default)]
+    facts: Vec<Fact>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Request {
@@ -82,6 +90,8 @@ struct Request {
     temporary: bool,
     reasoning: Option<ReasoningInput>,
     menu: Option<menu::MenuSpec>,
+    analyze: bool,
+    batch: Vec<BatchRule>,
     joint: Option<joint::JointRequest>,
     rule: Option<calculation::Rule>,
     facts: Vec<Fact>,
@@ -228,6 +238,10 @@ fn view_inner(
     if let Some(plan) = analysis.plan {
         out["investigation"] = plan;
     }
+    if analysis.stop {
+        out["stop"] = json!(true);
+        out["stop_reason"] = json!(analysis.stop_reason);
+    }
     if temporary {
         out["inline"] = json!(state);
     }
@@ -361,6 +375,64 @@ fn audit(state: &Session) -> Result<Value> {
 
     let total_facts = h.facts().count();
     let withdrawn_facts = h.facts().filter(|f| f.withdrawn).count();
+    let decision_summaries: Vec<_> = decisions
+        .iter()
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "objective": d.objective,
+                "status": d.status,
+                "stale": d.stale,
+                "commitment": d.commitment,
+                "recommendation": d.recommendation,
+                "priority": d.priority,
+                "depends_on": d.depends_on,
+                "sources": d.sources,
+                "results": d.results.iter().map(|r| json!({
+                    "id": r.id,
+                    "label": r.label,
+                    "status": r.evaluation.status,
+                    "summary": r.evaluation.summary,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let active_facts: Vec<_> = h
+        .facts()
+        .filter(|f| !f.withdrawn)
+        .map(|f| {
+            json!({
+                "id": f.id,
+                "text": f.text,
+                "kind": f.kind,
+                "value": f.value,
+                "upper": f.upper,
+                "unit": f.unit,
+                "quality": f.quality,
+                "source": f.source,
+                "as_of": f.as_of,
+                "supersedes": f.supersedes,
+                "conflicts_with": f.conflicts_with,
+                "auxiliary": f.auxiliary,
+            })
+        })
+        .collect();
+    let recent_changes: Vec<_> = h
+        .changes
+        .iter()
+        .rev()
+        .take(10)
+        .map(|c| {
+            json!({
+                "revision": c.revision,
+                "kind": c.kind,
+                "decision_id": c.decision_id,
+                "summary": c.summary,
+                "affected": c.affected,
+                "facts": c.facts,
+            })
+        })
+        .collect();
 
     Ok(json!({
         "version": h.version,
@@ -379,10 +451,13 @@ fn audit(state: &Session) -> Result<Value> {
             "active_contradictions": contradictions.len(),
             "stale_experiments": stale_experiments.len(),
         },
+        "decisions": decision_summaries,
+        "facts": active_facts,
         "needs_review": needs_review,
         "stale": stale,
         "contradictions": contradictions,
         "stale_experiments": stale_experiments,
+        "recent_changes": recent_changes,
         "most_depended": leverage
             .into_iter()
             .map(|(down, id, objective)| json!({"id": id, "downstream_count": down, "objective": objective}))
@@ -603,6 +678,8 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
     }
     if req.reasoning.is_some()
         || req.menu.is_some()
+        || req.analyze
+        || !req.batch.is_empty()
         || req.joint.is_some()
         || req.rule.is_some()
         || !req.owners.is_empty()
@@ -1002,6 +1079,63 @@ fn merge_proposal(patch: &mut Patch, current: &Decision) {
 }
 
 fn compare(mut req: Request) -> Result<Value> {
+    if !req.batch.is_empty() {
+        if req.joint.is_some()
+            || req.reasoning.is_some()
+            || req.menu.is_some()
+            || req.rule.is_some()
+            || req.analyze
+            || !req.facts.is_empty()
+            || req.graph.is_some()
+        {
+            return Err("Send batch rules alone in compare.".into());
+        }
+        let state = if req.workspace_id.is_some() || req.inline.is_some() {
+            let state = open(&mut req, &Store::local()?)?;
+            if req.revision.is_some() {
+                check_revision(&req, &state)?;
+            }
+            Some(state)
+        } else {
+            None
+        };
+        let base_history = state
+            .as_ref()
+            .map(|s| s.decisions.clone())
+            .unwrap_or_default();
+        let mut results = Vec::with_capacity(req.batch.len());
+        for item in req.batch {
+            let mut history = base_history.clone();
+            let mut ids = std::collections::BTreeSet::new();
+            let mut bad = None;
+            for mut fact in item.facts {
+                if !ids.insert(fact.id.clone()) || fact.id.is_empty() {
+                    bad = Some("Supply one value per named fact.".to_owned());
+                    break;
+                }
+                fact.revision = 0;
+                history.evidence.insert(fact.id.clone(), vec![fact]);
+            }
+            if let Some(err) = bad {
+                results.push(json!({"error": err}));
+            } else {
+                results.push(json!(history.evaluate(&Check {
+                    id: "preview".into(),
+                    label: "Comparison".into(),
+                    rule: item.rule,
+                })));
+            }
+        }
+        let mut reply = json!({"results": results});
+        if let Some(s) = state {
+            reply["workspace_id"] = json!(s.decisions.workspace_id);
+            reply["revision"] = json!(s.revision);
+        }
+        return Ok(reply);
+    }
+    if req.analyze && req.menu.is_none() {
+        return Err("analyze is only valid with a menu in compare.".into());
+    }
     if [
         req.joint.is_some(),
         req.reasoning.is_some(),
@@ -1031,7 +1165,11 @@ fn compare(mut req: Request) -> Result<Value> {
         None
     };
     let result = if let Some(menu) = req.menu {
-        json!(menu::compare(&menu)?)
+        if req.analyze {
+            json!(menu::analyze(&menu)?)
+        } else {
+            json!(menu::compare(&menu)?)
+        }
     } else if let Some(rule) = req.rule {
         let mut history = state
             .as_ref()

@@ -549,6 +549,290 @@ pub fn compare(spec: &MenuSpec) -> Result<MenuReport, String> {
     Ok(report)
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuRival {
+    pub excluded: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<MenuOutcome>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuObjectiveBound {
+    pub base: u64,
+    pub independent: Vec<u64>,
+    pub direction: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuSensitivityFlip {
+    pub target: String,
+    #[serde(rename = "firstBetter", skip_serializing_if = "Option::is_none")]
+    pub first_better: Option<Option<MenuPlan>>,
+    #[serde(rename = "objectiveAtThreshold", skip_serializing_if = "Option::is_none")]
+    pub objective_at_threshold: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuSensitivity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impossible: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flips: Vec<MenuSensitivityFlip>,
+    pub omitted: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MenuAnalysis {
+    #[serde(flatten)]
+    pub report: MenuReport,
+    pub rivals: Vec<MenuRival>,
+    #[serde(rename = "objectiveBound")]
+    pub objective_bound: MenuObjectiveBound,
+    #[serde(rename = "omittedExclusions")]
+    pub omitted_exclusions: usize,
+    pub sensitivity: MenuSensitivity,
+}
+
+fn strict_improvement_spec(spec: &MenuSpec, winner: &MenuPlan) -> Result<Option<MenuSpec>, ()> {
+    let j = column(spec, &spec.target).map_err(|_| ())?;
+    let next = if spec.maximize_within_limit {
+        let Some(v) = winner.totals[j].checked_add(1) else {
+            return Ok(None);
+        };
+        if v > spec.caps[j] || v > MAX_INTEGER {
+            return Ok(None);
+        }
+        v
+    } else {
+        let Some(v) = winner.totals[j].checked_sub(1) else {
+            return Ok(None);
+        };
+        v
+    };
+    if !spec.maximize_within_limit {
+        let mut better = spec.clone();
+        better.caps[j] = next;
+        return Ok(Some(better));
+    }
+    let peaks: Vec<u64> = spec
+        .groups
+        .iter()
+        .map(|g| g.0.values().map(|v| v[j]).max().unwrap_or(0))
+        .collect();
+    let ceiling = peaks
+        .iter()
+        .try_fold(spec.fixed[j], |acc, &p| acc.checked_add(p))
+        .filter(|&c| c <= MAX_INTEGER)
+        .ok_or(())?;
+    if ceiling < next {
+        return Ok(None);
+    }
+    let mut label = "shortfall".to_owned();
+    while spec.units.contains(&label) {
+        label.push('1');
+    }
+    let mut better = spec.clone();
+    better.maximize_within_limit = false;
+    better.units.push(label);
+    better.caps.push(ceiling - next);
+    better.fixed.push(0);
+    for (g, &peak) in better.groups.iter_mut().zip(&peaks) {
+        for vals in g.0.values_mut() {
+            vals.push(peak - vals[j]);
+        }
+    }
+    Ok(Some(better))
+}
+
+/// Run the full menu comparison, per-option exclusion rivals, independent
+/// group bound, and reoptimized single-constraint sensitivity flips in one pass.
+pub fn analyze(spec: &MenuSpec) -> Result<MenuAnalysis, String> {
+    let report = compare(spec)?;
+    let target_idx = column(spec, &spec.target)?;
+    let independent: Vec<u64> = spec
+        .groups
+        .iter()
+        .map(|g| {
+            let iter = g.0.values().map(|v| v[target_idx]);
+            if spec.maximize_within_limit {
+                iter.max().unwrap_or(0)
+            } else {
+                iter.min().unwrap_or(0)
+            }
+        })
+        .collect();
+    let objective_bound = MenuObjectiveBound {
+        base: spec.fixed[target_idx],
+        independent,
+        direction: if spec.maximize_within_limit {
+            "upper".into()
+        } else {
+            "lower".into()
+        },
+    };
+
+    let winner = match &report.outcome {
+        MenuOutcome::Exact { best } => best.as_ref(),
+        _ => None,
+    };
+
+    let mut rivals = Vec::new();
+    if let Some(win) = winner {
+        for id in &win.options {
+            if spec.locked.contains(id) {
+                continue;
+            }
+            let has_alt = spec
+                .groups
+                .iter()
+                .any(|g| g.0.contains_key(id) && g.0.len() > 1);
+            if !has_alt {
+                continue;
+            }
+            let mut reduced = spec.clone();
+            for g in &mut reduced.groups {
+                g.0.remove(id);
+            }
+            reduced.banned.retain(|pair| pair[0] != *id && pair[1] != *id);
+            match compare(&reduced) {
+                Ok(other) => rivals.push(MenuRival {
+                    excluded: id.clone(),
+                    outcome: Some(other.outcome),
+                    unchecked: false,
+                }),
+                Err(_) => rivals.push(MenuRival {
+                    excluded: id.clone(),
+                    outcome: None,
+                    unchecked: true,
+                }),
+            }
+        }
+    }
+
+    let sensitivity = match winner {
+        None => MenuSensitivity {
+            skipped: Some("No feasible winner.".into()),
+            ..Default::default()
+        },
+        Some(win) if win.increase > 0 => MenuSensitivity {
+            skipped: Some("No feasible winner.".into()),
+            ..Default::default()
+        },
+        Some(win) => match strict_improvement_spec(spec, win) {
+            Ok(None) => MenuSensitivity {
+                impossible: Some("No strict improvement within the objective bounds.".into()),
+                ..Default::default()
+            },
+            Err(()) => MenuSensitivity {
+                skipped: Some(
+                    "Cannot represent a lower bound in the available columns or precision.".into(),
+                ),
+                ..Default::default()
+            },
+            Ok(Some(better)) => {
+                let mut flips = Vec::new();
+                for (j, unit) in spec.units.iter().enumerate() {
+                    if j == target_idx || spec.caps[j] >= MAX_INTEGER {
+                        continue;
+                    }
+                    let mut relax_spec = better.clone();
+                    relax_spec.target = unit.clone();
+                    match compare(&relax_spec) {
+                        Err(_) => flips.push(MenuSensitivityFlip {
+                            target: unit.clone(),
+                            first_better: None,
+                            objective_at_threshold: None,
+                            unchecked: true,
+                        }),
+                        Ok(res) => {
+                            let best = match res.outcome {
+                                MenuOutcome::Exact { best } => best,
+                                _ => None,
+                            };
+                            let Some(best_plan) = best else {
+                                flips.push(MenuSensitivityFlip {
+                                    target: unit.clone(),
+                                    first_better: Some(None),
+                                    objective_at_threshold: None,
+                                    unchecked: false,
+                                });
+                                continue;
+                            };
+                            let mut reopt = spec.clone();
+                            reopt.caps[j] = best_plan.at;
+                            match compare(&reopt) {
+                                Ok(ranked) => {
+                                    let plan = match ranked.outcome {
+                                        MenuOutcome::Exact { best } => best,
+                                        _ => None,
+                                    };
+                                    let improves = plan.as_ref().is_some_and(|p| {
+                                        p.increase == 0
+                                            && p.totals[j] == best_plan.at
+                                            && if spec.maximize_within_limit {
+                                                p.at > win.at
+                                            } else {
+                                                p.at < win.at
+                                            }
+                                    });
+                                    if let Some(p) = plan.filter(|_| improves) {
+                                        let obj_at = p.at;
+                                        let merged = MenuPlan {
+                                            options: p.options,
+                                            totals: p.totals,
+                                            at: best_plan.at,
+                                            limit: best_plan.limit,
+                                            increase: best_plan.increase,
+                                        };
+                                        flips.push(MenuSensitivityFlip {
+                                            target: unit.clone(),
+                                            first_better: Some(Some(merged)),
+                                            objective_at_threshold: Some(obj_at),
+                                            unchecked: false,
+                                        });
+                                    } else {
+                                        flips.push(MenuSensitivityFlip {
+                                            target: unit.clone(),
+                                            first_better: None,
+                                            objective_at_threshold: None,
+                                            unchecked: true,
+                                        });
+                                    }
+                                }
+                                Err(_) => flips.push(MenuSensitivityFlip {
+                                    target: unit.clone(),
+                                    first_better: None,
+                                    objective_at_threshold: None,
+                                    unchecked: true,
+                                }),
+                            }
+                        }
+                    }
+                }
+                MenuSensitivity {
+                    flips,
+                    omitted: 0,
+                    ..Default::default()
+                }
+            }
+        },
+    };
+
+    Ok(MenuAnalysis {
+        report,
+        rivals,
+        objective_bound,
+        omitted_exclusions: 0,
+        sensitivity,
+    })
+}
+
 impl Menu<'_> {
     fn describe_plan(&self, plan: Option<&MenuPlan>) -> String {
         let unit = &self.spec.target;
@@ -1402,5 +1686,45 @@ locked = []
             ));
         }
         assert!(compare(&m).unwrap_err().contains("4,000,000"));
+    }
+
+    #[test]
+    fn analyze_returns_winner_rivals_and_reoptimized_sensitivity_in_one_pass() {
+        let m = MenuSpec {
+            status: MenuStatus::Model,
+            evidence: MenuEvidence::ExactAdditive,
+            units: names(&["reward", "cost", "mass"]),
+            caps: vec![19, 8, 12],
+            fixed: vec![2, 1, 1],
+            target: "reward".into(),
+            maximize_within_limit: true,
+            groups: vec![
+                group(&[("A", [5, 4, 3]), ("B", [10, 7, 5]), ("C", [17, 7, 4])]),
+                group(&[("X", [4, 2, 1]), ("Y", [7, 2, 6])]),
+            ],
+            banned: vec![["B".into(), "X".into()]],
+            locked: vec![],
+            condition: None,
+            support: vec![],
+        };
+        let a = analyze(&m).unwrap();
+        let MenuOutcome::Exact { best: Some(win) } = &a.report.outcome else {
+            panic!("expected feasible winner");
+        };
+        assert_eq!(win.options, ["A", "Y"]);
+        assert_eq!(win.at, 14);
+        assert_eq!(a.rivals.len(), 2);
+        assert_eq!(a.omitted_exclusions, 0);
+        assert_eq!(a.sensitivity.omitted, 0);
+        let cost_flip = a
+            .sensitivity
+            .flips
+            .iter()
+            .find(|f| f.target == "cost")
+            .unwrap();
+        let better = cost_flip.first_better.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(better.options, ["B", "Y"]);
+        assert_eq!(better.increase, 2);
+        assert_eq!(cost_flip.objective_at_threshold, Some(19));
     }
 }

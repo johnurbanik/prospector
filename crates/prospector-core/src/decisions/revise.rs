@@ -359,7 +359,19 @@ impl Decision {
         graph_change: bool,
         history: &History,
     ) -> bool {
-        let effective = history.effective_changes(changed);
+        let effective: Vec<String> = history
+            .effective_changes(changed)
+            .into_iter()
+            .filter(|id| !history.is_purely_auxiliary(id, prior.revision))
+            .collect();
+        let non_aux_sources_changed = self
+            .sources
+            .iter()
+            .filter(|id| !history.is_purely_auxiliary(id, prior.revision))
+            .ne(prior
+                .sources
+                .iter()
+                .filter(|id| !history.is_purely_auxiliary(id, prior.revision)));
         prior.advice_uses_changes(&effective)
             || self.advice_claims != prior.advice_claims
             || self.priority != prior.priority
@@ -368,7 +380,7 @@ impl Decision {
             || self.scope != prior.scope
             || self.checks != prior.checks
             || prior.claims.iter().any(|c| !self.claims.contains(c))
-            || self.sources != prior.sources
+            || non_aux_sources_changed
             || self.owners != prior.owners
             || self.menu != prior.menu
             || self.joint != prior.joint
@@ -517,6 +529,29 @@ impl Decision {
         if self.checks.iter().any(|c| c.label.trim().is_empty()) {
             return Err("Name each check.".into());
         }
+        for check in &self.checks {
+            for fid in check.rule.references() {
+                if history.fact(&fid).is_some_and(|f| f.auxiliary) {
+                    return Err(format!(
+                        "Auxiliary fact '{fid}' cannot be referenced by check '{}'. Set auxiliary=false if it gates a check.",
+                        check.id
+                    ));
+                }
+            }
+        }
+        let advice_support = self.advice_support();
+        for claim in &self.claims {
+            if advice_support.contains(claim.id.as_str()) {
+                for fid in &claim.facts {
+                    if history.fact(fid).is_some_and(|f| f.auxiliary) {
+                        return Err(format!(
+                            "Auxiliary fact '{fid}' cannot support advice claim '{}'. Set auxiliary=false or exclude the claim from advice_claims.",
+                            claim.id
+                        ));
+                    }
+                }
+            }
+        }
         for id in &self.sources {
             if !history.evidence.contains_key(id) {
                 return Err(format!(
@@ -558,6 +593,25 @@ impl Decision {
 }
 
 impl History {
+    /// True iff `id` is currently marked `auxiliary` AND was never non-auxiliary
+    /// at or before `prior_revision`, preventing load-bearing facts from dodging
+    /// invalidation by being flipped to `auxiliary: true`.
+    pub(super) fn is_purely_auxiliary(&self, id: &str, prior_revision: u64) -> bool {
+        let Some(versions) = self.evidence.get(id) else {
+            return false;
+        };
+        let Some(latest) = versions.last() else {
+            return false;
+        };
+        if !latest.auxiliary {
+            return false;
+        }
+        versions
+            .iter()
+            .rfind(|v| v.revision <= prior_revision)
+            .is_none_or(|prev| prev.auxiliary)
+    }
+
     /// Only a saved predecessor can supply a result. Portable replay builds
     /// an anonymous history and inline sessions are provided by the caller.
     fn reusable_check(&self, id: &str, revision: u64, check: &Check) -> Option<&Checked> {
@@ -782,8 +836,9 @@ impl History {
         let id = decision.id.clone();
         let revision = decision.revision;
         let effective = self.effective_changes(changed);
-        // Changing only the leading check, or modifying only an auxiliary
-        // non-advice claim on the focused decision, must not cascade reopenings
+        // Changing only the leading check, recording an initial owner commitment
+        // without changing plan/evidence, or modifying only an auxiliary fact or
+        // non-advice claim on the focused decision must not cascade reopenings
         // to downstream dependent decisions.
         let focus_reopens = self.decision(&id).is_some_and(|prior| {
             let primary_only = !graph_change && changed.is_empty() && {
@@ -792,11 +847,16 @@ impl History {
                 comparable.revision = revision;
                 comparable == decision
             };
+            let became_stale = !prior.stale && decision.stale;
+            let became_needs_review =
+                prior.status != Status::NeedsReview && decision.status == Status::NeedsReview;
+            let commitment_replaced =
+                prior.commitment.is_some() && decision.commitment != prior.commitment;
             !primary_only
                 && (decision.invalidates(prior, &effective, graph_change, self)
-                    || decision.stale
-                    || decision.status == Status::NeedsReview
-                    || decision.commitment != prior.commitment
+                    || became_stale
+                    || became_needs_review
+                    || commitment_replaced
                     || decision.recommendation != prior.recommendation
                     || decision.active_condition != prior.active_condition)
         });
@@ -814,6 +874,11 @@ impl History {
             if d.id == id {
                 continue;
             }
+            let d_effective: Vec<String> = effective
+                .iter()
+                .filter(|fid| !self.is_purely_auxiliary(fid, d.revision))
+                .cloned()
+                .collect();
             if graph_change
                 && (d.joint.is_some()
                     || self
@@ -822,8 +887,8 @@ impl History {
                         .is_some_and(|c| c.kind == "import" && c.decision_id == d.id))
             {
                 reopened_seeds.push(d.id.clone());
-            } else if d.sources.iter().any(|item| effective.contains(item)) {
-                if d.advice_uses_changes(&effective) {
+            } else if d.sources.iter().any(|item| d_effective.contains(item)) {
+                if d.advice_uses_changes(&d_effective) {
                     reopened_seeds.push(d.id.clone());
                 } else {
                     refreshed.insert(d.id.clone());

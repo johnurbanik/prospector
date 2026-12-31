@@ -11,8 +11,8 @@ sys.path.insert(0, str(ROOT / "benchmarks/grill_me_eval/v3"))
 from check_binary import invoke, load
 
 SUFFIX = ".exe" if os.name == "nt" else ""
-RELEASE = ROOT / "target/release" / ("prospector" + SUFFIX)
-READER = ROOT / "target/debug" / ("prospector" + SUFFIX)
+RELEASE = Path(os.environ.get("PROSPECTOR_BIN") or (ROOT / "target/release" / ("prospector" + SUFFIX)))
+READER = Path(os.environ.get("PROSPECTOR_READER_BIN") or (ROOT / "target/debug" / ("prospector" + SUFFIX)))
 TRANSFER = ROOT / "transfer"
 COMMITMENT = "Retain all 30 days with inline compression."
 

@@ -127,6 +127,72 @@ def evidence_journey(browser, url, project, store):
     page.close()
 
 
+def audit_and_conflict_journey(browser, url, store):
+    patch = {
+        "objective": "Verify radiator capacity",
+        "recommendation": "Use baseline radiator.",
+        "facts": [
+            dict(id="rad_spec", text="Vendor spec", kind="observed", quality="exact", value=180,
+                 unit="W", source="Datasheet", quote="180 W", as_of="2026-01-15", conflicts_with=["rad_bench"]),
+            dict(id="rad_bench", text="Cryo bench test", kind="observed", quality="exact", value=145,
+                 unit="W", source="Bench 44", quote="145 W", as_of="2026-06-03", conflicts_with=["rad_spec"]),
+            dict(id="load", text="Heat load", kind="supplied", quality="hard_bound", value=160,
+                 unit="W", source="Thermal Model", quote="160 W"),
+        ],
+        "checks": [dict(id="rad_ok", label="Radiator margin", rule=dict(
+            kind="compare", left={"fact": "load"}, op="le", right={"fact": "rad_spec"}))],
+        "claims": [dict(id="margin", text="Radiator covers full load.", facts=["rad_spec"], checks=["rad_ok"])],
+    }
+    created = invoke(RELEASE, store, "decide", operation_id="studio-conflict", patch=patch)
+    workspace = created["workspace_id"]
+    # Add an independent committed decision so Impact reports survived/unaffected counts.
+    sibling = invoke(
+        RELEASE, store, "decide", workspace_id=workspace, revision=created["revision"],
+        operation_id="studio-sibling", decision_id="nav",
+        patch={"objective": "Independent nav rail", "recommendation": "Keep star tracker."},
+    )
+    invoke(
+        RELEASE, store, "commit", workspace_id=workspace, revision=sibling["revision"],
+        operation_id="studio-sibling-commit", decision_id="nav",
+        patch={"commitment": "Keep star tracker."},
+    )
+    page = browser.new_page(viewport={"width": 1366, "height": 875})
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.set_default_timeout(5000)
+    page.goto(url + "?workspace=" + workspace + "&decision=main")
+    expect(page.locator("#answer")).to_contain_text("Unreconciled evidence conflict")
+    page.click("#audit")
+    expect(page.locator("#editor")).to_contain_text("Active contradictions")
+    expect(page.locator("#editor")).to_contain_text("rad_spec")
+    page.click("#close")
+    page.click('[data-panel="sources"]')
+    expect(page.locator("#panel")).to_contain_text("as of 2026-01-15")
+    expect(page.locator("#panel")).to_contain_text("Conflicts with rad_bench")
+    page.click('#panel [data-fact="rad_spec"]')
+    expect(page.locator("#editForm [name=as_of]")).to_have_value("2026-01-15")
+    expect(page.locator("#editForm [name=conflicts_with]")).to_have_value("rad_bench")
+    page.click("#close")
+    # Reconcile by withdrawing rad_bench -> conflict clears & impact shows unaffected commitment.
+    page.click('#panel [data-withdraw="rad_bench"]')
+    page.click("#save")
+    expect(page.locator("#answer")).not_to_contain_text("Unreconciled evidence conflict")
+    expect(page.locator("#answer")).to_contain_text("Impact")
+    expect(page.locator("#answer")).to_contain_text("1 commitment survived")
+    # Refresh recommendation to clear stale flag -> settled research card appears.
+    live = invoke(RELEASE, store, "get", workspace_id=workspace)
+    invoke(
+        RELEASE, store, "decide", workspace_id=workspace, revision=live["revision"],
+        operation_id="studio-settle", decision_id="main",
+        patch={"recommendation": "Proceed with verified 180 W radiator."},
+    )
+    page.click("#refresh")
+    page.click('[data-panel="decision"]')
+    expect(page.locator("#panel")).to_contain_text("Research settled")
+    assert not errors, errors
+    page.close()
+
+
 def test_engine(engine):
     with TemporaryDirectory(prefix="Studio smoke ") as tmp:
         root = Path(tmp)
@@ -148,6 +214,7 @@ def test_engine(engine):
                 try:
                     journey(browser, match[1], path, dest)
                     evidence_journey(browser, match[1], root / "project", dest)
+                    audit_and_conflict_journey(browser, match[1], dest)
                 finally:
                     browser.close()
             finally:

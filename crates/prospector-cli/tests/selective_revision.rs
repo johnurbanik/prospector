@@ -401,3 +401,140 @@ fn conflicting_dated_sources_block_reliance_guard_stale_overwrites_and_stop_once
     assert_eq!(inv_after["stop"], true);
     assert!(inv_after["stop_reason"].as_str().unwrap().contains("settled"));
 }
+
+#[test]
+fn initial_commit_and_auxiliary_metadata_facts_never_falsely_reopen_or_dirty_children() {
+    let ws = Local::new();
+    let parent = ws.call(
+        "decide",
+        json!({
+            "operation_id": "aux-p1",
+            "decision_id": "power_bus",
+            "patch": {
+                "objective": "Primary solar power bus",
+                "recommendation": "Use 620 W bus.",
+                "facts": [amount("supply", 620), amount("draw", 600)],
+                "checks": [{
+                    "id": "power_ok",
+                    "label": "Power fits",
+                    "rule": {"kind": "compare", "left": {"fact": "draw"}, "op": "le", "right": {"fact": "supply"}}
+                }]
+            }
+        }),
+    );
+    let child = ws.edit(
+        &parent,
+        "decide",
+        json!({
+            "decision_id": "rf_link",
+            "patch": {
+                "objective": "Ka-band transceiver",
+                "recommendation": "Use Ka-band.",
+                "depends_on": ["power_bus"]
+            }
+        }),
+    );
+    // Initial owner commitment on parent must NOT mark dependent child stale.
+    let committed = ws.edit(
+        &child,
+        "commit",
+        json!({"decision_id": "power_bus", "patch": {"commitment": "Use 620 W bus."}}),
+    );
+    let child_after_commit = committed["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "rf_link")
+        .unwrap();
+    assert_eq!(child_after_commit["stale"], false);
+    assert_eq!(committed["impact"]["reopened"], json!([]));
+
+    // Adding a brand-new verified auxiliary metadata fact on committed parent must NOT reopen it or child.
+    let aux_added = ws.edit(
+        &committed,
+        "correct",
+        json!({
+            "decision_id": "power_bus",
+            "patch": {
+                "facts": [{
+                    "id": "telemetry_hdr",
+                    "text": "Telemetry header grows from 12 B to 16 B (logging only)",
+                    "kind": "observed",
+                    "quality": "exact",
+                    "value": 16,
+                    "unit": "B",
+                    "source": "Logging note",
+                    "quote": "16 B header",
+                    "auxiliary": true
+                }]
+            }
+        }),
+    );
+    assert_eq!(aux_added["decision"]["status"], "committed");
+    assert_eq!(aux_added["decision"]["stale"], false);
+    assert_eq!(aux_added["impact"]["reopened"], json!([]));
+    assert_eq!(aux_added["impact"]["needs_review"], json!([]));
+    assert_eq!(aux_added["impact"]["survived_commitments_count"], 1);
+
+    // Auxiliary facts cannot be used inside a check.
+    ws.run(
+        "decide",
+        json!({
+            "workspace_id": aux_added["workspace_id"],
+            "revision": aux_added["revision"],
+            "operation_id": "aux-in-check",
+            "decision_id": "power_bus",
+            "patch": {
+                "checks": [{
+                    "id": "bad_check",
+                    "label": "Bad aux check",
+                    "rule": {"kind": "compare", "left": {"fact": "telemetry_hdr"}, "op": "le", "right": {"fact": "supply"}}
+                }]
+            }
+        }),
+        false,
+    );
+
+    // Flipping a load-bearing fact to auxiliary=true must NOT dodge invalidation (still rejected because check uses it).
+    ws.run(
+        "correct",
+        json!({
+            "workspace_id": aux_added["workspace_id"],
+            "revision": aux_added["revision"],
+            "operation_id": "flip-supply-aux",
+            "decision_id": "power_bus",
+            "patch": {
+                "facts": [{
+                    "id": "supply",
+                    "text": "supply",
+                    "value": 500,
+                    "unit": "MiB",
+                    "quality": "exact",
+                    "source": "Design",
+                    "quote": "500 MiB",
+                    "auxiliary": true
+                }]
+            }
+        }),
+        false,
+    );
+
+    // Rich audit recovers full decision & fact digest in one call, and portable replay matches cleanly.
+    let aud = ws.call("audit", json!({"workspace_id": aux_added["workspace_id"]}));
+    assert_eq!(aud["counts"]["decisions"], 2);
+    assert_eq!(aud["counts"]["committed"], 1);
+    assert_eq!(aud["counts"]["stale"], 0);
+    assert_eq!(aud["decisions"].as_array().unwrap().len(), 2);
+    assert!(aud["facts"].as_array().unwrap().iter().any(|f| f["id"] == "telemetry_hdr" && f["auxiliary"] == true));
+    let doc = ws.call(
+        "compile",
+        json!({"workspace_id": aux_added["workspace_id"], "target": "portable"}),
+    );
+    let copy = Local::new();
+    let loaded = copy.call(
+        "import",
+        json!({"operation_id": "aux-copy", "legacy": doc["document"]}),
+    );
+    assert_eq!(loaded["decision"]["status"], "committed");
+    assert_eq!(loaded["decision"]["stale"], false);
+}

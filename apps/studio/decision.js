@@ -109,8 +109,9 @@ async function post(payload, write = false) {
     }
     else if (stale) problem.public = 'This workspace changed elsewhere. Refresh and review the latest decision before editing.';
     else if (response.status === 413) problem.public = 'This request exceeds the local server’s size limit. Try a smaller file or a shorter excerpt.';
-    else if (payload.action === 'investigate') problem.public = 'Check the project root and choose up to eight distinct relative paths to readable text files.';
-    else if (payload.action === 'inspect') problem.public = 'Check the project directory, relative filename and line range. Choose up to 100 existing lines of nonsensitive text.';
+    else if (payload.action === 'investigate') problem.public = 'Check the project root and choose distinct relative paths to readable text files.';
+    else if (payload.action === 'audit') problem.public = 'Could not load the workspace audit. Refresh and try again.';
+    else if (payload.action === 'inspect') problem.public = 'Check the project directory, relative filename and line range of nonsensitive text.';
     else if (payload.action === 'import') problem.public = 'This file could not be imported. Choose a valid graph, session or portable workspace in JSON format.';
     else if (payload.action === 'bulk') problem.public = 'These notes could not be imported. Check the number and size of the notes, then try again.';
     else if (payload.action === 'import_result') problem.public = 'This job could not accept that result. Check its current status, source and excerpt.';
@@ -501,6 +502,31 @@ function predictionWarning(d, scope) {
   const text = d.claims?.find(c => c.id === claim.id)?.text || claim.id;
   return `Prediction ${claim.status} · ${brief(text, 140)}`;
 }
+function activeConflictsFor(fact, allFacts = state?.facts || []) {
+  if (!fact || fact.withdrawn) return [];
+  const active = new Map(allFacts.filter(f => !f.withdrawn).map(f => [f.id, f]));
+  const superseded = new Set(allFacts.filter(f => !f.withdrawn && f.supersedes).map(f => f.supersedes));
+  if (superseded.has(fact.id)) return [];
+  const peers = new Set();
+  for (const id of fact.conflicts_with || []) {
+    if (active.has(id) && !superseded.has(id)) peers.add(id);
+  }
+  for (const other of active.values()) {
+    if (other.id !== fact.id && !superseded.has(other.id) && (other.conflicts_with || []).includes(fact.id)) {
+      peers.add(other.id);
+    }
+  }
+  return [...peers].sort();
+}
+function impactLine(imp) {
+  if (!imp) return '';
+  const parts = [];
+  if (imp.reopened?.length) parts.push(`${imp.reopened.length} reopened`);
+  if (imp.needs_review?.length) parts.push(`${imp.needs_review.length} commitment${imp.needs_review.length === 1 ? '' : 's'} need review`);
+  if (imp.survived_commitments_count) parts.push(`${imp.survived_commitments_count} commitment${imp.survived_commitments_count === 1 ? '' : 's'} survived`);
+  if (imp.unaffected_count) parts.push(`${imp.unaffected_count} unaffected`);
+  return parts.length ? html`<p class="muted"><b>Impact</b> · ${parts.join(' · ')}</p>` : '';
+}
 function answer(snapshot) {
   const d = snapshot.decision;
   const latest = snapshot.changes.at(-1);
@@ -516,15 +542,22 @@ function answer(snapshot) {
   const blocked = failure?.status === 'failed';
   const warning = predictionWarning(d, scope);
   const blocker = scope && !scope.blocking_claim ? '' : warning;
+  const conflicts = (d.sources || []).flatMap(id => {
+    const f = (snapshot.facts || []).find(item => item.id === id);
+    const peers = activeConflictsFor(f, snapshot.facts);
+    return peers.length ? [`${id} conflicts with ${peers.join(', ')}`] : [];
+  });
   const lead = blocker || comparison || applicable || (failure ? blocked ? 'The current plan misses a requirement.' :
     'One requirement still needs evidence.'
     : attention ? d.results?.[0]?.summary || 'Review this decision before relying on it.'
     : d.recommendation || d.commitment || snapshot.answer || d.objective);
   return html`<h1 id="recommendation" tabindex="-1" class="${lead.length > 155 ? 'long' : ''}">${lead}</h1>
+    ${conflicts.length ? html`<p class="warning">Unreconciled evidence conflict · ${conflicts.join('; ')}. <button class="link" data-inspect="sources">Review sources</button></p>` : ''}
     ${warning ? html`<button class="link" data-inspect="decision">${blocker ? 'Review predictions and supporting evidence' : warning + ' · Review separate prediction'}</button>`
       : attention ? html`<p class="warning">The decision changed. Review the current checks and any earlier commitments before relying on the advice.</p>` : ''}
     ${highlight && highlight.summary !== lead ? html`<p class="${highlight.status === 'met' ? 'ok' : 'flag'}"><b>${highlight.label} · ${pretty(highlight.status)}</b> ${highlight.summary}</p>` : ''}
     ${snapshot.verification_note ? html`<p class="muted">${snapshot.verification_note}</p>` : ''}
+    ${impactLine(snapshot.impact)}
     ${impact ? html`<p class="muted">${latest.facts.length ? brief(latest.summary, 170) : ''} <button class="link" data-inspect="history">Review ${latest.affected.length} affected decision${latest.affected.length === 1 ? '' : 's'}</button></p>` : ''}
     ${!comparison && !attention && !failed.length && d.rationale ? html`<p id="rationale">${d.rationale}</p>` : ''}
     ${!comparison && !applicable && (attention || failure) && (d.recommendation || d.rationale) ?
@@ -709,8 +742,8 @@ function editClaim(id) {
       <button data-fact="">Add evidence</button> <button data-check>Add a check</button>`);
   }
   form(old ? 'Revise prediction' : 'Add a prediction', html`
-    <label>What do you expect to happen?<textarea name="text" rows="3" required autofocus maxlength="512">${old?.text}</textarea></label>
-    <label>What would make you reconsider?<input name="reverse" value="${old?.reverse_if}" maxlength="512"></label>
+    <label>What do you expect to happen?<textarea name="text" rows="3" required autofocus>${old?.text}</textarea></label>
+    <label>What would make you reconsider?<input name="reverse" value="${old?.reverse_if}"></label>
     <fieldset><legend>What supports this prediction?</legend>
       ${facts.map(f => checkbox('facts', f.id, f.withdrawn ? 'Withdrawn · ' + f.id : f.text, old?.facts?.includes(f.id)))}
       ${(d.results || []).map(r => checkbox('checks', r.id, r.label, old?.checks?.includes(r.id)))}
@@ -729,7 +762,7 @@ function recordOutcome(id) {
   const claim = state.decision.claims?.find(c => c.id === id);
   if (!claim) return issue('Refresh this decision to see its latest predictions.', true);
   form('Record outcome', html`<p>${claim.text}</p>
-    <label>What actually happened?<textarea name="text" rows="4" maxlength="512" autofocus required></textarea></label>
+    <label>What actually happened?<textarea name="text" rows="4" autofocus required></textarea></label>
     <label>How does it compare?<select name="verdict" required>
       <option value="">Choose an outcome</option><option value="confirmed">Confirmed</option>
       <option value="contradicted">Contradicted</option><option value="inconclusive">Inconclusive</option>
@@ -745,14 +778,19 @@ function sourcesView(d) {
     ${!state.inline ? html`<button id="inspectSource" data-file>Inspect file</button>` : ''}
     <button class="link" data-check>Add a check</button><button class="link" data-bulk>Import notes in bulk</button></div>
     <p class="muted">${d.sources.length} linked to this decision. <button class="link" data-links>Edit links</button></p>
-    ${ordered.map(f => html`<div class="entry"><small class="${f.withdrawn ? 'flag' : ''}">
-      ${f.id} · ${f.withdrawn ? 'withdrawn' : pretty(f.kind)} · r${f.revision}${d.sources.includes(f.id) ? ' · linked' : ''}
-      </small><p>${f.text}</p>${quantity(f) ? html`<p><b>${quantity(f)}</b> · ${pretty(f.quality)}</p>` : ''}
-      ${f.quote ? html`<blockquote>${f.quote}</blockquote>` : ''}
-      <small>${[f.source, f.scope].filter(Boolean).join(' · ') || 'No source recorded'}</small>
-      <div class="row"><button class="link" data-fact="${f.id}">${f.withdrawn ? 'Review' : 'Correct'}</button>
-      ${f.withdrawn ? '' : html`<button class="link danger" data-withdraw="${f.id}">Withdraw</button>`}</div>
-    </div>`)}
+    ${ordered.map(f => {
+      const peers = activeConflictsFor(f);
+      return html`<div class="entry"><small class="${f.withdrawn || peers.length ? 'flag' : ''}">
+        ${f.id} · ${f.withdrawn ? 'withdrawn' : pretty(f.kind)} · r${f.revision}${f.as_of ? ' · as of ' + f.as_of : ''}${d.sources.includes(f.id) ? ' · linked' : ''}
+        </small><p>${f.text}</p>${quantity(f) ? html`<p><b>${quantity(f)}</b> · ${pretty(f.quality)}</p>` : ''}
+        ${peers.length ? html`<p class="flag">Conflicts with ${peers.join(', ')}</p>` : ''}
+        ${f.supersedes ? html`<p class="muted">Supersedes ${f.supersedes}</p>` : ''}
+        ${f.quote ? html`<blockquote>${f.quote}</blockquote>` : ''}
+        <small>${[f.source, f.scope].filter(Boolean).join(' · ') || 'No source recorded'}</small>
+        <div class="row"><button class="link" data-fact="${f.id}">${f.withdrawn ? 'Review' : 'Correct'}</button>
+        ${f.withdrawn ? '' : html`<button class="link danger" data-withdraw="${f.id}">Withdraw</button>`}</div>
+      </div>`;
+    })}
     ${!ordered.length ? html`<p class="muted">Add a claim, verbatim excerpt or measured value to trace what the decision uses.</p>` : ''}`;
 }
 function choicesView(d) {
@@ -1044,6 +1082,11 @@ function factEditor(id) {
       <label>Unit<input name="unit" value="${f.unit}"></label>
     </div>
     <label>Source<input name="source" value="${f.source || 'Owner'}"></label>
+    <div class="row fields">
+      <label>Date (YYYY-MM-DD)<input name="as_of" placeholder="2026-06-03" value="${f.as_of || ''}"></label>
+      <label>Supersedes fact ID<input name="supersedes" placeholder="optional" value="${f.supersedes || ''}"></label>
+    </div>
+    <label>Conflicts with (comma-separated fact IDs)<input name="conflicts_with" placeholder="optional" value="${(f.conflicts_with || []).join(', ')}"></label>
     <label>Verbatim excerpt<textarea name="quote" rows="2">${f.quote}</textarea></label>
     <label>Scope<input name="scope" value="${f.scope}"></label>
     <p class="muted">Checks use supplied or observed values with a source and quote. Update the claim and excerpt together when correcting a value.</p>`,
@@ -1057,6 +1100,13 @@ function factEditor(id) {
         if (fact[k] === '') delete fact[k];
         else fact[k] = Number(fact[k]);
       }
+      if (!fact.as_of?.trim()) delete fact.as_of;
+      else fact.as_of = fact.as_of.trim();
+      if (!fact.supersedes?.trim()) delete fact.supersedes;
+      else fact.supersedes = fact.supersedes.trim();
+      const conflictIds = (fact.conflicts_with || '').split(',').map(s => s.trim()).filter(Boolean);
+      if (conflictIds.length) fact.conflicts_with = conflictIds;
+      else delete fact.conflicts_with;
       if (fact.upper != null && !(fact.value <= fact.upper)) return issue('Give a lower limit no greater than the upper limit.');
       if (fact.value != null && !fact.unit.trim()) return issue('Give this value a unit. Use 1 for a unitless number.');
       if (fact.kind === 'supplied' && fact.source === 'Owner' && !fact.quote.trim()) fact.quote = fact.text;
@@ -1257,6 +1307,7 @@ function projection(snapshot, index, changed, before) {
       <p>${d.stale ? 'Earlier comparison · ' : ''}${d.comparison.summary}</p>` : ''}
     ${menuReport(d)}${jointReport(before ? {...d, witness: before} : d)}
     <details><summary>Full response</summary><p class="prose">${snapshot.answer}</p></details>
+    ${patch && snapshot.impact ? impactLine(snapshot.impact) : ''}
     ${patch && impactedOthers.length ? html`<p><b>Also affected</b></p>${bulletList(impactedOthers.map(nameOf))}` : ''}
     ${patch ? html`<details><summary>Proposed edits</summary>${code(patch)}</details>
       ${before ? html`<p>${jointSummary(before)}</p><p class="warning">Adopting changes ${before.border_id} from ${before.original_ceiling} to ${before.passing_ceiling}.</p>` : ''}
@@ -1400,19 +1451,50 @@ function supportForm() {
 }
 function researchCard() {
   const gap = state.investigation;
-  if (!gap) return '';
+  if (!gap) {
+    if (!state.stop) return '';
+    return html`<section class="entry"><h3>Research settled</h3>
+      <p class="ok">${state.stop_reason || 'All advice-supporting evidence is settled; further research cannot change the choice.'}</p></section>`;
+  }
   return html`<section class="entry"><h3>What could change the decision?</h3>
-    <p>${gap.question}</p><p class="muted">${gap.rationale}</p>
+    <p>${gap.question}</p><p class="muted">${gap.rationale}${gap.downstream_impact ? ` Affects ${gap.downstream_impact} downstream decision${gap.downstream_impact === 1 ? '' : 's'}.` : ''}</p>
     ${gap.outcomes.map(o => html`<p><b>${pretty(o.label)}</b> · ${o.consequence}</p>`)}
     ${!state.inline && policy().root ? html`<button data-search>Find project evidence</button>`
       : html`<button class="link" data-inspect="sources">Review evidence</button>`}</section>`;
 }
+function openAudit() {
+  run('Auditing workspace…', async () => {
+    const report = await post({action: 'audit', ...context()});
+    const c = report.counts || {};
+    modal('Workspace audit', html`
+      <table><thead><tr><th scope="col">Metric</th><th scope="col">Count</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Decisions / Dependencies</th><td>${c.decisions} / ${c.dependencies}</td></tr>
+        <tr><th scope="row">Committed / Needs review / Stale</th><td>${c.committed} / ${c.needs_review} / ${c.stale}</td></tr>
+        <tr><th scope="row">Facts / Withdrawn / Active contradictions</th><td>${c.facts} / ${c.withdrawn} / ${c.active_contradictions}</td></tr>
+        <tr><th scope="row">Stale experiments</th><td>${c.stale_experiments}</td></tr>
+      </tbody></table>
+      ${report.contradictions?.length ? html`<h3>Active contradictions</h3>${report.contradictions.map(item => html`<section class="entry">
+        <p class="flag"><b>${item.fact_a}</b> (${item.source_a || 'unknown'}${item.as_of_a ? ', ' + item.as_of_a : ''}) vs <b>${item.fact_b}</b> (${item.source_b || 'unknown'}${item.as_of_b ? ', ' + item.as_of_b : ''})</p>
+        ${item.affected_decisions?.length ? html`<p class="muted">Affects: ${item.affected_decisions.map(id => html`<button class="link" data-decision="${id}">${id}</button> `)}</p>` : ''}
+      </section>`)}` : ''}
+      ${report.needs_review?.length ? html`<h3>Commitments needing review</h3>${report.needs_review.map(item => html`<section class="entry">
+        <button class="link" data-decision="${item.id}">${item.id} · ${brief(item.objective, 90)}</button>
+        <p class="muted">Earlier commitment: ${item.commitment}</p>
+      </section>`)}` : ''}
+      ${report.most_depended?.length ? html`<h3>Highest-leverage decisions</h3>${report.most_depended.map(item => html`<p>
+        <button class="link" data-decision="${item.id}">${item.id}</button> · ${item.downstream_count} downstream · ${brief(item.objective, 70)}
+      </p>`)}` : ''}
+      <div class="row end"><button data-discard>Close</button></div>`, true);
+  });
+}
+$('audit').onclick = openAudit;
 function searchSources() {
   form('Find project evidence', html`<p>${state.investigation.question}</p>
     <label>Project files, one relative path per line<textarea name="files" required rows="4" autofocus></textarea></label>
-    <p class="muted">Choose up to eight files in ${policy().root}. Search is local. Review each match before saving evidence.</p>`, 'Find passages', data => {
+    <p class="muted">Search is local in ${policy().root}. Review each match before saving evidence.</p>`, 'Find passages', data => {
     const files = data.get('files').split(/\r?\n/).map(f => f.trim()).filter(Boolean);
-    if (!files.length || files.length > 8) return issue('Choose one to eight files.');
+    if (!files.length) return issue('Choose at least one file.');
     const snapshot = state;
     run('Finding passages…', async () => {
       const result = await post({action:'investigate', ...context(), decision_id:state.focus, revision:state.revision, files});
@@ -1430,14 +1512,14 @@ function searchSources() {
 }
 function inspectSource(range = {}) {
   if (!policy().root) return settings(true);
-  form('Inspect a project file', html`<p>Read up to 100 lines in <b>${policy().root}</b>.</p>
+  form('Inspect a project file', html`<p>Read lines in <b>${policy().root}</b>.</p>
     <label>Relative filename<input name="file" required autofocus placeholder="docs/requirements.md" value="${range.file}"></label>
     <div class="row fields">
       <label>First line<input type="number" name="first" min="1" value="${range.first || 1}" required></label>
       <label>Last line<input type="number" name="last" min="1" value="${range.last || 1}" required></label>
     </div><p class="muted">The excerpt stays out of the decision until you add it.</p>`, 'Read excerpt', data => {
       const inspect = {file: data.get('file').trim(), first: Number(data.get('first')), last: Number(data.get('last'))};
-      if (!inspect.file || inspect.last < inspect.first || inspect.last - inspect.first >= 100) return issue('Choose a relative filename and 1 to 100 consecutive lines.');
+      if (!inspect.file || inspect.last < inspect.first || inspect.first < 1) return issue('Choose a relative filename and a valid line range.');
       run('Reading excerpt…', async () => {
         const source = await post({action: 'inspect', ...context(), revision: state.revision, inspect});
         if (range.digest && inspect.file === range.file && source.digest !== range.digest)
