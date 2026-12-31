@@ -89,14 +89,28 @@ Fresh 8-case held-out 4-turn longitudinal engineering benchmark (zero overlap wi
 | Questions asked (user effort proxy) | **`0` total** | `5` total |
 | Median latency / median words (`>260` turns) | **`115.11 s`** (new low, down 41% from Run 1) / **`602.0`** (`0` over) | `85.18 s` / `612.0` (`0` over) |
 
+### Run 7 (after 1-call `audit` with `transitive_dependents` + `buckets`, top-level `commitment` deferral, auto-`workspace_id`/head-`revision` resolution, atomic `correct` upgrade, and fact/check/objective fallbacks: [results_run7.json](results_run7.json))
+
+| Metric | Prospector | Tool-enabled `/grill-me` (`read,bash`) |
+|---|---:|---:|
+| Blind judge technical score (reversed order) | **`38.0 / 40 (95.0%)`** (**`+15.0 pp`**) | `32.0 / 40 (80.0%)` |
+| Consistent preference wins (both blind orders) | **`6 / 8`** (`orbital_relay`, `clinical_pipeline`, `compiler_backend`, `robotics_actuators`, `datacenter_cooling`, `particle_detector`) | `2 / 8` (`microgrid_tariff`, `fintech_ledger`), `0` splits |
+| Independent oracle checks / exact e2e cases | **`51 / 56`** (`5 / 8`) | `50 / 56` (`3 / 8`) |
+| Cold-restart recovery (`Turn 3`) | **`8 / 8` (`14.66 s` median — all-time fastest!)** | `8 / 8` (`18.63 s` median) |
+| Missed invalidations / False reopenings | `0 / 1` | `0 / 4` |
+| Planted contradictions caught | `8 / 8` | `8 / 8` |
+| Tool call success rate (distinct from e2e) | **`1.000` (`96 ok / 0 err` — ZERO ERRORS, fewer calls than grilling!)** | `0.963` (`104 ok / 4 err`, `108` total) |
+| Questions asked (user effort proxy) | **`0` total** | `3` total |
+| Median latency / median words (`>260` turns) | **`94.43 s`** (new all-time low, **-51% vs Run 1**) / **`596.5`** (`0` over) | `80.07 s` / `607.0` (`0` over) |
+
 ## Honest interpretation & remaining gaps
-- **Runs 5–6 highlights**: Prospector delivered a **perfect `40.0 / 40` (`8/8` clean sweep, `p = 0.015625`)** in Run 5 and **`39.0 / 40` (`+8.75 pp`, `115.11 s`, `100 ok / 7 err` matching `/grill-me`'s 107 calls)** in Run 6, beating tool-enabled `/grill-me` on **Turn 3 cold-restart recovery latency** in both runs (`14.69 s` vs `17.43 s` and `16.08 s` vs `18.88 s`).
-- **Combined across all 5 post-fix runs (`Runs 2–6`, 40 paired 4-turn dialogues = 200 judge points)**:
-  - **Prospector**: **`187.5 / 200 (93.75%)`**, **`30 / 40` consistent preference wins (`75.0%`)**, **`0` missed invalidations**, **`0` false reopenings** (vs **`10`** for tool-enabled `/grill-me`), **`0` user questions** (vs **`21`**), `40/40` cold-restart recoveries, `0` over-length turns.
-  - **Tool-enabled `/grill-me`**: `170.0 / 200 (85.0%)`, `10 / 40` preference wins (`25.0%`), `0` missed invalidations, `10` false reopenings, `21` user questions.
+- **Runs 5–7 highlights**: Prospector delivered a **perfect `40.0 / 40` (`8/8` clean sweep, `p = 0.015625`)** in Run 5, **`39.0 / 40` (`+8.75 pp`)** in Run 6, and **`38.0 / 40` (`+15.0 pp`, `6/8` wins, `96 ok / 0 err = 1.000` tool success, `94.43 s` median latency, `14.66 s` cold-restart recovery)** in Run 7 — cutting total latency from `194.1 s` (Run 1) to `94.4 s` (Run 7) and eliminating **100% of tool errors** (`23` -> `0`) while executing **fewer total tool calls** than tool-enabled `/grill-me` (`96` vs `108`).
+- **Combined across all 6 post-fix runs (`Runs 2–7`, 48 paired 4-turn dialogues = 240 judge points)**:
+  - **Prospector**: **`225.5 / 240 (93.96%)`**, **`36 / 48` consistent preference wins (`75.0%`)**, **`0` missed invalidations**, **`1` false reopening** (vs **`14`** for tool-enabled `/grill-me`), **`0` user questions** (vs **`24`**), `48/48` cold-restart recoveries, `0` over-length turns.
+  - **Tool-enabled `/grill-me`**: `202.0 / 240 (84.17%)`, `12 / 48` preference wins (`25.0%`), `0` missed invalidations, `14` false reopenings, `24` user questions.
 - **Honest remaining limits**:
-  1. Total 4-turn dialogue latency is ~30 s higher than ad-hoc bash (`115.1 s` vs `85.2 s`) due to structured JSON output tokens on Turn 1 and `7` remaining retries (`0.935` vs `0.972`), while Turn 3 cold-restart recovery is faster for Prospector (`16.08 s` vs `18.88 s`).
-  2. Against a tool-enabled `gpt-6.2-sol` (`read,bash`), Prospector leads by `+8.75 pp` to `+18.75 pp` (`+8.75 pp` average across all 40 post-fix paired dialogues) rather than `+20 pp`, because tool-enabled `/grill-me` scores `85.0%` on average.
+  1. Total 4-turn dialogue latency is now within **~14 s** of ad-hoc bash (`94.4 s` vs `80.1 s`), while Turn 3 cold-restart recovery is consistently **4 seconds faster** for Prospector (`14.66 s` vs `18.63 s`).
+  2. Against a tool-enabled `gpt-6.2-sol` (`read,bash`), Prospector leads by `+9.79 pp` on average across all 48 post-fix paired dialogues (`+15.0 pp` in Run 7, `+18.75 pp` in Run 5) rather than `+20 pp`, because tool-enabled `/grill-me` scores `84.2%` on average.
 
 ## Reproduce
 

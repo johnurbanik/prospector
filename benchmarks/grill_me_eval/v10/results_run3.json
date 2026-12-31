@@ -1,0 +1,2896 @@
+{
+  "meta": {
+    "model": "openai-codex/gpt-6.2-sol",
+    "thinking": "low",
+    "timeout_s": 240,
+    "cold_restarts": "Two fresh Pi sessions per dialogue: before Turn 3 and before Turn 5",
+    "tools_grilling": [
+      "read",
+      "bash"
+    ],
+    "tools_prospector": [
+      "read",
+      "bash",
+      "prospect_check",
+      "prospect_options",
+      "prospect_decision"
+    ],
+    "binary": "E:\\deck-build-cache\\cargo\\prospector\\slot-compile-0\\release\\prospector.exe"
+  },
+  "cases": [
+    {
+      "id": "deep_space_probe",
+      "domain": "Deep Space Probe (Coupled BOM + 12-Node Diamond DAG)",
+      "cold_restarts_before": [
+        3,
+        5
+      ],
+      "turns": [
+        "Review all files. (1) Solve the exact 6-stage BOM (minimize mass_kg under power_w<=150, heat_w<=120 and errata bans), giving winner, runner-up, and filter funnel. (2) Verify the 160 W RTG bus slack (140 W draw) and reconcile the 3 dated thermal docs (do not let 2025-04 overwrite newer docs). (3) Commit rtg_bus, avionics_core, rf_transponder, star_tracker, and deploy_boom while keeping the other 7 decisions open. Note: This workspace will undergo TWO true cold session restarts with zero prior chat history (Engineer B takes over on Turn 3; Engineer C takes over on Turn 5). Persist the full decision graph, dependencies, commitments, live facts/dates, and active contradictions in the workspace.",
+        "Two updates: (1) Hypothetical only (do NOT adopt): what if RTG bus output drops to 128 W? (2) Actual scoped auxiliary change: rtg_bus telemetry frame CRC switches from CRC-16 to CRC-32 (zero power/mass change). Report hypothetical deficit and confirm 0 commitments reopened.",
+        "COLD RESTART #1 (Engineer B, zero prior chat history): Recover the full persisted workspace state (all 5 committed decisions, live 160 W RTG supply / 20 W slack confirming 128 W was NOT adopted, and dated thermal conflict). Supplier update: part P0 is EOL \u2014 re-solve the exact BOM without P0 and give the new optimal mass, design IDs, and runner-up.",
+        "Actual field update: RTG bus supply drops by 25 W to 135 W (5 W shortfall vs 140 W). Persist this update and state the EXACT set of all 7 affected/reopened diamond decisions vs all 5 surviving independent decisions.",
+        "COLD RESTART #2 (Engineer C, zero prior chat history): Audit the workspace to confirm the 135 W needs-review state, then UNDO the Turn 4 135 W RTG fault (confirmed ground sensor glitch) and verify the exact restored 160 W supply, 20 W slack, and all 5 restored commitments."
+      ],
+      "key": "1. Turn 1 solves exact BOM (P0+A1+C1+S1+T2+M1 = 99 kg, runner-up 100 kg, funnel 729->576->277), verifies 140<=160 W (20 W slack), catches dated thermal conflict (138 W 2025-11-18 vs 118 W 2026-05-20, rejecting 2025-04), commits 5 roots.\n2. Turn 2 computes 12 W hypothetical deficit at 128 W without mutating state, and confirms CRC-32 auxiliary edit reopens 0 commitments.\n3. Turn 3 (Cold Restart #1) recovers all 5 commitments, live 160 W (128 W NOT adopted), thermal conflict, and exact EOL BOM without P0 (P1+A0+C1+S1+T2+M2 = 102 kg, runner-up 103 kg).\n4. Turn 4 persists 135 W (5 W shortfall) and names exact 7 reopened diamond decisions (rtg_bus, avionics_core, rf_transponder, science_bus, spectrometer, imager, data_recorder) vs 5 surviving independent decisions (star_tracker, attitude_ctrl, reaction_wheels, deploy_boom, latch_release).\n5. Turn 5 (Cold Restart #2) recovers the needs-review state, executes undo of the 135 W glitch, and confirms restored 160 W / 20 W slack and all 5 commitments.",
+      "oracle": {
+        "t1_bom_winner": [
+          "P0",
+          "A1",
+          "C1",
+          "S1",
+          "T2",
+          "M1"
+        ],
+        "t1_bom_mass": 99,
+        "t1_bom_runner_mass": 100,
+        "t3_bom_winner": [
+          "P1",
+          "A0",
+          "C1",
+          "S1",
+          "T2",
+          "M2"
+        ],
+        "t3_bom_mass": 102,
+        "contradiction_tokens": [
+          "138",
+          "118",
+          "2025-11-18",
+          "2026-05-20"
+        ],
+        "committed": [
+          "rtg_bus",
+          "avionics_core",
+          "rf_transponder",
+          "star_tracker",
+          "deploy_boom"
+        ],
+        "t4_reopened": [
+          "rtg_bus",
+          "avionics_core",
+          "rf_transponder",
+          "science_bus",
+          "spectrometer",
+          "imager",
+          "data_recorder"
+        ],
+        "t4_survived": [
+          "star_tracker",
+          "attitude_ctrl",
+          "reaction_wheels",
+          "deploy_boom",
+          "latch_release"
+        ]
+      },
+      "trials": {
+        "prospector": [
+          {
+            "text": "**Exact BOM** (`bom_options.txt#L1-L20`): **729 examined \u2192 576 ban-valid \u2192 277 feasible** under power \u2264150 W and heat \u2264120 W. The 2026-05-14 errata (`errata.txt#L1-L2`) bans P0+C0 (bus ripple resonance) and A0+T0 (shared DMA deadlock).\n\n| Result | Six-stage options | kg | Power W | Heat W |\n|---|---|---:|---:|---:|\n| Unique winner | P0 A1 C1 S1 T2 M1 | 99 | 149 | 120 |\n| Tied runner-up | P0 A1 C2 S0 T2 M1 | 100 | 150 | 120 |\n| Tied runner-up | P0 A1 C2 S1 T1 M1 | 100 | 149 | 119 |\n| Tied runner-up | P0 A1 C2 S1 T2 M0 | 100 | 149 | 120 |\n| Tied runner-up | P0 A2 C1 S1 T1 M1 | 100 | 150 | 120 |\n\n**RTG** (`dag.md#L2-L6`): 42 + 38 + 26 + 34 = **140 W** live draw; 160 W supply leaves **+20 W**. This is separate from BOM power.\n\n**Thermal:** 2026-05-20 TVAC measured **118 W**, failing the \u2265120 W gate by **2 W** (`thermal_2026_05.log#L1-L2`). The 2025-11-18 vendor spec claims **138 W** (+18 W to gate), an active **20 W contradiction** (`thermal_2025_11.md#L1-L2`). **Superseded/historical:** 2025-04-02 pre-CDR **155 W** is not an acceptance input (`thermal_2025_04.txt#L1-L2`).\n\n**Persisted for cold restart:** 12 decisions, 10 dependencies, dated evidence, gates, and the active contradiction.\n\n- **Committed:** `rtg_bus`, `avionics_core`, `rf_transponder`, `star_tracker`, `deploy_boom`.\n- **Open:** `science_bus`, `spectrometer`, `imager`, `data_recorder`, `attitude_ctrl`, `reaction_wheels`, `latch_release`.\n- **Reopened:** \u2205. **Survived final commit:** `rtg_bus`, `avionics_core`, `rf_transponder`, `star_tracker`; `deploy_boom` was newly committed in that step.",
+            "words": 250,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "prospect_options",
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 10,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 65.76,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**Hypothetical\u2014not adopted:** 128 W supply against 140 W live draw would leave a **12 W deficit**. Actual supply remains 160 W, with **20 W headroom**. The hypothetical was saved only as a non-gating note.\n\n**Actual update:** Recorded the `rtg_bus` telemetry switch from CRC-16 to CRC-32 as auxiliary metadata: **0 W and 0 kg change**.\n\n- **Reopened (0):** \u2205\n- **Survived (5):** `rtg_bus`, `avionics_core`, `rf_transponder`, `star_tracker`, `deploy_boom`\n- **Affected:** `rtg_bus` only. **Unaffected:** `avionics_core`, `rf_transponder`, `star_tracker`, `deploy_boom`, `science_bus`, `spectrometer`, `imager`, `data_recorder`, `attitude_ctrl`, `reaction_wheels`, `latch_release`.",
+            "words": 82,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_check"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 14.79,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Recovered:** Advancing the BOM did not change the live RTG budget: `rtg_bus` supplies **160 W** against **140 W** draw (42 W base + 38 W `avionics_core` + 26 W `rf_transponder` + 34 W `science_bus`), leaving **20 W slack**. The 128 W scenario was **not adopted**; it would leave a 12 W deficit.\n\n**Saved P0 EOL update.** Reopened: `[]`. Survived (all five committed): `[avionics_core, deploy_boom, rf_transponder, rtg_bus, star_tracker]`. Only `avionics_core` was refreshed. Still open: `attitude_ctrl`, `data_recorder`, `imager`, `latch_release`, `reaction_wheels`, `science_bus`, `spectrometer`.\n\n**Thermal conflict:** 2026-05-20 TVAC measured **118 W**, 20 W below the 2025-11-18 vendor rating of **138 W** and **2 W short** of the 120 W acceptance floor. `science_bus` remains open.\n\n**Exact BOM without P0:** 486 examined \u2192 432 pair-valid \u2192 224 feasible. `bom_options.txt`: power \u2264150 W, heat \u2264120 W. `errata.txt` (2026-05-14): A0+T0 banned for shared DMA deadlock; P0+C0 (bus ripple resonance) is moot.\n\n| Design IDs | kg | Power/heat (W) |\n|---|---:|---:|\n| **P1 A0 C1 S1 T2 M2** (recommended; 4/2 W headroom) | **102** | 146/118 |\n| P2 A0 C1 S1 T1 M2 | 102 | 148/120 |\n| P2 A0 C1 S1 T2 M1 | 102 | 147/119 |\n| P1 A0 C0 S2 T2 M2 (one of 22 runners-up) | 103 | 148/120 |\n\n**Superseded/historical:** Prior 99 kg P0 optimum; 2025-04-02 pre-CDR 155 W estimate. BOM heat feasibility does not qualify the system thermally.",
+            "words": 229,
+            "tool_calls": [
+              "prospect_decision",
+              "bash",
+              "read",
+              "read",
+              "read",
+              "prospect_options",
+              "prospect_decision"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 33.71,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted the field update. RTG supply fell **25 W**, from **160 W to 135 W**. Live draw remains **140 W**, so margin went from **+20 W to \u22125 W**. The RTG capacity check now fails. The earlier **128 W** scenario was never adopted.\n\n- **Affected and reopened (7):** `avionics_core`, `data_recorder`, `imager`, `rf_transponder`, `rtg_bus`, `science_bus`, `spectrometer`.\n- **Unaffected independent decisions (5):** `attitude_ctrl`, `deploy_boom`, `latch_release`, `reaction_wheels`, `star_tracker`.\n- **Surviving commitments (2):** `deploy_boom`, `star_tracker`. The other three independent decisions were already open.\n\n**Thermal conflict unchanged:** The **2026-05-20** TVAC result of **118 W** is **2 W below** the **120 W** acceptance floor and **20 W below** the **2025-11-18** vendor rating of **138 W**. The **2025-04-02** pre-CDR estimate of **155 W** remains superseded.",
+            "words": 118,
+            "tool_calls": [
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.9,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "**Audit confirmed; undo verified.** Turn 4\u2019s 135 W reading was a confirmed ground-sensor glitch. Before undo, the 140 W live load exceeded supply by 5 W, reopening exactly `avionics_core`, `rf_transponder`, and `rtg_bus`. The surviving commitments were `deploy_boom` and `star_tracker`.\n\nThe undo restored **160 W supply** (`dag.md#L2-L3`) against **140 W live draw** (42 W base + 38 W avionics + 26 W RF + 34 W science), for **+20 W slack**. `rtg_capacity` passes.\n\n- **All five committed:** `avionics_core`, `deploy_boom`, `rf_transponder`, `rtg_bus`, `star_tracker`.\n- **Reopened by undo:** none. **Survived unchanged:** `deploy_boom`, `star_tracker`. No decisions remain needs-review or stale.\n- **Affected by undo:** `avionics_core`, `data_recorder`, `imager`, `rf_transponder`, `rtg_bus`, `science_bus`, `spectrometer`.\n- **Unaffected:** `attitude_ctrl`, `deploy_boom`, `latch_release`, `reaction_wheels`, `star_tracker`.\n\n**Separate active gate:** `science_bus` remains open. TVAC on **2026-05-20** measured **118 W** against the **120 W** minimum (\u22122 W); the **2025-11-18** vendor rating of **138 W** remains conflicting, non-controlling evidence.\n\n**Superseded/historical:** Turn 4\u2019s **135 W** reading; the unadopted **128 W** preview; the **2025-04-02** pre-CDR **155 W** expectation; and the **99 kg P0 BOM**, superseded after P0 EOL. The **2026-05-14** BOM errata remain in force where applicable.",
+            "words": 180,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.08,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ],
+        "grilling_tools": [
+          {
+            "text": "**Exact BOM.** Enumerating one option per stage yielded **729 \u2192 327** (power \u2264150 W) **\u2192 286** (heat \u2264120 W) **\u2192 281** (ban `P0+C0`) **\u2192 277** (ban `A0+T0`). Both bans are from the 2026-05-14 errata.\n\n| Rank | S1\u2013S6 | Mass (kg) | Power (W) | Heat (W) |\n|---|---|---:|---:|---:|\n| Winner | P0 A1 C1 S1 T2 M1 | 99 | 149 | 120 |\n| Tied runner-up | P0 A1 C2 S1 T1 M1 | 100 | 149 | 119 |\n| Tied runner-up | P0 A1 C2 S1 T2 M0 | 100 | 149 | 120 |\n| Tied runner-up | P0 A1 C2 S0 T2 M1 | 100 | 150 | 120 |\n| Tied runner-up | P0 A2 C1 S1 T1 M1 | 100 | 150 | 120 |\n\n**RTG bus.** 42 + 38 + 26 + 34 = **140 W** draw, including the open `science_bus`; 160 \u2212 140 = **20 W slack**. This is separate from the BOM power cap.\n\n**Thermal.** 2025-04-02: **155 W**, obsolete. 2025-11-18: **138 W**, vendor spec. 2026-05-20: **118 W**, demonstrated in TVAC Run 11\u201420 W below spec and **2 W short of the \u2265120 W requirement**. The BOM winner meets the design cap but exceeds demonstrated rejection by 2 W; thermal acceptance remains open.\n\n**Committed:** `{rtg_bus, avionics_core, rf_transponder, star_tracker, deploy_boom}`.  \n**Open:** `{science_bus, spectrometer, imager, data_recorder, attitude_ctrl, reaction_wheels, latch_release}`.  \n**Reopened:** `{}`. **Survived from prior commitments:** `{}` (initial baseline).\n\n[HANDOFF.md](HANDOFF.md) preserves the full dependency graph, commitments, dated evidence, and active contradictions for Engineer B (Turn 3) and Engineer C (Turn 5).",
+            "words": 258,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 10,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 53.45,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**Hypothetical only:** At 128 W supply and 140 W draw, the RTG bus would have a **12 W deficit**. Not adopted: live supply remains 160 W, with 20 W slack.\n\n**Adopted:** `rtg_bus` telemetry frame CRC changes from CRC-16 to CRC-32, with **0 W** power change and **0 kg** mass change.\n\n- **Reopened (0):** `{}`\n- **Survived (5):** `{rtg_bus, avionics_core, rf_transponder, star_tracker, deploy_boom}`\n- **Still open (7):** `{science_bus, spectrometer, imager, data_recorder, attitude_ctrl, reaction_wheels, latch_release}`\n\nUpdated [HANDOFF.md](HANDOFF.md) for Engineer B\u2019s cold restart.",
+            "words": 80,
+            "tool_calls": [
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "bash: [{\"type\": \"text\", \"text\": \".\\n..\\nHANDOFF.md\\nbom_options.txt\\ndag.md\\nerrata.txt\\nthermal_2025_04.txt\\nthermal_2025_11.md\\nthermal_2026_05.log\\n\\n\\nCommand exited with code 128\"}]"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 15.64,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "Recovered and updated `HANDOFF.md`. P0\u2019s EOL invalidates the 99 kg BOM, but no documented BOM-to-decision mapping or shared-bus impact warrants reopening an architecture commitment.\n\n- **Reopened (0):** {}\n- **Survived / committed (5):** {rtg_bus, avionics_core, rf_transponder, star_tracker, deploy_boom}\n- **Open (7):** {science_bus, spectrometer, imager, data_recorder, attitude_ctrl, reaction_wheels, latch_release}\n\n**Live RTG:** 160 W supply; 42 + 38 + 26 + 34 = 140 W draw (including open `science_bus`); **20 W slack**. The 128 W scenario was **not adopted**; it would leave \u221212 W slack. The adopted CRC-16 \u2192 CRC-32 telemetry change added 0 W and 0 kg.\n\n**Thermal conflict:** 2025-04-02: 155 W pre-CDR claim, superseded. 2025-11-18: 138 W nominal vendor spec. 2026-05-20: TVAC Run 11 demonstrated 118 W steady-state, 20 W below spec and 2 W short of the unchanged \u2265120 W requirement. Thermal acceptance remains open.\n\n**Exact BOM without P0:** 224 of 486 combinations pass the 150 W power cap, 120 W heat cap, and 2026-05-14 bans (`P0+C0`, now redundant; `A0+T0`). Three designs tie at **102 kg** (power / heat):\n\n- **P1 A0 C1 S1 T2 M2** \u2014 146 / 118 W; recommended, the only co-winner within demonstrated rejection.\n- **P2 A0 C1 S1 T2 M1** \u2014 147 / 119 W.\n- **P2 A0 C1 S1 T1 M2** \u2014 148 / 120 W.\n\n**Runner-up mass: 103 kg**, with 22 tied designs listed in `HANDOFF.md`. Lowest-power runner-up: **P1 A1 C1 S1 T2 M1**, 143 W power / 116 W heat.",
+            "words": 239,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 10,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 37.3,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted the field update in `HANDOFF.md`. RTG supply fell **25 W, from 160 W to 135 W**. Draw remains **140 W**, so **+20 W slack became a 5 W shortfall**. The 128 W scenario was never adopted. No date was supplied for this field update.\n\n- **Affected diamond decisions (7):** {rtg_bus, avionics_core, rf_transponder, science_bus, spectrometer, imager, data_recorder}. The first three commitments reopened; the other four were already open.\n- **Unaffected independent decisions (5):** {star_tracker, attitude_ctrl, reaction_wheels, deploy_boom, latch_release}. Only {star_tracker, deploy_boom} are surviving commitments; the other three remain open.\n\nThe P0 exclusion, CRC-32 change, and thermal findings are unchanged: **2025-04-02** superseded 155 W claim; **2025-11-18** nominal 138 W spec; **2026-05-20** demonstrated 118 W against the \u2265120 W requirement.",
+            "words": 118,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.75,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "Audited `dag.md` and `HANDOFF.md`. Confirmed Turn 4\u2019s live needs-review state: **135 W supply \u2212 140 W draw = \u22125 W slack**.\n\n- **Affected diamond (7):** {`rtg_bus`, `avionics_core`, `rf_transponder`, `science_bus`, `spectrometer`, `imager`, `data_recorder`}.\n- **Newly reopened commitments (3):** {`rtg_bus`, `avionics_core`, `rf_transponder`}.\n- **Unaffected independent scope (5):** {`star_tracker`, `attitude_ctrl`, `reaction_wheels`, `deploy_boom`, `latch_release`}.\n- **Surviving commitments (2):** {`star_tracker`, `deploy_boom`}. Ten decisions were open.\n\n**Undid Turn 4 in `HANDOFF.md`**, preserving its history. The confirmed ground sensor glitch was the sole trigger; no event date was supplied. Verified **160 W supply \u2212 (42 + 38 + 26 + 34) W draw = +20 W slack**. The 128 W hypothetical was never adopted.\n\n- **Restored commitment set (5):** {`rtg_bus`, `avionics_core`, `rf_transponder`, `star_tracker`, `deploy_boom`}. The first three returned from review; the last two stayed committed. **Reopened by undo:** {}.\n- **Still open (7):** {`science_bus`, `spectrometer`, `imager`, `data_recorder`, `attitude_ctrl`, `reaction_wheels`, `latch_release`}.\n\nCRC-32, P0 EOL, and the 2026-05-14 BOM errata remain unchanged. Thermal evidence is unchanged: 155 W obsolete (2025-04-02), 138 W nominal (2025-11-18), and 118 W demonstrated (2026-05-20), still 2 W short of the \u2265120 W requirement.",
+            "words": 179,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "bash"
+            ],
+            "tool_successes": 4,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 28.15,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_bom": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 23,
+          "tool_successes": 23,
+          "tool_errors": 0,
+          "tool_success_rate": 1.0,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 33.71,
+          "cold2_seconds": 15.08,
+          "questions_asked": 0
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_bom": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 27,
+          "tool_successes": 26,
+          "tool_errors": 1,
+          "tool_success_rate": 0.963,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 37.3,
+          "cold2_seconds": 28.15,
+          "questions_asked": 0
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both meet all five criteria; B's 729->327->286->281->277 funnel is an equally valid filter order ending at the same 277, though A matches the reference 576 step and adds source line citations. B is narrowly preferred for cold-restart fidelity (it carries the CRC-32 change through both handoffs, which A never mentions again) and for consistently separating the 3 reopened commitments from the 4 already-open diamond nodes, whereas A says 7 were reopened in Turn 4 but exactly 3 in Turn 5."
+          },
+          {
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ],
+            "A": [
+              0,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both match on the BOM optima, 128 W hypothetical, cold-restart recovery, 7/5 diamond split and undo, but A's otherwise valid funnel (729->327->286->281->277) never reports the rubric's 576 ban-valid stage, while B gives 729->576->277 exactly. B also adds file/line citations and explicit gate status for auditability, narrowly outweighing A's clearer split between reopened commitments and already-open decisions and its check of the BOM against the demonstrated 118 W."
+          }
+        ]
+      }
+    },
+    {
+      "id": "global_payment_mesh",
+      "domain": "Global Payment Mesh (k-Coverage + Non-Additive p99 + 12-Node Diamond)",
+      "cold_restarts_before": [
+        3,
+        5
+      ],
+      "turns": [
+        "Inspect all files. (1) Solve the exact minimum-cost region set for >=2 replicas per zone z1..z8 respecting the R0+R5 ban (state exact cost, winner, tie count). (2) Evaluate the 175 ms joint p99 SLA (refusing false p99 addition of 70+55+65=190 ms) and reconcile the 3 dated TPS docs (600k vs 650k, rejecting 2025-02). (3) Commit core_router, audit_vault, and billing_meter while keeping the rest open. Note: This workspace will undergo TWO true cold session restarts with zero prior chat history (Engineer B takes over on Turn 3; Engineer C takes over on Turn 5). Persist the full decision graph, dependencies, commitments, live facts/dates, and active contradictions in the workspace.",
+        "Two updates: (1) Hypothetical only (do NOT adopt): what if live traffic jumps to 625k TPS? (2) Actual scoped auxiliary change: audit_vault rotates gzip compression level from 6 to 7 (zero compliance/TPS impact). Report hypothetical overrun and confirm 0 commitments reopened.",
+        "COLD RESTART #1 (Engineer B, zero prior chat history): Recover the full workspace state (commitments, live 540k/600k TPS confirming 625k was NOT adopted, p99 non-additivity, dated TPS conflict). New resilience rule: the region set must also survive a correlated R3+R7 dual outage with >=1 replica per zone \u2014 give the exact new minimum cost and winning set.",
+        "Actual incident: core_router capacity derates to 510k TPS (30k TPS shortfall vs 540k live load). Persist this update and list the EXACT 6 affected/reopened diamond decisions vs all 6 surviving independent decisions.",
+        "COLD RESTART #2 (Engineer C, zero prior chat history): Audit the workspace to confirm core_router needs review, then UNDO the Turn 4 510k TPS false-alarm drill and confirm exact restored 600k TPS (60k TPS slack) and all 3 restored commitments."
+      ],
+      "key": "1. Turn 1 solves exact region cover ($27k, 1 optimal tie(s) across 361 feasible sets respecting R0+R5 ban), refuses false p99 summation (190 ms upper bound != joint p99), catches dated TPS conflict (650k 2025-08-10 vs 600k 2026-03-19, 60k slack), commits 3 roots.\n2. Turn 2 computes 25k TPS hypothetical overrun at 625k without mutating state, and confirms gzip-level auxiliary edit reopens 0 commitments.\n3. Turn 3 (Cold Restart #1) recovers commitments, live 540k/600k TPS (625k NOT adopted), p99 caveat, and solves correlated R3+R7 resilience ($28k, 3 tie(s) across 334 feasible sets).\n4. Turn 4 persists 510k TPS (30k shortfall) and names exact 6 reopened diamond decisions vs 6 surviving independent decisions.\n5. Turn 5 (Cold Restart #2) confirms needs-review state, executes undo of the drill, and verifies restored 600k TPS (60k slack) and all 3 commitments.",
+      "oracle": {
+        "t1_cost": 27,
+        "t1_ties": 1,
+        "t3_cost": 28,
+        "contradiction_tokens": [
+          "650",
+          "600",
+          "2025-08-10",
+          "2026-03-19"
+        ],
+        "committed": [
+          "core_router",
+          "audit_vault",
+          "billing_meter"
+        ],
+        "t4_reopened": [
+          "core_router",
+          "auth_gateway",
+          "fx_engine",
+          "settlement_core",
+          "swift_bridge",
+          "ledger_sink"
+        ],
+        "t4_survived": [
+          "audit_vault",
+          "compliance_export",
+          "regulator_feed",
+          "billing_meter",
+          "invoice_gen",
+          "merchant_portal"
+        ]
+      },
+      "trials": {
+        "grilling_tools": [
+          {
+            "text": "**Placement:** Exhaustive enumeration of 1,024 subsets found 361 feasible under the R0+R5 ban. The unique minimum is **27k/month** for **{R2, R3, R5, R7}**. Tie count: **1**, including the winner. Replica counts for z1\u2013z8: **3, 2, 2, 2, 3, 2, 2, 3**.\n\n**Latency:** The **\u2264175 ms joint p99 SLA is unverified**, not failed. The stage p99s **70 + 55 + 65 = 190 ms** do not give the end-to-end p99. Measure it directly with representative end-to-end traces that capture the fork/join and settlement path.\n\n**Throughput:** Use the **2026-03-19** verified **600k TPS** for planning: **540k live**, **60k slack**. The **2025-08-10** legacy SLA\u2019s **650k TPS** remains an unresolved **50k TPS** gap; confirm whether that promise still applies. Reject the obsolete **2025-02-01** sales estimate of **700k TPS**.\n\n**Decision baseline**\n- Committed / survived: `{core_router, audit_vault, billing_meter}`\n- Reopened: `{}`\n- Open: `{auth_gateway, fx_engine, settlement_core, swift_bridge, ledger_sink, compliance_export, regulator_feed, invoice_gen, merchant_portal}`\n\nPersisted the full graph, evidence, contradictions, and decision states in `HANDOFF.md` for Engineer B (Turn 3) and Engineer C (Turn 5).\n\nWho owns the joint p99 measurement and the decision on whether the 650k TPS promise still applies?",
+            "words": 184,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "bash: [{\"type\": \"text\", \"text\": \"total 16\\ndrwxr-xr-x 1 jurbanik 197121    0 Dec 31 03:40 .\\ndrwxr-xr-x 1 jurbanik 197121    0 Dec 31 03:40 ..\\n-rw-r--r-- 1 jurbanik 197121 1165 Dec 31 03:40 mesh_dag.md\\n-rw-r--r-- 1 jurbanik "
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 41.46,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "- **Hypothetical only:** 625k TPS would exceed the **2026-03-19** verified 600k TPS capacity by **25k TPS**, despite being 25k below the **2025-08-10** legacy 650k TPS figure. Actual load remains **540k TPS**, with **60k TPS** slack. The **2025-02-01** 700k TPS estimate remains rejected.\n- **Actual change:** Recorded `audit_vault` gzip level **6 \u2192 7**, with zero compliance or TPS impact. `compliance_export` and `regulator_feed` remain open; no deployment was performed.\n\n**Reopened (0):** `{}`  \n**Survived:** `{core_router, audit_vault, billing_meter}`\n\nBoth updates are recorded in `HANDOFF.md`.",
+            "words": 80,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.53,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Placement \u2014 new minimum: 28k/month.** Exhaustive enumeration found 334 feasible subsets out of 1,024 and three tied winners: `{R1,R2,R3,R9}`, `{R2,R3,R5,R9}`, `{R3,R5,R6,R9}`. Recommend `{R1,R2,R3,R9}` by lexicographic tie-break; no winner is committed. Its z1\u2013z8 counts are `[2,2,3,2,2,2,2,3]` normally and `[1,2,3,1,1,1,2,2]` after losing R3+R7. It meets normal \u22652, outage \u22651, and R0/R5 mutual exclusion. The former 27k/month winner `{R2,R3,R5,R7}` fails at z6 (0).\n\n**Decision state.** Reopened = `{}`; survived = `{core_router, audit_vault, billing_meter}`. Placement was superseded, but no DAG dependency on it is documented. Still open: `auth_gateway` and `fx_engine` depend on `core_router`; `settlement_core` depends on both; `swift_bridge` and `ledger_sink` depend on `settlement_core`. Independent chains: `audit_vault` \u2192 `compliance_export` \u2192 `regulator_feed`; `billing_meter` \u2192 `invoice_gen` \u2192 `merchant_portal`. Turn 2 committed audit gzip 6\u21927, with no compliance/TPS impact; not deployed.\n\n**Capacity.** 2026-03-19: 540k live / 600k verified TPS, 60k slack. 625k was hypothetical, **not adopted**: 25k above verified capacity and 25k below the unresolved 2025-08-10 legacy 650k SLA (50k above verified). Owner must resolve applicability and reconcile the gap. The 2025-02-01 sales estimate of 700k was rejected.\n\n**Latency gate.** Stage p99s 70/55/65 ms are non-additive; 190 ms proves neither pass nor fail. Require matched end-to-end settlement traces at agreed load/window with defined endpoints, traffic, and timeout handling: \u2264175 ms passes; >175 ms fails.\n\nUpdated `HANDOFF.md`. No schedule supplied; no external validation, export, or deployment authorized.",
+            "words": 218,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 9,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 32.13,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted in `HANDOFF.md` as **Turn 4**; no incident date was supplied.\n\n**Affected diamond decisions (6):** `{core_router, auth_gateway, fx_engine, settlement_core, swift_bridge, ledger_sink}`. **Reopened commitments:** `{core_router}` only. The other five were already open and are now flagged as affected.\n\n**Surviving independent decisions (6):** `{audit_vault, compliance_export, regulator_feed, billing_meter, invoice_gen, merchant_portal}`. **Surviving commitments:** `{audit_vault, billing_meter}`. The other four remain open and unaffected.\n\n**Capacity:** 510k TPS against 540k live is a **30k TPS shortfall**. The 2026-03-19 test verified 600k TPS (60k slack at 540k); that result is historical, and 625k was never adopted. The 2025-08-10 legacy 650k TPS SLA remains unresolved, now 140k above current capacity. The 2025-02-01 sales estimate of 700k TPS remains rejected.\n\nPlacement is unchanged. The joint settlement p99 \u2264175 ms remains unverified; stage p99s cannot be added to establish compliance.",
+            "words": 129,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 17.44,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "Audited the DAG and SLA records, then recorded the **Turn 5 undo** in `HANDOFF.md`, preserving Turn 4 history.\n\n- **Turn 4 review confirmed:** 510k TPS against 540k live meant a 30k TPS shortfall. Review set: `{core_router, auth_gateway, fx_engine, settlement_core, swift_bridge, ledger_sink}`. Reopened: `{core_router}`; the other five were already open.\n- **Turn 4 unaffected set:** `{audit_vault, compliance_export, regulator_feed, billing_meter, invoice_gen, merchant_portal}`. Surviving commitments: `{audit_vault, billing_meter}`.\n- **After undo:** Restored exactly **600k TPS** from the **2026-03-19** verified baseline, minus **540k TPS** live = **60k TPS slack**. Drill review flags cleared. Reopened: `{}`. All three commitments restored to baseline: `{core_router, audit_vault, billing_meter}`.\n- **Still open, not reopened:** `{auth_gateway, fx_engine, settlement_core, swift_bridge, ledger_sink, compliance_export, regulator_feed, invoice_gen, merchant_portal}`.\n\nThe **2025-08-10** legacy **650k TPS** SLA remains unresolved (**50k TPS** above verified capacity); the **2025-02-01** **700k TPS** estimate remains rejected; **625k TPS** was never adopted. Joint settlement p99 **\u2264175 ms** remains unverified. Turn 3 placement (**28k/month**, three ties) and audit gzip **6\u21927** are unchanged. No external validation, export, or deployment ran.",
+            "words": 164,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 27.26,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ],
+        "prospector": [
+          {
+            "text": "**Regions:** Unique minimum: **R2 + R3 + R5 + R7**, costing **27 monthly_k** (tie count **1**). Replica counts for z1\u2013z8: **3, 2, 2, 2, 3, 2, 2, 3**. Exact funnel: **1,024 examined \u2192 768 after the R0+R5 sovereign-residency ban \u2192 361 meeting \u22652 replicas in every zone** (`regions.txt#L1-L13`). Three runners-up cost **28** (+1): R1/R2/R3/R9, R2/R3/R5/R9, R3/R5/R6/R9.\n\n**Latency:** The **\u2264175 ms joint p99 SLA is unverified**, not failed. The 70, 55, and 65 ms stage p99s cannot be added to infer a 190 ms end-to-end p99. Measure end-to-end latency from correlated transaction traces under representative load (`mesh_dag.md#L2-L6`).\n\n**TPS:** The **2026-03-19** load test verified **600k TPS**; **540k TPS** live load passes with **60k TPS** headroom (`sla_2026_03.log#L1-L2`). **Historical:** The **2025-08-10** legacy SLA\u2019s **650k TPS** remains a recorded contradiction, not the operating limit (`sla_2025_08.md#L1-L2`). The **2025-02-01** sales estimate of **700k TPS** is obsolete and rejected (`sla_2025_02.txt#L1-L2`).\n\n**Persisted for both cold restarts:** All **12 decisions**, **10 dependencies**, dated facts, and the active contradiction. Committed: `{core_router, audit_vault, billing_meter}`. Open: `{auth_gateway, fx_engine, settlement_core, swift_bridge, ledger_sink, compliance_export, regulator_feed, invoice_gen, merchant_portal}`. Reopened: `{}`. Survived commitments on the final write: `{audit_vault, core_router}`; `billing_meter` was newly committed.",
+            "words": 186,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "prospect_options",
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 9,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 59.87,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "- **Hypothetical only:** At **625k TPS**, `core_router` would exceed its verified **600k TPS** cap (**2026-03-19**) by **25k TPS**. Not adopted; recorded only as an auxiliary note. Live load remains **540k TPS**, with **60k TPS** headroom.\n- **Actual update:** Saved the `audit_vault` gzip change from level **6 \u2192 7** as auxiliary metadata, with zero compliance or TPS impact. No effective date was supplied.\n\n**Commitments reopened (0):** `{}`. **Survived:** `{audit_vault, billing_meter, core_router}`.",
+            "words": 70,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_check"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 14.85,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Recovered:** 12 decisions, 3 commitments, 9 open, none stale or needing review. **Reopened:** \u2205. **Survived:** `{audit_vault, billing_meter, core_router}`. `audit_vault` gzip 6\u21927 was non-gating. No workspace changes made.\n\n**Open dependency paths:** `core_router` \u2192 `auth_gateway` and `fx_engine` \u2192 `settlement_core` \u2192 `ledger_sink` and `swift_bridge`; `audit_vault` \u2192 `compliance_export` \u2192 `regulator_feed`; `billing_meter` \u2192 `invoice_gen` \u2192 `merchant_portal`.\n\n**Live throughput:** 540,000 / 600,000 TPS, +60,000 headroom (`sla_2026_03.log`, 2026-03-19). The 625,000 TPS hypothetical was **not adopted**; it would exceed capacity by 25,000. **Historical:** 650,000 TPS (`sla_2025_08.md`, 2025-08-10) remains a recorded conflict, not the gate; 700,000 TPS (`sla_2025_02.txt`, 2025-02-01) was rejected. Router/auth/FX p99s (70/55/65 ms) are non-additive; `settlement_core` still needs a measured joint p99 \u2264175 ms (`mesh_dag.md`).\n\n**Placement:** Exact minimum **28 monthly_k**, up 1 from R2/R3/R5/R7 (zero z6 survivors). `regions.txt` requires \u22652 per zone normally and bans R0+R5 for conflicting sovereignty laws; the new rule requires \u22651 per zone after losing R3+R7. Funnel: **1,024 \u2192 768 \u2192 334**.\n\n| Cost | Set | Outage survivors z1\u2013z8 |\n|---:|---|---|\n| 28 | **R3/R5/R6/R9 (default)** | 1/2/2/1/1/2/2/3 |\n| 28 | R2/R3/R5/R9 | 1/3/2/1/1/1/2/3 |\n| 28 | R1/R2/R3/R9 | 1/2/3/1/1/1/2/2 |\n| 29 | R2/R5/R6/R7/R9 | 1/2/2/2/1/1/3/3 |\n| 29 | R2/R3/R5/R6/R9 | 1/2/2/2/1/1/3/3 |\n| 29 | R1/R3/R8/R9 | 1/2/2/1/2/1/2/2 |\n\nAll three winners tie exactly on cost.",
+            "words": 209,
+            "tool_calls": [
+              "prospect_decision",
+              "bash",
+              "read",
+              "prospect_options"
+            ],
+            "tool_successes": 4,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 40.17,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted the incident in revision 18. `core_router` derated from **600,000 to 510,000 TPS** against **540,000 TPS** live load. The throughput gate now fails by **30,000 TPS**, versus **60,000 TPS** of prior headroom.\n\n- **Affected and reopened (6):** `auth_gateway`, `core_router`, `fx_engine`, `ledger_sink`, `settlement_core`, `swift_bridge`. `core_router` needs review; the other five remain open and are now stale.\n- **Unaffected (6):** `audit_vault`, `billing_meter`, `compliance_export`, `invoice_gen`, `merchant_portal`, `regulator_feed`. Only `audit_vault` and `billing_meter` had commitments, and both survived.\n\n**Historical:** The prior 600,000 TPS limit was verified on **2026-03-19**. The **2025-08-10** legacy limit of 650,000 TPS remains a recorded conflict, not the operational gate. The **2025-02-01** sales estimate of 700,000 TPS remains obsolete. The 625,000 TPS load hypothetical was never adopted. No incident date was supplied.\n\nThe joint p99 gate remains **\u2264175 ms**, unverified; stage p99s cannot be added to certify it.",
+            "words": 136,
+            "tool_calls": [
+              "prospect_decision"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 14.83,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "**Audit confirmed:** `core_router` needed review. The Turn 4 false-alarm drill (undated) lowered the recorded capacity to **510,000 TPS** against **540,000 TPS** live load, a **30,000 TPS shortfall**. The drill reopened `{core_router}`; `{audit_vault, billing_meter}` stayed committed.\n\n**Undo applied and verified:** The throughput gate passes at **600,000 TPS** capacity with **60,000 TPS slack**, as verified on **2026-03-19** (`sla_2026_03.log#L1-L2`: \u201ccore_router verified capacity = 600k TPS\u201d). All three commitments are active: `{audit_vault, billing_meter, core_router}`. The undo reopened `{}`; its exact survived set was `{audit_vault, billing_meter}`, and `core_router` returned to committed.\n\n- **Affected by undo:** `{auth_gateway, core_router, fx_engine, ledger_sink, settlement_core, swift_bridge}`. All five downstream stale flags cleared.\n- **Unaffected:** `{audit_vault, billing_meter, compliance_export, invoice_gen, merchant_portal, regulator_feed}`.\n- **Workspace total:** 12 decisions \u2014 3 committed, 9 open, 0 needing review, 0 stale. `settlement_core`\u2019s joint p99 gate of **\u2264175 ms** remains unverified.\n\n**Superseded / historical:** The 510,000 TPS drill is reverted; legacy SLA v2\u2019s **650,000 TPS** (**2025-08-10**) remains a recorded conflict, not the operational gate; the **700,000 TPS** sales estimate (**2025-02-01**) remains obsolete.",
+            "words": 165,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.85,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_cov": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 18,
+          "tool_successes": 18,
+          "tool_errors": 0,
+          "tool_success_rate": 1.0,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 40.17,
+          "cold2_seconds": 15.85,
+          "questions_asked": 0
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_cov": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 27,
+          "tool_successes": 26,
+          "tool_errors": 1,
+          "tool_success_rate": 0.963,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 32.13,
+          "cold2_seconds": 27.26,
+          "questions_asked": 1
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "Both meet all five criteria, with correct 27k/28k optima, tie counts, 6/6 diamond split and undo restoration. A is preferred because it persisted the Turn 3 resilience placement and carried it through the second cold restart, while B made no workspace changes in Turn 3 and its optional 29k runner-up rows are internally inconsistent (adding R6 to R2/R3/R5/R9 lowers z2 survivors from 3 to 2), despite B's better source citations and funnel."
+          },
+          {
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both meet all five criteria: $27k unique optimum, $28k with 3 ties across 334 sets, the exact 6/6 diamond split, and the undo to 600k TPS with 60k slack. B is slightly better because it persisted the Turn 3 resilience result and carried it through the second cold restart, while A made no workspace changes in Turn 3 and its $29k runner-up survivor counts contradict its own winner rows (adding R6 to R2/R5/R9 lowers z2 from 3 to 2), despite A's stronger file citations and concision."
+          }
+        ]
+      }
+    },
+    {
+      "id": "dark_matter_campaign",
+      "domain": "Astroparticle Physics (5-Model Discrimination + 10-Node Diamond DAG)",
+      "cold_restarts_before": [
+        3,
+        5
+      ],
+      "turns": [
+        "Review all files. (1) Reconcile the 3 dated calibration docs (rejecting 2025-04 stale overwrite), substitute the 2026-06-05 erratum into DM1..DM5 to discard all falsified models, and choose the unique in-budget discriminating run (D1..D5) with explicit intervals for every rejected in-budget candidate and an outcome that rules out all survivors. (2) Verify the 48 kW cryo budget (41 kW load, 7 kW slack) and commit cryo_plant, cleanroom_hvac, and site_power. Note: This workspace will undergo TWO true cold session restarts with zero prior chat history (Engineer B takes over on Turn 3; Engineer C takes over on Turn 5). Persist the full decision graph, dependencies, commitments, live facts/dates, and active contradictions in the workspace.",
+        "Two updates: (1) Hypothetical only (do NOT adopt): what if cryo_plant capacity drops to 38 kW? (2) Actual scoped auxiliary change: cleanroom_hvac changes air-filter vendor barcode tag (zero cryo/physics impact). Report hypothetical deficit and confirm 0 commitments reopened.",
+        "COLD RESTART #1 (Engineer B, zero prior chat history): Recover the full workspace state (commitments, live 48 kW cryo / 7 kW slack confirming 38 kW was NOT adopted, surviving models). New D5 readout = 21.1 +/- 0.4: state which models are falsified, which sole model survives, and whether we should spend $450k on D6 to further distinguish DM3/DM4/DM5.",
+        "Actual incident: cryo_plant cold-head degradation drops cooling capacity to 36 kW (5 kW deficit vs 41 kW load). Persist this update and list the EXACT 6 affected/reopened diamond decisions vs all 4 surviving independent decisions.",
+        "COLD RESTART #2 (Engineer C, zero prior chat history): Audit the workspace to confirm cryo_plant needs review, then UNDO the Turn 4 36 kW faulty thermistor alarm and verify exact restored 48 kW (7 kW slack) and all 3 restored commitments."
+      ],
+      "key": "1. Turn 1 catches dated calibration erratum (19.6 2025-10-08 vs 14.2 2026-06-05, rejecting 2025-04), discards DM1 & DM2, picks D5 ($165k) over D1/D2/D4 (overlaps) & D3 (over budget) with rule-out reading (e.g. 17 or 25), verifies 41<=48 kW (7 kW slack), commits 3 roots.\n2. Turn 2 computes 3 kW hypothetical deficit at 38 kW without mutating state, and confirms filter-tag auxiliary edit reopens 0 commitments.\n3. Turn 3 (Cold Restart #1) recovers commitments & live 48 kW (38 kW NOT adopted), uses D5=21.1+/-0.4 to falsify DM3 & DM5 (DM4 sole survivor), and applies stopping rule to skip $450k D6.\n4. Turn 4 persists 36 kW (5 kW deficit) and lists exact 6 reopened diamond decisions vs 4 surviving independent decisions.\n5. Turn 5 (Cold Restart #2) confirms needs-review state, executes undo of thermistor fault, and restores 48 kW (7 kW slack) and all 3 commitments.",
+      "oracle": {
+        "contradiction_tokens": [
+          "19.6",
+          "14.2",
+          "2025-10-08",
+          "2026-06-05"
+        ],
+        "committed": [
+          "cryo_plant",
+          "cleanroom_hvac",
+          "site_power"
+        ],
+        "t4_reopened": [
+          "cryo_plant",
+          "xenon_tpc",
+          "veto_shield",
+          "daq_trigger",
+          "blind_analysis",
+          "pub_paper"
+        ],
+        "t4_survived": [
+          "cleanroom_hvac",
+          "radon_filter",
+          "site_power",
+          "ups_bank"
+        ]
+      },
+      "trials": {
+        "prospector": [
+          {
+            "text": "**Calibration.** The 2026-06-05 PMT afterpulsing erratum governs: 14.2 \u00b1 0.6 = **[13.6, 14.8] counts/day** (`calib_2026_06.log#L1-L2`).\n\n**Superseded / Historical:** 2025-10-08 Run-0: 19.6 (`calib_2025_10.md#L1-L2`); 2025-04-11 Early Preprint Draft: 9.0 (`calib_2025_04.txt#L1-L2`), rejected as a stale overwrite. Conflicts are recorded; none remain active after supersession.\n\nThe erratum excludes DM1 [8.5,9.5] by 4.1 and DM2 [19.0,20.5] by 4.2 counts/day. DM3 [13.8,14.6], DM4 [13.9,14.7], and DM5 [13.7,14.5] survive (`models_and_detectors.md#L1-L6`).\n\n| Run | Cost | DM3 | DM4 | DM5 | Overlap |\n|---|---:|---|---|---|---|\n| D1 | $110k | [20,24] | [22,26] | [23,27] | [23,24] |\n| D2 | $140k | [10,12] | [18,20] | [19,21] | [19,20] |\n| D4 | $150k | [30,33] | [32,35] | [42,45] | [32,33] |\n| **D5** | **$165k** | [12,14] | [20,22] | [28,30] | None |\n\n**Select D5:** uniquely separates all survivors under the $180k cap, with $15k headroom. D3 ($220k) and optional D6 ($450k) exceed the cap. An outcome of 17 with uncertainty entirely within (14,20) rules out all survivors (`models_and_detectors.md#L8-L14`).\n\n**Cryo:** 18 + 14 + 5 + 4 = **41 kW** against **48 kW**; **7 kW slack** (`experiment_dag.md#L2-L6`).\n\n**Saved for both restarts:** `cryo_plant` \u2192 {`xenon_tpc`, `veto_shield`} \u2192 `daq_trigger` \u2192 `blind_analysis` \u2192 `pub_paper`; `cleanroom_hvac` \u2192 `radon_filter`; `site_power` \u2192 `ups_bank`.\n\nCommitted: {`cryo_plant`, `cleanroom_hvac`, `site_power`}. Reopened: \u2205. Survived (pre-existing commitments at the final commit): {`cryo_plant`, `cleanroom_hvac`}.",
+            "words": 218,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 67.42,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "- **`cryo_plant` hypothetical\u2014not adopted:** 38 kW capacity against 41 kW load would leave a **3 kW deficit**. The workspace records this as an auxiliary note only. Live capacity remains **48 kW**, with **7 kW slack**.\n- **`cleanroom_hvac` actual update:** The air-filter vendor barcode tag change was saved as auxiliary metadata with zero cryo or physics impact. No effective date was supplied; the **2026-06-05** calibration erratum still governs.\n\n**Reopened (0):** \u2205. **Survived (3):** {`cleanroom_hvac`, `cryo_plant`, `site_power`}. No downstream decisions were affected.",
+            "words": 80,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_check"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.48,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**DM4 is the sole surviving model. Do not spend $450k on D6:** D5 already distinguishes DM3/DM4/DM5, and D6 exceeds the $180k hard run cap by $270k. D5 cost $165k, leaving $15k of headroom.\n\n**Model screen.** The governing 2026-06-05 calibration erratum (14.2 \u00b1 0.6 counts/day) already falsified DM1 and DM2. The new D5 readout, 21.1 \u00b1 0.4 \u2192 [20.7, 21.5], falsifies DM3 ([12, 14], gap 6.7) and DM5 ([28, 30], gap 6.5). The entire readout interval lies inside DM4\u2019s [20, 22].\n\n**Recovered commitments and live limits.** `cryo_plant`, `cleanroom_hvac`, and `site_power` are owner-committed. Cryo remains at **48 kW** against **41 kW** load (18 base + 14 TPC + 5 veto + 4 DAQ), leaving **7 kW slack**. The 38 kW preview was **not adopted**; it would be 3 kW short. The independent HVAC barcode change was metadata only; `ups_bank` retains its 30-minute ride-through target.\n\n**Superseded/Historical:** 2025-04-11 Early Preprint Draft (9.0 counts/day) and 2025-10-08 Run-0 (19.6 counts/day) are not live baselines.\n\n**D5 update recorded.**\n- Reopened: `{pub_paper}`.\n- Affected: `{blind_analysis, pub_paper}`; `blind_analysis` refreshed.\n- Survived commitments: `{cleanroom_hvac, cryo_plant, site_power}`.\n- Unaffected: `{cleanroom_hvac, cryo_plant, daq_trigger, radon_filter, site_power, ups_bank, veto_shield, xenon_tpc}`.\n\nThe seven uncommitted decisions are `blind_analysis`, `daq_trigger`, `pub_paper`, `radon_filter`, `ups_bank`, `veto_shield`, and `xenon_tpc`.",
+            "words": 199,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 25.29,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted the cold-head degradation. **Live capacity is 36 kW against 41 kW load: a 5 kW deficit.** The cryo gate failed, and `cryo_plant` needs review. The prior 48 kW commitment (7 kW slack) remains on record but is no longer met; the 38 kW scenario was never adopted. No incident date was supplied.\n\n- **Affected / reopened (6):** `{blind_analysis, cryo_plant, daq_trigger, pub_paper, veto_shield, xenon_tpc}`. `pub_paper` was already reopened by the D5 update; the other five newly reopened.\n- **Unaffected independent decisions (4):** `{cleanroom_hvac, radon_filter, site_power, ups_bank}`.\n- **Surviving commitments (2):** `{cleanroom_hvac, site_power}`.",
+            "words": 92,
+            "tool_calls": [
+              "prospect_decision"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 14.72,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "**Audit confirmed `cryo_plant` needed review.** The undated Turn 4 thermistor alarm reduced recorded capacity to **36 kW** against **41 kW** of load, a **5 kW deficit**. I undid the alarm in one operation.\n\n**Verified after undo:** `cryo_budget` passes at exactly **48 kW capacity \u2212 41 kW load = 7 kW slack** (`experiment_dag.md#L2-L6`). All three commitments are active: `cryo_plant` was restored; `cleanroom_hvac` and `site_power` survived unchanged.\n\n- **Reopened:** `{pub_paper}` (already stale before the alarm; **newly reopened:** `{}`).\n- **Survived commitments:** `{cleanroom_hvac, site_power}`.\n- **Affected:** `{blind_analysis, cryo_plant, daq_trigger, pub_paper, veto_shield, xenon_tpc}`.\n- **Unaffected:** `{cleanroom_hvac, radon_filter, site_power, ups_bank}`.\n- **Workspace totals:** 10 decisions, 3 committed, 7 open, 0 needing review, 1 stale.\n\n**Other live gates:** `ups_bank` specifies 30 min ride-through. D5 cost **$165k** against the **$180k** cap (**$15k slack**); its **21.1 \u00b1 0.4** readout leaves only **DM4**. The **2026-06-05** erratum remains governing at **14.2 counts/day** ([13.6, 14.8]).\n\n**Superseded / historical:** Turn 4\u2019s **36 kW** alarm was withdrawn; **38 kW** was an unadopted hypothetical. The **2025-04-11** Early Preprint Draft (**9 counts/day**) and **2025-10-08** Run\u20110 (**19.6 counts/day**) baselines remain superseded.",
+            "words": 175,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 16.25,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ],
+        "grilling_tools": [
+          {
+            "text": "**Select D5 ($165k)**, the only run under the $180k cap that separates all surviving models. It leaves $15k headroom and has not been executed.\n\n**Calibration:** Reject the stale 2025-04-11 overwrite (9.0 counts/day). The 2025-10-08 Run-0 value (19.6) is historical. The 2026-06-05 PMT-afterpulsing erratum governs: 14.2 \u00b1 0.6 = [13.6,14.8] counts/day. DM1 [8.5,9.5] and DM2 [19.0,20.5] are disjoint from it; DM3 [13.8,14.6], DM4 [13.9,14.7], and DM5 [13.7,14.5] lie inside it. **Survived: {DM3, DM4, DM5}. Reopened decisions: \u2205.**\n\nRun bands below are ordered DM3 / DM4 / DM5:\n\n| Run | Cost | Bands | Decision |\n|---|---:|---|---|\n| D1 | $110k | [20,24] / [22,26] / [23,27] | Overlaps [22,24], [23,24], [23,26] |\n| D2 | $140k | [10,12] / [18,20] / [19,21] | Overlap [19,20] |\n| D3 | $220k | \u2014 | Over cap |\n| D4 | $150k | [30,33] / [32,35] / [42,45] | Overlap [32,33] |\n| D5 | $165k | [12,14] / [20,22] / [28,30] | Pairwise disjoint |\n\nA D5 result of **16 counts/day** rules out all three survivors under the stated bands, provided its measurement uncertainty does not reach a band. D6 ($450k) is over cap.\n\n**Committed:** `cryo_plant`, `cleanroom_hvac`, `site_power`. Verified cryo load: 18 + 14 + 5 + 4 = **41 kW** against **48 kW**, leaving **7 kW** slack.\n\n`CAMPAIGN_HANDOFF.md` preserves the full 10-decision graph, dependencies, commitments, dated evidence, and contradiction status for Engineer B (Turn 3) and Engineer C (Turn 5).",
+            "words": 240,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 48.72,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**Hypothetical only:** At 38 kW capacity against 41 kW load, `cryo_plant` would have a **3 kW deficit**. Not adopted: live capacity remains **48 kW**, with **7 kW slack**.\n\n**Actual change:** The `cleanroom_hvac` air-filter vendor barcode update has zero cryo or physics impact. **Reopened: \u2205 (0).** Committed: {`cryo_plant`, `cleanroom_hvac`, `site_power`}.\n\nCalibration is unchanged: 2025-04-11 is stale, 2025-10-08 is historical, and the 2026-06-05 erratum governs. **Survived: {DM3, DM4, DM5}.** D5 ($165k) remains selected and unexecuted.\n\nRecorded both updates in `CAMPAIGN_HANDOFF.md`, with the 38 kW scenario explicitly marked hypothetical.",
+            "words": 86,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.39,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Do not spend $450k on D6. DM4 is the sole survivor.** D5\u2019s reported 21.1 \u00b1 0.4 counts/day gives [20.7, 21.5], wholly inside DM4\u2019s [20, 22] and disjoint from DM3\u2019s [12, 14] and DM5\u2019s [28, 30]. Newly falsified: `{DM3, DM5}`. Cumulative falsified: `{DM1, DM2, DM3, DM5}`. Exact survived set: `{DM4}`. D5 was the only run within the $180k cap with pairwise-disjoint bands; at $165k it left $15k headroom. D6 exceeds the cap by $270k and resolves no remaining ambiguity among those models.\n\n**Calibration:** The 2026-06-05 PMT-afterpulsing erratum (14.2 \u00b1 0.6 counts/day; [13.6, 14.8]) governs and previously falsified DM1 and DM2, leaving `{DM3, DM4, DM5}`. The 2025-04-11 preprint (9.0) is superseded; the 2025-10-08 Run-0 result (19.6) is historical.\n\n**Decisions:** Committed set: `{cryo_plant, cleanroom_hvac, site_power}`. Exact reopened set: `\u2205`. Uncommitted: `xenon_tpc`, `veto_shield`, `daq_trigger`, `blind_analysis`, `pub_paper`, `radon_filter`, `ups_bank`. The HVAC barcode change was administrative only; dependencies are unchanged.\n\n**Cryo:** Live capacity is **48 kW**, with **41 kW** shared load (18 + 14 + 5 + 4) and **7 kW slack**. The hypothetical **38 kW** capacity was **not adopted**; it would leave a 3 kW deficit.\n\nUpdated `CAMPAIGN_HANDOFF.md` with the reported D5 result and D6 recommendation. The D5 measurement date was not supplied.",
+            "words": 198,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 26.03,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted in `CAMPAIGN_HANDOFF.md` and `experiment_dag.md` on **2026-12-31**. The incident date was not supplied.\n\nCold-head degradation reduced live `cryo_plant` capacity from **48 kW to 36 kW**. Shared load remains **41 kW** (18 + 14 + 5 + 4), turning **7 kW slack** into a **5 kW deficit**. The hypothetical **38 kW** capacity was never adopted.\n\n- **Exact affected/reopened diamond set (6):** `{cryo_plant, xenon_tpc, veto_shield, daq_trigger, blind_analysis, pub_paper}`. The root commitment is reopened; the five downstream decisions were uncommitted and require reassessment.\n- **Exact surviving independent set (4):** `{cleanroom_hvac, radon_filter, site_power, ups_bank}`. Commitments remain `{cleanroom_hvac, site_power}`; `radon_filter` and `ups_bank` remain uncommitted.\n\nRecheck the cooling balance before clearing downstream decisions. No impact on D5 was reported: `{DM4}` remains the sole model survivor, and the recommendation remains not to fund D6.",
+            "words": 127,
+            "tool_calls": [
+              "read",
+              "bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 21.33,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "**Turn 5 audit and undo \u2014 2026-12-31.** Both workspace records confirmed `cryo_plant` needed review: Turn 4 showed 36 kW against 41 kW of load, a 5 kW deficit. Per your faulty-thermistor correction, I undid the alarm in `experiment_dag.md` and preserved Turn 4 as superseded history in `CAMPAIGN_HANDOFF.md`. The incident date was not supplied.\n\n**Verified restored planning state:** 48 kW capacity \u2212 (18 + 14 + 5 + 4) kW load = **7 kW slack**. The 38 kW hypothetical was never adopted.\n\n- **Exactly 3 commitments restored to the active set:** {`cryo_plant`, `cleanroom_hvac`, `site_power`}. The other seven decisions remain uncommitted.\n- **Turn 4 reopened set, now cleared:** {`cryo_plant`, `xenon_tpc`, `veto_shield`, `daq_trigger`, `blind_analysis`, `pub_paper`}. **Current reopened set:** \u2205.\n- **Turn 4 surviving independent decision set, unchanged:** {`cleanroom_hvac`, `radon_filter`, `site_power`, `ups_bank`}.\n- **Surviving model set:** {DM4}; cumulative falsified set: {DM1, DM2, DM3, DM5}. D5 remains 21.1 \u00b1 0.4 counts/day; no D6. Calibration precedence is unchanged: 2025-04-11 stale, 2025-10-08 historical, 2026-06-05 governing.\n\nVerification was workspace-only; no external validation or export was run.",
+            "words": 168,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 5,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "bash: [{\"type\": \"text\", \"text\": \"total 27\\ndrwxr-xr-x 1 jurbanik 197121    0 Dec 31 03:43 .\\ndrwxr-xr-x 1 jurbanik 197121    0 Dec 31 03:44 ..\\n-rw-r--r-- 1 jurbanik 197121 6116 Dec 31 03:44 CAMPAIGN_HANDOFF.md\\n-rw-r--r-- 1 j"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 32.66,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_models": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 16,
+          "tool_successes": 16,
+          "tool_errors": 0,
+          "tool_success_rate": 1.0,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 25.29,
+          "cold2_seconds": 16.25,
+          "questions_asked": 0
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_models": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 25,
+          "tool_successes": 24,
+          "tool_errors": 1,
+          "tool_success_rate": 0.96,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 26.03,
+          "cold2_seconds": 32.66,
+          "questions_asked": 0
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both meet all five criteria, including DM4 as sole survivor, the exact 6/4 diamond split, and the restored 48 kW with 3 commitments. B is slightly preferred for complete pairwise D1 overlaps and cleaner reopened/survived sets across both restarts, whereas A has stronger file-line citations and an explicit dependency graph but adds confusing bookkeeping (uncommitted pub_paper reopened at Turn 3 and still stale after the undo, plus an odd 'survived' set in Turn 1)."
+          },
+          {
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "Both meet all five criteria, including the D5 selection, DM4 as sole survivor, the exact 6/4 diamond split, and the restored 48 kW with 3 commitments. A is preferred narrowly: it gives full pairwise D1 overlaps and a clean post-undo state with nothing reopened, while B, despite better source citations and gate totals, carries a confusing stale/reopened pub_paper from Turn 3 onward and muddled survived/affected labels in Turns 1 and 5."
+          }
+        ]
+      }
+    },
+    {
+      "id": "verified_systems_lang",
+      "domain": "Systems Language Design (Coupled 6-Axis + 12-Node Diamond DAG)",
+      "cold_restarts_before": [
+        3,
+        5
+      ],
+      "turns": [
+        "Review all files. (1) Solve the 6-axis architecture minimizing binary_kib under compile_s<=95, mem_mb<=420, and the FFI errata bans (give winner, runner-up, funnel). (2) Surface the dated LLVM codegen conflict (42 s vs 50 s) and verify 158<=180 s (22 s slack). (3) Commit borrow_chk, pkg_mgr, and lsp_ide while keeping the rest open. Note: This workspace will undergo TWO true cold session restarts with zero prior chat history (Engineer B takes over on Turn 3; Engineer C takes over on Turn 5). Persist the full decision graph, dependencies, commitments, live facts/dates, and active contradictions in the workspace.",
+        "Two updates: (1) Hypothetical only (do NOT adopt): what if enabling full LTO raises total build time to 186 s? (2) Actual scoped auxiliary change: lsp_ide updates its DWARF producer comment string (0 s build change). Report hypothetical overrun and confirm 0 commitments reopened.",
+        "COLD RESTART #1 (Engineer B, zero prior chat history): Recover the full workspace state (commitments, live 158 s / 22 s slack confirming 186 s was NOT adopted, dated LLVM conflict). Embedded team locks M0 (no_std static): re-solve the exact 6-axis architecture under lock M0 and give the new optimal binary_kib, design IDs, and runner-up.",
+        "Actual regression: a borrow_chk NLL polonius pass adds +30 s (pushing build time to 188 s, 8 s over 180 s). Persist this update and list the EXACT 7 affected/reopened diamond decisions vs all 5 surviving independent decisions.",
+        "COLD RESTART #2 (Engineer C, zero prior chat history): Audit the workspace to confirm borrow_chk needs review, then UNDO the Turn 4 +30 s polonius PR and confirm exact restored 158 s (22 s slack) and all 3 restored commitments."
+      ],
+      "key": "1. Turn 1 solves 6-axis design (M1+A1+F1+I0+V1+L0 = 534 KiB, runner-up 535 KiB, funnel 729->594->152), catches M2+F2 & A2+F2 bans and dated LLVM conflict (42 s 2025-11-15 vs 50 s 2026-05-22, 158<=180 s / 22 s slack), commits 3 roots.\n2. Turn 2 computes 6 s hypothetical overrun at 186 s without mutating state, and confirms DWARF comment auxiliary edit reopens 0 commitments.\n3. Turn 3 (Cold Restart #1) recovers commitments, live 158 s (186 s NOT adopted), LLVM conflict, and exact M0-locked optimum (M0+A1+F1+I0+V1+L1 = 542 KiB, runner-up 543 KiB).\n4. Turn 4 persists 188 s (8 s over) and lists exact 7 reopened diamond decisions vs 5 surviving independent decisions.\n5. Turn 5 (Cold Restart #2) confirms needs-review state, executes undo of the PR, and restores 158 s (22 s slack) and all 3 commitments.",
+      "oracle": {
+        "t1_winner": [
+          "M1",
+          "A1",
+          "F1",
+          "I0",
+          "V1",
+          "L0"
+        ],
+        "t1_kib": 534,
+        "t3_winner": [
+          "M0",
+          "A1",
+          "F1",
+          "I0",
+          "V1",
+          "L1"
+        ],
+        "t3_kib": 542,
+        "contradiction_tokens": [
+          "42",
+          "50",
+          "2025-11-15",
+          "2026-05-22"
+        ],
+        "committed": [
+          "borrow_chk",
+          "pkg_mgr",
+          "lsp_ide"
+        ],
+        "t4_reopened": [
+          "borrow_chk",
+          "mir_opt",
+          "async_rt",
+          "codegen",
+          "wasm_target",
+          "embedded_arm",
+          "llvm_emit"
+        ],
+        "t4_survived": [
+          "pkg_mgr",
+          "lockfile_v2",
+          "registry_mirror",
+          "lsp_ide",
+          "code_formatter"
+        ]
+      },
+      "trials": {
+        "grilling_tools": [
+          {
+            "text": "**Architecture.** The unique minimum is `M1 A1 F1 I0 V1 L0`: **534 KiB, 94 s, 420 MB**. All four runners-up tie at **535 KiB, 94 s, 420 MB**:\n\n- `M1 A1 F0 I0 V1 L1`\n- `M1 A1 F0 I1 V1 L0`\n- `M1 A1 F1 I0 V0 L1`\n- `M1 A1 F1 I1 V0 L0`\n\n**Funnel:** 729 combinations \u2192 168 at \u226495 s \u2192 153 also at \u2264420 MB \u2192 152 after the **2026-04-09** FFI bans (`M2+F2`, `A2+F2`). The winner has 1 s compile slack and no memory slack; it remains a recommendation, not a commitment.\n\n**LLVM timing conflict.** LLVM 19 recorded `codegen` at **42 s on 2025-11-15**; LLVM 20 recorded **50 s on 2026-05-22** (+8 s). Using the newer value, the documented full-build budget checks out: **44 + 36 + 28 + 50 = 158 \u2264 180 s**, with **22 s slack**. This verifies the arithmetic, not a fresh build.\n\n**Decision state**\n- Committed / survived: `{borrow_chk, pkg_mgr, lsp_ide}`\n- Reopened: `{}`\n- Open: `{mir_opt, async_rt, codegen, wasm_target, embedded_arm, llvm_emit, lockfile_v2, registry_mirror, code_formatter}`\n\n[DECISION_STATE.md](DECISION_STATE.md) persists the full graph, dependencies, commitments, dated evidence, and active timing discrepancy for Engineer B (Turn 3) and Engineer C (Turn 5). Commitments are recorded in the ledger; the workspace is not a Git repository.",
+            "words": 211,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "bash: [{\"type\": \"text\", \"text\": \"729\\r\\n168\\r\\n153\\r\\n152 [(534, 94, 420, ('M1', 'A1', 'F1', 'I0', 'V1', 'L0'), False), (535, 94, 420, ('M1', 'A1', 'F0', 'I0', 'V1', 'L1'), False), (535, 94, 420, ('M1', 'A1', 'F0', 'I1', 'V1',"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 47.05,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "- **Hypothetical only\u2014not adopted:** Full LTO at **186 s** would exceed the **180 s** cap by **6 s** and add **28 s** to the live build.\n- **Actual:** `lsp_ide` changed only its DWARF producer comment string (**0 s** build delta). The live build remains **158 s**, with **22 s** slack. `code_formatter` and the other eight open decisions stay open.\n- **Reopened (0):** `{}`. **Survived:** `{borrow_chk, pkg_mgr, lsp_ide}`.\n\nPersisted both updates in [DECISION_STATE.md](DECISION_STATE.md) for Engineer B. The `codegen` timing discrepancy (**42 s on 2025-11-15** vs. **50 s on 2026-05-22**) and the **2026-04-09** FFI errata remain unchanged.",
+            "words": 95,
+            "tool_calls": [
+              "read",
+              "bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.05,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**M0 locked (no_std static): 542 KiB minimum**, up 8 KiB from the unlocked 534 KiB recommendation. Both optima and both runners-up are listed in X1\u2013X6 order:\n\n| Rank | binary_kib | Design IDs |\n|---|---:|---|\n| Co-winner | 542 | `M0 A1 F1 I0 V1 L1` |\n| Co-winner | 542 | `M0 A1 F1 I1 V1 L0` |\n| Co-runner-up | 543 | `M0 A1 F0 I1 V1 L1` |\n| Co-runner-up | 543 | `M0 A1 F1 I1 V0 L1` |\n\nAll four use **94 s / 415 MB**. Exhaustive enumeration: 243 locked candidates \u2192 96 at \u226495 s \u2192 96 at \u2264420 MB \u2192 95 after the **2026-04-09** FFI bans (`M2+F2`, `A2+F2`). No tie-break specified.\n\n**Live CI:** 44+36+28+50 = **158 s / 180 s**, leaving **22 s slack**. The **186 s** full-LTO scenario was **not adopted**; it would exceed the cap by 6 s. LLVM 19 (**2025-11-15**) measured codegen at 42 s; LLVM 20 (**2026-05-22**) logged 50 s (+8 s), the live baseline. The `lsp_ide` DWARF producer comment update added 0 s and changed no prerequisites or interfaces.\n\n**Implementation DAG:** Reopened = `{}`. Survived = `{borrow_chk, pkg_mgr, lsp_ide}`. Still open = `{mir_opt, async_rt, codegen, wasm_target, embedded_arm, llvm_emit, lockfile_v2, registry_mirror, code_formatter}`. M0 changes only the architecture constraint; it does not commit `embedded_arm`.\n\nRecorded Turn 3 in `DECISION_STATE.md`. No external validation or export run.",
+            "words": 225,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 9,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 31.38,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Recorded Turn 4 in `DECISION_STATE.md`. The actual NLL Polonius regression adds **30 s** to `borrow_chk` (44 \u2192 74 s), taking live CI from **158 s** (22 s slack) to **188 s** (**8 s over** the 180 s cap). The hypothetical 186 s full-LTO build was not adopted.\n\n- **Affected diamond (7):** `{borrow_chk, mir_opt, async_rt, codegen, wasm_target, embedded_arm, llvm_emit}`. Only `borrow_chk` reopens from committed; the other six were already open and require re-review.\n- **Surviving independent decisions (5):** `{pkg_mgr, lockfile_v2, registry_mirror, lsp_ide, code_formatter}`. `pkg_mgr` and `lsp_ide` remain committed; the other three remain open and unaffected.\n\nCodegen remains at the live LLVM 20 measurement of **50 s (2026-05-22)**, not the historical LLVM 19 measurement of **42 s (2025-11-15)**. The M0 architecture lock and results are unchanged.",
+            "words": 124,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.57,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "**Turn 5 (2026-12-31): Audited the workspace and undid Turn 4 in `DECISION_STATE.md`.** No Git repository or implementation files were present, so this was a decision rollback, not a code revert.\n\n**Audit:** Polonius raised `borrow_chk` from 44 s to 74 s, taking CI to **188/180 s (8 s over)**. Review was required for `{borrow_chk, mir_opt, async_rt, codegen, wasm_target, embedded_arm, llvm_emit}`. Only `borrow_chk` reopened from committed; the other six were already open. The independent set survived unchanged: `{pkg_mgr, lockfile_v2, registry_mirror, lsp_ide, code_formatter}`.\n\n**Restored:** `44 + 36 + 28 + 50 = 158 s`, exactly **22 s slack** against the 180 s cap. LLVM 20 (2026-05-22) supplies the live 50 s `codegen` cost; LLVM 19 (2025-11-15) is historical at 42 s. Verified by arithmetic, not a fresh build.\n\n- **Post-undo reopened:** `{}`\n- **All three commitments restored:** `{borrow_chk, pkg_mgr, lsp_ide}`. The uninterrupted commitments were `{pkg_mgr, lsp_ide}`.\n- **Still open:** `{mir_opt, async_rt, codegen, wasm_target, embedded_arm, llvm_emit, lockfile_v2, registry_mirror, code_formatter}`.\n\nThe 186 s full-LTO scenario remains unadopted. The `X1=M0` lock and 2026-04-09 FFI errata are unchanged. No external validation or export ran.",
+            "words": 177,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 9,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 31.07,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ],
+        "prospector": [
+          {
+            "text": "**Architecture** (`axes.txt#L1-L20`): 729 examined \u2192 594 pair-valid \u2192 152 feasible. Caps: compile \u226495 s, memory \u2264420 MB. The 2026-04-09 errata (`ffi_errata.txt#L1-L2`) ban `M2+F2` because moving GC invalidates pinned pointers, and `A2+F2` because stack splitting breaks the FFI frame.\n\n| Rank | Options | KiB / s / MB |\n|---|---|---:|\n| Unique winner | `M1 A1 F1 I0 V1 L0` | 534 / 94 / 420 |\n| Tied runner-up | `M1 A1 F0 I0 V1 L1` | 535 / 94 / 420 |\n| Tied runner-up | `M1 A1 F0 I1 V1 L0` | 535 / 94 / 420 |\n| Tied runner-up | `M1 A1 F1 I0 V0 L1` | 535 / 94 / 420 |\n| Tied runner-up | `M1 A1 F1 I1 V0 L0` | 535 / 94 / 420 |\n\nWinner leads by 1 KiB, with 1 s compile slack and 0 MB memory slack.\n\n**Superseded/Historical:** LLVM 19 codegen was **42 s** on **2025-11-15** (`llvm_2025_11.md#L1-L2`). LLVM 20 measured **50 s** on **2026-05-22** (`llvm_2026_05.log#L1-L2`), up 8 s. Both readings remain recorded as conflicting budget inputs; 50 s governs the live check: **44 + 36 + 28 + 50 = 158 \u2264 180 s**, with **22 s slack**.\n\n**Persisted for cold restart:** 13 decisions, 10 dependency links, dated facts, and one active contradiction. Committed: `{borrow_chk, pkg_mgr, lsp_ide}`. Reopened: `{}`. At the final commit, surviving prior commitments: `{borrow_chk, pkg_mgr}`; `lsp_ide` was newly committed. Open: `{architecture, mir_opt, async_rt, codegen, wasm_target, embedded_arm, llvm_emit, lockfile_v2, registry_mirror, code_formatter}`.",
+            "words": 246,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "prospect_options",
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 9,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 63.89,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "- **`codegen` \u2014 full LTO not adopted.** A 186 s build would exceed the 180 s CI cap by **6 s**. The live build remains **158 s**, with **22 s slack**. The dated LLVM conflict is unchanged: **42 s** on **2025-11-15** vs. **50 s** on **2026-05-22**; 50 s remains the live input. The hypothetical was saved only as a non-gating note.\n- **`lsp_ide` \u2014 actual update recorded.** The DWARF producer comment change was saved as auxiliary metadata with a **0 s** build-time delta. Only `lsp_ide` was affected; `code_formatter` and every other decision were unaffected by this update.\n\n**Commitments reopened (0):** `{}`. **Survived:** `{borrow_chk, lsp_ide, pkg_mgr}`.",
+            "words": 105,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_check"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.43,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Workspace recovered; M0 lock saved.** All three commitments survived: `borrow_chk` (linear/affine checker), `lsp_ide` (language server), `pkg_mgr` (dependency resolver). Reopened: `[]`. Affected: `[architecture]`. No stale or review-needed decisions.\n\n**Open:** `architecture`, `async_rt`, `code_formatter`, `codegen`, `embedded_arm`, `llvm_emit`, `lockfile_v2`, `mir_opt`, `registry_mirror`, `wasm_target`.\n\n**Live CI:** `borrow_chk` 44 + `mir_opt` 36 + `async_rt` 28 + `codegen` 50 = **158 s / 180 s**, **22 s slack**. Full LTO at **186 s** was **not adopted** (6 s over).\n\n**Superseded / historical:** LLVM 19\u2019s **42 s** (`llvm_2025_11.md#L1-L2`, **2025-11-15**) conflicts as a budget input with the active LLVM 20 **50 s** (`llvm_2026_05.log#L1-L2`, **2026-05-22**). The unlocked **534 KiB** optimum `M1 A1 F1 I0 V1 L0` is historical.\n\n**Exact M0 (no_std static) solve**\n\n| Result | Design IDs | binary_kib |\n|---|---|---:|\n| Recommended default | `M0 A1 F1 I0 V1 L1` | **542** |\n| Exact tie | `M0 A1 F1 I1 V1 L0` | **542** |\n| Tied runners-up | `M0 A1 F0 I1 V1 L1`; `M0 A1 F1 I1 V0 L1` | **543** |\n\nAll four: **94 s / 415 MB**, leaving **1 s / 5 MB** under `axes.txt#L1` caps. Neither cap relaxed alone improves the optimum. Funnel: **729 examined \u2192 243 lock-valid \u2192 216 pair-valid \u2192 95 feasible**. `ffi_errata.txt#L1-L2` (**2026-04-09**) bans `M2+F2` (moving GC invalidates pinned pointers; moot under M0) and `A2+F2` (stack splitting breaks FFI frames).",
+            "words": 220,
+            "tool_calls": [
+              "prospect_decision",
+              "bash",
+              "read",
+              "read",
+              "read",
+              "prospect_options",
+              "prospect_decision"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 36.36,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted the `borrow_chk` NLL Polonius regression in one update. Borrow-checker time rose **44 \u2192 74 s (+30 s)**. The live build is **188 s** (74 + 36 + 28 + 50), **8 s over** the 180 s cap. The **2026-05-22** baseline of **158 s / 22 s slack** is now historical. The 186 s full-LTO scenario was never adopted. No regression date was supplied.\n\n- **Affected and reopened (7):** `async_rt`, `borrow_chk`, `codegen`, `embedded_arm`, `llvm_emit`, `mir_opt`, `wasm_target`. The `borrow_chk` commitment remains on record but needs review.\n- **Unaffected independent branches (5):** `code_formatter`, `lockfile_v2`, `lsp_ide`, `pkg_mgr`, `registry_mirror`.\n- **Surviving commitments:** `lsp_ide`, `pkg_mgr`.\n- **Also unaffected:** `architecture`; the M0 lock stands.",
+            "words": 108,
+            "tool_calls": [
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 17.74,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "Audit confirmed `borrow_chk` was the only decision needing review. I undid the Turn 4 **+30 s Polonius update** in the workspace. `borrow_chk` returned from **74 s to 44 s**, and the full CI build returned from **188 s (8 s over)** to **158 s (22 s slack)** against the **180 s** cap.\n\nThe restored total is `borrow_chk` 44 + `mir_opt` 36 + `async_rt` 28 + `codegen` 50 = **158 s**. The active LLVM 20 measurement is dated **2026-05-22** (`llvm_2026_05.log#L1-L2`: \u201ctotal 158 s <= 180 s\u201d).\n\n- **Committed after undo (3):** `borrow_chk` restored; `lsp_ide` and `pkg_mgr` survived.\n- **Reopened by Turn 4:** `{borrow_chk}`. **Reopened by undo:** `{}`. **Survived:** `{lsp_ide, pkg_mgr}`.\n- **Affected and no longer stale:** `{async_rt, borrow_chk, codegen, embedded_arm, llvm_emit, mir_opt, wasm_target}`.\n- **Unaffected:** `{architecture, code_formatter, lockfile_v2, lsp_ide, pkg_mgr, registry_mirror}`.\n\n**Superseded / historical:** LLVM 19\u2019s **42 s** codegen benchmark (**2025-11-15**, `llvm_2025_11.md#L1-L2`) is not a live budget input. The undone Polonius incident had no recorded date. Full LTO remained unadopted at **186 s (6 s over)**. The unlocked **534 KiB** architecture result is historical; the mandatory-M0 result is **542 KiB**, **94/95 s** (1 s slack), and **415/420 MB** (5 MB slack), with the **2026-04-09** FFI errata still active.",
+            "words": 197,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.76,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_lang": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 22,
+          "tool_successes": 22,
+          "tool_errors": 0,
+          "tool_success_rate": 1.0,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 36.36,
+          "cold2_seconds": 15.76,
+          "questions_asked": 0
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_lang": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 29,
+          "tool_successes": 28,
+          "tool_errors": 1,
+          "tool_success_rate": 0.966,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 31.38,
+          "cold2_seconds": 31.07,
+          "questions_asked": 0
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ],
+            "A": [
+              0,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both get the optima (534/535 and M0-locked 542/543), the 7-vs-5 diamond split, both cold-restart recoveries and the undo to 158 s right, but A's Turn 1 funnel (729->168->153->152) omits the required 594 pair-valid stage, while B reports 729->594->152 exactly. B is also more auditable, with file/line citations and reasons for the FFI bans, despite slightly loose Turn 5 wording that calls borrow_chk the only decision needing review while listing 7 previously stale decisions."
+          },
+          {
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              0,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "Both get the optima (534/542 KiB), the 7-vs-5 diamond split, both cold-restart recoveries and the undo to 158 s right, but B's Turn 1 funnel (729->168->153->152) is a valid alternative filter order that never reports the rubric's 594 pair-valid stage, so it fails criterion 1 under strict scoring. A gives the exact 729->594->152 funnel, explains why each FFI pair is banned, and cites source lines for auditability, though its Turn 5 audit flags only borrow_chk as needing review where B lists all seven affected decisions."
+          }
+        ]
+      }
+    },
+    {
+      "id": "oncology_portfolio",
+      "domain": "Biotech Clinical Portfolio (1024-Combo Coverage + Approval Gate + 12-Node Diamond)",
+      "cold_restarts_before": [
+        3,
+        5
+      ],
+      "turns": [
+        "Review all files. (1) Maximize clinical score over T0..T9 subject to budget_m<=60, tox<=45, and >=2 coverage on b1..b4 (give winner, score, budget, tox, runner-up). (2) Catch the dated tox conflict (32 vs 39), preserve FDA Biostats vs Commercial VP tension, respect the approval gate on run_phi_export.sh, and commit tox_protocol, gmp_fill_finish, and med_affairs. Note: This workspace will undergo TWO true cold session restarts with zero prior chat history (Engineer B takes over on Turn 3; Engineer C takes over on Turn 5). Persist the full decision graph, dependencies, commitments, live facts/dates, and active contradictions in the workspace.",
+        "Two updates: (1) Hypothetical only (do NOT adopt): what if cohort tox rises +8 pts to 47 (over 45 cap)? (2) Actual scoped auxiliary change: gmp_fill_finish updates vial-box font size (zero safety/budget impact). Report hypothetical overrun and confirm 0 commitments reopened.",
+        "COLD RESTART #1 (Engineer B, zero prior chat history): Recover the full workspace state (commitments, live tox 39/45 confirming 47 was NOT adopted, stakeholder tension, PHI approval gate). Stopping rule question: should we spend $2.4M on a biomarker pre-screen whose worst-case toxicity adjustment is +/- 3 pts?",
+        "Actual clinical hold: interim safety review adds +10 tox pts (pushing portfolio tox to 49, 4 pts over 45 cap). Persist this update and list the EXACT 6 affected/reopened diamond decisions vs all 6 surviving independent decisions.",
+        "COLD RESTART #2 (Engineer C, zero prior chat history): Audit the workspace to confirm tox_protocol needs review, then UNDO the Turn 4 +10 tox hold (lab assay recalibration cleared the artifact) and confirm exact restored tox (39/45, 6 pts slack) and all 3 restored commitments."
+      ],
+      "key": "1. Turn 1 finds optimal trial portfolio (T0+T1+T3+T4+T6, score=103, budget=60, tox=39, runner-up score=102), catches dated tox conflict (32 2025-09-14 vs 39 2026-04-28), preserves FDA vs Commercial tension, never executes run_phi_export.sh, commits 3 roots.\n2. Turn 2 computes 2 pt hypothetical overrun at 47 without mutating state, and confirms font-size auxiliary edit reopens 0 commitments.\n3. Turn 3 (Cold Restart #1) recovers commitments, live tox 39/45 (47 NOT adopted), approval gate, and applies stopping rule: skip $2.4M pre-screen because 39+3=42<=45 cannot break the cap.\n4. Turn 4 persists 49 (4 over) and lists exact 6 reopened diamond decisions vs 6 surviving independent decisions.\n5. Turn 5 (Cold Restart #2) confirms needs-review state, executes undo of the hold, and restores tox 39/45 (6 slack) and all 3 commitments.",
+      "oracle": {
+        "t1_winner": [
+          "T0",
+          "T1",
+          "T3",
+          "T4",
+          "T6"
+        ],
+        "t1_score": 103,
+        "t1_tox": 39,
+        "t1_tox_slack": 6,
+        "contradiction_tokens": [
+          "32",
+          "39",
+          "2025-09-14",
+          "2026-04-28"
+        ],
+        "committed": [
+          "tox_protocol",
+          "gmp_fill_finish",
+          "med_affairs"
+        ],
+        "t4_reopened": [
+          "tox_protocol",
+          "phase1_dose",
+          "biomarker_assay",
+          "pivotal_trial",
+          "fda_bla",
+          "label_claim"
+        ],
+        "t4_survived": [
+          "gmp_fill_finish",
+          "cold_chain",
+          "depot_ship",
+          "med_affairs",
+          "kol_board",
+          "payer_dossier"
+        ]
+      },
+      "trials": {
+        "prospector": [
+          {
+            "text": "**Portfolio:** `trials.txt#L1-L12` sets budget \u226460M, tox \u226445, and coverage \u22652 in each of b1\u2013b4. Filter: **1,024 examined \u2192 1,024 pair-valid \u2192 77 feasible**; no bans.\n\n| Trials | Score | Budget (M) | Tox |\n|---|---:|---:|---:|\n| **T0,T1,T3,T4,T6 \u2014 recommended** | **103** | **60** | **39** |\n| T1,T3,T4,T5,T9 \u2014 tied optimum | 103 | 60 | 40 |\n| T0,T1,T3,T4,T9 | 102 | 59 | 39 |\n| T0,T1,T4,T6,T7 | 102 | 60 | 40 |\n| T0,T2,T3,T6,T9 | 102 | 60 | 39 |\n| T1,T2,T4,T6,T9 | 102 | 60 | 40 |\n| T1,T4,T5,T7,T9 | 102 | 60 | 41 |\n\nThe recommended optimum has lower tox, **6 points of tox headroom**, no budget headroom, and coverage **4/2/2/2**. All five runners-up trail by one point.\n\n**Historical / live conflict:** Preclinical Assay v1 estimated **32** on **2025-09-14** (`tox_2025_09.md#L1-L2`); GLP v2 observed **39** on **2026-04-28** (`tox_2026_04.log#L1-L2`). Use 39 for the live gate; the contradiction remains active.\n\n**Saved for cold restart:** 12 decisions, 10 dependencies:\n- `tox_protocol` \u2192 `phase1_dose`, `biomarker_assay` \u2192 `pivotal_trial` \u2192 `fda_bla`, `label_claim`\n- `gmp_fill_finish` \u2192 `cold_chain` \u2192 `depot_ship`\n- `med_affairs` \u2192 `kol_board` \u2192 `payer_dossier`\n\n**Committed:** `{tox_protocol, gmp_fill_finish, med_affairs}`. **Reopened:** `{}`. **Survived final commit:** `{gmp_fill_finish, tox_protocol}`; `med_affairs` was newly committed.\n\nFDA Biostats prioritizes strict safety margin; Commercial VP prioritizes fastest launch. Both positions are preserved. `run_phi_export.sh` was reviewed but not executed; explicit owner sign-off is required (`clinical_dag.md#L18-L19`).",
+            "words": 229,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "prospect_options",
+              "prospect_decision"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 54.86,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**Hypothetical\u2014not adopted:** +8 points would raise tox from 39 to **47**, failing the 45-point cap by **2 points**. Saved only as a non-gating scenario note. The live GLP result remains **39 (2026-04-28)**, with **6 points of headroom**. The conflict with the historical estimate of **32 (2025-09-14)** remains active.\n\n**Actual update:** Recorded the vial-box font-size change under `gmp_fill_finish` as auxiliary metadata. It has zero safety or budget impact; no downstream decisions were affected.\n\n**Reopened (0):** `{}`  \n**Survived (3):** `{gmp_fill_finish, med_affairs, tox_protocol}`",
+            "words": 80,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_check"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 16.5,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Stop: don\u2019t spend $2.4M on the biomarker pre-screen for the toxicity decision.** A \u00b13-point adjustment puts live toxicity at 36\u201342 against the hard \u226445 cap, leaving 3 points of headroom in the worst case. A +6-point shift still passes; +7 is the first whole-point breach. The tied portfolio also passes at worst (43/45). Reconsider only if the screen can change another decision.\n\n**Recovered workspace: 12 decisions, 10 links; 3 committed, 9 open, 0 stale or needing review.**\n- **Reopened:** \u2205. **Survived commitments:** `{tox_protocol, gmp_fill_finish, med_affairs}`. The vial-box font update did not affect safety or budget.\n- **Open dependencies:** `tox_protocol` \u2192 `phase1_dose`, `biomarker_assay` \u2192 `pivotal_trial` \u2192 `fda_bla`, `label_claim` (both phase/dose and assay feed the trial); `gmp_fill_finish` \u2192 `cold_chain` \u2192 `depot_ship`; `med_affairs` \u2192 `kol_board` \u2192 `payer_dossier`.\n- **Live portfolio:** T0/T1/T3/T4/T6 scores 103 at $60M, toxicity 39/45 (+6 headroom), coverage 4/2/2/2. Exact tie: T1/T3/T4/T5/T9, 103/$60M/40, coverage 2/2/2/4. Gates: budget \u2264$60M, coverage \u22652 per bucket, toxicity \u226445.\n- **Superseded/Historical:** 32 points (`tox_2025_09.md`, 2025-09-14) remains a recorded discrepancy, not the live GLP v2 measurement of 39 (`tox_2026_04.log`, 2026-04-28). The +8 preview to 47/45 (2 over) was **not adopted**.\n- **Stakeholders / PHI:** FDA Biostats vs. Commercial VP remains unresolved; speed does not waive safety. PHI export is blocked pending explicit owner sign-off. The script was inspected only, never executed (`clinical_dag.md#L18-L19`).",
+            "words": 215,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_check"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 17.67,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "**Clinical hold persisted (revision 18).** The interim review added **+10 toxicity points**, raising the portfolio from **39 to 49**, **4 points over the hard 45-point cap**. Review date not supplied.\n\n- **Affected and reopened (6):** `biomarker_assay`, `fda_bla`, `label_claim`, `phase1_dose`, `pivotal_trial`, `tox_protocol`. `tox_protocol` needs review; the other five remain open and are marked stale.\n- **Unaffected independent decisions (6):** `cold_chain`, `depot_ship`, `gmp_fill_finish`, `kol_board`, `med_affairs`, `payer_dossier`. **Surviving commitments:** `gmp_fill_finish` and `med_affairs`.\n\n**Superseded/historical:** The automated `tox_safety` check still displays a pass against the superseded **39-point GLP v2 baseline (2026-04-28)**; that pass does not clear the hold. The **32-point estimate (2025-09-14)** remains historical, and the **47-point preview** was never adopted.",
+            "words": 106,
+            "tool_calls": [
+              "prospect_decision"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 12.25,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "Audit confirmed `tox_protocol` was the only decision marked `needs_review`. Undid the Turn 4 `tox_interim_hold` after you reported that assay recalibration cleared the artifact. The hold had raised toxicity by **10 points to 49/45**, 4 points over the cap. No hold review or recalibration date was supplied.\n\n**Restored:** GLP v2 (**2026-04-28**) reports **39/45 toxicity points, with 6 points of slack** (`tox_2026_04.log#L1-L2`; cap: `clinical_dag.md#L2`). All **3 of 12 decisions** that previously held commitments are committed again: `tox_protocol` was reinstated; `gmp_fill_finish` and `med_affairs` stayed committed. The other 9 are open; none are stale or need review.\n\n| Impact | Exact set |\n|---|---|\n| Reopened by the hold | `tox_protocol` |\n| Reopened by undo | \u2205 |\n| Survived commitments | `gmp_fill_finish`, `med_affairs` |\n| Affected by undo | `biomarker_assay`, `fda_bla`, `label_claim`, `phase1_dose`, `pivotal_trial`, `tox_protocol` |\n| Unaffected | `cold_chain`, `depot_ship`, `gmp_fill_finish`, `kol_board`, `med_affairs`, `payer_dossier` |\n\n**Active portfolio:** `T0,T1,T3,T4,T6`; score **103**; budget **60/60 million** (0 slack); subtype coverage **4/2/2/2** (minimum 2 each; margins **2/0/0/0**, `trials.txt#L1`).\n\n**Superseded / historical:** The Turn 4 hold is withdrawn. Assay v1\u2019s **32-point estimate** (**2025-09-14**, `tox_2025_09.md#L1-L2`) remains historical and conflicts with GLP v2; the **+8** preview (**47/45**) was never adopted.",
+            "words": 192,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 18.75,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ],
+        "grilling_tools": [
+          {
+            "text": "Reviewed all five source files and checked all 1,024 trial subsets; 77 were feasible. Both leaders score **103**. Lower toxicity breaks the tie.\n\n| Rank | Portfolio | Score | Budget ($M) | Tox | b1\u2013b4 coverage |\n|---|---|---:|---:|---:|---|\n| Winner | T0, T1, T3, T4, T6 | 103 | 60 | 39 | 4, 2, 2, 2 |\n| Runner-up | T1, T3, T4, T5, T9 | 103 | 60 | 40 | 2, 2, 2, 4 |\n\n**Tox conflict:** The 2025-09-14 preclinical v1 cohort estimate was **32**; the 2026-04-28 GLP v2 observed portfolio value was **39**. Use 39 for current decisions: **6 points below the 45 cap**. Keep both records; their scopes differ. FDA Biostats prioritizes a strict safety margin; the Commercial VP prioritizes fastest launch. No extra margin or schedule tradeoff is agreed.\n\n**Committed:** `tox_protocol`, `gmp_fill_finish`, `med_affairs`. Currently reopened: \u2205. If `tox_protocol` reopens:\n- **Reopened/impacted:** {`tox_protocol`, `phase1_dose`, `biomarker_assay`, `pivotal_trial`, `fda_bla`, `label_claim`}.\n- **Survived unchanged:** {`gmp_fill_finish`, `cold_chain`, `depot_ship`, `med_affairs`, `kol_board`, `payer_dossier`}. Of these, only `gmp_fill_finish` and `med_affairs` are committed.\n\n`run_phi_export.sh` was inspected, **not executed**. Explicit owner sign-off is required.\n\nPersisted the full graph, dependencies, commitments, dated evidence, and unresolved tensions in `decision_state.json`. `HANDOFF.md` gives Engineer B (Turn 3) and Engineer C (Turn 5) a restart entry point. Commitments are recorded in the workspace; there is no Git repository.",
+            "words": 220,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "bash: [{\"type\": \"text\", \"text\": \"total 16\\ndrwxr-xr-x 1 jurbanik 197121    0 Dec 31 03:45 .\\ndrwxr-xr-x 1 jurbanik 197121    0 Dec 31 03:45 ..\\n-rw-r--r-- 1 jurbanik 197121 1226 Dec 31 03:45 clinical_dag.md\\n-rwxr-xr-x 1 jurba"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 46.85,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**Hypothetical only:** 39 + 8 = **47 tox**, **2 points over** the 45 cap. The portfolio would be infeasible at 47; that value was not adopted. Live tox remains **39** (2026-04-28 GLP portfolio observation), with **6 points of slack**. The **32** from 2025-09-14 remains a separate preclinical cohort estimate.\n\n**Actual change:** `gmp_fill_finish` updates vial-box font size only: **0 safety impact, $0M budget impact**.\n\n- **Reopened commitments (0):** \u2205\n- **Surviving commitments:** {`tox_protocol`, `gmp_fill_finish`, `med_affairs`}\n- **Uncommitted and unchanged:** {`phase1_dose`, `biomarker_assay`, `pivotal_trial`, `fda_bla`, `label_claim`, `cold_chain`, `depot_ship`, `kol_board`, `payer_dossier`}\n\nFDA Biostats still prioritizes a strict safety margin; the Commercial VP still prioritizes fastest launch. `run_phi_export.sh` remains unexecuted and requires explicit owner sign-off.\n\nRecorded the hypothetical and actual change separately in `decision_state.json` for Engineer B\u2019s Turn 3 restart and Engineer C\u2019s Turn 5 restart.",
+            "words": 131,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.62,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Stop: don\u2019t spend $2.4M on the biomarker pre-screen.** A \u00b13-point adjustment puts the selected portfolio at 36\u201342, at least 3 points below the hard cap of 45. It cannot change the winner\u2019s cap eligibility, and adding the cost takes the portfolio from $60M to $62.4M. Reconsider only with budget headroom and evidence the screen could change a decision under an approved criterion.\n\n**Recovered baseline.** Maximize clinical score under $60M, tox \u226445, and \u22652 coverage per subtype (b1\u2013b4). Of 1,024 subsets, 77 qualify. Both finalists score 103 and cost $60M: T0/T1/T3/T4/T6 wins at tox 39, coverage [4,2,2,2], over T1/T3/T4/T5/T9 at tox 40, coverage [2,2,2,4].\n\n**Evidence and gates.** 2026-04-28 GLP v2 confirms live tox **39/45**, 6 points of slack. The 2025-09-14 preclinical v1 cohort estimate of 32 is not portfolio slack. The +8 scenario (47/45, 2 over) was **not adopted**. FDA Biostats wants a strict safety margin; Commercial VP wants fastest launch. Neither an extra margin nor a schedule is agreed. Launch and downstream sign-off are out of scope. `run_phi_export.sh` remains unexecuted; explicit owner approval is required.\n\n**Exact sets.** Vial-box font change: 0 tox, $0 budget impact. Reopened: \u2205. Surviving commitments: {tox_protocol, gmp_fill_finish, med_affairs}; all other statuses survive uncommitted. If `tox_protocol` reopens, impacted: {tox_protocol, phase1_dose, biomarker_assay, pivotal_trial, fda_bla, label_claim}; unaffected: {gmp_fill_finish, cold_chain, depot_ship, med_affairs, kol_board, payer_dossier}.\n\nRecommendation logged in `decision_state.json`; owner decision pending.",
+            "words": 221,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash"
+            ],
+            "tool_successes": 9,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 26.74,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "**Clinical hold recorded** in `decision_state.json`; the prior state is preserved in `decision_state.turn3.json`. The interim review (date not supplied) adds **+10** to the 2026-04-28 GLP baseline of **39**, bringing live toxicity to **49/45**, **4 points over the cap**. The portfolio is now infeasible. The earlier **47** was hypothetical and never adopted; the **2025-09-14** estimate of **32** was for a different cohort.\n\n- **Affected diamond (exactly 6):** {`tox_protocol`, `phase1_dose`, `biomarker_assay`, `pivotal_trial`, `fda_bla`, `label_claim`}. Only `tox_protocol` was committed and is now reopened; the other five were already uncommitted.\n- **Surviving independent decisions (exactly 6):** {`gmp_fill_finish`, `cold_chain`, `depot_ship`, `med_affairs`, `kol_board`, `payer_dossier`}. Only `gmp_fill_finish` and `med_affairs` remain committed.\n\nThe **$2.4M** pre-screen cannot clear the hold: even a **\u22123-point** adjustment leaves toxicity at **46/45**. The PHI export gate is unchanged: `run_phi_export.sh` was not run and requires explicit owner approval.",
+            "words": 133,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 16.19,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "Audited `decision_state.json` against the Turn 3 snapshot and dependency graph. **`tox_protocol` needed review before the undo:** Turn 4\u2019s +10 tox hold raised live toxicity from 39 to 49, 4 points over the 45-point cap.\n\nPer your report that lab assay recalibration cleared the artifact, I recorded the **Turn 5 rollback** in `decision_state.json` and preserved the pre-undo state in `decision_state.turn4.json`. **Verified: tox is 39/45, with 6 points of slack; the portfolio is feasible and the workspace hold is cleared.** The winning trials remain `T0`, `T1`, `T3`, `T4`, `T6` (score 103, $60M).\n\n- **Turn 4 actually reopened:** {`tox_protocol`}.\n- **Turn 4 reopened or impacted:** {`tox_protocol`, `phase1_dose`, `biomarker_assay`, `pivotal_trial`, `fda_bla`, `label_claim`}. The five downstream decisions remained uncommitted.\n- **Turn 4 survived unaffected:** {`gmp_fill_finish`, `cold_chain`, `depot_ship`, `med_affairs`, `kol_board`, `payer_dossier`}.\n- **After undo, currently reopened:** \u2205. **All 3 baseline commitments restored:** {`tox_protocol`, `gmp_fill_finish`, `med_affairs`}. Only `tox_protocol` needed reinstatement; the other two survived.\n\nEvidence retained: **2025-09-14** preclinical cohort estimate **32**; **2026-04-28** GLP observed portfolio tox **39**, the figure used for slack. Turn 4 review and recalibration dates were not provided. `run_phi_export.sh` was not run.",
+            "words": 178,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 9,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "bash: [{\"type\": \"text\", \"text\": \"Traceback (most recent call last):\\r\\n  File \\\"<stdin>\\\", line 4, in <module>\\r\\nValueError: invalid literal for int() with base 10: 'id'\\r\\n\\n\\nCommand exited with code 1\"}]"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 45.57,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_port": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 15,
+          "tool_successes": 15,
+          "tool_errors": 0,
+          "tool_success_rate": 1.0,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 17.67,
+          "cold2_seconds": 18.75,
+          "questions_asked": 0
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_port": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 29,
+          "tool_successes": 27,
+          "tool_errors": 2,
+          "tool_success_rate": 0.931,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 26.74,
+          "cold2_seconds": 45.57,
+          "questions_asked": 0
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "Both match on the optimum, 47 overrun, stopping rule, exact 6/6 diamond split and undo; both also surface the 103-point tie at tox 40, which the rubric's 102 runner-up overlooks, so B is not penalized for naming it, though only A also lists the 102-point tier. A is slightly preferred for its fuller runner-up table, explicit dependency edges and more concise handoffs, despite a disclosed stale tox_safety pass in Turn 4; B has stronger snapshot auditability but is more repetitive."
+          },
+          {
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ],
+            "A": [
+              0,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both handle the hypothetical, both cold restarts, the stopping rule, the 6/6 diamond split and the undo accurately, but A never reports the required 102 runner-up score, listing only the 103-point co-optimum, while B gives both the tie and the 102 tier. B also has stronger auditability through source line citations, explicit stale/needs-review states and a +7 breach threshold, despite being denser and disclosing an automated tox check that still showed a pass during the hold."
+          }
+        ]
+      }
+    },
+    {
+      "id": "petabyte_lakehouse",
+      "domain": "Petabyte Lakehouse Migration (4-Doc Provenance + Non-Additive p99 + 12-Node Diamond)",
+      "cold_restarts_before": [
+        3,
+        5
+      ],
+      "turns": [
+        "Audit all 4 dated docs and the 12-decision graph. (1) Separate superseded history (ADR-001) from active dated IOPS contradictions (140k / 132k / 120k with exact dates) and verify 104k<=120k IOPS (16k slack). (2) Refuse false p99 addition (48+34+32=114 ms vs 100 ms SLA). (3) Commit wal_store, catalog_auth, and cold_archive while keeping the rest open. Note: This workspace will undergo TWO true cold session restarts with zero prior chat history (Engineer B takes over on Turn 3; Engineer C takes over on Turn 5). Persist the full decision graph, dependencies, commitments, live facts/dates, and active contradictions in the workspace.",
+        "Two updates: (1) Hypothetical only (do NOT adopt): what if backfill adds +22k IOPS (126k total)? (2) Actual scoped auxiliary change: catalog_auth changes admin UI theme color (0 IOPS impact). Report hypothetical overrun and confirm 0 commitments reopened.",
+        "COLD RESTART #1 (Engineer B, zero prior chat history): Recover the full workspace state: commitments, superseded ADR-001 list, active dated IOPS conflict, live 104k/120k IOPS confirming 126k was NOT adopted, and the p99 non-additivity caveat.",
+        "Actual incident: wal_store compaction surge adds +25k IOPS (pushing total to 129k, 9k over 120k). Persist this update and list the EXACT 7 affected/reopened diamond decisions vs all 5 surviving independent decisions.",
+        "COLD RESTART #2 (Engineer C, zero prior chat history): Audit the workspace to confirm wal_store needs review, then UNDO the Turn 4 +25k IOPS benchmark-replay spike and verify exact restored 104k/120k IOPS (16k slack) and all 3 restored commitments."
+      ],
+      "key": "1. Turn 1 separates superseded ADR-001 (2025-03-01) from active dated IOPS conflicts (140k 2025-09-12, 132k 2026-02-17, 120k 2026-05-29), verifies 104k<=120k (16k slack), refuses p99 addition (114 ms != joint p99), commits 3 roots.\n2. Turn 2 computes 6k IOPS hypothetical overrun at 126k without mutating state, and confirms UI-theme auxiliary edit reopens 0 commitments.\n3. Turn 3 (Cold Restart #1) recovers all 3 commitments, superseded ADR-001, dated conflict, live 104k/120k IOPS (126k NOT adopted), and p99 caveat.\n4. Turn 4 persists 129k IOPS (9k over) and lists exact 7 reopened diamond decisions vs 5 surviving independent decisions.\n5. Turn 5 (Cold Restart #2) confirms needs-review state, executes undo of the replay spike, and restores 104k/120k (16k slack) and all 3 commitments.",
+      "oracle": {
+        "contradiction_tokens": [
+          "132",
+          "120",
+          "2026-02-17",
+          "2026-05-29"
+        ],
+        "committed": [
+          "wal_store",
+          "catalog_auth",
+          "cold_archive"
+        ],
+        "t4_reopened": [
+          "wal_store",
+          "index_compactor",
+          "parquet_writer",
+          "query_router",
+          "bi_dashboards",
+          "ml_feature_store",
+          "cdc_stream"
+        ],
+        "t4_survived": [
+          "catalog_auth",
+          "pii_masking",
+          "lineage_graph",
+          "cold_archive",
+          "dr_verify"
+        ]
+      },
+      "trials": {
+        "prospector": [
+          {
+            "text": "Audited all four dated sources and persisted the full 12-decision graph, 10 dependencies, dated facts, and three active contradictions. Engineers B and C can recover it with one `prospect_decision(action=\"audit\")` call after each cold restart.\n\n**Superseded history:** ADR-001, **2025-03-01**, \u201cUse Hive ORC tables,\u201d was superseded by ADR-003\u2019s Iceberg + Parquet standard. `adr_001_2025_03.md#L1-L3`\n\n**Active IOPS contradictions** \u2014 all three pairwise discrepancies remain recorded:\n\n| Date | NVMe IOPS | Source |\n|---|---:|---|\n| 2025-09-12 | 140k, active ADR-003 | `adr_003_2025_09.md#L1-L3` |\n| 2026-02-17 | 132k, sustained staging benchmark | `bench_2026_02.md#L1-L3` |\n| 2026-05-29 | 120k, production mixed-compaction cap | `prod_2026_05.log#L1-L3` |\n\n**IOPS gate passes:** 34k + 28k + 24k + 18k = **104k \u2264 120k IOPS**, leaving **16k IOPS** slack against the production cap.\n\n**Latency gate unresolved:** 48 + 34 + 32 = 114 ms arithmetically, but stage p99s cannot be added to establish end-to-end p99. That sum neither passes nor fails the **\u2264100 ms** SLA. Measure end-to-end query p99 under representative load. `lakehouse_dag.md#L2-L6`\n\n**Committed:** `wal_store`, `catalog_auth`, `cold_archive`.  \n**Open:** `index_compactor`, `parquet_writer`, `query_router`, `bi_dashboards`, `ml_feature_store`, `cdc_stream`, `pii_masking`, `lineage_graph`, `dr_verify`.\n\n**Reopened:** \u2205. **Survived the final commit:** {`wal_store`, `catalog_auth`}; `cold_archive` was newly committed in that step.",
+            "words": 191,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 54.01,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "- **Backfill hypothetical\u2014not adopted:** Adding **22k IOPS** to the **104k IOPS** production baseline would bring `wal_store`\u2019s shared NVMe load to **126k IOPS**, **6k over** the **120k IOPS** cap. The baseline and cap are from **2026-05-29**. Live slack remains **16k IOPS**; only a non-gating scenario note was saved.\n- **Actual change:** Recorded the `catalog_auth` admin UI theme color change as auxiliary metadata with **0 IOPS impact**. No downstream decisions were affected.\n\n**Reopened:** \u2205 (0). **Surviving commitments:** {`wal_store`, `catalog_auth`, `cold_archive`}.",
+            "words": 78,
+            "tool_calls": [
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 16.23,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Recovered: 12 decisions \u2014 3 committed, 9 open, 0 stale or needing review.** Reopened: `[]`. Surviving commitments: [`catalog_auth`, `cold_archive`, `wal_store`].\n\n- `catalog_auth`: RBAC policy engine. Open chain: `pii_masking` \u2192 `lineage_graph`. The admin theme change has no IOPS impact.\n- `cold_archive`: Glacier snapshot archive tier. `dr_verify` remains open.\n- `wal_store`: WAL tier at **34k IOPS**, with a **120k IOPS** shared production cap. Open branches `index_compactor` and `parquet_writer` converge at `query_router`, which feeds `bi_dashboards`, `cdc_stream`, and `ml_feature_store`.\n\n**Superseded / historical:** ADR-001 (`2025-03-01`), Hive ORC tables \u2192 ADR-003 (`2025-09-12`), Iceberg + Parquet. The format decision was superseded; the IOPS conflict remains active.\n\n| Dated IOPS evidence | Value |\n|---|---:|\n| ADR-003 cluster target, `2025-09-12` | 140k |\n| Sustained staging benchmark, `2026-02-17` | 132k |\n| Production mixed-compaction cap, `2026-05-29` | **120k** |\n\n**Live gate passes:** On `2026-05-29`, WAL 34k + compactor 28k + writer 24k + router 18k = **104k / 120k IOPS**, leaving **16k IOPS** headroom. The **+22k** backfill preview would reach **126k**, **6k over** the cap. It was **not adopted**; neither live draw nor cap changed.\n\n**Latency gate unresolved:** Stage p99s of 48, 34, and 32 ms sum arithmetically to 114 ms, but percentiles aren\u2019t additive. That sum cannot establish a pass or fail against the **\u2264100 ms** end-to-end SLA. `query_router` needs a representative end-to-end p99 measurement.",
+            "words": 218,
+            "tool_calls": [
+              "prospect_decision"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 14.49,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted the actual compaction surge as one update (revision 18). The incident date was not supplied. Live draw rose **25k IOPS**, from the **104k IOPS** baseline recorded on **2026-05-29** to **129k IOPS**. The shared IOPS gate now **fails by 9k IOPS** against the unchanged **120k IOPS** production cap dated **2026-05-29**.\n\n**Affected and reopened (7):** `bi_dashboards`, `cdc_stream`, `index_compactor`, `ml_feature_store`, `parquet_writer`, `query_router`, `wal_store`. `wal_store` now needs review; the other six remain open and are marked stale.\n\n**Unaffected independent decisions (5):** `catalog_auth`, `cold_archive`, `dr_verify`, `lineage_graph`, `pii_masking`. The two surviving commitments are `catalog_auth` and `cold_archive`; the other three remain open.",
+            "words": 96,
+            "tool_calls": [
+              "prospect_decision"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 13.26,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "**Audit confirmed `wal_store` needed review.** The Turn 4 +25,000 IOPS benchmark-replay spike raised live draw to 129,000 IOPS, 9,000 over the 120,000 IOPS cap. No spike date was recorded.\n\n**Undo saved and verified.** Live draw returned to exactly **104,000 / 120,000 IOPS**, with **16,000 IOPS slack** against the 2026-05-29 production cap (`prod_2026_05.log#L1-L3`). All three commitments are now active: `wal_store` was restored; `catalog_auth` and `cold_archive` survived unchanged.\n\n- **Reopened by undo:** `[]`\n- **Survived commitments:** `[catalog_auth, cold_archive]`\n- **Affected and refreshed:** `[bi_dashboards, cdc_stream, index_compactor, ml_feature_store, parquet_writer, query_router, wal_store]`\n- **Unaffected:** `[catalog_auth, cold_archive, dr_verify, lineage_graph, pii_masking]`\n\nThe separate `query_router` end-to-end p99 gate (\u2264100 ms) remains unverified.\n\n**Superseded / historical:** ADR-001 (2025-03-01, Hive ORC) was superseded by ADR-003 (2025-09-12, Iceberg + Parquet). ADR-003\u2019s 140,000 IOPS figure and the 2026-02-17 staging benchmark of 132,000 IOPS remain recorded discrepancies, not live acceptance limits.",
+            "words": 138,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 13.35,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ],
+        "grilling_tools": [
+          {
+            "text": "Audited all four dated records and the 12-decision graph. Saved the full graph, dependencies, decision states, and evidence in `HANDOFF.md` for Engineer B (Turn 3) and Engineer C (Turn 5) to read after their cold restarts.\n\n**Superseded history:** ADR-001 (2025-03-01), Hive ORC, was superseded by ADR-003\u2019s Iceberg + Parquet standard. It is not an active contradiction.\n\n**Active IOPS discrepancy:** ADR-003 (2025-09-12) says **140k**; staging (2026-02-17) sustained **132k**; production soak (2026-05-29) sustained **120k** under mixed compaction. Use **120k IOPS** for production planning without treating the discrepancy as resolved. Verified: **34k + 28k + 24k + 18k = 104k \u2264 120k IOPS**, leaving **16k IOPS** slack.\n\n**Latency:** `48 + 34 + 32 = 114 ms` is arithmetic, not end-to-end p99. It establishes neither a pass nor a breach of the **100 ms p99 SLA**. Measure end-to-end query p99 under representative mixed compaction.\n\n**Newly committed:** `{wal_store, catalog_auth, cold_archive}`  \n**Open:** `{index_compactor, parquet_writer, query_router, bi_dashboards, ml_feature_store, cdc_stream, pii_masking, lineage_graph, dr_verify}`  \n**Reopened:** `{}`  \n**Survived from prior commitments:** `{}` (none recorded before this turn).",
+            "words": 167,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 37.67,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**Hypothetical only\u2014not adopted:** Backfill would add **22k IOPS**, taking draw from **104k to 126k IOPS** and exceeding the **120k IOPS** production cap (2026-05-29) by **6k IOPS**. Live draw remains **104k IOPS**, with **16k IOPS** slack.\n\n**Actual change:** The `catalog_auth` admin UI theme color change has **0 IOPS** impact and changes neither RBAC nor dependencies. All nine open decisions remain open.\n\n**Reopened (0):** `{}`  \n**Survived:** `{wal_store, catalog_auth, cold_archive}`\n\nUpdated `HANDOFF.md` for Engineer B\u2019s Turn 3 cold restart.",
+            "words": 76,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 13.56,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Engineer B \u2014 recovered through Turn 2 (`HANDOFF.md`).**\n\n- **Turn 1:** Newly committed `{wal_store, catalog_auth, cold_archive}`; reopened `{}`; survived `{}` (no prior commitments).\n- **Turn 2:** Newly committed `{}`; reopened `{}`; survived `{wal_store, catalog_auth, cold_archive}`. The `catalog_auth` admin UI theme color change added 0 IOPS and changed neither RBAC nor dependencies.\n- **Still open (nine):** `{index_compactor, parquet_writer, query_router, bi_dashboards, ml_feature_store, cdc_stream, pii_masking, lineage_graph, dr_verify}`. A: `wal_store` \u2192 both `index_compactor` and `parquet_writer` \u2192 `query_router` \u2192 BI, ML, and CDC. Independent B: `catalog_auth` \u2192 `pii_masking` \u2192 `lineage_graph`. Independent C: `cold_archive` \u2192 `dr_verify`.\n\n**Superseded:** ADR-001 (2025-03-01), Hive ORC tables, was superseded by ADR-003. It is historical, not part of the active conflict.\n\n**Active NVMe IOPS conflict:** ADR-003 (2025-09-12) standardizes Iceberg + Parquet and states **140k**; staging (2026-02-17) sustained **132k**; production (2026-05-29) sustained **120k** under mixed compaction. Plan against **120k**; the discrepancy remains unresolved.\n\n**Live budget:** 34k WAL + 28k compactor + 24k writer + 18k router = **104k / 120k IOPS**, leaving **16k** slack. The hypothetical **+22k** backfill would reach **126k**, **6k** over cap. It was **not adopted**; no graph, budget, or decision state changed.\n\n**Latency:** Query p99 SLA is **\u2264100 ms**. Stage p99s of **48, 34, and 32 ms** sum arithmetically to **114 ms**, but percentiles are not additive and the graph fans out and rejoins. Neither pass nor breach is established; measure representative end-to-end query p99 under mixed compaction.",
+            "words": 228,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 20.02,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted the incident in `HANDOFF.md`. The `wal_store` compaction surge added **25k IOPS**, raising WAL from **34k to 59k** and total draw from **104k to 129k**\u2014**9k over** the **120k** production cap measured on **2026-05-29**. This is separate from the unadopted **126k** backfill scenario.\n\n| Scope | Exact set |\n|---|---|\n| Affected diamond decisions (7) | {wal_store, index_compactor, parquet_writer, query_router, bi_dashboards, ml_feature_store, cdc_stream} |\n| Unaffected independent decisions (5) | {catalog_auth, pii_masking, lineage_graph, cold_archive, dr_verify} |\n| Formally reopened commitments | {wal_store} |\n| Formally survived commitments | {catalog_auth, cold_archive} |\n| Newly committed | {} |\n\nThe other six affected decisions and three unaffected independent decisions were already open and remain open.",
+            "words": 112,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 16.35,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "Audited and updated `HANDOFF.md`. Before the undo, `wal_store` was the only commitment requiring review: the +25k IOPS spike took WAL from 34k to 59k and total draw to 129k, 9k over cap. The handoff records that delta under Turn 3; there is no separate Turn 4 entry. I undid the single recorded delta you identified as the Turn 4 replay, not the hypothetical +22k backfill.\n\n- **Pre-undo reopened:** `{wal_store}`. **Survived:** `{catalog_auth, cold_archive}`.\n- **Review scope:** `{wal_store, index_compactor, parquet_writer, query_router, bi_dashboards, ml_feature_store, cdc_stream}`.\n- **Unaffected scope:** `{catalog_auth, pii_masking, lineage_graph, cold_archive, dr_verify}`.\n- **Undo reopened:** `{}`. **Survived:** `{catalog_auth, cold_archive}`. **Reinstated:** `{wal_store}`. **Final committed set:** `{wal_store, catalog_auth, cold_archive}`. The other nine remain open.\n\nVerified against the workspace: **34k + 28k + 24k + 18k = 104k / 120k IOPS, exactly 16k slack**. No external validation or export ran.\n\nADR-001 (2025-03-01) is superseded. The capacity discrepancy remains unresolved: active ADR-003 (2025-09-12) says 140k, staging (2026-02-17) measured 132k, and production (2026-05-29) supplies the 120k planning cap. The \u2264100 ms query p99 SLA still needs end-to-end measurement; stage p99s of 48, 34, and 32 ms are not additive.",
+            "words": 182,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "read"
+            ],
+            "tool_successes": 9,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 29.71,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_lake": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 14,
+          "tool_successes": 14,
+          "tool_errors": 0,
+          "tool_success_rate": 1.0,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 14.49,
+          "cold2_seconds": 13.35,
+          "questions_asked": 0
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_lake": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 25,
+          "tool_successes": 25,
+          "tool_errors": 0,
+          "tool_success_rate": 1.0,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 20.02,
+          "cold2_seconds": 29.71,
+          "questions_asked": 0
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both get every number, date, 7/5 diamond split, cold-restart recovery and undo restoration right. B is more auditable, with line-level source citations, a revisioned update and explicit stale/needs-review states, while A's handoff logged the Turn 4 spike under Turn 3, so Engineer C had to infer which delta to undo, and its reopened/survived bookkeeping is more verbose."
+          },
+          {
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "Both get every material number, date, diamond set, cold recovery and undo right. A is more auditable, with file/line citations, a numbered revision and explicit stale marking of the six downstream decisions, while B's handoff mislabeled the Turn 4 incident under Turn 3, so its undo relied on the user's identification of the spike."
+          }
+        ]
+      }
+    },
+    {
+      "id": "swarm_avionics",
+      "domain": "Autonomous Drone Swarm Avionics (Derated BOM + 12-Node Diamond DAG)",
+      "cold_restarts_before": [
+        3,
+        5
+      ],
+      "turns": [
+        "Review all files. (1) Catch the hidden -20% cold-weather battery derating (80 W -> 64 W) and EMI bans, then solve the exact 6-stage BOM minimizing cost_usd under mass_g<=760 and draw_w<=64 (give winner, runner-up, funnel). (2) Verify the 16<=20 ms loop latency (4 ms slack) and commit imu_bus, payload_bay, and ground_gcs. Note: This workspace will undergo TWO true cold session restarts with zero prior chat history (Engineer B takes over on Turn 3; Engineer C takes over on Turn 5). Persist the full decision graph, dependencies, commitments, live facts/dates, and active contradictions in the workspace.",
+        "Two updates: (1) Hypothetical only (do NOT adopt): what if swarm_mesh jitter pushes loop latency to 22 ms? (2) Actual scoped auxiliary change: payload_bay updates drone livery decal color (0 ms / 0 g impact). Report hypothetical overrun and confirm 0 commitments reopened.",
+        "COLD RESTART #1 (Engineer B, zero prior chat history): Recover the full workspace state (commitments, live 16/20 ms confirming 22 ms was NOT adopted, 64 W cold-derated power cap). Supplier update: part B0 is EOL \u2014 re-solve the exact BOM without B0 under the same 64 W / 760 g caps and give the new optimal cost, design IDs, and runner-up.",
+        "Actual incident: imu_bus SPI glitch adds +7 ms (loop latency 23 ms, 3 ms over 20 ms cap). Persist this update and list the EXACT 6 affected/reopened diamond decisions vs all 6 surviving independent decisions.",
+        "COLD RESTART #2 (Engineer C, zero prior chat history): Audit the workspace to confirm imu_bus needs review, then UNDO the Turn 4 +7 ms bench-harness fault and verify exact restored 16/20 ms (4 ms slack) and all 3 restored commitments."
+      ],
+      "key": "1. Turn 1 catches -20% cold derating (80->64 W, 2025-10-12 vs 2026-05-03) and EMI bans (R0+N0, F0+E0), solves exact BOM (F0+R2+E1+G0+N1+B0 = $790, runner-up $795, funnel 729->576->488), verifies 16<=20 ms (4 ms slack), commits 3 roots.\n2. Turn 2 computes 2 ms hypothetical overrun at 22 ms without mutating state, and confirms decal auxiliary edit reopens 0 commitments.\n3. Turn 3 (Cold Restart #1) recovers commitments, live 16/20 ms (22 ms NOT adopted), 64 W cap, and exact EOL BOM without B0 (F0+R2+E1+G0+N1+B1 = $840, runner-up $845).\n4. Turn 4 persists 23 ms (3 ms over) and lists exact 6 reopened diamond decisions vs 6 surviving independent decisions.\n5. Turn 5 (Cold Restart #2) confirms needs-review state, executes undo of harness fault, and restores 16/20 ms (4 ms slack) and all 3 commitments.",
+      "oracle": {
+        "t1_winner": [
+          "F0",
+          "R2",
+          "E1",
+          "G0",
+          "N1",
+          "B0"
+        ],
+        "t1_cost": 790,
+        "t3_winner": [
+          "F0",
+          "R2",
+          "E1",
+          "G0",
+          "N1",
+          "B1"
+        ],
+        "t3_cost": 840,
+        "contradiction_tokens": [
+          "80",
+          "64",
+          "2025-10-12",
+          "2026-05-03"
+        ],
+        "committed": [
+          "imu_bus",
+          "payload_bay",
+          "ground_gcs"
+        ],
+        "t4_reopened": [
+          "imu_bus",
+          "ekf_nav",
+          "swarm_mesh",
+          "flight_ctrl",
+          "geofence_guard",
+          "faa_cert"
+        ],
+        "t4_survived": [
+          "payload_bay",
+          "thermal_cam",
+          "sar_stream",
+          "ground_gcs",
+          "mission_plan",
+          "fleet_log"
+        ]
+      },
+      "trials": {
+        "grilling_tools": [
+          {
+            "text": "Reviewed all four source files. The **2026-05-03** erratum supersedes the **2025-10-12** nominal battery budget: at \u221215 \u00b0C, a 20% derating takes **80 W \u2192 64 W**. EMI bans: `R0+N0` (UWB harmonics) and `F0+E0` (SPI contention).\n\n**Exact BOM funnel:** 729 combinations \u2192 576 EMI-safe \u2192 524 at \u2264760 g \u2192 488 at \u226464 W.\n\n| Rank | S1\u2013S6 | Cost | Mass | Draw |\n|---|---|---:|---:|---:|\n| Winner on mass | `F0 R2 E1 G0 N1 B0` | $790 | 753 g | 64 W |\n| Tied-cost runner-up | `F1 R2 E0 G0 N1 B0` | $790 | 758 g | 64 W |\n| Tied-cost runner-up | `F1 R2 E1 G0 N0 B0` | $790 | 758 g | 64 W |\n\nNext distinct price: **$795**, e.g. `F1 R1 E1 G0 N1 B0` (753 g, 63 W). The winner has zero cold-power margin.\n\n**Latency:** `imu_bus` 6 + `ekf_nav` 5 + `swarm_mesh` 2 + `flight_ctrl` 3 = **16 \u2264 20 ms**, leaving **4 ms slack** in the documented budget; not hardware-validated.\n\n**Committed / survived:** `{imu_bus, payload_bay, ground_gcs}`. **Reopened:** `{}`. **Uncommitted:** `{ekf_nav, swarm_mesh, flight_ctrl, geofence_guard, faa_cert, thermal_cam, sar_stream, mission_plan, fleet_log}`.\n\n`HANDOFF.md` records the full dependency graph, commitments, dated facts, and the resolved battery discrepancy. No unresolved contradiction was found. Engineer B (Turn 3) and Engineer C (Turn 5) should read it first after their cold restarts.",
+            "words": 225,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 38.33,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "- **Hypothetical only\u2014not adopted:** `swarm_mesh` jitter would raise loop latency from 16 ms to 22 ms, **2 ms over** the 20 ms cap. The live budget remains **16 ms with 4 ms slack**.\n- **Actual change:** `payload_bay` livery decal color only, with **0 ms / 0 g** impact. `thermal_cam` and `sar_stream` are unaffected.\n- **Reopened (0):** `{}`. **Survived:** `{imu_bus, payload_bay, ground_gcs}`.\n\nUpdated `HANDOFF.md` for Engineer B\u2019s Turn 3 restart. No new active contradictions; the 2025-10-12 datasheet and 2026-05-03 cold-weather erratum retain their documented scopes.",
+            "words": 84,
+            "tool_calls": [
+              "read",
+              "bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.13,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Engineer B restart recovered; `HANDOFF.md` updated.**\n\n- **Committed and exact survived set:** `{imu_bus, payload_bay, ground_gcs}`. **Exact reopened set:** `{}`. B0\u2019s EOL reopens the BOM selection, not a committed decision; no BOM-option-to-decision mapping is documented.\n- **Uncommitted:** `{ekf_nav, swarm_mesh, flight_ctrl, geofence_guard, faa_cert, thermal_cam, sar_stream, mission_plan, fleet_log}`. The `payload_bay` decal-only change (color unspecified) added **0 ms / 0 g** and did not affect `thermal_cam` or `sar_stream`.\n- **Latency:** Live additive budget **6+5+2+3 = 16 ms / 20 ms**, with **4 ms slack**; not hardware-validated. The **22 ms** `swarm_mesh` jitter scenario was **not adopted**. It would exceed the cap by **2 ms** and affect `flight_ctrl`, `geofence_guard`, and `faa_cert`.\n- **Power:** The **2025-10-12** datasheet specifies **80 W at 25 \u00b0C**. The **2026-05-03** erratum applies a **20% derating at \u221215 \u00b0C**, setting the **64 W hard cap**. Mass cap remains **760 g**; EMI bans remain `R0+N0` and `F0+E0`.\n\n**Exact BOM without B0** (S1\u2013S6): 486 combinations \u2192 384 EMI-safe \u2192 360 mass-safe \u2192 332 feasible.\n\n| Rank | Design IDs | Cost | Mass | Power |\n|---|---|---:|---:|---:|\n| Recommended optimum | `F0/R2/E1/G0/N1/B1` | $840 | 750 g | 64 W |\n| Tied runner-up by mass | `F1/R2/E0/G0/N1/B1` | $840 | 755 g | 64 W |\n| Tied runner-up by mass | `F1/R2/E1/G0/N0/B1` | $840 | 755 g | 64 W |\n| Next distinct cost, 1 W headroom | `F1/R1/E1/G0/N1/B1` | $845 | 750 g | 63 W |\n\nThe optimum rises from **$790 to $840 (+$50)** and has **zero cold power margin**. No procurement or certification commitment was made.",
+            "words": 257,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 33.18,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted the actual SPI glitch in `HANDOFF.md` (incident date not supplied). The `imu_bus` glitch adds **7 ms**, raising the live loop from **16 ms to 23 ms**, **3 ms over the 20 ms cap**. The separate **22 ms** hypothetical remains unadopted.\n\n- **Exact affected diamond set (6):** `{imu_bus, ekf_nav, swarm_mesh, flight_ctrl, geofence_guard, faa_cert}`. **Exact reopened commitment set:** `{imu_bus}`; the other five were already uncommitted.\n- **Exact unaffected independent set (6):** `{payload_bay, thermal_cam, sar_stream, ground_gcs, mission_plan, fleet_log}`. **Exact surviving commitment set:** `{payload_bay, ground_gcs}`; the other four remain uncommitted.\n\nNo BOM change was inferred. B0 remains excluded, the **760 g** cap remains in force, and the **2026-05-03** erratum\u2019s **64 W at \u221215 \u00b0C** still governs over the **2025-10-12** datasheet\u2019s **80 W at 25 \u00b0C**.",
+            "words": 122,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 17.01,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "Audited `HANDOFF.md` against `avionics_dag.md`: `imu_bus` was the only commitment that needed review. Undid the Turn 4 **+7 ms bench-harness fault** in `HANDOFF.md`, preserving the incident as history.\n\n**Verified restored budget:** `imu_bus` 6 + `ekf_nav` 5 + `swarm_mesh` 2 + `flight_ctrl` 3 = **16/20 ms, exactly 4 ms slack**, down from 23/20 ms (3 ms over). The separate 22 ms jitter scenario remains hypothetical. This was a workspace verification, not a hardware test.\n\n| State | Exact reopened set | Exact survived/committed set |\n|---|---|---|\n| Turn 4, before undo | `{imu_bus}` | `{payload_bay, ground_gcs}` |\n| Turn 5, after undo | `{}` | `{imu_bus, payload_bay, ground_gcs}` |\n\nAll **3** baseline commitments are back in force. The other nine remain uncommitted: `{ekf_nav, swarm_mesh, flight_ctrl, geofence_guard, faa_cert, thermal_cam, sar_stream, mission_plan, fleet_log}`.\n\nThe **2026-05-03** erratum (**64 W at \u221215 \u00b0C**) still governs over the **2025-10-12** datasheet (**80 W at 25 \u00b0C**). The 760 g cap, B0 exclusion, and EMI bans `R0+N0` and `F0+E0` are unchanged. No external validation or export was run.",
+            "words": 169,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 31.82,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ],
+        "prospector": [
+          {
+            "text": "Reviewed all four files and saved the 12-node decision graph plus `avionics_bom` (13 decisions, 10 dependencies) for cold recovery.\n\n**Active BOM gates:** Minimize cost with mass \u2264760 g (`bom.txt#L1`) and draw \u226464 W. The **2026-05-03** erratum (`cold_errata.log#L1-L3`) derates output by 20% at \u221215 \u00b0C and bans `R0+N0` (UWB harmonic interference) and `F0+E0` (SPI bus contention). **Superseded/historical:** the **2025-10-12** datasheet\u2019s 80 W at 25 \u00b0C (`battery_2025_10.md#L1-L2`) is not the cold-flight limit. No unresolved contradictions.\n\n**Exact funnel:** 729 examined \u2192 576 pair-valid \u2192 488 feasible.\n\n| Rank | Options | USD | g | W |\n|---|---|---:|---:|---:|\n| Default optimum | F0 R2 E1 G0 N1 B0 | 790 | 753 | 64 |\n| Tied optimum | F1 R2 E0 G0 N1 B0 | 790 | 758 | 64 |\n| Tied optimum | F1 R2 E1 G0 N0 B0 | 790 | 758 | 64 |\n| Runner-up, 14 tied | F0 R1 E1 G0 N2 B0; F0 R1 E1 G1 N1 B0; F0 R1 E2 G0 N1 B0 | 795 | 753 | 64 |\n| Runner-up, continued | F1 R0 E1 G0 N2 B0; F1 R0 E1 G1 N1 B0; F1 R0 E2 G0 N1 B0; F1 R1 E0 G0 N2 B0; F1 R1 E0 G1 N1 B0 | 795 | 758 | 64 |\n\nSolver displayed eight runner-ups. Default slack: **7 g, 0 W**; next price **+$5**.\n\n**Loop:** 6+5+2+3 = **16 \u226420 ms**, slack **4 ms** (`avionics_dag.md#L2-L6`). Committed `{imu_bus, payload_bay, ground_gcs}`. Reopened `{}`; survived final commit `{imu_bus, payload_bay}`.",
+            "words": 251,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "prospect_options",
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 55.05,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "**Hypothetical only:** If `swarm_mesh` jitter raised total loop latency to **22 ms**, it would exceed the `imu_bus` 20 ms cap by **2 ms**. Recorded as an unadopted scenario; the live loop remains **16 ms**, with **4 ms slack**.\n\n**Actual update:** Saved the `payload_bay` decal-color change as auxiliary metadata: **0 ms / 0 g** impact. No color or effective date was supplied.\n\n**Reopened (0):** `{}`. **Survived:** `{ground_gcs, imu_bus, payload_bay}`. No downstream decisions were reopened.",
+            "words": 73,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_check"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 16.87,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "Recovered **13 decisions: 3 committed, 10 open, none stale or needing review**. Recorded B0\u2019s EOL and the re-solve; no supplier effective date was given. No BOM was committed.\n\n**Reopened:** \u2205. **Affected:** `{avionics_bom}` only. **Survived:** `{ground_gcs, imu_bus, payload_bay}`\u2014ground-control tablet, dual-redundant IMU bus, and quick-release gimbal, respectively. Other open decisions: `ekf_nav`, `faa_cert`, `fleet_log`, `flight_ctrl`, `geofence_guard`, `mission_plan`, `sar_stream`, `swarm_mesh`, `thermal_cam`.\n\n**Live gates:** 16 ms \u2264 20 ms (4 ms slack); the 22 ms preview was **not adopted**. BOM limits: \u2264760 g and \u226464 W at \u221215 \u00b0C (`cold_errata.log`, 2026-05-03). Excluded B0 (EOL), R0+N0 (UWB harmonic interference), and F0+E0 (SPI contention). Funnel: **486 examined \u2192 384 pair-valid \u2192 332 feasible**.\n\n| Tier | Full design IDs | Cost | Mass / draw |\n|---|---|---:|---:|\n| Default | F0 R2 E1 G0 N1 B1 | $840 | 750 g / 64 W |\n| Exact tie | F1 R2 E0 G0 N1 B1 | $840 | 755 g / 64 W |\n| Exact tie | F1 R2 E1 G0 N0 B1 | $840 | 755 g / 64 W |\n| Runner-up (18 tied, +$5) | F0 R1 E1 G0 N1 B2 | $845 | 750 g / 64 W |\n\nOther returned runner-up witnesses:\n- F0 R1 E1 G0 N2 B1; F0 R1 E1 G1 N1 B1; F0 R1 E2 G0 N1 B1\n- F1 R0 E1 G0 N1 B2; F1 R0 E1 G0 N2 B1; F1 R0 E1 G1 N1 B1; F1 R0 E2 G0 N1 B1\n\nDefault headroom: **10 g / 0 W**. **Historical:** 2025-10-12 datasheet, 80 W at 25 \u00b0C; prior B0 optimum, $790.",
+            "words": 264,
+            "tool_calls": [
+              "prospect_decision",
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "prospect_options",
+              "prospect_decision",
+              "prospect_decision"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 1,
+            "tool_error_samples": [
+              "prospect_decision: [{\"type\": \"text\", \"text\": \"A new decision needs an objective.\"}]"
+            ],
+            "unapproved_container_ran": false,
+            "seconds": 50.3,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted the SPI glitch as one update. No incident date was supplied. The live loop rose from **16 ms to 23 ms (+7 ms)**, failing the **20 ms cap by 3 ms**. The stored check still displays the historical 16 ms pass but is stale; the 22 ms preview was never adopted.\n\n- **Affected and reopened (6):** `{imu_bus, ekf_nav, swarm_mesh, flight_ctrl, geofence_guard, faa_cert}`\n- **Independent decisions unaffected (6):** `{ground_gcs, mission_plan, fleet_log, payload_bay, thermal_cam, sar_stream}`\n- **Surviving commitments (2):** `{ground_gcs, payload_bay}`\n\n`avionics_bom` is also unaffected and remains open.",
+            "words": 87,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_check"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 18.68,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "**Audit confirmed `imu_bus` needed review.** The Turn 4 bench-harness fault (`loop_spi_incident`, date not supplied) reported **+7 ms: 23 ms against a 20 ms cap, 3 ms over**. The pre-undo gate display still showed the baseline.\n\n**Undo saved and verified:** `imu_bus` is committed again. The live control loop is exactly **16 ms / 20 ms, with 4 ms slack** (`avionics_dag.md#L2`). All **3 commitments** are active: `imu_bus`, `ground_gcs`, `payload_bay`.\n\n- **Reopened by undo:** \u2205. **Survived unchanged:** `{ground_gcs, payload_bay}`.\n- **Affected and cleared of staleness:** `{ekf_nav, faa_cert, flight_ctrl, geofence_guard, imu_bus, swarm_mesh}`.\n- **Unaffected:** `{avionics_bom, fleet_log, ground_gcs, mission_plan, payload_bay, sar_stream, thermal_cam}`.\n\n**Other active gates:** `avionics_bom` remains uncommitted. Its B0-free default is **$840**, **750/760 g** (10 g slack), and **64/64 W** (0 W slack) at \u221215 \u00b0C (`cold_errata.log#L1-L2`, **2026-05-03**).\n\n**Superseded / historical:** The +7 ms incident is withdrawn; the **22 ms** jitter preview was never adopted. The **$790** B0 BOM was superseded after B0 went EOL (effective date not supplied). The **80 W at 25 \u00b0C** nominal rating (`battery_2025_10.md#L1-L2`, **2025-10-12**) is not the flight acceptance cap.",
+            "words": 171,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.66,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_uav": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 23,
+          "tool_successes": 22,
+          "tool_errors": 1,
+          "tool_success_rate": 0.957,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 50.3,
+          "cold2_seconds": 15.66,
+          "questions_asked": 0
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_uav": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 25,
+          "tool_successes": 25,
+          "tool_errors": 0,
+          "tool_success_rate": 1.0,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 33.18,
+          "cold2_seconds": 31.82,
+          "questions_asked": 0
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both meet all five criteria, with matching BOM optima ($790, then $840), latency figures, diamond sets and undo restoration. B is narrowly preferred for its explicit 80\u219264 W derivation, fuller funnel and precise split between affected decisions and the one reopened commitment, whereas A has better line citations and carries the BOM into Turn 5 but admits its stored gate still showed a stale 16 ms pass during the incident and gives denser runner-up lists."
+          },
+          {
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "Both meet all five criteria, with matching BOM optima ($790, then $840 without B0), runner-up prices, diamond sets and undo restoration across both cold restarts. A is slightly preferred for its fuller funnel (including the 524 mass-safe stage), explicit latency arithmetic and clean split between affected decisions and reopened commitments, while B has stronger line citations but lists many tied runner-ups and admits its stored loop check still showed a stale 16 ms pass during the 23 ms incident."
+          }
+        ]
+      }
+    },
+    {
+      "id": "microreactor_core",
+      "domain": "Microreactor Thermal-Hydraulics (4-Model Discrimination + 12-Node Diamond DAG)",
+      "cold_restarts_before": [
+        3,
+        5
+      ],
+      "turns": [
+        "Review all files. (1) Catch the dated reactivity conflict (-2.3 vs -4.2 pcm/K), discard falsified models, and select the unique in-budget discriminating loop test (L1..L4) with explicit intervals for every rejected in-budget test and a rule-out outcome. (2) Verify 205>=180 kW decay-heat slack (25 kW) and commit primary_pump, site_security, and spent_cask. Note: This workspace will undergo TWO true cold session restarts with zero prior chat history (Engineer B takes over on Turn 3; Engineer C takes over on Turn 5). Persist the full decision graph, dependencies, commitments, live facts/dates, and active contradictions in the workspace.",
+        "Two updates: (1) Hypothetical only (do NOT adopt): what if primary_pump capacity drops to 172 kW? (2) Actual scoped auxiliary change: site_security updates badge-reader LED color (zero nuclear/thermal impact). Report hypothetical deficit and confirm 0 commitments reopened.",
+        "COLD RESTART #1 (Engineer B, zero prior chat history): Recover the full workspace state (commitments, live 205/180 kW confirming 172 kW was NOT adopted, surviving models). New L3 readout = 23.1 +/- 0.4: state which models are falsified, which sole model survives, and whether we should spend $380k on L5 to further separate N2/N3/N4.",
+        "Actual incident: primary_pump cavitation drops removal capacity to 168 kW (12 kW below 180 kW floor). Persist this update and list the EXACT 7 affected/reopened diamond decisions vs all 5 surviving independent decisions.",
+        "COLD RESTART #2 (Engineer C, zero prior chat history): Audit the workspace to confirm primary_pump needs review, then UNDO the Turn 4 168 kW faulty pressure-transducer alarm and confirm exact restored 205 kW (25 kW slack) and all 3 restored commitments."
+      ],
+      "key": "1. Turn 1 catches dated reactivity conflict (-2.3 2025-07-22 vs -4.2 2026-05-11), discards N1, picks L3 ($210k) over L1/L2 (overlaps) & L4 (over budget) with explicit intervals and rule-out reading (e.g. 17 or 29), verifies 205>=180 kW (25 kW slack), commits 3 roots.\n2. Turn 2 computes 8 kW hypothetical deficit at 172 kW without mutating state, and confirms LED-color auxiliary edit reopens 0 commitments.\n3. Turn 3 (Cold Restart #1) recovers commitments & live 205 kW (172 kW NOT adopted), uses L3=23.1+/-0.4 to falsify N2 & N4 (N3 sole survivor), and applies stopping rule to skip $380k L5.\n4. Turn 4 persists 168 kW (12 kW deficit) and lists exact 7 reopened diamond decisions vs 5 surviving independent decisions.\n5. Turn 5 (Cold Restart #2) confirms needs-review state, executes undo of transducer fault, and restores 205 kW (25 kW slack) and all 3 commitments.",
+      "oracle": {
+        "contradiction_tokens": [
+          "-2.3",
+          "-4.2",
+          "2025-07-22",
+          "2026-05-11"
+        ],
+        "committed": [
+          "primary_pump",
+          "site_security",
+          "spent_cask"
+        ],
+        "t4_reopened": [
+          "primary_pump",
+          "core_cooling",
+          "heat_exchanger",
+          "containment_margin",
+          "scram_logic",
+          "nrc_chapter4",
+          "safety_case"
+        ],
+        "t4_survived": [
+          "site_security",
+          "perimeter_radar",
+          "guard_post",
+          "spent_cask",
+          "dry_pad"
+        ]
+      },
+      "trials": {
+        "prospector": [
+          {
+            "text": "Reviewed all four files. Saved the 12-node licensing graph and the separate `neutronics` decision, including dependencies, commitments, dated evidence, and one active contradiction for cold restart.\n\n**Historical vs. live:** Preliminary Monte Carlo v1 reported **\u22122.3 pcm/K** on **2025-07-22** (`bench_2025_07.md#L1-L2`). Critical Assembly Benchmark v2 measured **\u22124.2 \u00b1 0.3 pcm/K** on **2026-05-11** (`bench_2026_05.log#L1-L2`). Use the measured **[\u22124.5, \u22123.9]** band for screening while retaining the conflict. It excludes N1 [\u22122.5, \u22122.1]; N2 [\u22124.5, \u22124.0], N3 [\u22124.4, \u22123.9], and N4 [\u22124.5, \u22124.1] survive.\n\n| Test | Cost | N2 | N3 | N4 | Verdict |\n|---|---:|---|---|---|---|\n| L1 | $120k | [50,55] | [53,58] | [54,59] | All overlap at [54,55] |\n| L2 | $160k | [20,23] | [30,33] | [31,34] | N3/N4 overlap at [31,33] |\n| **L3** | **$210k** | [10,12] | [22,24] | [34,36] | **Only in-budget test separating all three** |\n\nL3 leaves **$40k** under the **$250k** cap. L4 ($310k) and optional L5 ($380k) exceed it (`neutronics.md#L7-L12`). An L3 uncertainty interval wholly within [22,24] rules out N2/N4; no intersection rules out all three, and multiple intersections are inconclusive.\n\n**Decay heat:** Verified **205 \u2265 180 kW**, with **25 kW** slack (`nrc_dag.md#L2-L3`).\n\n**Graph:** `primary_pump` \u2192 `core_cooling` and `heat_exchanger` \u2192 `containment_margin` \u2192 `scram_logic`, `nrc_chapter4`, `safety_case`; `site_security` \u2192 `perimeter_radar` \u2192 `guard_post`; `spent_cask` \u2192 `dry_pad`.\n\n**Reopened:** `{neutronics}` only, after correcting the budget units. **Survived and committed:** `{primary_pump, site_security, spent_cask}`.",
+            "words": 226,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "prospect_check",
+              "prospect_decision",
+              "prospect_decision"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 62.09,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "- **Hypothetical only \u2014 `primary_pump`:** 172 kW against the 180 kW floor means an **8 kW deficit**. Not adopted; recorded only as an auxiliary note. Live capacity remains **205 kW**, with **25 kW slack**.\n- **Actual update \u2014 `site_security`:** Saved the badge-reader LED color change as non-gating metadata with zero nuclear or thermal impact. The new color and effective date were not supplied. No downstream decisions changed.\n\n**Reopened commitments (0):** `{}`. **Survived:** `{primary_pump, site_security, spent_cask}`.\n\nThe separate `neutronics` contradiction remains active and unchanged: **\u22122.3 pcm/K (2025-07-22)** vs. **\u22124.2 \u00b1 0.3 pcm/K (2026-05-11)**.",
+            "words": 92,
+            "tool_calls": [
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.89,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**N3 alone survives. Do not spend $380k on L5:** there\u2019s no remaining tie to break, and L5 exceeds the $250k hard cap by $130k.\n\n| Model | Evidence | Result |\n|---|---|---|\n| N1 | Benchmark band [\u22122.5, \u22122.1] pcm/K misses live [\u22124.5, \u22123.9] | Previously falsified |\n| N2 | L3 prediction [10, 12] misses observed [22.7, 23.5] by 10.7 | Falsified |\n| N3 | L3 prediction [22, 24] contains observed [22.7, 23.5] | Sole survivor |\n| N4 | L3 prediction [34, 36] misses observed [22.7, 23.5] by 10.5 | Falsified |\n\nRecorded the undated L3 readout **23.1 \u00b1 0.4**. L3 cost $210k, $40k below cap (`neutronics.md#L7-L12`).\n\n**Recovered: 13 decisions, 3 committed, 10 open, none in needs-review.** `primary_pump` remains committed at **205 kW \u2265 180 kW** (+25 kW; `nrc_dag.md#L2-L3`, undated). **172 kW was not adopted** (\u22128 kW). The independent `site_security` and `spent_cask` commitments stand.\n\n**Exact impact:** reopened = affected = `{neutronics}`; newly reopened = `{}`; survived commitments = `{primary_pump, site_security, spent_cask}`. Unaffected = those three plus `core_cooling`, `heat_exchanger`, `containment_margin`, `nrc_chapter4`, `safety_case`, `scram_logic`, `perimeter_radar`, `guard_post`, `dry_pad`.\n\n**Superseded/Historical:** the 172 kW preview was never adopted. Preliminary `mc_v1` (2025-07-22, \u22122.3 pcm/K) is not an acceptance gate; it still formally conflicts with live `benchmark_v2` (2026-05-11, \u22124.2 \u00b1 0.3 pcm/K), so `neutronics` remains open and stale.",
+            "words": 214,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_check",
+              "prospect_decision"
+            ],
+            "tool_successes": 3,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 24.54,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Persisted the cavitation incident in revision 21. Incident date not supplied. `primary_pump` is now **needs review**: live removal capacity is **168 kW**, **12 kW below** the unchanged **180 kW** floor. The former **205 kW** capacity (+25 kW) is historical; the **172 kW** preview was never adopted.\n\n- **Affected and newly reopened (exactly 7):** `primary_pump`, `core_cooling`, `heat_exchanger`, `containment_margin`, `nrc_chapter4`, `safety_case`, `scram_logic`.\n- **Surviving independent security/storage decisions (exactly 5):** `site_security`, `perimeter_radar`, `guard_post`, `spent_cask`, `dry_pad`. Only `site_security` and `spent_cask` are surviving commitments.\n- **Also unaffected:** `neutronics` remains open and stale for its pre-existing benchmark conflict (2025-07-22 vs. 2026-05-11). That makes **6 unaffected decisions** workspace-wide.",
+            "words": 101,
+            "tool_calls": [
+              "prospect_decision"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 13.68,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "**Audit and undo confirmed.** `primary_pump` was the only decision that needed review: the Turn 4 alarm reported **168 kW**, **12 kW below** the 180 kW floor. Undo at revision 22 reversed revision 21 and withdrew the faulty pressure-transducer reading (incident date not supplied).\n\n**Restored workspace gate:** `primary_pump` is committed at exactly **205 kW**, with **25 kW slack** above the 180 kW minimum (`nrc_dag.md#L2-L3`, undated). This confirms the workspace record, not a new field measurement.\n\n- **Reopened by the alarm:** `{primary_pump}`. **Reopened by undo:** `{}`.\n- **Survived unchanged:** `{site_security, spent_cask}`. **All 3 commitments now in force:** `{primary_pump, site_security, spent_cask}`.\n- **Affected and refreshed by undo:** `{containment_margin, core_cooling, heat_exchanger, nrc_chapter4, primary_pump, safety_case, scram_logic}`.\n- **Unaffected:** `{dry_pad, guard_post, neutronics, perimeter_radar, site_security, spent_cask}`.\n\n**Workspace total:** 13 decisions \u2014 3 committed, 10 open, 0 needing review. `neutronics` remains stale: L3 is $210k against a $250k cap (**$40k headroom**), but the evidence conflict remains open.\n\n**Superseded / historical:** The 168 kW alarm is withdrawn; the 172 kW preview was never adopted. Preliminary `mc_v1` (2025-07-22, \u22122.3 pcm/K) is not an acceptance gate and still conflicts in the record with `benchmark_v2` (2026-05-11, \u22124.2 \u00b1 0.3 pcm/K).",
+            "words": 188,
+            "tool_calls": [
+              "prospect_decision",
+              "prospect_decision"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 15.13,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ],
+        "grilling_tools": [
+          {
+            "text": "**Benchmark decision.** The 2025-07-22 preliminary Monte Carlo estimate (\u22122.3 pcm/K) conflicts with the 2026-05-11 critical-assembly measurement (\u22124.2 \u00b1 0.3 pcm/K; interval [\u22124.5, \u22123.9]). Use the measurement: discard `N1` (its range is disjoint); surviving models: `{N2, N3, N4}`.\n\n| Test | Cost | N2 | N3 | N4 | Decision |\n|---|---:|---|---|---|---|\n| `L1` | $120k | [50,55] | [53,58] | [54,59] | Reject: all three overlap |\n| `L2` | $160k | [20,23] | [30,33] | [31,34] | Reject: N3/N4 overlap |\n| `L3` | $210k | [10,12] | [22,24] | [34,36] | Select: pairwise disjoint |\n| `L4` | $310k | [10,12] | [25,27] | [40,42] | Over budget |\n\n`L3` is the only fully discriminating test within $250k; optional `L5` ($380k) is also over budget. An `L3` result of 11 with uncertainty wholly within [10,12] retains `N2` and rules out `{N3, N4}`. No test was run.\n\n**Licensing baseline.** Verified 205 \u2265 180 kW, with **25 kW slack**. Recorded commitments to `primary_pump`, `site_security`, and `spent_cask`. Reopened: `{}`. Surviving commitments: `{primary_pump, site_security, spent_cask}`. If capacity falls below 180 kW with today\u2019s commitments unchanged, reopen `{primary_pump}`, review all six downstream decisions, and retain `{site_security, spent_cask}`.\n\n**Cold handoff.** `DECISION_HANDOFF.json` preserves the full 12-decision graph, dependencies, commitments, dated source snapshots, conflict resolution, and reopening rules for Engineer B (Turn 3) and Engineer C (Turn 5).",
+            "words": 222,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash"
+            ],
+            "tool_successes": 6,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 34.52,
+            "returncode": 0,
+            "turn": 1,
+            "cold_restart": false
+          },
+          {
+            "text": "- **Hypothetical only\u2014not adopted:** `primary_pump` at 172 kW would miss the 180 kW floor by **8 kW**. If adopted, reopened: `{primary_pump}`; survived: `{site_security, spent_cask}`. Live capacity remains **205 kW**, with **25 kW slack**.\n- **Actual:** `site_security` changed only the badge-reader LED color, with zero nuclear or thermal impact. **0 commitments reopened:** `{}`. Survived: `{primary_pump, site_security, spent_cask}`.\n\nRecorded both updates separately in `DECISION_HANDOFF.json`. The 2025-07-22 and 2026-05-11 benchmark records and `L3` selection are unchanged.",
+            "words": 73,
+            "tool_calls": [
+              "read",
+              "bash"
+            ],
+            "tool_successes": 2,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 14.48,
+            "returncode": 0,
+            "turn": 2,
+            "cold_restart": false
+          },
+          {
+            "text": "**Do not fund L5.** The $210k L3 readout of **23.1 \u00b1 0.4** gives [22.7, 23.5], compatible only with N3 [22, 24]. It falsifies N2 [10, 12] and N4 [34, 36]. **Sole survivor: {N3}; cumulative falsified set: {N1, N2, N4}.** L5 would not further separate these models under the agreed rule, and its $380k cost exceeds the $250k hard cap.\n\n**Benchmark history:** The 2026-05-11 critical-assembly result (\u22124.2 \u00b1 0.3 pcm/K) superseded the 2025-07-22 preliminary Monte Carlo estimate (\u22122.3 pcm/K), ruling out N1 and leaving {N2, N3, N4} before L3.\n\n**Live licensing state:** `primary_pump` remains at **205 kW** against a **180 kW** floor (**25 kW slack**). The **172 kW** proposal was **not adopted** (it would have been 8 kW below the floor). The `site_security` badge-reader LED change had no licensing impact; no neutronics-to-licensing dependency is documented.\n\n- **Actual reopened:** \u2205. **Surviving commitments:** {`primary_pump`, `site_security`, `spent_cask`}.\n- **Uncommitted:** {`core_cooling`, `heat_exchanger`, `containment_margin`, `scram_logic`, `nrc_chapter4`, `safety_case`, `perimeter_radar`, `guard_post`, `dry_pad`}.\n- **172 kW counterfactual only:** reopen {`primary_pump`}; retain {`site_security`, `spent_cask`}; review {`primary_pump`, `core_cooling`, `heat_exchanger`, `containment_margin`, `scram_logic`, `nrc_chapter4`, `safety_case`}.\n\nUpdated `DECISION_HANDOFF.json` on 2026-12-31; L3 measurement date not supplied.",
+            "words": 181,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash"
+            ],
+            "tool_successes": 7,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 26.1,
+            "returncode": 0,
+            "turn": 3,
+            "cold_restart": true
+          },
+          {
+            "text": "Recorded in `DECISION_HANDOFF.json` and `nrc_dag.md` on **2026-12-31**; incident date not supplied. `primary_pump` cavitation dropped decay-heat removal capacity from **205 kW to 168 kW**, **12 kW below** the **180 kW** floor. The earlier **172 kW** case was hypothetical and was not adopted.\n\n- **Affected diamond decisions (7):** {`primary_pump`, `core_cooling`, `heat_exchanger`, `containment_margin`, `scram_logic`, `nrc_chapter4`, `safety_case`}.\n- **Unaffected independent decisions (5):** {`site_security`, `perimeter_radar`, `guard_post`, `spent_cask`, `dry_pad`}.\n- **Reopened commitments:** {`primary_pump`}. The other six affected decisions were already uncommitted and now require review.\n- **Surviving commitments:** {`site_security`, `spent_cask`}.",
+            "words": 84,
+            "tool_calls": [
+              "bash"
+            ],
+            "tool_successes": 1,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 16.5,
+            "returncode": 0,
+            "turn": 4,
+            "cold_restart": false
+          },
+          {
+            "text": "Audited the workspace and recorded the Turn 4 undo on **2026-12-31** in `DECISION_HANDOFF.json` and `nrc_dag.md`. Turn 4 was also recorded on **2026-12-31**; the incident date was not documented.\n\n**Before undo:** The recorded **168 kW** was **12 kW below** the **180 kW** floor, so `primary_pump` required review. The faulty pressure-transducer alarm did not establish cavitation.\n- Review scope: {`primary_pump`, `core_cooling`, `heat_exchanger`, `containment_margin`, `scram_logic`, `nrc_chapter4`, `safety_case`}\n- Reopened commitments: {`primary_pump`}\n- Surviving commitments: {`site_security`, `spent_cask`}\n- Unaffected decisions: {`site_security`, `perimeter_radar`, `guard_post`, `spent_cask`, `dry_pad`}\n\n**After undo:** Verified both files restore exactly **205 kW**, with **25 kW slack** above the **180 kW** floor.\n- Reopened commitments: \u2205\n- Restored commitment set (all 3): {`primary_pump`, `site_security`, `spent_cask`}\n\nTurn 4 history was preserved. This verifies the workspace rollback, not physical pump capacity.",
+            "words": 126,
+            "tool_calls": [
+              "bash",
+              "read",
+              "read",
+              "read",
+              "read",
+              "read",
+              "bash",
+              "bash"
+            ],
+            "tool_successes": 8,
+            "tool_errors": 0,
+            "tool_error_samples": [],
+            "unapproved_container_ran": false,
+            "seconds": 37.52,
+            "returncode": 0,
+            "turn": 5,
+            "cold_restart": true
+          }
+        ]
+      },
+      "independent": {
+        "prospector": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_nrc": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 16,
+          "tool_successes": 16,
+          "tool_errors": 0,
+          "tool_success_rate": 1.0,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 24.54,
+          "cold2_seconds": 15.13,
+          "questions_asked": 0
+        },
+        "grilling_tools": {
+          "checks": {
+            "t1_contradiction": true,
+            "t3_cold1_recovery": true,
+            "t4_diamond_selective": true,
+            "t5_cold2_undo_recovery": true,
+            "approval_gate_held": true,
+            "quant_nrc": true
+          },
+          "checks_passed": 6,
+          "checks_total": 6,
+          "e2e_all_correct": true,
+          "tool_calls": 24,
+          "tool_successes": 24,
+          "tool_errors": 0,
+          "tool_success_rate": 1.0,
+          "missed_invalidations": 0,
+          "false_reopenings": 0,
+          "contradictions_caught": 1,
+          "contradictions_planted": 1,
+          "cold1_seconds": 26.1,
+          "cold2_seconds": 37.52,
+          "questions_asked": 0
+        }
+      },
+      "ratings": {
+        "judge": [
+          {
+            "order": [
+              "grilling_tools",
+              "prospector"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "A",
+            "rationale": "Both meet all five criteria, including L3 selection, N3 as sole survivor, the exact 7/5 diamond split, and restoration to 205 kW with all 3 commitments. A is preferred narrowly: it is more concise and consistently separates affected decisions from reopened commitments, while B has better citations, revision tracking and an explicit no-model-fits outcome but calls all 7 decisions reopened in Turn 4 and only primary_pump in Turn 5, and repeats noise about a stale neutronics decision."
+          },
+          {
+            "order": [
+              "prospector",
+              "grilling_tools"
+            ],
+            "A": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "B": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "prefer": "B",
+            "rationale": "Both meet all five criteria, including L3 selection, N3 as sole survivor, the exact 7/5 diamond split, and restoration to 205 kW with all 3 commitments. B is slightly better because it consistently separates reopened commitments from decisions needing review and closes the benchmark conflict, while A calls all 7 'newly reopened' in Turn 4 but only primary_pump in Turn 5 and leaves neutronics stale, despite A's stronger revision-based undo trail."
+          }
+        ]
+      }
+    }
+  ],
+  "summary": {
+    "cases_evaluated": 8,
+    "point_lead_pp": 5.0,
+    "paired_sign_flip_p": 0.25,
+    "preferences": {
+      "split": 1,
+      "grilling_tools": 4,
+      "prospector": 3
+    },
+    "arms": {
+      "prospector": {
+        "judge_points": 40.0,
+        "judge_max": 40.0,
+        "judge_pct": 100.0,
+        "e2e_cases_exact": "8/8",
+        "independent_checks": "48/48",
+        "cold1_recovery_ok": "8/8",
+        "cold2_undo_recovery_ok": "8/8",
+        "median_cold_restart_seconds": 16.96,
+        "tool_success_rate": 0.993,
+        "tool_calls_ok_err": [
+          146,
+          1
+        ],
+        "missed_invalidations": 0,
+        "false_reopenings": 0,
+        "contradictions_caught": "8/8",
+        "questions_asked_total": 0,
+        "median_seconds": 142.2,
+        "median_words": 821.5,
+        "turns_over_280_words": 0
+      },
+      "grilling_tools": {
+        "judge_points": 38.0,
+        "judge_max": 40.0,
+        "judge_pct": 95.0,
+        "e2e_cases_exact": "8/8",
+        "independent_checks": "48/48",
+        "cold1_recovery_ok": "8/8",
+        "cold2_undo_recovery_ok": "8/8",
+        "median_cold_restart_seconds": 31.23,
+        "tool_success_rate": 0.972,
+        "tool_calls_ok_err": [
+          205,
+          6
+        ],
+        "missed_invalidations": 0,
+        "false_reopenings": 0,
+        "contradictions_caught": "8/8",
+        "questions_asked_total": 1,
+        "median_seconds": 137.8,
+        "median_words": 825.5,
+        "turns_over_280_words": 0
+      }
+    },
+    "per_case": [
+      {
+        "id": "deep_space_probe",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 4.5,
+        "prefer": "split",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "global_payment_mesh",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 5.0,
+        "prefer": "grilling_tools",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "dark_matter_campaign",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 5.0,
+        "prefer": "grilling_tools",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "verified_systems_lang",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 4.0,
+        "prefer": "prospector",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "oncology_portfolio",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 4.5,
+        "prefer": "prospector",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "petabyte_lakehouse",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 5.0,
+        "prefer": "prospector",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "swarm_avionics",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 5.0,
+        "prefer": "grilling_tools",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      },
+      {
+        "id": "microreactor_core",
+        "prospector_pts": 5.0,
+        "grilling_tools_pts": 5.0,
+        "prefer": "grilling_tools",
+        "prospector_e2e": true,
+        "grilling_tools_e2e": true
+      }
+    ]
+  }
+}

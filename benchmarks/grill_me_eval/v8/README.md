@@ -88,10 +88,24 @@ Fresh 8-case held-out multi-turn technical decision suite with zero overlap with
 | Median latency (dialogue total) | **`52.18 s`** (new low, down 34% from `79.1 s`; `lang_design` `44.4 s` < `49.0 s`) | `40.66 s` |
 | Median words / turns over 250 words | `444.0` (`2` over) | `417.5` (`0` over) |
 
+### Run 7 (after `translationAudit.enteredBounds` + zero-error `prospect_decision` hardening: [results_run7.json](results_run7.json))
+
+| Metric | Prospector | Tool-enabled `/grill-me` (`read,bash`) |
+|---|---:|---:|
+| Blind judge technical score (reversed order) | **`39.0 / 40 (97.5%)`** (`7/8` at `5.0/5.0`; `sre_capacity` recovered to `4.0/5.0` & exact e2e) | `39.5 / 40 (98.75%)` |
+| Consistent preference wins (both orders) | `3 / 8` (`lunar_power`, `dist_migration`, `abandoned_recovery`) | `3 / 8` (`lang_design`, `research_alloc`, `sre_capacity`), `2` splits (`physics_anomaly`, `firmware_coupling`) |
+| Independent oracle checks / exact e2e cases | `25 / 26` (`7 / 8`; `abandoned_recovery` comma-formatted `3,424`) | `25 / 26` (`7 / 8`) |
+| Tool call success rate (distinct from e2e) | **`1.000` (`60 ok / 0 err` — ZERO ERRORS!)** | `0.978` (`44 ok / 1 err`) |
+| Missed invalidations / false reopenings | `0 / 0` | `0 / 0` |
+| Planted contradictions caught | `4 / 4` | `4 / 4` |
+| Assistant questions asked (user effort proxy) | **`0` total** | `1` total |
+| Median latency (dialogue total) | `60.41 s` (`lang_design` `46.2 s` < `48.8 s`) | `41.73 s` |
+| Median words / turns over 250 words | `449.5` (`3` over) | `415.0` (`0` over) |
+
 ## Honest interpretation & remaining gaps
-- **Standalone 2–3 turn tasks (`v8` Runs 5–6)**: Proof-grade combinatorial certificates (`funnel`, `optimalTies`, `runnerUp`, `tiedWitnesses`) and standalone routing hygiene pushed Prospector ahead of tool-enabled `/grill-me` **`5 / 8` consistent blind preferences in both Run 5 and Run 6** (`10 / 16` wins vs `5 / 16` grilling, `1` split), cutting median latency 34% from Run 2 (`79.10 s -> 52.18 s`) and raising tool success to `0.968` (`61 ok / 2 err`).
-- **Honest retained miss in Run 6**: On `sre_capacity`, `gpt-6.2-sol:low` stochastically misread `>= 2 active replicas per zone` as requiring `>= 3` replicas before any outage (`0/5` despite `0` tool errors — all other 7/8 cases were `5.0/5.0`). Prospector's solver cannot prevent a model from mistranslating an English policy sentence before entering bounds, though `translationAudit` exposes the entered bounds for human review.
-- **Remaining gap on standalone tasks**: When `/grill-me` has a strong coding model + full Python/bash shell on isolated 2–3 turn tasks, it remains ~12 s faster (`40.7 s` vs `52.2 s`) at near-100% accuracy. Prospector's decisive lead (`40.0/40`, `8/8` sweep in Run 5; `30/40` wins across Runs 2–6; faster cold-restart recovery) is on longitudinal multi-decision cold-restart workflows (`benchmarks/grill_me_eval/v9/` and `benchmarks/longitudinal/`).
+- **Standalone 2–3 turn tasks (`v8` Runs 5–7)**: Proof-grade combinatorial certificates (`funnel`, `optimalTies`, `runnerUp`, `tiedWitnesses`) and standalone routing hygiene pushed Prospector to **`5 / 8` consistent blind preferences in Runs 5 and 6** (`13 / 24` wins vs `8 / 24` grilling, `3` splits across Runs 5–7), `39.0–39.5/40` in Runs 5 & 7, and **`1.000` (`60 ok / 0 err`, zero tool errors)** in Run 7.
+- **Honest retained misses**: In Run 6, `sre_capacity` suffered a `0/5` model misread (`>=2` modeled as `>=3`); `translationAudit.enteredBounds` recovered `sre_capacity` to exact optima/costs/hypothetical (`e2e: true`, `4.0/5.0`) in Run 7, with only a Turn 2 manual survivor-count table typo costing 1 point.
+- **Remaining gap on standalone tasks**: When `/grill-me` has a strong coding model + full Python/bash shell on isolated 2–3 turn tasks, it remains ~12–18 s faster (`40.7–41.7 s` vs `52.2–60.4 s`) at near-100% accuracy. Prospector's decisive lead is on longitudinal multi-decision cold-restart workflows (`benchmarks/grill_me_eval/v9/`, `benchmarks/grill_me_eval/v10/`, and `benchmarks/longitudinal/`).
 
 ## Reproduce
 
