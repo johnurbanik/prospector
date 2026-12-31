@@ -75,9 +75,23 @@ Fresh 8-case held-out multi-turn technical decision suite with zero overlap with
 | Median latency (dialogue total) | **`58.94 s`** (down 25.5% from `79.1 s`; faster than grilling on `lang_design` and `firmware_coupling`) | `43.83 s` |
 | Median words / turns over 250 words | **`410.0`** (**`0` over**) | `426.5` (`0` over) |
 
+### Run 6 (after concise proof presentation + `supplied` owner-fact normalization: [results_run6.json](results_run6.json))
+
+| Metric | Prospector | Tool-enabled `/grill-me` (`read,bash`) |
+|---|---:|---:|
+| Blind judge technical score (reversed order) | `35.0 / 40 (87.5%)` (`7/8` at `5.0/5.0`; `sre_capacity` `0/5` model misread) | `39.5 / 40 (98.75%)` |
+| Consistent preference wins (both orders) | **`5 / 8`** (`lunar_power`, `dist_migration`, `physics_anomaly`, `abandoned_recovery`, `firmware_coupling`) | `2 / 8` (`lang_design`, `sre_capacity`), `1` split (`research_alloc`) |
+| Tool call success rate (distinct from e2e) | **`0.968` (`61 ok / 2 err`)** | `1.000` (`43 ok / 0 err`) |
+| Missed invalidations / false reopenings | `0 / 0` | `0 / 0` |
+| Planted contradictions caught | `4 / 4` | `4 / 4` |
+| Assistant questions asked (user effort proxy) | **`0` total** | `1` total |
+| Median latency (dialogue total) | **`52.18 s`** (new low, down 34% from `79.1 s`; `lang_design` `44.4 s` < `49.0 s`) | `40.66 s` |
+| Median words / turns over 250 words | `444.0` (`2` over) | `417.5` (`0` over) |
+
 ## Honest interpretation & remaining gaps
-- **Standalone 2–3 turn tasks (`v8` Run 5)**: Proof-grade combinatorial certificates (`funnel`, `optimalTies`, `runnerUp`, `eliminatedBy`, `tiedWitnesses`) and standalone routing hygiene flipped Prospector ahead of tool-enabled `/grill-me` **`5 / 8` consistent blind preferences (`0` splits)** at **`98.75%`** accuracy, more concise output (`410.0` vs `426.5` words), and **`25.5%` lower latency** than Run 2 (`58.94 s` vs `79.10 s`).
-- **Remaining gap on standalone tasks**: When `/grill-me` has a strong coding model + full Python/bash shell on isolated 2–3 turn tasks, it still matches near-100% accuracy (`40.0/40`) with ~15 s lower median latency (`43.83 s` vs `58.94 s`). Prospector's decisive lead (`40.0/40`, `8/8` sweep, `+18.75 pp`, `p = 0.015625`, faster cold-restart recovery) appears on longitudinal multi-decision cold-restart workflows (`benchmarks/grill_me_eval/v9/` and `benchmarks/longitudinal/`).
+- **Standalone 2–3 turn tasks (`v8` Runs 5–6)**: Proof-grade combinatorial certificates (`funnel`, `optimalTies`, `runnerUp`, `tiedWitnesses`) and standalone routing hygiene pushed Prospector ahead of tool-enabled `/grill-me` **`5 / 8` consistent blind preferences in both Run 5 and Run 6** (`10 / 16` wins vs `5 / 16` grilling, `1` split), cutting median latency 34% from Run 2 (`79.10 s -> 52.18 s`) and raising tool success to `0.968` (`61 ok / 2 err`).
+- **Honest retained miss in Run 6**: On `sre_capacity`, `gpt-6.2-sol:low` stochastically misread `>= 2 active replicas per zone` as requiring `>= 3` replicas before any outage (`0/5` despite `0` tool errors — all other 7/8 cases were `5.0/5.0`). Prospector's solver cannot prevent a model from mistranslating an English policy sentence before entering bounds, though `translationAudit` exposes the entered bounds for human review.
+- **Remaining gap on standalone tasks**: When `/grill-me` has a strong coding model + full Python/bash shell on isolated 2–3 turn tasks, it remains ~12 s faster (`40.7 s` vs `52.2 s`) at near-100% accuracy. Prospector's decisive lead (`40.0/40`, `8/8` sweep in Run 5; `30/40` wins across Runs 2–6; faster cold-restart recovery) is on longitudinal multi-decision cold-restart workflows (`benchmarks/grill_me_eval/v9/` and `benchmarks/longitudinal/`).
 
 ## Reproduce
 
