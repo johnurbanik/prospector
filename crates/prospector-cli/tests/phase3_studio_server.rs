@@ -558,6 +558,11 @@ fn scoped_guest_projections_strip_private_data() {
         Some(projection.as_bytes()),
     );
     assert_eq!(status, 403, "grill-us agent-bundle export must be blocked: {body}");
+    for query in ["format=subagents", "format=subagent-briefs"] {
+        let path = format!("/api/compile?{query}");
+        let (status, _, body) = http(grill.port, "POST", &path, &[("X-Prospector-Token", &token)], Some(projection.as_bytes()));
+        assert_eq!(status, 403, "grill-us {query} export must be blocked: {body}");
+    }
 
     let (status, _, body) = http(
         grill.port,

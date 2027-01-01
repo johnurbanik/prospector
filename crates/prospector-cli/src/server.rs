@@ -3061,7 +3061,7 @@ fn post_session_finalize(req: &Request, shared: &Shared) -> (u16, &'static str, 
     let mut markdown = deterministic;
     let mut polished = false;
     let mut polish_error: Option<String> = None;
-    if polish && compiled_format != OutputFormat::AgentBundle {
+    if polish && !compiled_format.is_agent_handoff() {
         match make_host_provider(&body, shared, Some(&snapshot), false) {
             Ok(mut provider) => {
                 if provider.kind_name() == "mock" {
@@ -3077,7 +3077,7 @@ fn post_session_finalize(req: &Request, shared: &Shared) -> (u16, &'static str, 
         }
     }
     if let Some(note) = &save_note
-        && compiled_format != OutputFormat::AgentBundle
+        && !compiled_format.is_agent_handoff()
         && !markdown.contains(note.as_str())
     {
         markdown.push_str(&format!("\n\n## Host note (saved verbatim)\n\n{note}\n"));
@@ -3814,7 +3814,7 @@ fn post_compile(req: &Request, shared: &Shared) -> (u16, &'static str, Vec<u8>) 
         Ok(f) => f,
         Err(e) => return error_json(400, &e),
     };
-    if shared.mode == ShareMode::GrillUs && format == OutputFormat::AgentBundle {
+    if shared.mode == ShareMode::GrillUs && format.is_agent_handoff() {
         return error_json(
             403,
             "grill-us guests may preview human formats but cannot export the agent bundle",

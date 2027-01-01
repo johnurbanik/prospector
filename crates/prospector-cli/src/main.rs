@@ -294,13 +294,13 @@ fn print_usage() {
            prospector decision <action> --json -      Shared chat, evidence and revision API\n\
            prospector skill [install HOST PROJECT]     Print or install the chat skill\n\
            prospector domains [dir]                   List starter domain packs\n\
-           prospector demo [--target human|agent]     Compile built-in hardware demo graph\n\
+           prospector demo [--target human|agent|subagents]     Compile built-in hardware demo graph\n\
            prospector demo --check [--json]           Run all solver kernels on the built-in demo\n\
-           prospector compile <file.json> [--target human|agent] [--format <...>]\n\
+           prospector compile <file.json> [--target human|agent|subagents] [--format <...>]\n\
            prospector check <file.json> [--json]      Unified feasibility / conflict / DSM / STNU check\n\
            prospector session init --domain <id> --goal <text> --provider <pi|claude|codex|mock|openai-compat> [--model <m>] [--base-url <url>] [--api-key <k>] [--bundle <n>] [--tool-calling] [--thinking <off|minimal|low|medium|high|xhigh|max>] --out <state.json>\n\
            prospector session step --state <state.json> --answer <text|--answer -  (stdin, avoids shell $ expansion)> --provider <...> [--model <m>] [--base-url <url>] [--bundle <n>] [--tool-calling] [--thinking <level>] [--final-turn|--no-questions]\n\
-           prospector session finalize --state <state.json> --target <human|agent|both> [--format <auto|recipe|shortlist|gdd|slides|spec|decision|decision-note|outline|checklist|agent-bundle|custom:...>] [--polish --provider <...>] [--brain-dir <path> --brain-scope <scope>] (on session init)\n\
+           prospector session finalize --state <state.json> --target <human|agent|subagents|both> [--format <auto|recipe|shortlist|gdd|slides|spec|decision|decision-note|outline|checklist|agent-bundle|subagent-briefs|custom:...>] [--polish --provider <...>] [--brain-dir <path> --brain-scope <scope>] (on session init)\n\
            prospector brain list [--dir <path>] [--scope <scope>] [--json]\n\
            prospector brain resolve --scope <scope> [--dir <path>] [--json]\n\
            prospector brain add --scope <scope> --kind <soft_prior|hard_veto|capability|default_border|calibration_prior|interaction_style> --text <text> [--dir <path>]\n\
@@ -1416,7 +1416,7 @@ fn session_finalize(args: &[String]) -> ExitCode {
     // compilers::detect_output_format (recipe/gdd/slides/spec/decision).
     if let Some(format_raw) = flag_value(args, "--format") {
         let (format, compiled) = match compile_session_format(&state, &format_raw) { Ok(v) => v, Err(e) => return fail(e) };
-        if format == OutputFormat::AgentBundle {
+        if format.is_agent_handoff() {
             println!("{compiled}");
         } else {
             print!("{}", maybe_polish(args, &state, compiled));
@@ -1429,6 +1429,7 @@ fn session_finalize(args: &[String]) -> ExitCode {
             Ok(s) => { println!("{s}"); ExitCode::SUCCESS }
             Err(e) => fail(e),
         },
+        "subagents" => { print!("{}", render_output_format(graph, &OutputFormat::SubagentBriefs)); ExitCode::SUCCESS }
         "both" => {
             let payload = serde_json::json!({"human_report": maybe_polish(args, &state, compile_human_report(graph)), "agent_bundle": compile_agent_bundle(graph)});
             match serde_json::to_string_pretty(&payload) {
@@ -1436,7 +1437,7 @@ fn session_finalize(args: &[String]) -> ExitCode {
                 Err(e) => fail(e),
             }
         }
-        other => fail(format!("unknown target '{other}' (expected human|agent|both)")),
+        other => fail(format!("unknown target '{other}' (expected human|agent|subagents|both)")),
     }
 }
 
@@ -1490,8 +1491,12 @@ fn emit_compiled(graph: &ProspectGraph, target: &str, format_raw: Option<String>
                 }
             }
         }
+        "subagents" => {
+            print!("{}", render_output_format(graph, &OutputFormat::SubagentBriefs));
+            ExitCode::SUCCESS
+        }
         other => {
-            eprintln!("error: unknown target '{other}' (expected 'human' or 'agent')");
+            eprintln!("error: unknown target '{other}' (expected 'human', 'agent' or 'subagents')");
             ExitCode::FAILURE
         }
     }

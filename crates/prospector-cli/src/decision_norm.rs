@@ -60,6 +60,7 @@ const WRITE_ACTIONS: &[&str] = &[
     "settings",
     "bulk",
     "create",
+    "ingest_results",
 ];
 
 const EXISTING_WORKSPACE_ACTIONS: &[&str] = &[
@@ -400,6 +401,14 @@ fn normalize_single_body(action: &str, obj: &mut Map<String, Value>) -> String {
         for (k, v) in payload {
             obj.entry(k).or_insert(v);
         }
+    }
+    // Worker findings are untrusted. Inferring a quote, source or kind here
+    // would certify an unsupported claim, and stripping a field would hide an
+    // attempt to exceed the worker's authority. Pass them on untouched.
+    if action == "ingest_results" {
+        obj.remove("interactive");
+        obj.remove("normalize");
+        return action.to_string();
     }
     for extra in ["reason", "note", "comment", "rationale", "interactive", "normalize"] {
         obj.remove(extra);

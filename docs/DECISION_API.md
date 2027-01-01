@@ -98,7 +98,41 @@ For temporary work pass `temporary: true` on creation, then round-trip `inline` 
 | `policy` | `policy` with both `enabled` and `require_approval` booleans | Set experiment switches. Cannot authorize a root or enable a configured container runner. |
 | `experiment` | `experiment` containing purpose, outcomes, expected cost, linked fact IDs and input | Submit a proposal. May execute immediately under the current policy. |
 | `approve`, `cancel`, `import_result` | `job_id` and, for result import, `observation` | Approve the reviewed input, cancel a job or attach an external observation for review. |
-| `compile` | `target` of `short`, `explanation`, `agent` or `portable` | Return a `document` from the current record. |
+| `ingest_results` | `decision_id`, `worker_id` or `spike_id`, and `findings` or the `facts` shorthand | Record what a subagent found. See [subagent handoff](#subagent-handoff). |
+| `compile` | `target` of `short`, `explanation`, `agent`, `subagents` or `portable` | Return a `document` from the current record. |
+
+## Subagent handoff
+
+Compile with `target: "subagents"` to split the focused decision and its prerequisites into bounded work. The document's `briefs` array has one entry per decision, per unresolved or unsupported check and per open spike. Each entry carries its local facts, scope, `replay` requests, the authorship guardrail and a filled-in `ingest_results` template. Delete template entries the worker did not establish.
+
+```json
+{
+  "action": "ingest_results",
+  "workspace_id": "0123456789abcdef0123456789abcdef",
+  "decision_id": "cache",
+  "operation_id": "ingest-r3-scout-1",
+  "revision": 3,
+  "worker_id": "scout-1",
+  "spike_id": "spike-latency",
+  "findings": [{
+    "fact": {"id": "p99", "text": "Measured p99", "quote": "p99 = 7 ms", "source": "bench.log", "value": 7, "unit": "ms", "quality": "exact"},
+    "script_digest": "sha256:9f2c",
+    "verification_note": "Three runs on the target host."
+  }]
+}
+```
+
+A worker reports evidence and has no owner authority.
+
+- A finding with a verbatim `quote` and a `source` is saved as `observed`. Prospector does not open the source or rerun the script. The digest and note are stored as reported in `provenance`.
+- A finding without either one is saved as an `assumption` of `unknown` quality. So is a finding the worker labels `assumption`, `derived` or `unresolved`.
+- An unsupported finding cannot replace or supersede quoted evidence. Use a new fact ID with `conflicts_with`.
+- A finding cannot restore withdrawn evidence or overwrite a fact the named decision does not use.
+- Any other field fails with `code: "forbidden"` and saves nothing. This covers commitments, priorities, policy, settings, patches and approvals. The action is not available inside `batch`.
+
+The response adds `ingested`, `updated_checks`, dated `conflicts` and `impact`. Each save advances the revision, so submit parallel workers one at a time and reconcile a stale response before retrying. The MCP client fills in an omitted revision. Send the brief's revision to detect an intervening change.
+
+`prospector compile --format subagent-briefs` renders Markdown briefs for the modules and spikes of a graph file. Supply the live decision ID and revision before returning those callbacks.
 
 ## Modeling
 

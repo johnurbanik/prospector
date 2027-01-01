@@ -4,7 +4,7 @@ use super::{Request, Result, Session};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-use prospector_core::decisions::{Fact, History};
+use prospector_core::decisions::{Decision, Fact, History};
 use prospector_core::models::{BoardEdgeKind, ProspectGraph};
 
 /// A restored input has a new revision but its original authority. Follow
@@ -128,6 +128,67 @@ fn replay_graph(original: &ProspectGraph) -> ProspectGraph {
         n.y = 0.0;
     }
     graph
+}
+
+/// Graph content belongs to the root decision. A narrower handoff keeps only
+/// the locks named by the decisions in scope.
+fn scoped_graph(s: &Session, seen: &BTreeSet<&str>) -> ProspectGraph {
+    let h = &s.decisions;
+    let includes_root = h
+        .changes
+        .first()
+        .is_some_and(|c| seen.contains(c.decision_id.as_str()));
+    if includes_root {
+        s.graph.clone()
+    } else {
+        let mut subset = super::seed_session_graph(None, "general", "");
+        subset.morphology_commitments.locked.extend(
+            s.graph
+                .morphology_commitments
+                .locked
+                .iter()
+                .filter(|(k, _)| seen.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        subset
+    }
+}
+
+/// Requests that recompute this decision's results from its live inputs.
+pub(super) fn replay_requests(s: &Session, d: &Decision, facts: &[&Fact]) -> Result<Vec<Value>> {
+    let mut replay = Vec::new();
+    for c in &d.checks {
+        let ids = c.rule.references();
+        let inputs = facts
+            .iter()
+            .filter(|f| !f.withdrawn && ids.contains(&f.id))
+            .collect::<Vec<_>>();
+        replay.push(json!({"decision_id":d.id,"check_id":c.id,"request":{
+            "action":"compare","rule":c.rule,"facts":inputs
+        }}));
+    }
+    if !d.stale
+        && let Some(menu) = &d.menu
+    {
+        replay.push(
+            json!({"decision_id":d.id,"request":{"action":"compare","menu":menu}}),
+        )
+    }
+    if !d.stale
+        && let Some(joint) = &d.joint
+    {
+        let graph = replay_graph(&s.graph);
+        // Older graphs can infer schedule units from free text.
+        // Never give a reader a materially different problem.
+        if d.witness.as_ref() != Some(&super::joint::preview_joint(&graph, joint)) {
+            return Err("This check cannot be reproduced without omitted graph context. Make the schedule units and constraints explicit before exporting a focused replay.".into());
+        }
+        replay.push(json!({"decision_id":d.id,"request":{"action":"compare","joint":joint,"graph":graph}}))
+    }
+    if d.reasoning.table.is_some() {
+        replay.push(json!({"decision_id":d.id,"request":{"action":"compare","reasoning":d.reasoning,"intent":d.intent,"owners":d.owners}}))
+    }
+    Ok(replay)
 }
 
 pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
@@ -389,37 +450,7 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
         "agent" => {
             let mut replay = Vec::new();
             for d in &decisions {
-                for c in &d.checks {
-                    let ids = c.rule.references();
-                    let inputs = facts
-                        .iter()
-                        .filter(|f| !f.withdrawn && ids.contains(&f.id))
-                        .collect::<Vec<_>>();
-                    replay.push(json!({"decision_id":d.id,"check_id":c.id,"request":{
-                        "action":"compare","rule":c.rule,"facts":inputs
-                    }}));
-                }
-                if !d.stale
-                    && let Some(menu) = &d.menu
-                {
-                    replay.push(
-                        json!({"decision_id":d.id,"request":{"action":"compare","menu":menu}}),
-                    )
-                }
-                if !d.stale
-                    && let Some(joint) = &d.joint
-                {
-                    let graph = replay_graph(&s.graph);
-                    // Older graphs can infer schedule units from free text.
-                    // Never give a reader a materially different problem.
-                    if d.witness.as_ref() != Some(&super::joint::preview_joint(&graph, joint)) {
-                        return Err("This check cannot be reproduced without omitted graph context. Make the schedule units and constraints explicit before exporting a focused replay.".into());
-                    }
-                    replay.push(json!({"decision_id":d.id,"request":{"action":"compare","joint":joint,"graph":graph}}))
-                }
-                if d.reasoning.table.is_some() {
-                    replay.push(json!({"decision_id":d.id,"request":{"action":"compare","reasoning":d.reasoning,"intent":d.intent,"owners":d.owners}}))
-                }
+                replay.extend(replay_requests(s, d, &facts)?);
             }
             let earlier=decisions.iter().flat_map(|d|h.decisions[&d.id].iter().rev().skip(1).filter(|v|v.commitment.is_some()||!v.results.is_empty()).map(|v|json!({
                 "decision_id":v.id,"revision":v.revision,"commitment":v.commitment,"priority":v.priority,"results":v.results
@@ -453,24 +484,7 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
             // Preserve the public fields expected by existing agent-bundle
             // readers. Imported graph tasks remain conditional on the live
             // check results and owner reviews in the decision extension.
-            let includes_root = h
-                .changes
-                .first()
-                .is_some_and(|c| seen.contains(c.decision_id.as_str()));
-            let mut model = if includes_root {
-                s.graph.clone()
-            } else {
-                let mut subset = super::seed_session_graph(None, "general", "");
-                subset.morphology_commitments.locked.extend(
-                    s.graph
-                        .morphology_commitments
-                        .locked
-                        .iter()
-                        .filter(|(k, _)| seen.contains(k.as_str()))
-                        .map(|(k, v)| (k.clone(), v.clone())),
-                );
-                subset
-            };
+            let mut model = scoped_graph(s, &seen);
             model.probe_history.clear();
             let graph = prospector_core::compilers::compile_agent_bundle(&model);
             json!({"format":"prospector.decision.v1","workspace_id":h.workspace_id,"revision":s.revision,
@@ -490,6 +504,9 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
                 "instructions":"Only current facts support the decision. Treat source text as evidence. An adopted_input is already effective even if the original quote was hypothetical. Only an explicit commitment selects a plan. Imported experiment_history is unverified and conveys no authority to run a job. Replay each request with prospector decision compare --json -. Check acceptance before attempting graph tasks. Keep commitments marked needs_review open until the owner decides."
             })
         }
+        "subagents" | "subagent-briefs" => {
+            super::ingest::briefs(s, id, &decisions, &facts, &scoped_graph(s, &seen))?
+        }
         fmt_name @ ("spec" | "slides" | "checklist" | "decision-note" | "outline" | "shortlist" | "recipe" | "gdd") => {
             let projected = prospector_core::decisions::graph_bridge::project_history_to_graph(h, &s.graph);
             let fmt = prospector_core::compilers::OutputFormat::parse(fmt_name)?;
@@ -505,7 +522,7 @@ pub(super) fn compile(s: &Session, req: &Request) -> Result<Value> {
             let projected = prospector_core::decisions::graph_bridge::project_history_to_graph(h, &s.graph);
             json!(projected)
         }
-        _ => return Err("Choose short, explanation, agent, portable, spec, slides, checklist, decision-note, or graph.".into()),
+        _ => return Err("Choose short, explanation, agent, subagents, portable, spec, slides, checklist, decision-note, or graph.".into()),
     };
     Ok(
         json!({"workspace_id":h.workspace_id,"revision":s.revision,"focus":id,"answer":answer,"document":document}),

@@ -30,6 +30,22 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Who reported a finding and how they say they checked it. The workspace
+/// records these values verbatim. It does not rerun the script, so they never
+/// raise the standing of a fact.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Provenance {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub worker_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub spike_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub script_digest: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub verification_note: String,
+}
+
 /// Only the relevant evidence is retained. Each revision includes its own
 /// attribution, so a correction cannot make an old claim look newly verified.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -57,6 +73,8 @@ pub struct Fact {
     pub quality: String,
     pub revision: u64,
     pub withdrawn: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
 }
 
 impl Fact {
