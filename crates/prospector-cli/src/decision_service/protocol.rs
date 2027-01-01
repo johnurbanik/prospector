@@ -320,13 +320,13 @@ pub(super) fn turn(mut reply: Value) -> Value {
 pub(crate) fn tool() -> Value {
     let mut schema = json!({
         "name":"prospect_decision",
-        "description":"Start or revise a private decision. Give advice from this chat in patch. Save advice and its evidence together with decide using patch.facts and patch.checks or patch.menu. Returns workspace_id and revision. Include operation_id on every write. For edits add revision. Reuse the ID on retry. Model checks a complete cost or capacity brief using text only. Investigate ranks missing evidence and optionally searches named project files. Model, investigate and compare save nothing. Use verify to run a solver and record its result on a decision in one call, instead of copying solver output into facts. Use preview for hypotheticals. Only commit for the owner's explicit choice. A submitted experiment may run under prior local permissions.",
+        "description":"Start or revise a private decision. Give advice from this chat in patch. Save advice and its evidence together with decide using patch.facts and patch.checks or patch.menu. Returns workspace_id and revision. Include operation_id on every write. For edits add revision. Reuse the ID on retry. Model checks a complete cost or capacity brief using text only. Investigate ranks missing evidence and optionally searches named project files. Model, investigate and compare save nothing. Use verify to run a solver and record its result on a decision in one call, instead of copying solver output into facts. Use preview for hypotheticals. Only commit for the owner's explicit choice. Use compile with target subagents to brief workers, then ingest_results to record what they found. Workers can only report facts. A submitted experiment may run under prior local permissions.",
         "inputSchema":{
             "type":"object","required":["action"],"additionalProperties":false,
             "properties":{
                 "version":{"type":"integer","enum":[1]},
                 "response_format":{"type":"string","enum":["turn","full"],"description":"Use turn for concise decision updates. Omit on get for evidence, models or proposal review."},
-                "action":{"type":"string","enum":["batch","decide","verify","diagnose","model","investigate","audit","create","canvas","board","bulk","import","import_result","get","list","focus","compare","correct","withdraw","prioritize","commit","preview","adopt","discard","undo","compile","inspect","policy","experiment","approve","cancel"]},
+                "action":{"type":"string","enum":["batch","decide","verify","diagnose","model","investigate","audit","create","canvas","board","bulk","import","import_result","ingest_results","get","list","focus","compare","correct","withdraw","prioritize","commit","preview","adopt","discard","undo","compile","inspect","policy","experiment","approve","cancel"]},
                 "policy":{"type":"object","description":"Only on the owner's explicit request. Controls numerical experiments and never grants local file or container access.","additionalProperties":false,"required":["enabled","require_approval"],"properties":{"enabled":{"type":"boolean"},"require_approval":{"type":"boolean"}}},
                 "operation_id":{"type":"string","description":"Unique per logical write, such as a UUID."},
                 "revision":{"type":"integer","minimum":0},
@@ -342,7 +342,7 @@ pub(crate) fn tool() -> Value {
                 "legacy":{"type":"object","description":"Graph, legacy session or portable decision document to import as a new workspace."},
                 "notes":{"type":"array","items":{"type":"string"},"description":"Individual notes, only for bulk. A multiline brief is a single decision."},
                 "observation":{"type":"object","description":"External result to attach for review to an unavailable experiment."},
-                "target":{"type":"string","enum":["short","explanation","agent","portable","spec","slides","checklist","decision-note","outline","shortlist","recipe","gdd","graph"]},
+                "target":{"type":"string","description":"Only for compile. Use subagents for one bounded worker brief per decision, unresolved check and open spike, each with an ingest_results callback.","enum":["short","explanation","agent","subagents","portable","spec","slides","checklist","decision-note","outline","shortlist","recipe","gdd","graph"]},
                 "max_words":{"type":"integer","minimum":1},
                 "menu":{"type":"object","description":"banned is a list of incompatible pairs of option IDs."},"rule":{"type":"object"},"facts":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["supplied","observed","assumption","derived","unresolved"]},"quality":{"type":"string","description":"Use hard_bound for a hard limit or exact for an exact value."}}}},
                 "reasoning":{"type":"object"},"owners":{"type":"array","items":{"type":"object"}},
@@ -360,6 +360,9 @@ pub(crate) fn tool() -> Value {
     fields["input"] = json!({"description":"Only for verify. The same arguments the solver's own tool takes: prospect_options, prospect_models or prospect_schedule arguments, or the dsm, dynamics, outranking, tail_bounds or lines value from prospect_check.","anyOf":[{"type":"object"},{"type":"array","items":{"type":"object"}},{"type":"string"}]});
     fields["evidence_id"] = json!({"type":"string","description":"Only for verify. Names the saved record. Defaults to verify.<decision>.<solver>, which a later run revises."});
     fields["gates_advice"] = json!({"type":"boolean","description":"Only for verify. Set true when an advice claim will cite the record. A failed verdict always reopens the advice."});
+    fields["worker_id"] = json!({"type":"string","description":"Only for ingest_results. The worker that reported the findings."});
+    fields["spike_id"] = json!({"type":"string","description":"Only for ingest_results. The spike or check the findings answer."});
+    fields["findings"] = json!({"type":"array","minItems":1,"maxItems":64,"description":"Only for ingest_results, with an explicit workspace_id and decision_id. A finding with a verbatim quote and source is recorded as observed. Any other finding is recorded as an assumption of unknown quality. Commitments, priorities, policy, settings and approvals are refused. Top-level facts is accepted as shorthand.","items":{"type":"object","additionalProperties":false,"required":["fact"],"properties":{"fact":{"type":"object"},"script_digest":{"type":"string"},"verification_note":{"type":"string"}}}});
     schema["inputSchema"]["properties"]["commitment"] = json!({"type":"string","description":"Optional explicit owner commitment text (may be supplied inline on decide or inside batch steps)."});
     schema
 }

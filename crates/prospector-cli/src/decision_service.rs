@@ -7,6 +7,7 @@ pub(crate) mod cancel_turn;
 mod canvas;
 pub(crate) mod chat;
 mod handoff;
+mod ingest;
 mod investigate;
 mod lookup;
 mod portable;
@@ -130,12 +131,15 @@ struct Request {
     input: Option<Value>,
     evidence_id: Option<String>,
     gates_advice: bool,
+    worker_id: Option<String>,
+    spike_id: Option<String>,
+    findings: Vec<ingest::Finding>,
 }
 
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <decide|batch|verify|diagnose|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <decide|batch|verify|diagnose|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|ingest_results|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file.\n\nSubagent handoff\n  compile with \"target\":\"subagents\" returns bounded worker briefs with replay requests and callback templates.\n  ingest_results takes workspace_id, decision_id, revision, operation_id, worker_id or spike_id, and findings [{{fact, script_digest, verification_note}}].\n  Workers can report facts only. A finding without a quote and source is saved as an assumption."
         );
         return ExitCode::SUCCESS;
     }
@@ -821,6 +825,8 @@ fn validate_action(req: &Request) -> Result<()> {
             || req.gates_advice)
             && op != "verify")
         || (req.graph.is_some() && !matches!(op, "create" | "decide" | "compare"))
+        || ((req.worker_id.is_some() || req.spike_id.is_some() || !req.findings.is_empty())
+            && op != "ingest_results")
         || (req.target.is_some() && op != "compile")
         || (req.patch.is_some()
             && !matches!(
@@ -872,6 +878,9 @@ fn malformed_models_get_specific_repairs_without_coercion() {
 }
 
 fn execute(body: Value, turn_mode: bool) -> Result<Value> {
+    if body["action"] == "ingest_results" {
+        ingest::guard(&body)?;
+    }
     let mut req: Request = serde_json::from_value(body.clone()).map_err(|err| {
         // Give the caller a repair it can apply without dropping the checks.
         // Never guess provenance or silently reinterpret an exclusion.
@@ -930,7 +939,7 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
         || req.joint.is_some()
         || req.rule.is_some()
         || !req.owners.is_empty()
-        || !req.facts.is_empty()
+        || (!req.facts.is_empty() && req.action != "ingest_results")
     {
         return Err("Use compare for a one-off model. Put saved changes inside patch.".into());
     }
@@ -1065,6 +1074,9 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
         })
         .to_string();
     validate_id(&id)?;
+    if req.action == "ingest_results" {
+        return ingest::execute(&store, &mut req, &body, state, &id, temporary, turn_mode);
+    }
     if let Some(question) = turn::route(&mut req, &state, &id) {
         let mut reply = view(&state, Some(&id), temporary, false, limit)?;
         reply["answer"] = json!(question);

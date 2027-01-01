@@ -1042,6 +1042,7 @@ pub(crate) fn unstringify_json_fields(val: &mut Value) {
         "alternatives",
         "stakeholder_ranks",
         "atomic_facts",
+        "findings",
         "diff",
         "input",
         "options",
@@ -1341,7 +1342,7 @@ fn tool_definitions() -> Vec<Value> {
                 "required": ["graph"],
                 "properties": {
                     "graph": graph_schema,
-                    "format": {"type": "string", "description": "auto|spec|recipe|shortlist|gdd|itinerary|habit-protocol|slides|decision|decision-note|outline|checklist|agent-bundle|custom:<label> (default: spec via target=human)"},
+                    "format": {"type": "string", "description": "auto|spec|recipe|shortlist|gdd|itinerary|habit-protocol|slides|decision|decision-note|outline|checklist|agent-bundle|subagent-briefs|custom:<label> (default: spec via target=human)"},
                     "target": {"type": "string", "enum": ["human", "agent"], "description": "human (default) or agent for the modular execution bundle."},
                 },
                 "additionalProperties": true,
