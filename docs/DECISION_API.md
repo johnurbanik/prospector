@@ -89,6 +89,7 @@ For temporary work pass `temporary: true` on creation, then round-trip `inline` 
 | `focus` | `decision_id` | Change the workspace focus. |
 | `canvas`, `board` | For board, the full `board` object containing `nodes` and `edges`. | Retrieve a projection or save an edit. Retain all generated cards and identifiers. |
 | `compare` | Exactly one of `rule` with `facts`, `menu`, `joint` with a graph or workspace, `reasoning` with optional `owners`. | Return `result` without saving. |
+| `verify` | `solver` and `input`. Optional `evidence_id` and `gates_advice`. | Run a solver and save its result on an existing decision. |
 | `preview`, `adopt`, `discard` | A patch to preview, the returned preview to adopt, or no change to discard. | Evaluate a hypothetical. Only adoption saves. |
 | `correct`, `withdraw` | `patch.facts` or `patch.withdraw` with stable IDs | Replace or withdraw the effective evidence. |
 | `prioritize`, `commit` | `patch.priority` or `patch.commitment` | Record the owner's stated choice. |
@@ -99,6 +100,29 @@ For temporary work pass `temporary: true` on creation, then round-trip `inline` 
 | `experiment` | `experiment` containing purpose, outcomes, expected cost, linked fact IDs and input | Submit a proposal. May execute immediately under the current policy. |
 | `approve`, `cancel`, `import_result` | `job_id` and, for result import, `observation` | Approve the reviewed input, cancel a job or attach an external observation for review. |
 | `compile` | `target` of `short`, `explanation`, `agent` or `portable` | Return a `document` from the current record. |
+
+## Verify and record a solver result
+
+`verify` runs one solver and saves a compact record on the decision in the same call. There is no need to copy solver output into facts. It also works as a step inside `batch`.
+
+```json
+{"action":"verify","workspace_id":"0123456789abcdef0123456789abcdef","revision":3,"operation_id":"check-bay",
+ "decision_id":"main","solver":"options",
+ "input":{"columns":"mass<=10 cost=*","target":"cost","rows":["radio lora 3 9","radio wifi 5 4"]}}
+```
+
+| `solver` | `input` |
+| --- | --- |
+| `options`, `models`, `schedule` | The arguments of `prospect_options`, `prospect_models` or `prospect_schedule`. |
+| `dsm`, `dynamics`, `outranking`, `tail_bounds`, `lines` | The value of that field in `prospect_check`. |
+
+The reply is the usual decision view with the new `revision`, a `verification` summary and the complete `solver_result`. In a batch, each verify step carries both fields.
+
+- **Verdict.** `passed` means the solver found a supported answer. `failed` means it found none or a limit is broken. `conditional` means the result depends on an owner choice, a tear or missing evidence.
+- **Record.** The saved fact has kind `derived`, so it never certifies a numeric input. Its quote holds the verdict, finding, certificate and SHA-256 digests of the input and output. Inputs up to 2 KB are included for replay.
+- **Effect on advice.** A failed verdict reopens the advice. So does a changed finding on a committed decision. Any other result leaves the advice alone. `verify` never commits a choice, replaces a commitment or approves an experiment.
+- **Repeat runs.** The default ID is `verify.<decision>.<solver>`, and a later run revises that record. Set `evidence_id` to keep several results from one solver. A batch rejects two results with the same ID.
+- **Citing it.** Set `gates_advice: true` if an advice claim will refer to the record.
 
 ## Modeling
 

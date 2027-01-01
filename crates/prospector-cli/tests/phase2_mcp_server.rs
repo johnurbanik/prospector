@@ -562,3 +562,489 @@ fn focused_mcp_read_hides_other_inputs_and_undo_descriptions_on_both_channels() 
     client.shutdown();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+struct TempRoot(std::path::PathBuf);
+
+impl TempRoot {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "prospector-{name}-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl McpClient {
+    /// A tool call that must succeed, with matching text and structure.
+    fn ok(&mut self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let resp = self.tool_call(7, name, arguments);
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let text: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(text, resp["result"]["structuredContent"]);
+        text
+    }
+
+    fn rejected(&mut self, name: &str, arguments: serde_json::Value) -> String {
+        let resp = self.tool_call(7, name, arguments);
+        assert!(
+            resp["error"].is_object() || resp["result"]["isError"] == true,
+            "{resp}"
+        );
+        resp.to_string()
+    }
+}
+
+const DECISION: &str = "prospect_decision";
+
+fn bay(cap: u64) -> serde_json::Value {
+    serde_json::json!({
+        "columns": format!("mass<={cap} cost=*"), "target": "cost",
+        "rows": ["radio lora 3 9", "radio wifi 5 4"],
+    })
+}
+
+/// Every solver with an input and the verdict it must reach.
+fn solver_cases() -> Vec<(&'static str, serde_json::Value, &'static str)> {
+    use serde_json::json;
+    let link = |id: &str, a: &str, b: &str, lower: f64, upper: f64, kind: &str| {
+        json!({"id":id,"source_event":a,"target_event":b,"lower":lower,"upper":upper,"kind":kind})
+    };
+    let fits = json!([link("build", "start", "done", 2.0, 4.0, "contingent"),
+                      link("due", "start", "done", 0.0, 5.0, "requirement")]);
+    let late = json!([link("build", "start", "done", 2.0, 9.0, "contingent"),
+                      link("due", "start", "done", 0.0, 5.0, "requirement")]);
+    vec![
+        ("options", bay(10), "passed"),
+        ("options", bay(1), "failed"),
+        (
+            "models",
+            json!({"observations":[{"id":"o1","observable":"temp","lower":20,"upper":22}],
+                "models":[{"id":"cold","predictions":{"temp":[0,5]}},{"id":"warm","predictions":{"temp":[19,23]}}]}),
+            "passed",
+        ),
+        ("schedule", json!({"links": fits}), "passed"),
+        ("schedule", late.clone(), "failed"),
+        (
+            "schedule",
+            json!({"candidates":[{"id":"a","links":fits},{"id":"b","links":late}]}),
+            "passed",
+        ),
+        (
+            "dsm",
+            json!({"nodes":["a","b"],"edges":[{"from":"a","to":"b","weight":1},{"from":"b","to":"a","weight":2}]}),
+            "conditional",
+        ),
+        (
+            "dsm",
+            json!({"nodes":["a","b"],"edges":[{"from":"a","to":"b","weight":1}]}),
+            "passed",
+        ),
+        (
+            "dynamics",
+            json!({"resources":[{"id":"energy","initial":1,"min":0}],
+                "actions":[{"id":"work","delta":{"energy":-1}}],"horizon":3}),
+            "failed",
+        ),
+        (
+            "outranking",
+            json!({"criteria":[{"id":"fit","ordinal_rank":1,"higher_is_better":true,"indifference_q":0.1,"preference_p":1}],
+                "alternatives":{"x":{"fit":9},"y":{"fit":2}}}),
+            "passed",
+        ),
+        (
+            "tail_bounds",
+            json!({"stages":[{"id":"a","p99":40,"max":50},{"id":"b","p99":40,"max":50}],"sla_limit":120}),
+            "passed",
+        ),
+        (
+            "tail_bounds",
+            json!({"stages":[{"id":"a","p99":40},{"id":"b","p99":40}],"sla_limit":30}),
+            "failed",
+        ),
+        ("lines", json!("margin: 90 * 2 >= 100"), "passed"),
+        ("lines", json!({"lines":"margin: 90 * 2 >= 200"}), "failed"),
+    ]
+}
+
+/// The output of the solver's own tool, called directly.
+fn direct(c: &mut McpClient, solver: &str, input: &serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    match solver {
+        "options" => c.ok("prospect_options", input.clone()),
+        "models" => c.ok("prospect_models", input.clone()),
+        "schedule" if input.is_array() => c.ok("prospect_schedule", json!({"links": input})),
+        "schedule" => c.ok("prospect_schedule", input.clone()),
+        "lines" if input.is_object() => c.ok("prospect_check", input.clone()),
+        key => {
+            let mut args = json!({});
+            args[key] = input.clone();
+            c.ok("prospect_check", args)
+        }
+    }
+}
+
+fn saved_fact(c: &mut McpClient, ws: &serde_json::Value, id: &str) -> serde_json::Value {
+    let got = c.ok(
+        DECISION,
+        serde_json::json!({"action":"get","workspace_id":ws}),
+    );
+    got["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == id)
+        .unwrap_or_else(|| panic!("no fact {id} in {got}"))
+        .clone()
+}
+
+#[test]
+fn verify_persists_every_solver_result_exactly_as_its_tool_reports_it() {
+    use serde_json::{Value, json};
+    let root = TempRoot::new("verify-all");
+    let mut c = McpClient::in_workspace(Some(&root.0));
+    let start = c.ok(
+        DECISION,
+        json!({"action":"decide","operation_id":"start","patch":{"objective":"Pick a design"}}),
+    );
+    let ws = &start["workspace_id"];
+    let mut revision = 1;
+    for (i, (solver, input, verdict)) in solver_cases().into_iter().enumerate() {
+        let evidence = format!("run-{i}");
+        let out = c.ok(
+            DECISION,
+            json!({"action":"verify","workspace_id":ws,"revision":revision,"operation_id":evidence,
+                "solver":solver,"input":input,"evidence_id":evidence}),
+        );
+        revision += 1;
+        assert_eq!(out["revision"], revision, "{out}");
+        let v = &out["verification"];
+        assert_eq!(v["verdict"], verdict, "{solver} {input}: {v}");
+        assert_eq!(v["fact_id"], evidence);
+        assert_eq!(out["solver_result"], direct(&mut c, solver, &input), "{solver}");
+        let fact = saved_fact(&mut c, ws, &evidence);
+        assert_eq!(fact["kind"], "derived");
+        assert_eq!(fact["source"], format!("prospector:verify/{solver}"));
+        assert!(fact.get("value").is_none());
+        let record: Value = serde_json::from_str(fact["quote"].as_str().unwrap()).unwrap();
+        assert_eq!(record["request"], input);
+        for key in ["verdict", "finding", "input_sha256", "output_sha256"] {
+            assert_eq!(record[key], v[key], "{key}");
+        }
+    }
+
+    // The record transfers: a portable export replays into a new workspace.
+    let doc = c.ok(
+        DECISION,
+        json!({"action":"compile","workspace_id":ws,"target":"portable"}),
+    );
+    let imported = c.ok(
+        DECISION,
+        json!({"action":"import","operation_id":"copy","legacy":doc["document"]}),
+    );
+    assert_eq!(imported["revision"], revision, "{imported}");
+    saved_fact(&mut c, &imported["workspace_id"], "run-0");
+    c.shutdown();
+}
+
+#[test]
+fn verify_respects_the_owner_and_only_reopens_on_contradiction() {
+    use serde_json::json;
+    let root = TempRoot::new("verify-owner");
+    let mut c = McpClient::in_workspace(Some(&root.0));
+    let start = c.ok(
+        DECISION,
+        json!({"action":"decide","operation_id":"start","intent":"challenge","patch":{
+            "objective":"Pick a radio","recommendation":"Use wifi",
+            "facts":[{"id":"cap","text":"Mass cap","quote":"10 g","source":"Brief"}]}}),
+    );
+    let ws = &start["workspace_id"];
+    c.ok(
+        DECISION,
+        json!({"action":"commit","workspace_id":ws,"intent":"challenge","patch":{"commitment":"Wifi"}}),
+    );
+    let run = |op: &str, revision: u64, cap: u64| {
+        json!({"action":"verify","workspace_id":ws,"revision":revision,"operation_id":op,
+            "solver":"options","input":bay(cap)})
+    };
+
+    // Support leaves the commitment, the advice and the intent alone.
+    let out = c.ok(DECISION, run("v1", 2, 10));
+    assert_eq!(out["verification"]["fact_id"], "verify.main.options");
+    assert_eq!(out["verification"]["finding"]["winner"], json!(["wifi"]));
+    for (key, want) in [
+        ("status", "committed"),
+        ("commitment", "Wifi"),
+        ("recommendation", "Use wifi"),
+        ("intent", "challenge"),
+    ] {
+        assert_eq!(out["decision"][key], want, "{out}");
+    }
+
+    // A retry saves nothing and still returns the solver output.
+    let again = c.ok(DECISION, run("v1", 2, 10));
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["revision"], 3);
+    assert_eq!(again["solver_result"], out["solver_result"]);
+    assert_eq!(again["verification"]["fact_id"], "verify.main.options");
+    let stale = c.rejected(DECISION, run("v2", 2, 10));
+    assert!(stale.contains("stale"), "{stale}");
+
+    // A different winner contradicts the commitment but never replaces it.
+    let out = c.ok(DECISION, run("v3", 3, 4));
+    assert_eq!(out["verification"]["verdict"], "passed");
+    assert_eq!(out["verification"]["finding_changed"], true);
+    assert_eq!(out["decision"]["status"], "needs_review", "{out}");
+    assert_eq!(out["decision"]["commitment"], "Wifi");
+
+    // New advice written after a failure survives a later pass.
+    c.ok(DECISION, run("v4", 4, 1));
+    c.ok(
+        DECISION,
+        json!({"action":"decide","workspace_id":ws,"decision_id":"b","patch":{"objective":"Second"}}),
+    );
+    let on_b = |cap: u64| json!({"action":"verify","workspace_id":ws,"decision_id":"b","options":bay(cap)});
+    assert_eq!(c.ok(DECISION, on_b(1))["decision"]["status"], "open");
+    c.ok(
+        DECISION,
+        json!({"action":"decide","workspace_id":ws,"decision_id":"b","patch":{"recommendation":"Raise the cap"}}),
+    );
+    let out = c.ok(DECISION, on_b(10));
+    assert_eq!(out["decision"]["recommendation"], "Raise the cap", "{out}");
+    assert_eq!(out["decision"]["stale"], false);
+
+    // Undo treats the record like any other evidence edit.
+    let undone = c.ok(DECISION, json!({"action":"undo","workspace_id":ws}));
+    assert!(undone["facts"].to_string().contains("failed"), "{undone}");
+
+    for (request, reason) in [
+        (json!({"solver":"astrology","input":{}}), "Unknown solver"),
+        (json!({"solver":"options"}), "needs solver and input"),
+        (json!({"dsm":{},"lines":"1 <= 2"}), "one solver at a time"),
+        (json!({"solver":"dsm","input":{"nodes":[]}}), "Invalid dsm input"),
+        (json!({"lines":"1 <= 2","evidence_id":"cap"}), "other evidence"),
+        (json!({"lines":"1 <= 2","decision_id":"nope"}), "Unknown decision"),
+        (json!({"lines":"1 <= 2","patch":{"commitment":"Lora"}}), "one decision action"),
+    ] {
+        let mut body = json!({"action":"verify","workspace_id":ws,"decision_id":"main"});
+        for (k, v) in request.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let error = c.rejected(DECISION, body);
+        assert!(error.contains(reason), "wanted {reason}: {error}");
+    }
+    let last = c.ok(DECISION, json!({"action":"get","workspace_id":ws}));
+    assert_eq!(last["revision"], undone["revision"]);
+    c.shutdown();
+}
+
+#[test]
+fn verify_runs_inside_an_atomic_batch_and_temporary_workspaces() {
+    use serde_json::json;
+    let root = TempRoot::new("verify-batch");
+    let mut c = McpClient::in_workspace(Some(&root.0));
+    let decide = json!({"action":"decide","decision_id":"radio","patch":{"objective":"Pick a radio"}});
+    let out = c.ok(
+        DECISION,
+        json!({"action":"batch","operation_id":"b1","operations":[
+            decide,
+            {"action":"verify","decision_id":"radio","solver":"options","input":bay(10)},
+            {"action":"verify","decision_id":"radio","lines":"margin: 3 * 3 <= 10"},
+            {"action":"audit"},
+        ]}),
+    );
+    assert_eq!(out["revision"], 3, "{out}");
+    let step = &out["steps"][1];
+    assert_eq!(step["action"], "verify");
+    assert_eq!(step["revision"], 2);
+    assert_eq!(step["solver_result"], direct(&mut c, "options", &bay(10)));
+    assert_eq!(out["steps"][2]["verification"]["verdict"], "passed");
+    let facts = out["audit"]["facts"].to_string();
+    for id in ["verify.radio.options", "verify.radio.lines"] {
+        assert!(facts.contains(id), "{facts}");
+    }
+
+    // One bad step discards the whole batch.
+    let ws = &out["workspace_id"];
+    for (last, reason) in [
+        (json!({"action":"verify","decision_id":"radio","solver":"dsm","input":{}}), "step 1"),
+        (json!({"action":"verify","decision_id":"radio","lines":"2 <= 3"}), "already recorded"),
+    ] {
+        let error = c.rejected(
+            DECISION,
+            json!({"action":"batch","workspace_id":ws,"operations":[
+                {"action":"verify","decision_id":"radio","lines":"1 <= 2"}, last]}),
+        );
+        assert!(error.contains(reason), "{error}");
+        let now = c.ok(DECISION, json!({"action":"get","workspace_id":ws}));
+        assert_eq!(now["revision"], 3);
+    }
+
+    let temp = c.ok(
+        DECISION,
+        json!({"action":"decide","temporary":true,"patch":{"objective":"Scratch"}}),
+    );
+    let out = c.ok(
+        DECISION,
+        json!({"action":"verify","operation_id":"t","revision":temp["revision"],"inline":temp["inline"],
+            "solver":"lines","input":"1 <= 2"}),
+    );
+    assert_eq!(out["verification"]["verdict"], "passed");
+    assert!(out["inline"].to_string().contains("verify.main.lines"));
+    c.shutdown();
+}
+
+#[test]
+fn resources_list_and_read_domains_and_workspace_audits() {
+    use serde_json::{Value, json};
+    let root = TempRoot::new("resources");
+    let mut c = McpClient::in_workspace(Some(&root.0));
+    let init = c.call(1, "initialize", json!({}));
+    let caps = &init["result"]["capabilities"];
+    assert_eq!(caps["resources"], json!({"subscribe":false,"listChanged":false}));
+    assert_eq!(caps["prompts"], json!({"listChanged":false}));
+    assert_eq!(caps["tools"], json!({"listChanged":false}));
+
+    let made = c.ok(
+        DECISION,
+        json!({"action":"decide","operation_id":"start","patch":{"objective":"Pick a radio"}}),
+    );
+    let id = made["workspace_id"].as_str().unwrap();
+    let audit_uri = format!("prospector://workspace/{id}/audit");
+    let listed = c.call(2, "resources/list", json!({}));
+    let uris: Vec<&str> = listed["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            assert!(r["name"].as_str().is_some_and(|n| !n.is_empty()), "{r}");
+            r["uri"].as_str().unwrap()
+        })
+        .collect();
+    for want in [
+        "prospector://domains",
+        "prospector://domains/hardware-design",
+        "prospector://workspaces",
+        &audit_uri,
+    ] {
+        assert!(uris.contains(&want), "{want} missing from {uris:?}");
+    }
+    // Everything listed can be read.
+    let mut read = |uri: &str| -> Value {
+        let resp = c.call(3, "resources/read", json!({"uri":uri}));
+        let item = &resp["result"]["contents"][0];
+        assert_eq!(item["uri"], uri, "{resp}");
+        assert_eq!(item["mimeType"], "application/json");
+        serde_json::from_str(item["text"].as_str().unwrap()).unwrap()
+    };
+    for uri in &uris {
+        read(uri);
+    }
+    assert_eq!(read("prospector://domains/research")["id"], "research");
+    assert!(read("prospector://domains")["count"].as_u64().unwrap() >= 4);
+    assert_eq!(read("prospector://workspaces")["workspaces"][0]["id"], id);
+    let audit = read(&audit_uri);
+    assert_eq!(
+        audit,
+        c.ok(DECISION, json!({"action":"audit","workspace_id":id}))
+    );
+    assert_eq!(audit["revision"], 1);
+
+    let templates = c.call(4, "resources/templates/list", json!({}));
+    assert_eq!(
+        templates["result"]["resourceTemplates"].as_array().unwrap().len(),
+        2
+    );
+    for uri in [
+        "prospector://domains/nope".to_string(),
+        format!("prospector://workspace/{}/audit", "0".repeat(32)),
+        "prospector://workspace/../../secret/audit".to_string(),
+    ] {
+        let resp = c.call(5, "resources/read", json!({"uri":uri}));
+        assert_eq!(resp["error"]["code"], -32002, "{resp}");
+    }
+    assert_eq!(c.call(6, "resources/read", json!({}))["error"]["code"], -32602);
+    // Notifications stay silent.
+    c.send_raw(r#"{"jsonrpc":"2.0","method":"resources/list"}"#);
+    assert_eq!(c.call(7, "ping", json!({}))["id"], 7);
+    c.shutdown();
+}
+
+#[test]
+fn prompts_list_and_get_decision_workflows() {
+    use serde_json::json;
+    let mut c = McpClient::spawn();
+    let listed = c.call(1, "prompts/list", json!({}));
+    let prompts = listed["result"]["prompts"].as_array().unwrap();
+    let names: Vec<_> = prompts.iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names, ["decide", "challenge", "investigate", "grill-us"]);
+    for p in prompts {
+        let mut arguments = json!({});
+        for a in p["arguments"].as_array().unwrap() {
+            if a["required"] == true {
+                arguments[a["name"].as_str().unwrap()] = json!("Ship on Friday?");
+            }
+        }
+        let got = c.call(2, "prompts/get", json!({"name":p["name"],"arguments":arguments}));
+        let message = &got["result"]["messages"][0];
+        assert_eq!(message["role"], "user", "{got}");
+        assert_eq!(message["content"]["type"], "text");
+        let text = message["content"]["text"].as_str().unwrap();
+        assert_eq!(
+            text.contains("Ship on Friday?"),
+            arguments != json!({}),
+            "{text}"
+        );
+    }
+    for bad in [json!({"name":"decide"}), json!({"name":"nope"}), json!({})] {
+        assert_eq!(c.call(3, "prompts/get", bad)["error"]["code"], -32602);
+    }
+    c.shutdown();
+}
+
+#[test]
+fn scout_reuses_its_index_until_a_file_changes() {
+    use serde_json::json;
+    let root = TempRoot::new("scout");
+    std::fs::write(root.0.join("power.md"), "Date: 2026-01-02\nBattery cap is 80 W").unwrap();
+    let mut c = McpClient::spawn();
+    let mut scout = |query: &str| {
+        c.ok("prospect_scout", json!({"query":query,"dir":root.0}))
+    };
+    let mut first = scout("battery cap");
+    assert_eq!(first["cache_hit"], false);
+    let mut second = scout("battery cap");
+    assert_eq!(second["cache_hit"], true);
+    for r in [&mut first, &mut second] {
+        r.as_object_mut().unwrap().remove("cache_hit");
+        assert_eq!(r["documents_indexed"], 1);
+        assert_eq!(r["hits"][0]["citation"], "power.md#L1-L2");
+    }
+    assert_eq!(first, second);
+    // The index is shared across queries.
+    let other = scout("zeppelin");
+    assert_eq!(other["cache_hit"], true);
+    assert_eq!(other["hits"], json!([]));
+
+    std::fs::write(root.0.join("power.md"), "Battery cap is derated to 64 W").unwrap();
+    let edited = scout("battery cap");
+    assert_eq!(edited["cache_hit"], false);
+    assert!(edited["hits"][0]["excerpt"].as_str().unwrap().contains("64 W"));
+    std::fs::write(root.0.join("new.md"), "Battery cap note").unwrap();
+    let added = scout("battery cap");
+    assert_eq!((&added["cache_hit"], &added["documents_indexed"]), (&json!(false), &json!(2)));
+    std::fs::remove_file(root.0.join("new.md")).unwrap();
+    let removed = scout("battery cap");
+    assert_eq!((&removed["cache_hit"], &removed["documents_indexed"]), (&json!(false), &json!(1)));
+    assert_eq!(scout("battery cap")["cache_hit"], true);
+    c.shutdown();
+}
