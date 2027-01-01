@@ -114,13 +114,16 @@ impl Decision {
         {
             return None;
         }
-        if self.active_condition.is_some() || !self.has_open_checks() {
+        let open_claim = self.open_advice_claim().is_some();
+        if (self.active_condition.is_some() && !open_claim) || !self.has_open_checks() {
             return Some(self.recommendation.clone());
         }
-        if self
-            .results
-            .iter()
-            .any(|r| r.evaluation.status == Verdict::Unsupported && self.advice_check(&r.id))
+        // An open claim already leads the answer with the missing support.
+        if !open_claim
+            && self
+                .results
+                .iter()
+                .any(|r| r.evaluation.status == Verdict::Unsupported && self.advice_check(&r.id))
         {
             return None;
         }
