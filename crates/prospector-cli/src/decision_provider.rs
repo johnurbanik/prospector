@@ -17,6 +17,7 @@ mod subscription;
 mod table;
 #[cfg(test)]
 mod tests;
+mod tools;
 
 const MAX_TEXT: usize = 32 * 1024;
 const MAX_PROMPT: usize = 192 * 1024;
@@ -119,6 +120,25 @@ fn instructions_for(input: &Value) -> String {
         ]
         .iter()
         .any(|word| text.contains(word));
+    let scout = input["project_search"] == true;
+    let solvable = quantitative
+        || scout
+        || [
+            "schedul",
+            "deadline",
+            "depend",
+            "cycle",
+            "sequence",
+            "rank",
+            "criteria",
+            "compare",
+            "trade-off",
+            "tradeoff",
+            "hypothes",
+            "rival",
+        ]
+        .iter()
+        .any(|word| text.contains(word));
     INSTRUCTIONS
         .replace("\r\n", "\n")
         .split("\n\n")
@@ -126,6 +146,8 @@ fn instructions_for(input: &Value) -> String {
             input["experiments_enabled"] == true
                 || !part.starts_with("Optional numerical experiment")
         })
+        .filter(|part| solvable || !part.starts_with("Optional solver calls"))
+        .filter(|part| scout || !part.starts_with("Optional project search"))
         .filter(|part| {
             quantitative
                 || ![
@@ -148,6 +170,11 @@ fn match_instructions_to_the_active_decision() {
     assert!(!simple.contains("Every feasibility calculation"));
     assert!(numeric.contains("Every feasibility calculation"));
     assert!(!numeric.contains("Optional numerical experiment"));
+    assert!(!simple.contains("Optional solver calls"));
+    assert!(numeric.contains("Optional solver calls"));
+    assert!(!numeric.contains("Optional project search"));
+    let scout = instructions_for(&json!({"text":"Choose a voice","project_search":true}));
+    assert!(scout.contains("Optional solver calls") && scout.contains("Optional project search"));
     assert!(
         instructions_for(&json!({"experiments_enabled":true}))
             .contains("Optional numerical experiment")
@@ -163,45 +190,77 @@ fn translate(
 ) -> Result<Proposal, String> {
     // Never forward the entire request, inline state, experiment settings,
     // retry receipts, history or host transcript to a subscription provider.
+    // The project root stays on the host. The provider only learns whether
+    // it can ask for a search.
+    let root = context["project_root"].as_str().filter(|r| !r.is_empty());
     let input = json!({
         "text":text, "intent":intent, "max_words":max_words,
         "decision":context.get("decision"), "facts":context.get("facts"),
         "temporary":context["temporary"] == true,
-        "experiments_enabled":context["experiments_enabled"] == true && !hypothetical(text)
+        "experiments_enabled":context["experiments_enabled"] == true && !hypothetical(text),
+        "project_search":root.is_some()
     });
     let instructions = instructions_for(&input);
-    let prompt = format!("{instructions}\nInput JSON\n{input}");
+    let original = format!("{instructions}\nInput JSON\n{input}");
     // Reserve space for the one possible, fixed-size repair instruction.
-    if prompt.len() > MAX_PROMPT - 512 {
+    if original.len() > MAX_PROMPT - 512 {
         return Err("The decision and evidence are too large for one provider request.".into());
     }
-    let raw = complete(prompt.clone())?;
+    // Solver rounds share the turn's deadline. Stop offering them halfway so
+    // there is time left for the answer itself.
+    let started = Instant::now();
+    let mut tools = tools::Session::new(root, (MAX_PROMPT - 1536).saturating_sub(original.len()));
+    let mut prompt = original.clone();
+    let mut asked_for_preview = false;
+    let raw = loop {
+        let raw = complete(prompt.clone())?;
+        let wire = (raw.len() <= MAX_REPLY)
+            .then(|| crate::decision_service::parse(raw.as_bytes()).ok())
+            .flatten()
+            .unwrap_or_default();
+        // A branch isolated in any round stays isolated.
+        asked_for_preview |= wire["preview"] == true;
+        match tools::request(&wire) {
+            Some(request) if tools.open() => {
+                tools.round(request);
+                if started.elapsed() > DEADLINE / 2 {
+                    tools.close();
+                }
+                prompt = format!("{original}{}", tools.transcript());
+            }
+            _ => break raw,
+        }
+    };
+    let isolate = |proposal: &mut Proposal| {
+        if asked_for_preview && proposal.patch.is_some() {
+            proposal.preview = true;
+            proposal.experiment = None;
+        }
+        label_scenario(proposal);
+    };
     let (problem, fallback) = match parse(&raw, text, &input) {
-        Ok(proposal) => match proposal
+        Ok(mut proposal) => match proposal
             .patch
             .as_ref()
             .and_then(|p| calculation_feedback(p, &input))
         {
             Some(problem) => (problem, Some(proposal)),
-            None => return Ok(proposal),
+            None => {
+                isolate(&mut proposal);
+                return Ok(proposal);
+            }
         },
         Err(problem) => (problem, None),
     };
     // One repair for a broken proposal or a check the calculator could not use.
     // Give the provider a fixed reason, never untrusted completion text.
     let repair = format!(
-        "Your last proposal was rejected. {problem} Produce a fresh answer from the original input.\n{prompt}"
+        "Your last proposal was rejected. {problem} Produce a fresh answer from the original input. Do not return tool_calls.\n{prompt}"
     );
-    let asked_for_preview =
-        crate::decision_service::parse(raw.as_bytes()).is_ok_and(|wire| wire["preview"] == true);
     let retry = complete(repair).and_then(|answer| {
         let mut proposal = parse(&answer, text, &input)
             .map_err(|reason| format!("Provider proposal rejected after one repair. {reason}"))?;
-        if asked_for_preview && proposal.patch.is_some() {
-            proposal.preview = true;
-            proposal.experiment = None;
-        }
-        label_scenario(&mut proposal);
+        isolate(&mut proposal);
         Ok(proposal)
     });
     // A valid proposal may carry an explicitly unsupported check. Keep that
@@ -330,6 +389,10 @@ fn parse(raw: &str, text: &str, context: &Value) -> Result<Proposal, &'static st
     // Detect duplicate keys before any normalization, including keys in
     // dynamic cost and outcome maps. Never echo provider text in a repair.
     let mut wire = crate::decision_service::parse(raw.as_bytes()).map_err(|_| SHAPE)?;
+    // Tool requests are handled before this point and never form a proposal.
+    if wire.get("tool_calls").is_some() {
+        return Err(tools::CLOSED);
+    }
     complete_owner_links(&mut wire);
     let mut proposal: Proposal = serde_json::from_value(wire.clone()).map_err(|error| {
         let message = error.to_string();

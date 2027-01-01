@@ -1145,8 +1145,10 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
                 .facts()
                 .filter(|f| provider == "mock" || d.is_some_and(|v| v.sources.contains(&f.id)))
                 .collect::<Vec<_>>();
-            let enabled = !temporary && !fresh && research::book(&state)?.settings.enabled;
-            let context = json!({"decision":d,"facts":facts,"temporary":temporary,"experiments_enabled":enabled});
+            let settings = turn_settings(&state, temporary || fresh)?;
+            let enabled = settings.enabled;
+            let context = json!({"decision":d,"facts":facts,"temporary":temporary,
+                "experiments_enabled":enabled,"project_root":settings.root});
             cancel_turn::begin(&req.operation_id)?;
             let proposed = crate::decision_provider::propose(
                 provider,
@@ -1616,6 +1618,31 @@ fn execute_batch(
         "steps": steps,
         "audit": audit(&saved.state)?,
     }))
+}
+
+/// The saved permissions for a provider turn. Inline or new state comes from
+/// the caller, so any settings it carries grant no project access.
+fn turn_settings(state: &Session, unsaved: bool) -> Result<crate::experiments::Settings> {
+    if unsaved {
+        return Ok(Default::default());
+    }
+    Ok(research::book(state)?.settings)
+}
+
+#[test]
+fn only_a_saved_workspace_can_authorize_a_project_root() {
+    let mut state = Session::new(seed_session_graph(None, "general", ""), "");
+    assert_eq!(turn_settings(&state, false).unwrap().root, None);
+    let mut book = research::book(&state).unwrap();
+    let settings = crate::experiments::Settings {
+        root: Some("/project".into()),
+        ..Default::default()
+    };
+    book.configure(settings, 1).unwrap();
+    state.decisions.experiments = book.encode().unwrap();
+    let saved = turn_settings(&state, false).unwrap();
+    assert_eq!(saved.root.as_deref(), Some("/project"));
+    assert_eq!(turn_settings(&state, true).unwrap().root, None);
 }
 
 fn compare(mut req: Request) -> Result<Value> {

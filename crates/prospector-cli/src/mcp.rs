@@ -1054,7 +1054,7 @@ fn error_response(id: Value, code: i64, message: &str) -> String {
     .to_string()
 }
 
-fn unstringify_json_fields(val: &mut Value) {
+pub(crate) fn unstringify_json_fields(val: &mut Value) {
     const JSON_CONTAINER_KEYS: &[&str] = &[
         "operations",
         "patch",

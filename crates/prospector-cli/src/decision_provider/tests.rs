@@ -975,3 +975,382 @@ fn a_selected_excerpt_cannot_hide_an_option_or_change_the_accounting_rule() {
         }
     }
 }
+
+const ADVICE: &str = r#"{"patch":{"recommendation":"Use the checked option."}}"#;
+
+fn call(id: &str, tool: &str, arguments: Value) -> Value {
+    json!({"id":id,"tool":tool,"arguments":arguments})
+}
+
+/// Read the host's appended results, not the examples in the instructions.
+fn tool_results(prompt: &str) -> Vec<Value> {
+    prompt
+        .lines()
+        .filter(|l| l.starts_with(r#"{"tool_results":"#))
+        .flat_map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["tool_results"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .collect()
+}
+
+/// Play scripted replies and return the outcome with every prompt.
+fn play(context: &Value, replies: &[Value]) -> (Result<Proposal, String>, Vec<String>) {
+    let mut prompts = vec![];
+    let result = translate(
+        "Compare the plans against the 10 hour budget.",
+        Intent::Advise,
+        context,
+        150,
+        |prompt| {
+            let reply = replies[prompts.len()].to_string();
+            prompts.push(prompt);
+            Ok(reply)
+        },
+    );
+    (result, prompts)
+}
+
+fn advice() -> Value {
+    serde_json::from_str(ADVICE).unwrap()
+}
+
+struct Project(std::path::PathBuf);
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("prospector-loop-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("project/docs")).unwrap();
+        std::fs::write(
+            base.join("project/docs/spec.md"),
+            "Date: 2026-05-03\nBattery power cap is derated to 64 W.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("project/deploy.txt"),
+            "Battery power cap notes\nAPI_KEY=placeholder-credential\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("outside.md"),
+            "Battery power cap outside-placeholder\n",
+        )
+        .unwrap();
+        Self(base)
+    }
+
+    fn context(&self) -> Value {
+        json!({"project_root":self.0.join("project").to_str().unwrap()})
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn solver_rounds_ground_the_final_patch() {
+    let project = Project::new("ground");
+    let first = json!({"tool_calls":[
+        call("menu", "options", json!({"columns":"hours<=10 value=*","target":"value","maximize":true,
+            "rows":["plan small 4 5","plan large 9 8","plan huge 12 20"]})),
+        call("dates", "schedule", json!({"links":[
+            {"id":"build","source_event":"start","target_event":"done","lower":2,"upper":5,"kind":"contingent"},
+            {"id":"due","source_event":"start","target_event":"done","lower":0,"upper":4}]})),
+        call("theory", "models", json!({"models":[
+            {"id":"slow","predictions":{"latency":[8,9]}},{"id":"fast","predictions":{"latency":[1,3]}}],
+            "observations":[{"id":"o1","observable":"latency","lower":2,"upper":2}]})),
+        call("scan", "scout", json!({"query":"battery power cap"})),
+    ]});
+    let second = json!({"tool_calls":[call("all", "check", json!({
+        "lines":"fits: 3*4+2 <= 15; over: 9+9 <= 10",
+        "dsm":{"nodes":["a","b"],"edges":[{"from":"a","to":"b","weight":2},{"from":"b","to":"a","weight":1}]},
+        "dynamics":{"resources":[{"id":"gold","initial":5,"min":0}],
+            "actions":[{"id":"sell","delta":{"gold":2}}],"horizon":4},
+        "outranking":{"criteria":[{"id":"cost","ordinal_rank":1,"higher_is_better":false,
+            "indifference_q":1,"preference_p":2}],"alternatives":{"a":{"cost":3},"b":{"cost":9}}},
+        "tail_bounds":{"stages":[{"id":"s","p99":40}],"target_quantile":0.99,"sla_limit":180},
+        "soka_align":{"self_ranking":["x","y"],"peer_rankings":[["y","x"]]}
+    }))]});
+    let mut prompts = vec![];
+    let proposal = translate(
+        "Compare the plans against the 10 hour budget.",
+        Intent::Advise,
+        &project.context(),
+        150,
+        |prompt| {
+            prompts.push(prompt.clone());
+            Ok(match prompts.len() {
+                1 => first.to_string(),
+                2 => second.to_string(),
+                _ => {
+                    // Compose the answer from what the host actually returned.
+                    let results = tool_results(&prompt);
+                    let winner = &results[0]["result"]["outcome"];
+                    let citation = &results[3]["result"]["hits"][0]["citation"];
+                    json!({"patch":{"recommendation":format!("Choose {winner}."),
+                        "rationale":format!("See {citation}.")}})
+                    .to_string()
+                }
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[0].contains("Optional project search"));
+    assert!(tool_results(&prompts[0]).is_empty());
+
+    let results = tool_results(&prompts[2]);
+    assert_eq!(results.len(), 5);
+    assert!(results.iter().all(|r| r["ok"] == true), "{results:?}");
+    assert_eq!(results[1]["result"]["dynamically_controllable"], false);
+    assert!(results[2]["result"].to_string().contains("slow"));
+    assert_eq!(results[3]["result"]["files_withheld"], 1);
+    let check = &results[4]["result"];
+    assert_eq!(check["lines"]["results"][0]["status"], "met");
+    assert_eq!(check["lines"]["results"][1]["status"], "failed");
+    assert_eq!(check["dsm"]["tear_sets"][0]["torn_weight"], 1.0);
+    assert_eq!(check["dynamics"]["feasible"], true);
+    assert_eq!(check["outranking"]["pareto_kernel"], json!(["a"]));
+    for kind in ["tail_bounds", "soka_align"] {
+        assert!(check[kind].get("error").is_none() && check[kind].is_object());
+    }
+
+    let patch = proposal.patch.unwrap();
+    assert!(patch.recommendation.unwrap().contains("large"));
+    assert!(patch.rationale.unwrap().contains("docs/spec.md#L1-L2"));
+    assert!(!proposal.preview && proposal.experiment.is_none());
+}
+
+#[test]
+fn solver_rounds_are_capped_then_one_final_answer_is_required() {
+    let ask = json!({"tool_calls":[call("c1", "check", json!({"lines":"1+1 <= 3"}))]});
+    let replies = [&ask, &ask, &ask, &advice()].map(Clone::clone);
+    let (result, prompts) = play(&Value::Null, &replies);
+    assert!(result.unwrap().patch.is_some());
+    assert_eq!(tools::MAX_TOOL_ROUNDS, 3);
+    assert!(!prompts[2].contains(tools::CLOSED));
+    assert!(prompts[3].ends_with(tools::CLOSED));
+    assert_eq!(tool_results(&prompts[3]).len(), 3);
+
+    // A provider that ignores the cap gets the one ordinary repair.
+    let replies = [&ask, &ask, &ask, &ask, &advice()].map(Clone::clone);
+    let (result, prompts) = play(&Value::Null, &replies);
+    assert!(result.unwrap().patch.is_some());
+    assert!(prompts[4].starts_with("Your last proposal was rejected."));
+    assert_eq!(tool_results(&prompts[4]).len(), 3);
+
+    let (result, prompts) = play(&Value::Null, &vec![ask; 6]);
+    assert!(result.unwrap_err().contains("after one repair"));
+    assert_eq!(prompts.len(), 5);
+}
+
+#[test]
+fn invalid_tool_requests_are_explained_and_recoverable() {
+    let bad = json!({"tool_calls":[
+        call("menu", "options", json!({"columns":"hours"})),
+        call("dates", "schedule", json!({})),
+        call("math", "check", json!({"lines":"(".repeat(4000)})),
+        call("mix", "check", json!({"lines":"1 <= 2","dsm":7})),
+    ]});
+    let fixed = json!({"tool_calls":[call("math", "check", json!({"lines":"1+1 <= 3"}))]});
+    let (result, prompts) = play(&Value::Null, &[bad, fixed, advice()]);
+    assert!(result.unwrap().patch.is_some());
+    let results = tool_results(&prompts[2]);
+    assert!(
+        results[..2]
+            .iter()
+            .all(|r| r["ok"] == false && r["error"].is_string())
+    );
+    assert_eq!(
+        results[2]["result"]["lines"]["results"][0]["status"],
+        "unchecked"
+    );
+    assert_eq!(results[3]["result"]["lines"]["results"][0]["status"], "met");
+    assert!(results[3]["result"]["dsm"]["error"].is_string());
+    assert_eq!(results[4]["ok"], true);
+
+    let ok = call("c1", "check", json!({"lines":"1 <= 2"}));
+    for envelope in [
+        json!({"tool_calls":[]}),
+        json!({"tool_calls":vec![ok.clone(); 2]}),
+        json!({"tool_calls":(0..5).map(|i| call(&format!("c{i}"), "check", json!({}))).collect::<Vec<_>>()}),
+        json!({"tool_calls":[{"id":"c1","tool":"check"}]}),
+        json!({"tool_calls":[{"id":"c1","tool":"check","arguments":{},"approve":true}]}),
+        json!({"tool_calls":[call("c1", "check", json!("1 <= 2"))]}),
+    ] {
+        let (result, prompts) = play(&Value::Null, &[envelope.clone(), advice()]);
+        assert!(result.unwrap().patch.is_some());
+        let results = tool_results(&prompts[1]);
+        assert_eq!(results.len(), 1, "{envelope}");
+        assert_eq!(results[0]["ok"], false);
+    }
+}
+
+#[test]
+fn tool_calls_never_accompany_or_gain_other_authority() {
+    let ok = call("c1", "check", json!({"lines":"1 <= 2"}));
+    for (field, value) in [
+        ("patch", json!({"recommendation":"smuggled-placeholder"})),
+        ("clarification", json!("smuggled-placeholder?")),
+        ("experiment", json!({"purpose":"smuggled-placeholder"})),
+        ("preview", json!(true)),
+    ] {
+        let mut mixed = json!({"tool_calls":[ok]});
+        mixed[field] = value;
+        let (result, prompts) = play(&Value::Null, &[mixed, advice()]);
+        let proposal = result.unwrap();
+        assert_eq!(
+            proposal.patch.unwrap().recommendation.as_deref(),
+            Some("Use the checked option.")
+        );
+        assert!(!prompts[1].contains("smuggled-placeholder"));
+        assert!(tool_results(&prompts[1])[0].get("result").is_none());
+        // A rejected request for a preview still isolates the final patch.
+        assert_eq!(proposal.preview, field == "preview");
+        assert!(proposal.experiment.is_none());
+    }
+
+    for tool in [
+        "commit",
+        "approve",
+        "settings",
+        "experiment",
+        "decide",
+        "shell",
+    ] {
+        let calls = json!({"tool_calls":[call("c1", tool, json!({"enabled":true}))]});
+        let (_, prompts) = play(&Value::Null, &[calls, advice()]);
+        let results = tool_results(&prompts[1]);
+        assert!(
+            results[0]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Unknown tool")
+        );
+    }
+    // Action names inside a payload are not dispatched either.
+    let calls = json!({"tool_calls":[
+        call("c1", "check", json!({"action":"settings","settings":{"enabled":true}})),
+        call("c2", "check", json!({"graph":{}})),
+    ]});
+    let (_, prompts) = play(&Value::Null, &[calls, advice()]);
+    let results = tool_results(&prompts[1]);
+    assert!(
+        results[0]["result"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|v| v["error"].is_string())
+    );
+    assert_eq!(results[1]["ok"], false);
+
+    let ask = json!({"tool_calls":[ok]});
+    let commit = json!({"patch":{"recommendation":"x","commitment":"Ship it."}});
+    let (result, _) = play(&Value::Null, &[ask, commit.clone(), commit]);
+    assert!(result.unwrap_err().contains("Only the owner can commit"));
+}
+
+#[test]
+fn scout_stays_inside_the_owners_root_and_fails_closed_without_one() {
+    let project = Project::new("boundary");
+    let dir = project.0.to_str().unwrap();
+    let query = "battery power cap";
+    let search = json!({"tool_calls":[call("c1", "scout", json!({"query":query}))]});
+
+    for context in [
+        Value::Null,
+        json!({"project_root":null}),
+        json!({"project_root":""}),
+    ] {
+        let (_, prompts) = play(&context, &[search.clone(), advice()]);
+        assert!(!prompts[0].contains("Optional project search"));
+        let results = tool_results(&prompts[1]);
+        assert!(
+            results[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("not authorized")
+        );
+    }
+
+    let outside = project.0.join("outside.md");
+    for arguments in [
+        json!({"query":query,"dir":dir}),
+        json!({"query":query,"root":dir}),
+        json!({"query":query,"directory":"."}),
+        json!({"query":query,"files":["../outside.md"]}),
+        json!({"query":query,"files":["docs/../../outside.md"]}),
+        json!({"query":query,"files":["..\\outside.md"]}),
+        json!({"query":query,"files":[outside.to_str().unwrap()]}),
+        json!({"query":query,"files":["docs/spec.md","deploy.txt"]}),
+        json!({"query":query,"files":[]}),
+        json!({"query":""}),
+    ] {
+        let calls = json!({"tool_calls":[call("c1", "scout", arguments.clone())]});
+        let (_, prompts) = play(&project.context(), &[calls, advice()]);
+        let results = tool_results(&prompts[1]);
+        assert_eq!(results[0]["ok"], false, "accepted {arguments}");
+        assert!(!prompts[1].contains("outside-placeholder"));
+    }
+
+    let (_, prompts) = play(&project.context(), &[search, advice()]);
+    let results = tool_results(&prompts[1]);
+    let hits = results[0]["result"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["doc_id"], "docs/spec.md");
+    for prompt in &prompts {
+        assert!(!prompt.contains("prospector-loop-"), "leaked the root");
+        assert!(!prompt.contains("placeholder-credential"));
+        assert!(!prompt.contains("outside-placeholder"));
+    }
+}
+
+#[test]
+fn tool_results_are_bounded_valid_json_and_marked_when_cut() {
+    let lines = (0..300)
+        .map(|i| format!("{i}+1 <= {i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let calls = (0..4)
+        .map(|i| call(&format!("c{i}"), "check", json!({"lines":lines})))
+        .collect::<Vec<_>>();
+    let ask = json!({"tool_calls":calls});
+    let (result, prompts) = play(
+        &Value::Null,
+        &[ask.clone(), ask.clone(), ask.clone(), advice()],
+    );
+    assert!(result.is_ok());
+    let results = tool_results(&prompts[3]);
+    assert_eq!(results.len(), 12);
+    assert!(results.iter().all(|r| r["truncated"] == true));
+    assert!(prompts[3].len() - prompts[0].len() < 12 * 13 * 1024);
+
+    // A large decision leaves little room. The request still fits.
+    let context = json!({"facts":[{"id":"big","text":"x".repeat(MAX_PROMPT - 36 * 1024)}]});
+    let mut rounds = 0;
+    let proposal = translate(
+        "Compare 2 plans.",
+        Intent::Advise,
+        &context,
+        150,
+        |prompt| {
+            assert!(prompt.len() <= MAX_PROMPT - 512);
+            if prompt.ends_with(tools::CLOSED) {
+                return Ok(ADVICE.into());
+            }
+            rounds += 1;
+            Ok(ask.to_string())
+        },
+    );
+    assert!(proposal.unwrap().patch.is_some());
+    assert!((1..3).contains(&rounds), "{rounds}");
+}
