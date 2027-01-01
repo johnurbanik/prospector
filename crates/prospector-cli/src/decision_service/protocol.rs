@@ -320,13 +320,13 @@ pub(super) fn turn(mut reply: Value) -> Value {
 pub(crate) fn tool() -> Value {
     let mut schema = json!({
         "name":"prospect_decision",
-        "description":"Start or revise a private decision. Give advice from this chat in patch. Save advice and its evidence together with decide using patch.facts and patch.checks or patch.menu. Returns workspace_id and revision. Include operation_id on every write. For edits add revision. Reuse the ID on retry. Model checks a complete cost or capacity brief using text only. Investigate ranks missing evidence and optionally searches named project files. Model, investigate and compare save nothing. Use preview for hypotheticals. Only commit for the owner's explicit choice. A submitted experiment may run under prior local permissions.",
+        "description":"Start or revise a private decision. Give advice from this chat in patch. Save advice and its evidence together with decide using patch.facts and patch.checks or patch.menu. Returns workspace_id and revision. Include operation_id on every write. For edits add revision. Reuse the ID on retry. Model checks a complete cost or capacity brief using text only. Investigate ranks missing evidence and optionally searches named project files. Model, investigate and compare save nothing. Use verify to run a solver and record its result on a decision in one call, instead of copying solver output into facts. Use preview for hypotheticals. Only commit for the owner's explicit choice. A submitted experiment may run under prior local permissions.",
         "inputSchema":{
             "type":"object","required":["action"],"additionalProperties":false,
             "properties":{
                 "version":{"type":"integer","enum":[1]},
                 "response_format":{"type":"string","enum":["turn","full"],"description":"Use turn for concise decision updates. Omit on get for evidence, models or proposal review."},
-                "action":{"type":"string","enum":["batch","decide","diagnose","model","investigate","audit","create","canvas","board","bulk","import","import_result","get","list","focus","compare","correct","withdraw","prioritize","commit","preview","adopt","discard","undo","compile","inspect","policy","experiment","approve","cancel"]},
+                "action":{"type":"string","enum":["batch","decide","verify","diagnose","model","investigate","audit","create","canvas","board","bulk","import","import_result","get","list","focus","compare","correct","withdraw","prioritize","commit","preview","adopt","discard","undo","compile","inspect","policy","experiment","approve","cancel"]},
                 "policy":{"type":"object","description":"Only on the owner's explicit request. Controls numerical experiments and never grants local file or container access.","additionalProperties":false,"required":["enabled","require_approval"],"properties":{"enabled":{"type":"boolean"},"require_approval":{"type":"boolean"}}},
                 "operation_id":{"type":"string","description":"Unique per logical write, such as a UUID."},
                 "revision":{"type":"integer","minimum":0},
@@ -354,7 +354,12 @@ pub(crate) fn tool() -> Value {
         }
     });
     schema["inputSchema"]["properties"]["files"] = json!({"type":"array","uniqueItems":true,"items":{"type":"string"},"description":"Only for investigate. Explicitly authorized project-relative filenames."});
-    schema["inputSchema"]["properties"]["operations"] = json!({"type":"array","items":{"type":"object"},"description":"For action='batch': ordered list of decision operations ({action, decision_id?, commitment?, patch?}) executed atomically in one Rust transaction, returning per-step results and final audit."});
+    schema["inputSchema"]["properties"]["operations"] = json!({"type":"array","items":{"type":"object"},"description":"For action='batch': ordered list of decision operations ({action, decision_id?, commitment?, patch?}, or {action:'verify', decision_id?, solver, input}) executed atomically in one Rust transaction, returning per-step results and final audit."});
+    let fields = &mut schema["inputSchema"]["properties"];
+    fields["solver"] = json!({"type":"string","enum":super::verify::SOLVERS,"description":"Only for verify. The deterministic solver to run on input."});
+    fields["input"] = json!({"description":"Only for verify. The same arguments the solver's own tool takes: prospect_options, prospect_models or prospect_schedule arguments, or the dsm, dynamics, outranking, tail_bounds or lines value from prospect_check.","anyOf":[{"type":"object"},{"type":"array","items":{"type":"object"}},{"type":"string"}]});
+    fields["evidence_id"] = json!({"type":"string","description":"Only for verify. Names the saved record. Defaults to verify.<decision>.<solver>, which a later run revises."});
+    fields["gates_advice"] = json!({"type":"boolean","description":"Only for verify. Set true when an advice claim will cite the record. A failed verdict always reopens the advice."});
     schema["inputSchema"]["properties"]["commitment"] = json!({"type":"string","description":"Optional explicit owner commitment text (may be supplied inline on decide or inside batch steps)."});
     schema
 }

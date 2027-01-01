@@ -73,7 +73,16 @@ Register a local stdio server named `prospector` that runs `prospector mcp`. Use
 [mcp_servers.prospector]
 command = "prospector"
 args = ["mcp"]
-enabled_tools = ["prospect_decision"]
+```
+
+Leave out `enabled_tools` so the assistant can use every solver. If your setup needs an allowlist, include the full suite.
+
+```toml
+enabled_tools = [
+  "prospect_decision", "prospect_options", "prospect_models", "prospect_schedule",
+  "prospect_scout", "prospect_check", "prospect_compile",
+  "prospect_session_init", "prospect_session_step", "prospect_session_finalize",
+]
 ```
 
 For a Claude Code project merge this server into `.mcp.json`.
@@ -85,6 +94,8 @@ For a Claude Code project merge this server into `.mcp.json`.
 In Pi with built-in MCP support run `pi mcp add prospector --local --exposure direct -- prospector mcp`. Review and trust your chosen project before loading project tools. With Pi 1.10.0, an isolated invocation using `--no-extensions` also needs `--extension builtin:mcp`. Check for `mcp__prospector__prospect_decision` in the session.
 
 Start a fresh host session after setup. Invoke the skill with a question or the workspace ID. For example, “Reopen this workspace. Challenge the recommendation. Preview a 32 MiB limit. Keep my original choice unchanged.” Ask for a saved handoff when ready. The host does the interviewing and uses the tool for state, verification and experiment control. If MCP is unavailable, it can send the same JSON through the CLI.
+
+The server also offers read-only resources and prompts to hosts that support them. `prospector://domains` and `prospector://workspaces` list what is available. `prospector://domains/{id}` returns one domain pack and `prospector://workspace/{id}/audit` returns the state of one workspace. The prompts are `decide`, `challenge`, `investigate` and `grill-us`.
 
 ## Inspect and investigate
 

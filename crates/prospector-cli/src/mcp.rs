@@ -2,7 +2,7 @@
 //!
 //! Pure JSON-RPC 2.0 over stdin/stdout (newline-delimited), implementing the
 //! MCP lifecycle (`initialize`, `notifications/initialized`, `ping`,
-//! `tools/list`, `tools/call`) with no external crates beyond `serde_json`.
+//! `tools/*`, `resources/*`, `prompts/*`) with no external crates beyond `serde_json`.
 //! All diagnostics/compilation go through `prospector-core` / the existing
 //! elicitation session machinery, so MCP, CLI, and Studio share one solver.
 //!
@@ -40,6 +40,10 @@ use prospector_core::workspace_solver::WorkspaceSolver;
 
 use crate::llm_bridge::LlmProvider;
 
+mod catalog;
+mod scout_cache;
+use scout_cache::{ScoutCache, ScoutKey};
+
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 /// MCP protocol versions this server actually implements. Negotiation
 /// must never echo an arbitrary/future client version back: unsupported
@@ -50,6 +54,7 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 struct McpServer {
     sessions: HashMap<String, ElicitationSessionState>,
     next_session_id: u64,
+    scout: ScoutCache,
 }
 
 pub(crate) fn run_mcp() -> std::process::ExitCode {
@@ -57,7 +62,7 @@ pub(crate) fn run_mcp() -> std::process::ExitCode {
     let mut reader = std::io::BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
     let mut writer = std::io::BufWriter::new(stdout.lock());
-    let mut server = McpServer { sessions: HashMap::new(), next_session_id: 1 };
+    let mut server = McpServer { sessions: HashMap::new(), next_session_id: 1, scout: ScoutCache::default() };
 
     loop {
         let mut line = String::new();
@@ -125,6 +130,22 @@ impl McpServer {
                 Ok(result) => vec![result_response(id, result)],
                 Err((code, message)) => vec![error_response(id, code, &message)],
             },
+            // A notification never gets a response, even a misdirected one.
+            "resources/list" | "resources/templates/list" | "resources/read" | "prompts/list" | "prompts/get"
+                if !is_notification =>
+            {
+                let result = match method {
+                    "resources/list" => Ok(catalog::list_resources()),
+                    "resources/templates/list" => Ok(catalog::list_resource_templates()),
+                    "resources/read" => catalog::read_resource(&params),
+                    "prompts/list" => Ok(catalog::list_prompts()),
+                    _ => catalog::get_prompt(&params),
+                };
+                match result {
+                    Ok(result) => vec![result_response(id, result)],
+                    Err((code, message)) => vec![error_response(id, code, &message)],
+                }
+            }
             _ => {
                 if is_notification {
                     Vec::new()
@@ -146,13 +167,15 @@ impl McpServer {
             "protocolVersion": negotiated,
             "capabilities": {
                 "tools": {"listChanged": false},
+                "resources": {"subscribe": false, "listChanged": false},
+                "prompts": {"listChanged": false},
             },
             "serverInfo": {
                 "name": "prospector",
                 "title": "Prospector neuro-symbolic sensemaking workbench",
                 "version": env!("CARGO_PKG_VERSION"),
             },
-            "instructions": "Drive the Prospector solver core: check ProspectGraph JSON for diagnostics, compile specs/bundles, run elicitation sessions, and resolve Personal Brain priors from an explicit local brain_dir.",
+            "instructions": "Drive the Prospector solver core: check ProspectGraph JSON for diagnostics, compile specs/bundles, run elicitation sessions, record solver results on a decision with prospect_decision verify, and resolve Personal Brain priors from an explicit local brain_dir.",
         })
     }
 
@@ -298,9 +321,12 @@ impl McpServer {
         }
     }
 
-    fn tool_scout(&self, args: &Value) -> Result<Value, (i64, String)> {
-        match run_scout_search(args) {
-            Ok(out) => Self::tool_ok(out),
+    fn tool_scout(&mut self, args: &Value) -> Result<Value, (i64, String)> {
+        match scout_with(&mut self.scout, args) {
+            Ok((mut out, cache_hit)) => {
+                out["cache_hit"] = json!(cache_hit);
+                Self::tool_ok(out)
+            }
             Err(msg) => Err((-32602, msg)),
         }
     }
@@ -930,7 +956,12 @@ fn session_payload(session_id: String, state: &ElicitationSessionState) -> Value
 // Shared Scout helper (used by MCP `prospect_scout` & CLI `compare { scout }`)
 // ---------------------------------------------------------------------------
 
+/// One-off search for callers without a server to hold the cache.
 pub(crate) fn run_scout_search(args: &Value) -> Result<Value, String> {
+    scout_with(&mut ScoutCache::default(), args).map(|(out, _)| out)
+}
+
+fn scout_with(cache: &mut ScoutCache, args: &Value) -> Result<(Value, bool), String> {
     let query = str_arg(args, &["query", "q"])
         .ok_or_else(|| "prospect_scout requires 'query'".to_string())?;
     let dir_raw = str_arg(args, &["dir", "root", "directory"])
@@ -951,90 +982,13 @@ pub(crate) fn run_scout_search(args: &Value) -> Result<Value, String> {
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(1, 10_000))
         .unwrap_or(500);
-    let explicit_files: Option<Vec<String>> = args
+    let files: Option<Vec<String>> = args
         .get("files")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect());
 
-    let mut docs: Vec<(String, String)> = Vec::new();
-    const EXTS: &[&str] = &[
-        "md", "txt", "log", "toml", "csv", "json", "yaml", "yml", "sql", "py", "rs", "ts", "tsx",
-        "js", "mjs", "go", "c", "h", "cpp", "java", "kt", "rb", "sh", "ps1", "conf", "cfg", "ini",
-        "hcl", "tf", "proto", "graphql", "xml", "html", "css",
-    ];
-    const MAX_DOC_BYTES: u64 = 1024 * 1024;
-
-    if let Some(files) = explicit_files {
-        for rel in files.into_iter().take(max_files) {
-            if rel.contains("..") {
-                return Err(format!("path traversal rejected: '{rel}'"));
-            }
-            let candidate = root.join(&rel);
-            if let Ok(canon) = candidate.canonicalize()
-                && canon.starts_with(&root)
-                && canon.is_file()
-                && canon.metadata().is_ok_and(|m| m.len() <= MAX_DOC_BYTES)
-                && let Ok(txt) = std::fs::read_to_string(&canon)
-            {
-                let rel_norm = canon
-                    .strip_prefix(&root)
-                    .unwrap_or(&canon)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                docs.push((rel_norm, txt));
-            }
-        }
-    } else {
-        let mut stack = vec![root.clone()];
-        while let Some(cur) = stack.pop() {
-            if docs.len() >= max_files {
-                break;
-            }
-            let Ok(entries) = std::fs::read_dir(&cur) else {
-                continue;
-            };
-            let mut sorted_entries: Vec<_> = entries.flatten().collect();
-            sorted_entries.sort_by_key(|e| e.file_name());
-            for entry in sorted_entries {
-                if docs.len() >= max_files {
-                    break;
-                }
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let p = entry.path();
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "pdfs") {
-                    continue;
-                }
-                if ft.is_dir() {
-                    stack.push(p);
-                } else if ft.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|ext| EXTS.contains(&ext.to_ascii_lowercase().as_str()))
-                    && entry.metadata().is_ok_and(|m| m.len() <= MAX_DOC_BYTES)
-                    && let Ok(canon) = p.canonicalize()
-                    && canon.starts_with(&root)
-                    && let Ok(txt) = std::fs::read_to_string(&canon)
-                {
-                    let rel_norm = canon
-                        .strip_prefix(&root)
-                        .unwrap_or(&canon)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    docs.push((rel_norm, txt));
-                }
-            }
-        }
-    }
-
-    let index = prospector_core::scout::ScoutIndex::from_documents(&docs, 10);
-    let report = index.search(&query, top_k);
-    serde_json::to_value(report).map_err(|e| e.to_string())
+    let (report, hit) = cache.search(ScoutKey { root, files, max_files }, &query, top_k)?;
+    Ok((serde_json::to_value(report).map_err(|e| e.to_string())?, hit))
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,6 +1043,12 @@ fn unstringify_json_fields(val: &mut Value) {
         "stakeholder_ranks",
         "atomic_facts",
         "diff",
+        "input",
+        "options",
+        "table",
+        "models_disc",
+        "schedule",
+        "schedules",
     ];
     match val {
         Value::Object(map) => {
@@ -1129,6 +1089,28 @@ fn tool_result(structured: Value, is_error: bool) -> Value {
 }
 
 fn tool_definitions() -> Vec<Value> {
+    let ids = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
+    let amounts = |description: &str| json!({"type": "object", "additionalProperties": {"type": "number"}, "description": description});
+    let quantile = || json!({"type": ["number", "null"]});
+    let stages = json!({"type": "array", "items": {
+        "type": "object",
+        "required": ["id", "p99"],
+        "properties": {
+            "id": {"type": "string"},
+            "min": {"type": "number"},
+            "p50": quantile(), "p90": quantile(), "p95": quantile(),
+            "p99": {"type": "number"},
+            "p995": quantile(), "p999": quantile(),
+            "max": quantile(),
+            "extra_quantiles": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "[[level, value], ...]"},
+        },
+    }});
+    // `p` and `prob` are accepted aliases, so only the ID is required.
+    let events = json!({"type": "array", "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {"id": {"type": "string"}, "probability": {"type": "number", "minimum": 0, "maximum": 1}},
+    }});
     let graph_schema = json!({
         "type": "object",
         "description": "ProspectGraph JSON (id/title/modules/seams/resource_borders/morphology/...).",
@@ -1183,7 +1165,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "prospect_scout",
-            "description": "Zero-dependency BM25 local file & research corpus scout. Indexes authorized markdown/text/log/config files under an explicit local 'dir' (and optional relative 'files'), returning top-ranked passages with exact path#Lstart-Lend citations, YYYY-MM-DD as_of_hint dates, and dated_conflict_candidates.",
+            "description": "Zero-dependency BM25 local file & research corpus scout. Indexes authorized markdown/text/log/config files under an explicit local 'dir' (and optional relative 'files'), returning top-ranked passages with exact path#Lstart-Lend citations, YYYY-MM-DD as_of_hint dates, and dated_conflict_candidates. Repeated queries reuse the index until a file changes (cache_hit).",
             "inputSchema": {
                 "type": "object",
                 "required": ["query", "dir"],
@@ -1215,14 +1197,138 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "graph": graph_schema,
-                    "arguments": {"type": "array", "items": {"type": "object"}, "description": "Shorthand Dung/Pollock argument graph [{id, claim?, rebutters?:[id], undercutters?:[id], supports?:[{dimension,option}]}]."},
-                    "dsm": {"type": "object", "description": "Design Structure Matrix {nodes:[...], edges:[{from, to, weight, label?}]} for exact cyclic SCC minimum-weight tearing & cycle-packing dual lower bound."},
-                    "dynamics": {"type": "object", "description": "Bounded state/resource transition, shock survival & game-economy exploit verifier {resources, actions, shocks?, objective_resource?, maximize?, horizon?, allow_pass?}."},
-                    "outranking": {"type": "object", "description": "Bisdorff ordinal concordant outranking with indifference/preference/veto thresholds & multi-stakeholder consensus {criteria, alternatives, stakeholder_ranks?}."},
-                    "max_relaxation_size": {"type": "integer", "minimum": 1, "maximum": 16},
-                    "lines": {"type": "string", "description": "Semicolon- or newline-separated numeric comparisons with optional 'label:' prefix."},
-                    "tail_bounds": {"type": "object", "description": "Non-additive stage quantile or joint event Frechet bound check."},
-                    "soka_align": {"type": "object", "description": "Tie-averaged Spearman rank correlation & blind-spot audit {self_ranking, peer_rankings}."},
+                    "arguments": {
+                        "type": "array",
+                        "description": "Mode 7 shorthand: Dung/Pollock argument graph without a full ProspectGraph.",
+                        "items": {
+                            "type": "object",
+                            "required": ["id"],
+                            "properties": {
+                                "id": {"type": "string"},
+                                "claim": {"type": "string", "description": "Defaults to id."},
+                                "rebutters": ids("IDs of arguments that rebut this one."),
+                                "undercutters": ids("IDs of arguments that undercut this one."),
+                                "attacks": ids("Accepted alias, merged into rebutters."),
+                                "supports": {"type": "array", "items": {"type": "object", "properties": {"dimension": {"type": "string"}, "option": {"type": "string"}}}},
+                            },
+                        },
+                    },
+                    "dsm": {
+                        "type": "object",
+                        "description": "Mode 4: exact cyclic SCC minimum-weight tearing with a cycle-packing dual lower bound.",
+                        "required": ["nodes", "edges"],
+                        "properties": {
+                            "nodes": ids("Module IDs."),
+                            "edges": {"type": "array", "items": {
+                                "type": "object",
+                                "required": ["from", "to", "weight"],
+                                "properties": {
+                                    "from": {"type": "string"},
+                                    "to": {"type": "string"},
+                                    "weight": {"type": "number", "description": "Cost of tearing this dependency."},
+                                    "label": {"type": "string"},
+                                },
+                            }},
+                        },
+                    },
+                    "dynamics": {
+                        "type": "object",
+                        "description": "Mode 5: bounded resource transitions, shock survival and exploit loops.",
+                        "required": ["resources", "actions"],
+                        "properties": {
+                            "resources": {"type": "array", "items": {
+                                "type": "object",
+                                "required": ["id"],
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "initial": {"type": "number"},
+                                    "min": {"type": ["number", "null"], "description": "Hard floor."},
+                                    "max": {"type": ["number", "null"], "description": "Hard ceiling unless clamp_max."},
+                                    "clamp_max": {"type": "boolean"},
+                                    "passive_per_step": {"type": "number"},
+                                },
+                            }},
+                            "actions": {"type": "array", "items": {
+                                "type": "object",
+                                "required": ["id"],
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "label": {"type": "string"},
+                                    "requires_min": amounts("Levels needed before the action, by resource."),
+                                    "requires_max": amounts("Highest levels allowed before the action, by resource."),
+                                    "delta": amounts("Net change, by resource."),
+                                    "cooldown": {"type": "integer", "minimum": 0},
+                                    "max_uses": {"type": ["integer", "null"], "minimum": 0},
+                                    "tags": ids("Tags a shock can lock out."),
+                                },
+                            }},
+                            "shocks": {"type": "array", "items": {
+                                "type": "object",
+                                "required": ["step", "id"],
+                                "properties": {
+                                    "step": {"type": "integer", "minimum": 0, "description": "Zero-based arrival step."},
+                                    "id": {"type": "string"},
+                                    "description": {"type": "string"},
+                                    "delta": amounts("Immediate change, by resource."),
+                                    "lockout_tags": ids("Action tags disabled on this step."),
+                                },
+                            }},
+                            "objective_resource": {"type": ["string", "null"], "description": "Defaults to the first resource."},
+                            "maximize": {"type": "boolean", "description": "Default true."},
+                            "horizon": {"type": "integer", "description": "Steps, 1 to 24. Default 8."},
+                            "allow_pass": {"type": "boolean", "description": "Allow waiting. Default false."},
+                        },
+                    },
+                    "outranking": {
+                        "type": "object",
+                        "description": "Mode 6: ordinal outranking with vetoes and multi-stakeholder consensus.",
+                        "required": ["criteria", "alternatives"],
+                        "properties": {
+                            "criteria": {"type": "array", "items": {
+                                "type": "object",
+                                "required": ["id", "ordinal_rank", "higher_is_better", "indifference_q", "preference_p"],
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "ordinal_rank": {"type": "integer", "minimum": 0, "description": "1 is the most important. Ties are allowed."},
+                                    "higher_is_better": {"type": "boolean"},
+                                    "indifference_q": {"type": "number"},
+                                    "preference_p": {"type": "number"},
+                                    "veto_v": {"type": ["number", "null"]},
+                                },
+                            }},
+                            "alternatives": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": {"type": "number"}}, "description": "{alternative: {criterion: score}}"},
+                            "stakeholder_ranks": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}, "description": "{person: {criterion: ordinal_rank}}"},
+                        },
+                    },
+                    "max_relaxation_size": {"type": "integer", "minimum": 1, "maximum": 16, "description": "Graph mode only."},
+                    "max_alternative_relaxations": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Graph mode only."},
+                    "max_conflicts": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Graph mode only."},
+                    "lines": {"type": "string", "description": "Mode 1: semicolon- or newline-separated numeric comparisons with optional 'label:' prefix."},
+                    "tail_bounds": {
+                        "type": "object",
+                        "description": "Mode 2: joint quantile bounds from stages, event probabilities, or a batch of candidates.",
+                        "properties": {
+                            "stages": stages,
+                            "events": events,
+                            "candidates": {"type": "array", "items": {
+                                "type": "object",
+                                "required": ["id"],
+                                "properties": {"id": {"type": "string"}, "stages": stages, "events": events},
+                            }},
+                            "target_quantile": {"type": "number", "description": "Between 0 and 1. Default 0.99."},
+                            "sla_limit": {"type": ["number", "null"], "description": "Limit to certify, in the stage unit."},
+                            "unit": {"type": "string"},
+                        },
+                    },
+                    "soka_align": {
+                        "type": "object",
+                        "description": "Mode 3: tie-averaged Spearman rank correlation and blind spots.",
+                        "required": ["self_ranking", "peer_rankings"],
+                        "properties": {
+                            "self_ranking": ids("Items, most important first."),
+                            "peer_rankings": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "description": "One ranking per peer."},
+                        },
+                    },
                 },
                 "additionalProperties": true,
             },
@@ -1351,6 +1457,24 @@ mod tests {
         assert!(schema["properties"]["state"]["description"].as_str().is_some_and(|d| d.contains("state OR session_id")));
         let fin = defs.iter().find(|t| t["name"] == "prospect_session_finalize").expect("finalize tool");
         assert!(fin["inputSchema"].get("anyOf").is_some(), "finalize schema: {}", fin["inputSchema"]);
+    }
+
+    #[test]
+    fn check_schema_describes_each_mode_without_closing_the_tool() {
+        let defs = tool_definitions();
+        let check = defs.iter().find(|t| t["name"] == "prospect_check").expect("check tool");
+        let schema = &check["inputSchema"];
+        assert_eq!(schema["additionalProperties"], true);
+        assert!(schema.get("required").is_none());
+        for (mode, field) in [
+            ("dsm", "edges"),
+            ("dynamics", "actions"),
+            ("outranking", "criteria"),
+            ("tail_bounds", "stages"),
+            ("soka_align", "self_ranking"),
+        ] {
+            assert!(schema["properties"][mode]["properties"][field].is_object(), "{mode}.{field}");
+        }
     }
 
     #[test]

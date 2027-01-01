@@ -14,6 +14,7 @@ mod protocol;
 pub(crate) use protocol::{compact, parse, tool, trim_logs};
 mod research;
 mod turn;
+mod verify;
 use prospector_core::elicitation::{ElicitationSessionState as Session, seed_session_graph};
 use prospector_core::models::ProspectGraph;
 use prospector_core::reasoning::{Intent, OwnerChoice, ReasoningInput, select_action_for};
@@ -125,12 +126,16 @@ struct Request {
     dsm: Option<prospector_core::solvers::dsm::Dsm>,
     dynamics: Option<prospector_core::dynamics::DynamicsRequest>,
     outranking: Option<prospector_core::outranking::OutrankingMatrixRequest>,
+    solver: Option<String>,
+    input: Option<Value>,
+    evidence_id: Option<String>,
+    gates_advice: bool,
 }
 
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <decide|batch|diagnose|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
+            "prospector decision <decide|batch|verify|diagnose|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file."
         );
         return ExitCode::SUCCESS;
     }
@@ -810,6 +815,11 @@ fn validate_action(req: &Request) -> Result<()> {
             || req.dynamics.is_some()
             || req.outranking.is_some())
             && op != "compare")
+        || ((req.solver.is_some()
+            || req.input.is_some()
+            || req.evidence_id.is_some()
+            || req.gates_advice)
+            && op != "verify")
         || (req.graph.is_some() && !matches!(op, "create" | "decide" | "compare"))
         || (req.target.is_some() && op != "compile")
         || (req.patch.is_some()
@@ -827,6 +837,7 @@ fn validate_action(req: &Request) -> Result<()> {
 
 pub(crate) fn dispatch(mut body: Value) -> Result<Value> {
     crate::decision_norm::compile_shorthand_checks(&mut body)?;
+    verify::canonicalize(&mut body)?;
     // Projection is a transport preference, never part of a mutation. A
     // caller can recover a lost response via another client or format.
     let format = body
@@ -980,6 +991,10 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
     if req.action == "batch" {
         return execute_batch(&store, &mut req, &body, temporary, fresh);
     }
+    // Solvers run before the save, outside the file lock.
+    let mut verified = (req.action == "verify")
+        .then(|| verify::solve(req.solver.as_deref(), req.input.as_ref()))
+        .transpose()?;
     if req.action != "preview" {
         Store::id_for(&req.operation_id)?;
         if !temporary && let Some(state) = replay(&store, &req, &body, fresh)? {
@@ -995,7 +1010,13 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
             if req.job_id.is_some() {
                 return research::job_view(&state, &req, true);
             }
-            return view_inner(&state, requested, false, true, limit, turn_mode);
+            let mut out = view_inner(&state, requested, false, true, limit, turn_mode)?;
+            if let Some(mut v) = verified.take() {
+                let id = requested.unwrap_or(&state.decisions.focus);
+                v.recall(&state.decisions, id, req.evidence_id.as_deref());
+                v.attach(&mut out);
+            }
+            return Ok(out);
         }
     }
     if req.action == "import" {
@@ -1212,6 +1233,19 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
         "decide" | "correct" | "withdraw" | "prioritize" | "commit" | "preview" => {
             req.patch.take().ok_or("Supply a patch.")?
         }
+        "verify" => {
+            let d = state
+                .decisions
+                .decision(&id)
+                .ok_or("Unknown decision. Record it with decide before verifying it.")?;
+            req.intent = d.intent;
+            verified.as_mut().ok_or("Missing solver result.")?.patch(
+                &state.decisions,
+                d,
+                req.evidence_id.as_deref(),
+                req.gates_advice,
+            )?
+        }
         _ => return Err("Unknown decision action.".into()),
     };
     let new = state.decisions.decision(&id).is_none();
@@ -1225,7 +1259,7 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
             }
         }
     }
-    let mut next = state.project(&id, &req.action, &patch, req.intent)?;
+    let mut next = state.project(&id, project_as(&req.action), &patch, req.intent)?;
     if fresh {
         next.goal = next
             .decisions
@@ -1279,7 +1313,16 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
     {
         out["impact"] = summary;
     }
+    if let Some(v) = verified {
+        v.attach(&mut out);
+    }
     Ok(out)
+}
+
+/// A verification saves evidence with an ordinary `decide` revision. Undo,
+/// portable replay and older readers need no extra change kind.
+fn project_as(action: &str) -> &str {
+    if action == "verify" { "decide" } else { action }
 }
 
 fn requested_length(text: &str) -> Option<usize> {
@@ -1358,6 +1401,7 @@ fn execute_batch(
     let mut working = initial;
     let mut wrote = false;
     let mut steps = Vec::with_capacity(req.operations.len());
+    let mut verified_ids = std::collections::BTreeSet::new();
 
     for (idx, raw_op) in req.operations.iter().enumerate() {
         let mut op: Request = serde_json::from_value(raw_op.clone()).map_err(|err| {
@@ -1484,7 +1528,8 @@ fn execute_batch(
                 }));
             }
             "decide" | "create" | "correct" | "withdraw" | "commit" | "prioritize" | "adopt"
-            | "undo" | "focus" => {
+            | "undo" | "focus" | "verify" => {
+                let mut verified = None;
                 let mut patch = match op_action.as_str() {
                     "adopt" => {
                         let preview = op
@@ -1519,6 +1564,31 @@ fn execute_batch(
                         Patch::default()
                     }
                     "create" => op.patch.take().unwrap_or_default(),
+                    "verify" => {
+                        let mut v = verify::solve(op.solver.as_deref(), op.input.as_ref())
+                            .map_err(&fail)?;
+                        let d = working.decisions.decision(&dec_id).ok_or_else(|| {
+                            fail("Unknown decision. Record it with decide before verifying it".into())
+                        })?;
+                        op.intent = d.intent;
+                        let patch = v
+                            .patch(
+                                &working.decisions,
+                                d,
+                                op.evidence_id.as_deref(),
+                                op.gates_advice,
+                            )
+                            .map_err(&fail)?;
+                        let fact_id = v.fact_id().unwrap_or_default().to_owned();
+                        if !verified_ids.insert(fact_id.clone()) {
+                            return Err(fail(
+                                format!("An earlier step already recorded '{fact_id}'. Give each verification its own evidence_id")
+                                    .into(),
+                            ));
+                        }
+                        verified = Some(v);
+                        patch
+                    }
                     _ => op
                         .patch
                         .take()
@@ -1530,7 +1600,7 @@ fn execute_batch(
                     patch.objective = Some(op.text.trim().chars().take(320).collect());
                 }
                 working
-                    .project_in_place(&dec_id, &op_action, &patch, op.intent)
+                    .project_in_place(&dec_id, project_as(&op_action), &patch, op.intent)
                     .map_err(|e| fail(e.into()))?;
                 if working.goal.is_empty()
                     && let Some(d) = working.decisions.decision(&dec_id)
@@ -1562,7 +1632,7 @@ fn execute_batch(
                             .map_err(|e| fail(e.into()))?,
                     )
                 };
-                steps.push(json!({
+                let mut step = json!({
                     "step": idx,
                     "action": op_action,
                     "decision_id": focus_id,
@@ -1572,7 +1642,11 @@ fn execute_batch(
                     "results": d.results.iter().map(|r| json!({"id": r.id, "status": r.evaluation.status, "summary": r.evaluation.summary})).collect::<Vec<_>>(),
                     "impact": impact,
                     "answer": answer,
-                }));
+                });
+                if let Some(v) = verified {
+                    v.attach(&mut step);
+                }
+                steps.push(step);
                 wrote = true;
             }
             _ => {

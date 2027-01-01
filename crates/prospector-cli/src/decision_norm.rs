@@ -60,6 +60,7 @@ const WRITE_ACTIONS: &[&str] = &[
     "settings",
     "bulk",
     "create",
+    "verify",
 ];
 
 const EXISTING_WORKSPACE_ACTIONS: &[&str] = &[
@@ -73,6 +74,7 @@ const EXISTING_WORKSPACE_ACTIONS: &[&str] = &[
     "get",
     "compile",
     "diagnose",
+    "verify",
 ];
 
 fn fresh_op_id() -> String {
