@@ -757,6 +757,52 @@ fn verify_persists_every_solver_result_exactly_as_its_tool_reports_it() {
 }
 
 #[test]
+fn verify_keeps_the_wait_gates_of_every_controllable_candidate() {
+    use serde_json::{Value, json};
+    let root = TempRoot::new("verify-gates");
+    let mut c = McpClient::in_workspace(Some(&root.0));
+    let link = |id: &str, a: &str, b: &str, lower: f64, upper: f64, kind: &str| {
+        json!({"id":id,"source_event":a,"target_event":b,"lower":lower,"upper":upper,"kind":kind})
+    };
+    // The crew may start at most 1 hour before a delivery that takes 2 to 8.
+    let gated = json!([
+        link("delivery", "order", "delivered", 2.0, 8.0, "contingent"),
+        link("crew", "crew_start", "delivered", -20.0, 1.0, "requirement"),
+        link("window", "order", "crew_start", 0.0, 20.0, "requirement"),
+    ]);
+    let free = json!([link("due", "order", "crew_start", 0.0, 5.0, "requirement")]);
+    let late = json!([link("delivery", "order", "delivered", 2.0, 9.0, "contingent"),
+                      link("due", "order", "delivered", 0.0, 5.0, "requirement")]);
+    let start = c.ok(
+        DECISION,
+        json!({"action":"decide","operation_id":"start","patch":{"objective":"Pick a plan"}}),
+    );
+    let ws = &start["workspace_id"];
+    let out = c.ok(
+        DECISION,
+        json!({"action":"verify","workspace_id":ws,"solver":"schedule","input":{"candidates":[
+            {"id":"gated","links":gated},{"id":"free","links":free},{"id":"late","links":late}]}}),
+    );
+    let gate = "Hold 'crew_start' until EITHER contingent 'delivered' completes OR 7 time units elapse after 'order'.";
+    assert_eq!(
+        out["solver_result"]["candidates"]["gated"]["wait_rules"][0]["description"],
+        gate
+    );
+    let saved = saved_fact(&mut c, ws, "verify.main.schedule");
+    let record: Value = serde_json::from_str(saved["quote"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        record["finding"],
+        json!({"controllable":["free","gated"],"uncontrollable":["late"],"wait_gates":{"free":[],"gated":[gate]}})
+    );
+    assert_eq!(record["certificate"]["gated"]["wait_rules"], 1);
+    assert_eq!(record["certificate"]["gated"]["wait_gates"], json!([gate]));
+    let text = saved["text"].as_str().unwrap();
+    assert!(text.contains(&format!("Required WAIT gates for gated: {gate}")), "{text}");
+    assert!(!text.contains("WAIT gates for free"), "{text}");
+    c.shutdown();
+}
+
+#[test]
 fn verify_respects_the_owner_and_only_reopens_on_contradiction() {
     use serde_json::json;
     let root = TempRoot::new("verify-owner");

@@ -139,7 +139,7 @@ struct Request {
 pub(crate) fn command(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         println!(
-            "prospector decision <decide|batch|verify|diagnose|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|ingest_results|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file.\n\nSubagent handoff\n  compile with \"target\":\"subagents\" returns bounded worker briefs with replay requests and callback templates.\n  ingest_results takes workspace_id, decision_id, revision, operation_id, worker_id or spike_id, and findings [{{fact, script_digest, verification_note}}].\n  Workers can report facts only. A finding without a quote and source is saved as an assumption."
+            "prospector decision <decide|batch|verify|diagnose|model|investigate|audit|get|list|create|canvas|board|bulk|import|import_result|ingest_results|focus|compare|correct|withdraw|prioritize|commit|preview|adopt|discard|undo|compile|settings|policy|inspect|experiment|approve|cancel> --json -\nUse - for stdin or supply a JSON request file.\n\nSubagent handoff\n  compile with \"target\":\"subagents\" returns bounded worker briefs with replay requests and callback templates.\n  ingest_results takes workspace_id, decision_id, revision, operation_id, worker_id or spike_id, and findings [{{fact, script_digest, verification_note}}].\n  Workers can report facts only. A finding without a quote and source is saved as an assumption.\n  Parallel callbacks can keep the revision in their brief while their decision and evidence are unchanged. A batch can hold several."
         );
         return ExitCode::SUCCESS;
     }
@@ -1061,7 +1061,11 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
             return Err("Use a new workspace for creation or graph import.".into());
         }
         let state = open(&mut req, &store)?;
-        check_revision(&req, &state)?;
+        // A worker's callback checks its own revision, because an unrelated
+        // save since its brief does not make the findings stale.
+        if req.action != "ingest_results" {
+            check_revision(&req, &state)?;
+        }
         state
     };
     let id = req
@@ -1333,10 +1337,15 @@ fn execute(body: Value, turn_mode: bool) -> Result<Value> {
     Ok(out)
 }
 
-/// A verification saves evidence with an ordinary `decide` revision. Undo,
+/// Verifications and worker findings are saved as ordinary revisions. Undo,
 /// portable replay and older readers need no extra change kind.
 fn project_as(action: &str) -> &str {
-    if action == "verify" { "decide" } else { action }
+    match action {
+        "verify" => "decide",
+        // Worker findings are facts alone, which is all `correct` accepts.
+        "ingest_results" => "correct",
+        _ => action,
+    }
 }
 
 fn requested_length(text: &str) -> Option<usize> {
@@ -1412,12 +1421,26 @@ fn execute_batch(
     let large_batch = req.operations.len() > 24;
     let base_rev = initial.revision;
     let ws_id = initial.decisions.workspace_id.clone();
+    // Worker callbacks are checked against the workspace before this batch.
+    let ingest_base = req
+        .operations
+        .iter()
+        .any(|op| op["action"] == "ingest_results")
+        .then(|| initial.clone());
     let mut working = initial;
     let mut wrote = false;
     let mut steps = Vec::with_capacity(req.operations.len());
     let mut verified_ids = std::collections::BTreeSet::new();
+    let mut reported_ids = std::collections::BTreeSet::new();
 
     for (idx, raw_op) in req.operations.iter().enumerate() {
+        if raw_op["action"] == "ingest_results" {
+            ingest::guard(raw_op).map_err(|mut e| {
+                let msg = e.0["error"].as_str().unwrap_or_default();
+                e.0["error"] = json!(format!("Batch failed at step {idx} (ingest_results): {msg}"));
+                e
+            })?;
+        }
         let mut op: Request = serde_json::from_value(raw_op.clone()).map_err(|err| {
             Error::from(format!(
                 "Batch failed at step {idx}: {err}. Zero changes were persisted."
@@ -1542,8 +1565,9 @@ fn execute_batch(
                 }));
             }
             "decide" | "create" | "correct" | "withdraw" | "commit" | "prioritize" | "adopt"
-            | "undo" | "focus" | "verify" => {
+            | "undo" | "focus" | "verify" | "ingest_results" => {
                 let mut verified = None;
+                let mut ingested = None;
                 let mut patch = match op_action.as_str() {
                     "adopt" => {
                         let preview = op
@@ -1603,6 +1627,14 @@ fn execute_batch(
                         verified = Some(v);
                         patch
                     }
+                    "ingest_results" => {
+                        let base = ingest_base.as_ref().unwrap_or(&working);
+                        let (patch, found) =
+                            ingest::batch_step(&mut op, base, &working, &dec_id, &mut reported_ids)
+                                .map_err(&fail)?;
+                        ingested = Some(found);
+                        patch
+                    }
                     _ => op
                         .patch
                         .take()
@@ -1659,6 +1691,9 @@ fn execute_batch(
                 });
                 if let Some(v) = verified {
                     v.attach(&mut step);
+                }
+                if let Some(found) = ingested {
+                    found.attach(&working.decisions, &mut step);
                 }
                 steps.push(step);
                 wrote = true;

@@ -307,13 +307,7 @@ fn owner_acts_fail_closed_and_save_nothing() {
         body.pointer_mut(pointer).unwrap()[key] = json!({"worker_id":"owner"});
         ws.run("ingest_results", &body, false);
     }
-    // Neither a batch nor another action can carry a worker payload.
-    let mut step = base.clone();
-    for key in ["workspace_id", "revision", "operation_id"] {
-        step.as_object_mut().unwrap().remove(key);
-    }
-    let batch = json!({"workspace_id":start["workspace_id"],"revision":start["revision"],"operation_id":"b","operations":[step]});
-    ws.run("batch", &batch, false);
+    // No other action can carry a worker payload.
     let mut commit = base.clone();
     commit["action"] = json!("commit");
     commit["patch"] = json!({"commitment":"Remote cache."});
@@ -391,6 +385,182 @@ fn dated_conflicts_are_reported_with_both_sources() {
             {"fact_id":"p99-prod","as_of":"2026-12-31","source":"prod.log"}
         ]])
     );
+}
+
+fn logo_finding(n: u64) -> Value {
+    json!({"fact":{"id":"render","text":"Measured render","kind":"observed","quote":format!("render = {n} ms"),
+        "source":"render.log","value":n,"unit":"ms","quality":"exact"}})
+}
+
+fn batch(view: &Value, op: &str, steps: Value) -> Value {
+    json!({"action":"batch","workspace_id":view["workspace_id"],"revision":view["revision"],"operation_id":op,"operations":steps})
+}
+
+#[test]
+fn parallel_callbacks_on_disjoint_decisions_both_save() {
+    let ws = Local::new();
+    let start = workspace(&ws);
+    let briefed = start["revision"].as_u64().unwrap();
+    let first = ws.run(
+        "ingest_results",
+        &ingest(&start, "cache", "one", json!([measured(7)])),
+        true,
+    );
+    assert!(first.get("rebased_from_revision").is_none());
+    let callback = ingest(&start, "logo", "two", json!([logo_finding(3)]));
+    let second = ws.run("ingest_results", &callback, true);
+    assert_eq!(second["rebased_from_revision"], briefed);
+    assert_eq!(second["revision"], briefed + 2);
+    // The first worker's finding survives and only `logo` reopens here.
+    assert_eq!(fact(&second, "p99")["value"], 7.0);
+    assert_eq!(second["impact"]["reopened_commitments"], json!(["logo"]));
+    assert_eq!(second["updated_checks"][0]["decision_id"], "logo");
+    assert_eq!(second["updated_checks"][0]["checks"][0]["status"], "failed");
+    let again = ws.run("ingest_results", &callback, true);
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["revision"], second["revision"]);
+
+    // A revision the workspace has not reached is never rebased.
+    let mut early = ingest(&second, "logo", "early", json!([logo_finding(1)]));
+    early["revision"] = json!(briefed + 9);
+    assert_eq!(ws.run("ingest_results", &early, false)["code"], "stale");
+}
+
+#[test]
+fn a_changed_decision_prerequisite_or_fact_stays_stale() {
+    let ws = Local::new();
+    let start = workspace(&ws);
+    let refuse = |decision: &str, op: &str, finding: Value| {
+        let before = ws.get(&start, decision);
+        let err = ws.run("ingest_results", &ingest(&start, decision, op, json!([finding])), false);
+        assert_eq!(err["code"], "stale", "{decision} {op}: {err}");
+        assert_eq!(err["current_revision"], before["revision"]);
+        assert_eq!(ws.get(&start, decision), before);
+    };
+    let fresh = |id: &str| json!({"fact":{"id":id,"text":"Note","quote":"note","source":"n.log"}});
+    ws.run(
+        "ingest_results",
+        &ingest(&start, "cache", "one", json!([measured(7), fresh("shared")])),
+        true,
+    );
+    refuse("cache", "same", fresh("other"));
+    refuse("api", "downstream", fresh("other"));
+    // `logo` is untouched, but these facts are not.
+    refuse("logo", "fact", fresh("shared"));
+    for key in ["supersedes", "conflicts_with"] {
+        let mut linked = fresh("other");
+        linked["fact"][key] = if key == "supersedes" { json!("p99") } else { json!(["p99"]) };
+        refuse("logo", key, linked);
+    }
+}
+
+#[test]
+fn indirect_changes_since_the_brief_stay_stale() {
+    let edit = |ws: &Local, view: &Value, action: &str, extra: Value| {
+        let mut body = json!({"workspace_id":view["workspace_id"],"revision":view["revision"],"operation_id":format!("{action}-{}", view["revision"])});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        ws.run(action, &body, true)
+    };
+    let note = json!([{"fact":{"id":"note","text":"Note","quote":"note","source":"n.log"}}]);
+    let logo = |view: &Value| ingest(view, "logo", "late", note.clone());
+
+    // Changing the focus edits nothing.
+    let ws = Local::new();
+    let start = workspace(&ws);
+    edit(&ws, &start, "focus", json!({"decision_id":"logo"}));
+    ws.run("ingest_results", &logo(&start), true);
+
+    // A workspace policy applies to every decision.
+    let ws = Local::new();
+    let start = workspace(&ws);
+    edit(&ws, &start, "policy", json!({"decision_id":"cache","policy":{"enabled":false,"require_approval":true}}));
+    assert_eq!(ws.run("ingest_results", &logo(&start), false)["code"], "stale");
+
+    // Undo removes the commitment this worker was briefed on.
+    let ws = Local::new();
+    let start = workspace(&ws);
+    edit(&ws, &start, "undo", json!({}));
+    assert_eq!(ws.run("ingest_results", &logo(&start), false)["code"], "stale");
+
+    // Another decision now holds a rival to the evidence being replaced.
+    let ws = Local::new();
+    let start = workspace(&ws);
+    let mut rival = amount("render-2", 9);
+    rival["supersedes"] = json!("render");
+    edit(&ws, &start, "decide", json!({"decision_id":"cache","patch":{"facts":[rival]}}));
+    assert_eq!(ws.run("ingest_results", &logo(&start), false)["code"], "stale");
+}
+
+#[test]
+fn a_batch_saves_several_callbacks_atomically() {
+    for mcp in [false, true] {
+        let ws = Local::new();
+        let start = workspace(&ws);
+        let briefed = start["revision"].as_u64().unwrap();
+        // Callbacks can be pasted unchanged, with their own IDs and revision.
+        let good = [
+            ingest(&start, "cache", "one", json!([measured(7)])),
+            ingest(&start, "logo", "two", json!([logo_finding(3)])),
+        ];
+        let before = ws.get(&start, "cache");
+        let run = |body: &Value, ok: bool| {
+            if mcp {
+                let reply = ws.mcp(body);
+                assert_eq!(reply["isError"], !ok, "{reply}");
+                reply
+            } else {
+                ws.run("batch", body, ok)
+            }
+        };
+        for (key, value) in [
+            ("commitment", json!("Remote cache.")),
+            ("policy", json!({"enabled":true,"require_approval":false})),
+            ("patch", json!({"commitment":"Remote cache."})),
+        ] {
+            let mut bad = good[1].clone();
+            bad[key] = value;
+            let err = run(&batch(&start, key, json!([good[0], bad])), false);
+            assert!(err.to_string().contains("forbidden"), "{key}: {err}");
+            assert!(err.to_string().contains("step 1"), "{key}: {err}");
+        }
+        let twice = ingest(&start, "cache", "again", json!([measured(9)]));
+        let err = run(&batch(&start, "twice", json!([good[0], twice])), false);
+        assert!(err.to_string().contains("already reported 'p99'"), "{err}");
+        assert_eq!(ws.get(&start, "cache"), before);
+
+        let reply = run(&batch(&start, "both", json!(good)), true);
+        let out = if mcp { &reply["structuredContent"] } else { &reply };
+        assert_eq!(out["revision"], briefed + 2, "{out}");
+        for (i, id) in ["cache", "logo"].into_iter().enumerate() {
+            assert_eq!(out["steps"][i]["action"], "ingest_results");
+            assert_eq!(out["steps"][i]["ingested"]["decision_id"], id);
+        }
+        assert_eq!(out["steps"][1]["impact"]["reopened_commitments"], json!(["logo"]));
+        let cache = ws.get(&start, "cache");
+        assert_eq!(fact(&cache, "p99")["provenance"]["worker_id"], "scout-1");
+        assert_eq!(cache["decision"]["commitment"], "Local cache.");
+    }
+}
+
+#[test]
+fn batched_callbacks_check_their_own_workspace_and_revision() {
+    let ws = Local::new();
+    let start = workspace(&ws);
+    let now = ws.run(
+        "ingest_results",
+        &ingest(&start, "cache", "one", json!([measured(7)])),
+        true,
+    );
+    let late = ingest(&start, "cache", "late", json!([measured(9)]));
+    let err = ws.run("batch", &batch(&now, "a", json!([late])), false);
+    assert!(err["error"].as_str().unwrap().contains("Another client changed"), "{err}");
+    let mut foreign = ingest(&now, "logo", "x", json!([logo_finding(3)]));
+    foreign["workspace_id"] = json!("0123456789abcdef0123456789abcdef");
+    let err = ws.run("batch", &batch(&now, "b", json!([foreign])), false);
+    assert!(err["error"].as_str().unwrap().contains("different workspace"), "{err}");
+    let logo = ingest(&start, "logo", "two", json!([logo_finding(3)]));
+    let out = ws.run("batch", &batch(&now, "c", json!([logo])), true);
+    assert_eq!(out["steps"][0]["rebased_from_revision"], start["revision"]);
 }
 
 #[test]

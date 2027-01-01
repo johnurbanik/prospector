@@ -254,6 +254,15 @@ fn schedule(input: &Value) -> Result<Outcome> {
         let names = |items: &[(&String, &stnu::StnuDcResult)]| {
             items.iter().map(|(id, _)| (*id).clone()).collect::<Vec<_>>()
         };
+        let gates: serde_json::Map<_, _> = good
+            .iter()
+            .map(|(id, r)| ((*id).clone(), json!(wait_gates(r))))
+            .collect();
+        let gated: String = good
+            .iter()
+            .filter(|(_, r)| !r.wait_rules.is_empty())
+            .map(|(id, r)| format!(" Required WAIT gates for {id}: {}", wait_gates(r).join("; ")))
+            .collect();
         let (good, bad) = (names(&good), names(&bad));
         return Ok(Outcome {
             verdict: if good.is_empty() {
@@ -262,11 +271,11 @@ fn schedule(input: &Value) -> Result<Outcome> {
                 Verdict::Passed
             },
             summary: format!(
-                "Dynamically controllable schedules: {}. Not controllable: {}.",
+                "Dynamically controllable schedules: {}. Not controllable: {}.{gated}",
                 list(&good),
                 list(&bad)
             ),
-            finding: json!({"controllable": good, "uncontrollable": bad}),
+            finding: json!({"controllable": good, "uncontrollable": bad, "wait_gates": gates}),
             certificate: out
                 .iter()
                 .map(|(id, r)| (id.clone(), schedule_certificate(r)))
@@ -282,7 +291,7 @@ fn schedule(input: &Value) -> Result<Outcome> {
     let links: Vec<stnu::TemporalLink> = decode("schedule", links)?;
     let out = stnu::check_dynamic_controllability(&links)?;
     let summary = if out.dynamically_controllable {
-        let gates: Vec<_> = out.wait_rules.iter().map(|w| w.description.clone()).collect();
+        let gates = wait_gates(&out);
         if gates.is_empty() {
             "The schedule is dynamically controllable with no WAIT gates.".into()
         } else {
@@ -306,16 +315,22 @@ fn schedule(input: &Value) -> Result<Outcome> {
         summary,
         finding: json!({
             "controllable": out.dynamically_controllable,
-            "wait_gates": out.wait_rules.iter().map(|w| &w.description).collect::<Vec<_>>(),
+            "wait_gates": wait_gates(&out),
         }),
         certificate: schedule_certificate(&out),
         output: serde_json::to_value(&out)?,
     })
 }
 
+/// Each gate names its event and the time it must wait.
+fn wait_gates(r: &stnu::StnuDcResult) -> Vec<&str> {
+    r.wait_rules.iter().map(|w| w.description.as_str()).collect()
+}
+
 fn schedule_certificate(r: &stnu::StnuDcResult) -> Value {
     json!({
         "wait_rules": r.wait_rules.len(),
+        "wait_gates": wait_gates(r),
         "conflict": r.conflict_certificate.as_ref().map(|c| &c.summary),
         "deadline_slacks": r.deadline_slacks.iter()
             .map(|s| (s.link_id.clone(), json!(s.slack_interval)))
