@@ -960,6 +960,7 @@ fn earlier_input(fact: &Fact, context: &Value) -> Option<Fact> {
         value,
         fact.upper,
         &fact.unit,
+        &fact.quality,
     ) {
         return None;
     }
@@ -1020,11 +1021,19 @@ fn validate_facts(
             );
         } else if reported {
             if let Some(value) = fact.value
-                && !reported_numbers(text, &numbers, &fact.quote, value, fact.upper, &fact.unit)
+                && !reported_numbers(
+                    text,
+                    &numbers,
+                    &fact.quote,
+                    value,
+                    fact.upper,
+                    &fact.unit,
+                    &fact.quality,
+                )
                 && !percentile_literal(text, fact, value)
             {
                 return Err(
-                    "Quote the complete original number (both endpoints for a range) with its own unit, including the scale and any rate denominator. Keep spelled-out quantities qualitative. For pNN use value NN, unit %, quote pNN and quality exact for a fixed rank. Omit unsupported quantities.",
+                    "Quote the complete original number (both endpoints for a range) with its own unit, including the scale and any rate denominator. A fact holding one endpoint must quote the whole range with its unit and use quality hard_bound or estimate. Keep spelled-out quantities qualitative. For pNN use value NN, unit %, quote pNN and quality exact for a fixed rank. Omit unsupported quantities.",
                 );
             }
             // A reported observation is evidence from the owner. Do not
@@ -1383,6 +1392,7 @@ fn reported_numbers(
     low: f64,
     high: Option<f64>,
     unit: &str,
+    quality: &str,
 ) -> bool {
     let Some(lo) = decimal(&low.to_string()) else {
         return false;
@@ -1419,21 +1429,41 @@ fn reported_numbers(
                     )
             });
         }
+        let separator = |a: &Literal, b: &Literal| {
+            let middle = &text[a.end..b.start];
+            reported_unit(middle, unit).unwrap_or(middle).trim()
+        };
+        let range = |a: &Literal, b: &Literal| match separator(a, b) {
+            "-" | "−" | "–" | "—" | ".." | "..." | "…" | "±" | "+/-" => true,
+            "," => {
+                text[..a.start].trim_end().ends_with('[')
+                    && text[b.end..].trim_start().starts_with(']')
+            }
+            "and" => text[..a.start].trim_end().ends_with("between"),
+            "to" => !text[..a.start].trim_end().ends_with("from"),
+            _ => false,
+        };
+        // An endpoint may be a separate operand only while the quote shows the
+        // whole range and a literal unit. It bounds the quantity, so it cannot
+        // be labelled an exact value, a measurement or a proven crossing.
+        // A tolerance (8 ± 2) has no endpoints in the text.
+        let endpoint = matches!(quality, "" | "unknown" | "hard_bound" | "estimate")
+            && span.windows(2).any(|pair| {
+                (pair[0].value == lo || pair[1].value == lo)
+                    && range(&pair[0], &pair[1])
+                    && !matches!(separator(&pair[0], &pair[1]), "±" | "+/-")
+                    && matches_unit(&pair[1])
+                    && (unit.contains('/')
+                        || !unit_spellings(unit).is_empty()
+                        || after_atom(&text[pair[1].end..], unit).is_some_and(|rest| {
+                            text.len() - rest.len() <= start + quote.len()
+                        }))
+            });
+        if endpoint {
+            return true;
+        }
         span.iter().enumerate().any(|(offset, n)| {
             let pos = first + offset;
-            let range = |a: &Literal, b: &Literal| {
-                let middle = &text[a.end..b.start];
-                match reported_unit(middle, unit).unwrap_or(middle).trim() {
-                    "-" | "−" | "–" | "—" | ".." | "..." | "…" | "±" | "+/-" => true,
-                    "," => {
-                        text[..a.start].trim_end().ends_with('[')
-                            && text[b.end..].trim_start().starts_with(']')
-                    }
-                    "and" => text[..a.start].trim_end().ends_with("between"),
-                    "to" => !text[..a.start].trim_end().ends_with("from"),
-                    _ => false,
-                }
-            };
             n.value == lo
                 && matches_unit(n)
                 && !numbers.get(pos + 1).is_some_and(|right| range(n, right))

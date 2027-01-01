@@ -731,6 +731,51 @@ fn each_dimension_belongs_to_its_own_number_and_whole_interval() {
 }
 
 #[test]
+fn a_range_endpoint_is_its_own_operand_only_when_the_whole_range_is_quoted() {
+    let days = "A vendor builds the rig in 4 to 9 days.";
+    let ms = "A snapshot finishes between 37 ms and 113 ms after the start.";
+    let list = "Delivery takes [4, 9] days.";
+    for (text, quote, value, unit, quality, ok) in [
+        (days, "4 to 9 days", 4, "d", "hard_bound", true),
+        (days, "4 to 9 days", 4, "days", "hard_bound", true),
+        (days, "4 to 9 days", 9, "d", "hard_bound", true),
+        (days, "4 to 9 days", 9, "days", "estimate", true),
+        (days, days, 9, "d", "hard_bound", true),
+        (days, "9 days", 9, "d", "hard_bound", false),
+        (days, "9 days", 9, "days", "estimate", false),
+        (days, "4 to 9", 4, "d", "hard_bound", false),
+        (days, "4 to 9", 9, "d", "hard_bound", false),
+        (days, "4 to 9 days", 5, "d", "hard_bound", false),
+        (days, "4 to 9 days", 9, "h", "hard_bound", false),
+        // The unit must be written, even for a unit without known spellings.
+        (days, "4 to 9 days", 9, "1", "hard_bound", false),
+        (days, "4 to 9 days", 9, "crates", "hard_bound", false),
+        // An endpoint is neither a fixed quantity nor an observation.
+        (days, "4 to 9 days", 9, "d", "exact", false),
+        (days, "4 to 9 days", 9, "d", "point", false),
+        (days, "4 to 9 days", 9, "d", "first_crossing", false),
+        (days, "4 to 9 days", 9, "d", "above_through", false),
+        (ms, "between 37 ms and 113 ms", 37, "ms", "hard_bound", true),
+        (ms, "between 37 ms and 113 ms", 113, "ms", "hard_bound", true),
+        (ms, "between 37 ms", 37, "ms", "hard_bound", false),
+        (ms, "113 ms", 113, "ms", "hard_bound", false),
+        (list, "[4, 9] days", 4, "d", "hard_bound", true),
+        (list, "[4, 9] days", 9, "d", "hard_bound", true),
+        (list, "9] days", 9, "d", "hard_bound", false),
+        ("CPU 60 to 85 percent", "60 to 85 percent", 60, "percent", "estimate", true),
+        ("Took 8 ± 2 ms", "8 ± 2 ms", 2, "ms", "hard_bound", false),
+        ("Took 8 ± 2 ms", "8 ± 2 ms", 8, "ms", "hard_bound", false),
+    ] {
+        let raw = json!({"patch":{"facts":[{"id":"n","text":"Input","kind":"supplied","quote":quote,"value":value,"unit":unit,"quality":quality}]}});
+        assert_eq!(
+            parse(&raw.to_string(), text, &Value::Null).is_ok(),
+            ok,
+            "{value} {unit} ({quality}) from {quote}"
+        );
+    }
+}
+
+#[test]
 fn an_earlier_measurement_may_be_typed_once_without_changing_its_provenance() {
     let fact = json!({"id":"clock","text":"Playback clock","kind":"observed","quote":"32 tracks at 48 kHz",
         "scope":"One device","source":"Rig sheet","quality":"point","revision":3});

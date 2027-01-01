@@ -443,6 +443,40 @@ impl Decision {
         Ok(())
     }
 
+    /// Advice that is still provisional, rather than an earlier plan whose
+    /// support was lost. Derived from saved versions so a portable replay
+    /// reaches the same answer as the live edit. Cost models and graph
+    /// comparisons keep their full evidence gate.
+    fn is_open_proposal(&self, history: &History) -> bool {
+        if self.stale
+            || self.commitment.is_some()
+            || self.menu.is_some()
+            || self.joint.is_some()
+            || self.recommendation.trim().is_empty()
+            || self
+                .open_advice_claim()
+                .is_none_or(|r| r.status != ClaimStatus::Unresolved)
+        {
+            return false;
+        }
+        let mut earlier = history
+            .decisions
+            .get(&self.id)
+            .into_iter()
+            .flatten()
+            .filter(|d| d.revision < self.revision)
+            .peekable();
+        // A branch selected after a correction is not newly written advice.
+        if self.active_condition.is_some() {
+            return earlier.peek().is_none();
+        }
+        // Once the same advice has stood without an open claim, losing that
+        // support invalidates it.
+        !earlier.any(|d| {
+            d.recommendation == self.recommendation && d.open_advice_claim().is_none()
+        })
+    }
+
     pub fn evaluate(&mut self, history: &History, graph: &ProspectGraph) -> Result<(), String> {
         self.comparison = None;
         self.witness = None;
@@ -463,19 +497,25 @@ impl Decision {
                 "Review the evidence for ‘{}’ before relying on this prediction.",
                 result.id
             );
-            let branches = std::mem::take(&mut self.contingencies);
-            // Keep the request needed to replay a graph limit adoption.
-            // Its witness stays hidden while the decision needs review.
-            let joint = self.joint.take();
-            let menu = self.menu.take();
-            if let Some(spec) = &menu {
-                menu::compare(spec)?;
+            if self.is_open_proposal(history) {
+                if self.next_test.trim().is_empty() {
+                    self.next_test = next_test;
+                }
+            } else {
+                let branches = std::mem::take(&mut self.contingencies);
+                // Keep the request needed to replay a graph limit adoption.
+                // Its witness stays hidden while the decision needs review.
+                let joint = self.joint.take();
+                let menu = self.menu.take();
+                if let Some(spec) = &menu {
+                    menu::compare(spec)?;
+                }
+                self.outdated();
+                self.menu = menu;
+                self.joint = joint;
+                self.contingencies = branches;
+                self.next_test = next_test;
             }
-            self.outdated();
-            self.menu = menu;
-            self.joint = joint;
-            self.contingencies = branches;
-            self.next_test = next_test;
         }
         if self.stale && self.next_test.is_empty() {
             use crate::calculation::Status as Verdict;
@@ -1250,5 +1290,133 @@ mod tests {
             ..Default::default()
         });
         assert!(history.reusable_check("d", 2, &check).is_none());
+    }
+
+    /// The captured rival_models turn. An estimated range leaves a claim open
+    /// and the rejected experiment is over budget. No earlier plan exists.
+    const RIVALS: &str = r#"
+        objective = "Which experiment comes next?"
+        recommendation = "Run the lock trace next."
+        rationale = "Ash and Dune survive and the trace separates them."
+        next_test = "Record lock waits during a spike."
+        facts = [
+            {id="cpu",text="CPU",value=27.0,unit="percent",quality="point",source="Brief",quote="27 percent"},
+            {id="birch",text="Birch",value=60.0,upper=85.0,unit="percent",quality="estimate",source="Brief",quote="60 to 85 percent"},
+            {id="budget",text="Budget",value=5.0,unit="hours",quality="hard_bound",source="Brief",quote="5 hours"},
+            {id="trace",text="Trace",value=3.0,unit="hours",quality="exact",source="Brief",quote="3 hours"},
+            {id="swap",text="Swap",value=9.0,unit="hours",quality="exact",source="Brief",quote="9 hours"},
+        ]
+        checks = [
+            {id="birch-excluded",label="Below Birch",rule={kind="compare",left={fact="cpu"},op="lt",right={fact="birch"}}},
+            {id="trace-fits",label="Trace fits",rule={kind="compare",left={fact="trace"},op="le",right={fact="budget"}}},
+            {id="swap-fits",label="Swap fits",rule={kind="compare",left={fact="swap"},op="le",right={fact="budget"}}},
+        ]
+        claims = [
+            {id="birch-out",text="Birch does not fit.",checks=["birch-excluded"]},
+            {id="affordable",text="The trace fits.",checks=["trace-fits"]},
+        ]
+    "#;
+
+    fn patch(text: &str) -> Patch {
+        toml::from_str(text).unwrap()
+    }
+
+    fn step(s: &Session, action: &str, patch: &Patch) -> Session {
+        let mut next = s.project("main", action, patch, Intent::Advise).unwrap();
+        // The store advances the revision when it saves.
+        next.revision += 1;
+        next
+    }
+
+    fn start(patch: &Patch) -> Session {
+        let graph = crate::elicitation::seed_session_graph(None, "triage", "");
+        step(&Session::new(graph, ""), "decide", patch)
+    }
+
+    fn main_decision(s: &Session) -> &Decision {
+        s.decisions.decision("main").unwrap()
+    }
+
+    fn assert_proposed(s: &Session) {
+        let d = main_decision(s);
+        assert!(!d.stale);
+        assert_eq!(d.recommendation, "Run the lock trace next.");
+        assert!(!d.rationale.is_empty());
+        let answer = s.decisions.answer("main", 200).unwrap();
+        assert!(
+            answer.contains(
+                "Proposal for review while checks remain open — Run the lock trace next."
+            ),
+            "{answer}"
+        );
+        assert!(!answer.contains("earlier"), "{answer}");
+        // Portable replay evaluates a saved version again before inserting it.
+        let mut replay = d.clone();
+        let mut prior = s.decisions.clone();
+        prior.decisions.get_mut("main").unwrap().pop();
+        replay.evaluate(&prior, &s.graph).unwrap();
+        assert_eq!(&replay, d);
+    }
+
+    fn assert_retired(s: &Session) {
+        let d = main_decision(s);
+        assert!(d.stale);
+        assert_eq!((d.recommendation.as_str(), d.rationale.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn first_advice_with_an_unresolved_claim_remains_a_proposal() {
+        let first = start(&patch(RIVALS));
+        let d = main_decision(&first);
+        assert_eq!(
+            d.open_advice_claim().unwrap().status,
+            ClaimStatus::Unresolved
+        );
+        assert_eq!(d.next_test, "Record lock waits during a spike.");
+        assert_proposed(&first);
+        let noted = step(&first, "decide", &patch(r#"next_test = "Trace one spike.""#));
+        assert_proposed(&noted);
+
+        // Changed evidence still retires it. Undo brings it back.
+        let withdrawn = step(&noted, "withdraw", &patch(r#"withdraw = ["cpu"]"#));
+        assert_retired(&withdrawn);
+        assert_proposed(&step(&withdrawn, "undo", &Patch::default()));
+
+        // The captured second trial had an unusable unit behind its claim.
+        let mut unsupported = patch(RIVALS);
+        unsupported.facts[0].unit = "waits per second".into();
+        let unsupported = start(&unsupported);
+        assert_eq!(
+            main_decision(&unsupported).results[0].evaluation.status,
+            crate::calculation::Status::Unsupported
+        );
+        assert_proposed(&unsupported);
+
+        // A branch written for the open outcome is labelled as well.
+        let mut branch = patch(RIVALS);
+        branch.contingencies = patch(
+            r#"contingencies = [{when={birch-excluded="unresolved",trace-fits="met",swap-fits="failed"},recommendation="Run the lock trace next.",next_test="Trace one spike."}]"#,
+        )
+        .contingencies;
+        assert_proposed(&start(&branch));
+    }
+
+    #[test]
+    fn contradicted_or_previously_supported_advice_is_still_retired() {
+        let mut refuted = patch(RIVALS);
+        refuted.claims.as_mut().unwrap()[1].checks = vec!["swap-fits".into()];
+        assert_retired(&start(&refuted));
+
+        let mut supported = patch(RIVALS);
+        supported.claims.as_mut().unwrap().remove(0);
+        let supported = start(&supported);
+        assert!(main_decision(&supported).open_advice_claim().is_none());
+        for text in [
+            r#"withdraw = ["trace"]"#,
+            // Repeating the advice does not restore its lost support.
+            "withdraw = [\"trace\"]\nrecommendation = \"Run the lock trace next.\"",
+        ] {
+            assert_retired(&step(&supported, "decide", &patch(text)));
+        }
     }
 }
