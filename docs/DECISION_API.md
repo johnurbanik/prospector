@@ -129,9 +129,9 @@ A worker reports evidence and has no owner authority.
 - A finding without either one is saved as an `assumption` of `unknown` quality. So is a finding the worker labels `assumption`, `derived` or `unresolved`.
 - An unsupported finding cannot replace or supersede quoted evidence. Use a new fact ID with `conflicts_with`.
 - A finding cannot restore withdrawn evidence or overwrite a fact the named decision does not use.
-- Any other field fails with `code: "forbidden"` and saves nothing. This covers commitments, priorities, policy, settings, patches and approvals. The action is not available inside `batch`.
+- Any other field fails with `code: "forbidden"` and saves nothing. This covers commitments, priorities, policy, settings, patches and approvals. `ingest_results` can also run as a step inside `batch` (each step keeps the same strict allowlist, and duplicate fact IDs within a batch are rejected).
 
-The response adds `ingested`, `updated_checks`, dated `conflicts` and `impact`. Each save advances the revision, so submit parallel workers one at a time and reconcile a stale response before retrying. The MCP client fills in an omitted revision. Send the brief's revision to detect an intervening change.
+The response adds `ingested`, `updated_checks`, dated `conflicts` and `impact`. Parallel workers briefed from the same revision automatically rebase onto the latest revision when their target decision, its prerequisites, and its incoming facts are untouched since the brief (returning `rebased_from_revision`). Any intervening edit to that decision, a prerequisite, a target fact, or workspace settings/policy still fails closed with `code: "stale"`. The MCP client fills in an omitted revision; send the brief's revision to detect an intervening change.
 
 `prospector compile --format subagent-briefs` renders Markdown briefs for the modules and spikes of a graph file. Supply the live decision ID and revision before returning those callbacks.
 
