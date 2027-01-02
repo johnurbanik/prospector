@@ -998,6 +998,236 @@ fn measured_rates_include_their_actual_denominator_and_scope() {
 }
 
 #[test]
+fn shared_header_and_parallel_clause_units_accept_elided_units_without_relabeling() {
+    let dsm = "the number is the engineering days needed to remove it: auth -> ledger 7; ledger -> pricing 4; mailer -> router 3.";
+    let rival = "Ash predicts 200 to 400 waits per second and Dune predicts 5 to 30.";
+    for (text, quote, value, upper, unit, quality, ok) in [
+        // Shared list-header unit (cyclic_dsm style).
+        (
+            dsm,
+            "the number is the engineering days needed to remove it: auth -> ledger 7",
+            7,
+            None,
+            "d",
+            "exact",
+            true,
+        ),
+        (
+            dsm,
+            "the number is the engineering days needed to remove it: auth -> ledger 7; ledger -> pricing 4",
+            4,
+            None,
+            "d",
+            "exact",
+            true,
+        ),
+        (dsm, dsm, 3, None, "days", "exact", true),
+        // Cropped list item without the header unit must be rejected.
+        (dsm, "auth -> ledger 7", 7, None, "d", "exact", false),
+        (dsm, "ledger -> pricing 4", 4, None, "d", "exact", false),
+        // Parallel-clause omitted repeated unit (rival_models style).
+        (
+            rival,
+            "Ash predicts 200 to 400 waits per second and Dune predicts 5 to 30",
+            5,
+            Some(30),
+            "waits per second",
+            "estimate",
+            true,
+        ),
+        (
+            rival,
+            "Ash predicts 200 to 400 waits per second and Dune predicts 5 to 30",
+            5,
+            Some(30),
+            "1/s",
+            "estimate",
+            true,
+        ),
+        (
+            rival,
+            "Ash predicts 200 to 400 waits per second and Dune predicts 5 to 30",
+            5,
+            Some(30),
+            "waits/s",
+            "estimate",
+            true,
+        ),
+        (
+            rival,
+            "Ash predicts 200 to 400 waits per second and Dune predicts 5 to 30",
+            30,
+            None,
+            "waits per second",
+            "estimate",
+            true,
+        ),
+        (
+            rival,
+            "Ash predicts 200 to 400 waits per second and Dune predicts 5 to 30.",
+            30,
+            None,
+            "1/s",
+            "hard_bound",
+            true,
+        ),
+        (
+            rival,
+            "Ash predicts 200 to 400 waits per second and Dune predicts 5 to 30",
+            5,
+            None,
+            "waits/s",
+            "estimate",
+            true,
+        ),
+        // Cropped parallel clause without unit must be rejected (both range and endpoint).
+        (
+            rival,
+            "Dune predicts 5 to 30",
+            5,
+            Some(30),
+            "waits per second",
+            "estimate",
+            false,
+        ),
+        (
+            rival,
+            "Dune predicts 5 to 30",
+            5,
+            Some(30),
+            "1/s",
+            "estimate",
+            false,
+        ),
+        (
+            rival,
+            "Dune predicts 5 to 30",
+            30,
+            None,
+            "waits per second",
+            "estimate",
+            false,
+        ),
+        (
+            rival,
+            "Dune predicts 5 to 30",
+            30,
+            None,
+            "1/s",
+            "hard_bound",
+            false,
+        ),
+        // Cropped range endpoint must still be rejected.
+        (rival, "30", 30, None, "waits per second", "estimate", false),
+        // Negative security tests: explicit adjacent units can never be relabeled,
+        // even if cropped out of the quote.
+        (
+            "budget is 10 bytes and header is 8 bits",
+            "budget is 10 bytes and header is 8 bits",
+            8,
+            None,
+            "bytes",
+            "exact",
+            false,
+        ),
+        (
+            "budget is 10 bytes and header is 8 bits",
+            "budget is 10 bytes and header is 8",
+            8,
+            None,
+            "bytes",
+            "exact",
+            false,
+        ),
+        (
+            "latency 10 ms and timeout 5 s",
+            "latency 10 ms and timeout 5 s",
+            5,
+            None,
+            "ms",
+            "exact",
+            false,
+        ),
+        (
+            "latency 10 ms and timeout 5 s",
+            "latency 10 ms and timeout 5",
+            5,
+            None,
+            "ms",
+            "exact",
+            false,
+        ),
+        (
+            "clock 50 kHz and carrier 20 Hz",
+            "clock 50 kHz and carrier 20 Hz",
+            20,
+            None,
+            "kHz",
+            "exact",
+            false,
+        ),
+        (
+            "latency 10 ms and drop rate 20%",
+            "latency 10 ms and drop rate 20%",
+            20,
+            None,
+            "ms",
+            "exact",
+            false,
+        ),
+        (
+            "48 kHz, 32 tracks",
+            "48 kHz, 32 tracks",
+            32,
+            None,
+            "kHz",
+            "exact",
+            false,
+        ),
+        // Negative security tests: ambiguous short tokens in headers cannot spoof units.
+        ("Option B: 7", "Option B: 7", 7, None, "bytes", "exact", false),
+        (
+            "Ash's estimate: 7",
+            "Ash's estimate: 7",
+            7,
+            None,
+            "s",
+            "exact",
+            false,
+        ),
+        ("Tell us: 7", "Tell us: 7", 7, None, "us", "exact", false),
+        // Framed short unit headers work cleanly.
+        ("Effort (d): 7", "Effort (d): 7", 7, None, "d", "exact", true),
+        (
+            "Effort in d: 7",
+            "Effort in d: 7",
+            7,
+            None,
+            "d",
+            "exact",
+            true,
+        ),
+        // Rate in header cannot be stripped to a bare unit.
+        (
+            "Throughput in bytes/s: 7",
+            "Throughput in bytes/s: 7",
+            7,
+            None,
+            "bytes",
+            "exact",
+            false,
+        ),
+    ] {
+        let reply = json!({"patch":{"facts":[{"id":"n","text":"Input","kind":"supplied","quote":quote,"value":value,"upper":upper,"unit":unit,"quality":quality}]}});
+        assert_eq!(
+            parse(&reply.to_string(), text, &Value::Null).is_ok(),
+            ok,
+            "{value}..{upper:?} {unit} ({quality}) from {quote:?}"
+        );
+    }
+}
+
+#[test]
 fn a_selected_excerpt_cannot_hide_an_option_or_change_the_accounting_rule() {
     let quoted =
         "Exact additive costs in hours. Cap 8, fixed 1. A costs 6, B costs 7. No locks or bans.";

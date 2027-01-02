@@ -1345,11 +1345,21 @@ fn count_label<'a>(suffix: &'a str, top: &str) -> Option<&'a str> {
     None
 }
 
+fn split_rate(unit: &str) -> Option<(&str, &str)> {
+    unit.split_once('/')
+        .or_else(|| unit.split_once(" per "))
+        .map(|(top, bottom)| (top.trim(), bottom.trim()))
+}
+
 /// Match the whole rate against the original message. The quote must span
 /// through the denominator, even when the provider ended it after "bytes".
 fn reported_unit<'a>(suffix: &'a str, unit: &str) -> Option<&'a str> {
-    if let Some((top, bottom)) = unit.split_once('/') {
-        if bottom.is_empty() || bottom.contains('/') {
+    if let Some((top, bottom)) = split_rate(unit) {
+        if top.is_empty()
+            || bottom.is_empty()
+            || bottom.contains('/')
+            || bottom.contains(" per ")
+        {
             return None;
         }
         let rest = if top == "1" || unit_spellings(top).is_empty() {
@@ -1385,6 +1395,123 @@ fn reported_unit<'a>(suffix: &'a str, unit: &str) -> Option<&'a str> {
     Some(tail)
 }
 
+/// Require an explicit unit token even for units outside `unit_spellings`
+/// (such as "percent" or custom noun units). Dimensionless "1" has no token.
+fn explicit_unit<'a>(suffix: &'a str, unit: &str) -> Option<&'a str> {
+    if unit.is_empty() || unit == "1" {
+        return None;
+    }
+    if split_rate(unit).is_some() || !unit_spellings(unit).is_empty() {
+        reported_unit(suffix, unit)
+    } else {
+        after_atom(suffix, unit)
+    }
+}
+
+/// Return true only when the full source text after a number has no adjacent
+/// unit, rate, percentage, or counted noun (so cropping "bits" from a quote
+/// can never let a number inherit an earlier "bytes" unit).
+fn has_no_adjacent_unit(mut suffix: &str) -> bool {
+    loop {
+        suffix = suffix.trim_start();
+        let Some(first) = suffix.chars().next() else {
+            return true;
+        };
+        if matches!(first, ')' | ']' | '}' | '"' | '\'' | '”' | '’') {
+            suffix = &suffix[first.len_utf8()..];
+            continue;
+        }
+        if matches!(first, ';' | ',' | '.' | ':' | '!' | '?' | '—' | '–') {
+            return true;
+        }
+        if !first.is_ascii_alphabetic() {
+            return false;
+        }
+        let end = suffix
+            .find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '‑' | '/'))
+            .unwrap_or(suffix.len());
+        let word = &suffix[..end];
+        let rest = &suffix[end..];
+        if per(rest).is_some() {
+            return false;
+        }
+        return matches!(
+            word.to_ascii_lowercase().as_str(),
+            "and"
+                | "or"
+                | "but"
+                | "while"
+                | "whereas"
+                | "when"
+                | "if"
+                | "unless"
+                | "for"
+                | "on"
+                | "of"
+                | "from"
+                | "by"
+                | "with"
+                | "without"
+                | "under"
+                | "over"
+                | "after"
+                | "before"
+                | "during"
+                | "within"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "vs"
+                | "versus"
+                | "then"
+                | "so"
+                | "that"
+                | "which"
+        );
+    }
+}
+
+/// Match `unit` at a word boundary in a list header (the text before `:` in
+/// the same quote). Ambiguous short spellings (`s`, `d`, `h`, `B`, `us`) must
+/// be explicitly framed as a unit (`(d)`, `[s]`, `in d`), while full words
+/// like `days` or rates like `waits per second` match directly.
+fn shared_unit_in_header(header: &str, unit: &str) -> bool {
+    for (idx, ch) in header.char_indices() {
+        if !ch.is_alphanumeric() && !matches!(ch, 'µ' | 'μ') {
+            continue;
+        }
+        if let Some(prev) = header[..idx].chars().next_back()
+            && (prev.is_alphanumeric() || matches!(prev, '_' | '\'' | '’' | '-' | '‑'))
+        {
+            continue;
+        }
+        let Some(rest) = explicit_unit(&header[idx..], unit) else {
+            continue;
+        };
+        let matched = &header[idx..header.len() - rest.len()];
+        let ambiguous = matched.len() == 1 || matched == "us";
+        if !ambiguous {
+            return true;
+        }
+        let before = &header[..idx];
+        let framed = (before.ends_with('(') && rest.starts_with(')'))
+            || (before.ends_with('[') && rest.starts_with(']'))
+            || before
+                .strip_suffix("in ")
+                .or_else(|| before.strip_suffix("In "))
+                .is_some_and(|head| {
+                    head.chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+                });
+        if framed {
+            return true;
+        }
+    }
+    false
+}
+
 fn reported_numbers(
     text: &str,
     numbers: &[Literal],
@@ -1406,13 +1533,36 @@ fn reported_numbers(
             reported_unit(&text[n.end..], unit)
                 .is_some_and(|rest| text.len() - rest.len() <= start + quote.len())
         };
+        let matches_explicit_unit = |n: &Literal| {
+            explicit_unit(&text[n.end..], unit)
+                .is_some_and(|rest| text.len() - rest.len() <= start + quote.len())
+        };
+        // A unitless list entry or parallel clause may inherit an explicit unit
+        // stated earlier in the same quote (a header before `:` or an earlier
+        // measured quantity) only when the number itself has no adjacent unit.
+        let matches_shared_unit = |n: &Literal, limit: usize| {
+            if unit.is_empty() || unit == "1" || !has_no_adjacent_unit(&text[n.end..]) {
+                return false;
+            }
+            let earlier_number_has_unit = span.iter().take_while(|p| p.end <= limit).any(|prev| {
+                explicit_unit(&text[prev.end..], unit)
+                    .is_some_and(|rest| text.len() - rest.len() <= limit)
+            });
+            if earlier_number_has_unit {
+                return true;
+            }
+            let prefix = &text[start..limit];
+            prefix
+                .rsplit_once(':')
+                .is_some_and(|(header, _)| shared_unit_in_header(header, unit))
+        };
         if let Some(upper) = &hi {
             return span.windows(2).any(|pair| {
                 let separator = &text[pair[0].end..pair[1].start];
                 let separator = reported_unit(separator, unit).unwrap_or(separator).trim();
                 pair[0].value == lo
                     && pair[1].value == *upper
-                    && matches_unit(&pair[1])
+                    && (matches_unit(&pair[1]) || matches_shared_unit(&pair[1], pair[0].start))
                     && matches!(
                         separator,
                         "-" | "−"
@@ -1452,12 +1602,8 @@ fn reported_numbers(
                 (pair[0].value == lo || pair[1].value == lo)
                     && range(&pair[0], &pair[1])
                     && !matches!(separator(&pair[0], &pair[1]), "±" | "+/-")
-                    && matches_unit(&pair[1])
-                    && (unit.contains('/')
-                        || !unit_spellings(unit).is_empty()
-                        || after_atom(&text[pair[1].end..], unit).is_some_and(|rest| {
-                            text.len() - rest.len() <= start + quote.len()
-                        }))
+                    && (matches_explicit_unit(&pair[1])
+                        || matches_shared_unit(&pair[1], pair[0].start))
             });
         if endpoint {
             return true;
@@ -1465,7 +1611,7 @@ fn reported_numbers(
         span.iter().enumerate().any(|(offset, n)| {
             let pos = first + offset;
             n.value == lo
-                && matches_unit(n)
+                && (matches_unit(n) || matches_shared_unit(n, n.start))
                 && !numbers.get(pos + 1).is_some_and(|right| range(n, right))
                 && !(pos > 0 && range(&numbers[pos - 1], n))
         })
